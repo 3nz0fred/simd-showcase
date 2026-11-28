@@ -17,7 +17,8 @@ public:
     ~ThreadPool();
     // cpuOrder: logical processors to pin worker i to (cpuOrder[i % size]);
     // empty = let the OS schedule.
-    void Resize(int threads, const std::vector<int>& cpuOrder);
+    // groupMask: when cpuOrder is empty, confine every worker to these CPUs (0 = no restriction).
+    void Resize(int threads, const std::vector<int>& cpuOrder, uint64_t groupMask = 0);
     void Start(int tileCount, TileFn fn);
     bool Done() const { return remainingWorkers_.load(std::memory_order_acquire) == 0; }
     double LastJobMs() const;

@@ -1,27 +1,44 @@
 #pragma once
 #include <atomic>
 #include <mutex>
+#include <string>
 #include <thread>
+#include <vector>
 
 struct AudioBands {
     float bass = 0, mid = 0, treble = 0;   // smoothed 0..1 (auto-gained)
     float level = 0;                        // overall loudness 0..1
     float beat = 0;                         // 1 on a bass onset, decaying to 0 over ~0.3 s
     float spectrum[64] = {};                // log-spaced bands 30 Hz..16 kHz, each 0..1
-    bool synthetic = true;                  // true when generated (no audio / capture failed)
+    bool live = false;                      // true while real, non-silent audio arrived within the last 2 s
+};
+
+struct AudioDevice {
+    std::wstring id;        // endpoint ID; empty = the default render device
+    std::string name;       // UTF-8 friendly name for the UI
+    bool loopback = true;   // true: capture what this OUTPUT device plays; false: a capture device (mic / line-in)
+    bool isDefault = false;
 };
 
 class AudioAnalyzer {
 public:
-    bool Start();            // starts the capture thread; false if WASAPI init failed (synthetic still works)
-    void Stop();             // joins the thread; safe to call twice; also called by the destructor
-    AudioBands Get() const;  // thread-safe snapshot, cheap
-    bool Active() const;     // true while real audio has arrived within the last 2 s
+    // Entry 0 is the default render device (loopback), then active render endpoints (loopback), then active capture endpoints.
+    static std::vector<AudioDevice> ListDevices();
+    bool Start();                         // = Start(default loopback device)
+    bool Start(const AudioDevice& dev);   // stops any running capture, then captures from dev; false on init failure
+    void Stop();                          // joins the thread; safe to call twice; also called by the destructor
+    AudioBands Get() const;               // thread-safe snapshot, cheap; decays to zero when no audio arrives
+    bool Active() const;                  // true while real, non-silent audio has arrived within the last 2 s
+    std::string DeviceName() const;       // name of the device in use
+    std::string Status() const;           // "Listening", "No signal", "Device error: <reason>"
     ~AudioAnalyzer();
 private:
-    void Run();
+    void Run(AudioDevice dev);
     mutable std::mutex mtx_;
     AudioBands real_;
+    long long frameMs_ = 0;               // time of the last published frame (guarded by mtx_)
+    std::string name_ = "System output (default)";
+    std::string error_;
     std::thread th_;
     std::atomic<bool> stop_{false};
     std::atomic<bool> running_{false};
@@ -30,4 +47,4 @@ private:
     std::atomic<long long> lastAudioMs_{-1000000};
 };
 
-int RunAudioSelfTest();      // prints ~3 s of bands at 10 Hz to stdout and build-dir audio_test.txt
+int RunAudioSelfTest();      // prints device list + ~3 s of bands at 10 Hz to stdout and build-dir audio_test.txt

@@ -18,7 +18,7 @@ void ThreadPool::Stop()
     quit_ = false;
 }
 
-void ThreadPool::Resize(int threads, const std::vector<int>& cpuOrder)
+void ThreadPool::Resize(int threads, const std::vector<int>& cpuOrder, uint64_t groupMask)
 {
     Stop();
     stats_.assign(threads, {});
@@ -30,6 +30,8 @@ void ThreadPool::Resize(int threads, const std::vector<int>& cpuOrder)
             const int cpu = cpuOrder[i % cpuOrder.size()];
             SetThreadAffinityMask(h, DWORD_PTR(1) << cpu);
             stats_[i].cpu = cpu;
+        } else if (groupMask) {
+            SetThreadAffinityMask(h, (DWORD_PTR)groupMask);   // OS places it, within the allowed CPUs
         }
     }
 }

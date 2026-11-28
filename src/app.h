@@ -48,6 +48,8 @@ private:
     void RecordResult(double ms, uint64_t iterations);
     Tier ActiveTier() const;
     void ApplyThreadSettings();
+    std::vector<int> AllowedCpus() const;
+    void UiHud();
 
     // UI
     void HandleInput(float dt);
@@ -85,6 +87,8 @@ private:
     Visualizer vis_;
     AudioAnalyzer audio_;
     AudioBands bands_;
+    std::vector<AudioDevice> audioDevices_;
+    int audioDev_ = 0;   // index into audioDevices_ (0 = default system output)
     bool visMode_ = false;
     VisScene scene_ = VisScene::Julia;
     float visQuality_ = 0.6f, visRes_ = 0.75f, visIntensity_ = 1.0f;
@@ -110,6 +114,11 @@ private:
     bool showTiles_ = false;
     bool showWall_ = true, showBench_ = false, showGallery_ = false, showLab_ = false;
     int appliedThreads_ = -1, appliedPin_ = -1;
+    int coreSel_ = 0, appliedCoreSel_ = -1;   // 0 all cores, 1 big (P) only, 2 small (E) only
+    bool smt_ = true, appliedSmt_ = true;      // SMT / Hyper-Threading on or off
+    bool paused_ = false;
+    float visWeight_[4] = { 1, 1, 1, 1 };     // reactivity to bass, mids, treble, beat
+    int visPreset_ = 0;
 
     // view
     double cx_ = -0.743643887037151, cy_ = 0.131825904205330, span_ = 3.5;

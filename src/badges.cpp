@@ -779,8 +779,19 @@ void HardwareText(ImDrawList* dl, ImVec2 topLeft, float maxW, float s, float A, 
     FancyText(dl, ImVec2(topLeft.x + TextSize(ts, l1.c_str()).x * 0.5f, y + lh * 0.5f), l1.c_str(), ts, A);
     if (!l2.empty()) { y += lh; FancyText(dl, ImVec2(topLeft.x + TextSize(ts, l2.c_str()).x * 0.5f, y + lh * 0.5f), l2.c_str(), ts, A); }
     y += lh + 6 * s;
-    dl->AddText(uif, 14 * s, ImVec2(topLeft.x, y), Col(220, 224, 235, 0.85f * A), line1);
-    if (line2 && *line2) dl->AddText(uif, 13 * s, ImVec2(topLeft.x, y + 17 * s), Col(180, 186, 200, 0.7f * A), line2);
+    // Never spill past the card: shorten with an ellipsis when a line is too long.
+    auto fit = [&](const char* text, float size) {
+        std::string t = text ? text : "";
+        if (uif->CalcTextSizeA(size, FLT_MAX, 0, t.c_str()).x <= maxW) return t;
+        while (!t.empty() && uif->CalcTextSizeA(size, FLT_MAX, 0, (t + "\xE2\x80\xA6").c_str()).x > maxW) {
+            t.pop_back();
+            while (!t.empty() && ((unsigned char)t.back() & 0xC0) == 0x80) t.pop_back();   // whole UTF-8 characters
+            if (!t.empty() && ((unsigned char)t.back() & 0xC0) == 0xC0) t.pop_back();
+        }
+        return t + "\xE2\x80\xA6";
+    };
+    dl->AddText(uif, 14 * s, ImVec2(topLeft.x, y), Col(220, 224, 235, 0.85f * A), fit(line1, 14 * s).c_str());
+    if (line2 && *line2) dl->AddText(uif, 13 * s, ImVec2(topLeft.x, y + 17 * s), Col(180, 186, 200, 0.7f * A), fit(line2, 13 * s).c_str());
 }
 
 void DrawCpuBody(ImDrawList* dl, const CpuCardData& d, ImVec2 c, float s, float A, float shine, float time)

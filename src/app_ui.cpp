@@ -14,6 +14,15 @@
 
 namespace {
 
+// Tallest an auto-sized panel may get without running off the bottom of the
+// screen, given where it currently sits (it scrolls beyond that).
+float MaxHeightFor(const char* window, float defaultTop, float bottomReserve = 0)
+{
+    const ImGuiWindow* w = ImGui::FindWindowByName(window);
+    const float top = w ? w->Pos.y : defaultTop;
+    return std::max(Glass::Em() * 10.0f, ImGui::GetIO().DisplaySize.y - top - 14.0f - bottomReserve);
+}
+
 const char* TierGlyph(Tier t)
 {
     switch (t) {
@@ -104,9 +113,30 @@ void App::UiVisualizerControls()
     static const ImU32 sceneCol[kVisSceneCount] = { Glass::kTeal, Glass::kPurple, Glass::kPink, Glass::kOrange, Glass::kGreen };
     static const char* sceneGlyph[kVisSceneCount] = { "J", "MB", "NB", "FF", "LT" };
 
-    Glass::Section("AUDIO");
-    if (bands_.synthetic) Glass::Capsule("Synthetic rhythm - play some music", Glass::kOrange);
-    else Glass::Capsule("Live audio (system output)", Glass::kGreen);
+    Glass::Section("AUDIO INPUT");
+    // Device picker: system output (loopback) by default, any other output, or a mic / line-in.
+    if (audioDevices_.empty()) audioDevices_ = AudioAnalyzer::ListDevices();
+    {
+        const char* cur = audioDev_ < (int)audioDevices_.size() ? audioDevices_[audioDev_].name.c_str() : "System output (default)";
+        ImGui::SetNextItemWidth(-1);
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, em * 0.7f);
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(em * 0.7f, em * 0.45f));
+        if (ImGui::BeginCombo("##audiodev", cur)) {
+            audioDevices_ = AudioAnalyzer::ListDevices();         // refresh when opened (devices come and go)
+            bool shownCapture = false;
+            for (int i = 0; i < (int)audioDevices_.size(); ++i) {
+                const AudioDevice& d = audioDevices_[i];
+                if (!d.loopback && !shownCapture) { ImGui::Separator(); ImGui::TextDisabled("Microphones and line-in"); shownCapture = true; }
+                if (i == 1) { ImGui::Separator(); ImGui::TextDisabled("What a specific output is playing"); }
+                if (ImGui::Selectable(d.name.c_str(), i == audioDev_)) { audioDev_ = i; audio_.Start(d); }
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::PopStyleVar(2);
+    }
+    const std::string status = audio_.Status();
+    if (bands_.live) Glass::Capsule(("Live  \xC2\xB7  " + status).c_str(), Glass::kGreen);
+    else Glass::Capsule((status + "  \xC2\xB7  play some music").c_str(), status.rfind("Device error", 0) == 0 ? Glass::kRed : Glass::kOrange);
     {   // mini level meters
         const ImVec2 p = ImGui::GetCursorScreenPos();
         const float W = ImGui::GetContentRegionAvail().x, h = em * 0.45f;
@@ -123,6 +153,16 @@ void App::UiVisualizerControls()
         }
         ImGui::Dummy(ImVec2(W, 4 * (h + em * 0.35f)));
     }
+
+    // Reactivity weights: what the visuals respond to.
+    Glass::Section("REACT TO");
+    static const char* presets[] = { "Balanced", "Beat", "Bass", "Mids", "Highs" };
+    static const float presetW[5][4] = { { 1, 1, 1, 1 }, { 0.5f, 0.4f, 0.4f, 2 }, { 2, 0.5f, 0.4f, 1 }, { 0.5f, 2, 0.6f, 0.6f }, { 0.4f, 0.6f, 2, 0.6f } };
+    if (Glass::Segmented("react", &visPreset_, presets, 5))
+        for (int k = 0; k < 4; ++k) visWeight_[k] = presetW[visPreset_][k];
+    static const char* wNames[4] = { "Bass weight", "Mids weight", "Treble weight", "Beat weight" };
+    for (int k = 0; k < 4; ++k)
+        if (Glass::SliderFloat(wNames[k], &visWeight_[k], 0.0f, 2.0f, "%.2fx")) visPreset_ = -1;   // custom mix
 
     Glass::Section("SCENE");
     const float rowH = em * 2.4f, icon = em * 1.75f;
@@ -161,6 +201,64 @@ void App::UiVisualizerControls()
 }
 
 // ---------------------------------------------------------------------------
+// HUD: FPS counter and the big pause / resume button (bottom-right)
+// ---------------------------------------------------------------------------
+void App::UiHud()
+{
+    const float em = Glass::Em();
+    const ImGuiIO& io = ImGui::GetIO();
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    const float d = em * 3.4f;                                    // button diameter
+    ImGui::SetNextWindowPos(ImVec2(vp->Size.x - 18, vp->Size.y - 18), ImGuiCond_Always, ImVec2(1, 1));
+    ImGui::Begin("##hud", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_AlwaysAutoResize |
+                                   ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+
+    // FPS capsule: app frame rate (UI + display), colour-coded.
+    char fps[64];
+    std::snprintf(fps, sizeof(fps), "%.0f FPS  \xC2\xB7  %.1f ms", io.Framerate, 1000.0f / std::max(io.Framerate, 1.0f));
+    const ImU32 fc = io.Framerate >= 100 ? Glass::kGreen : (io.Framerate >= 45 ? Glass::kYellow : Glass::kRed);
+    const ImVec2 ts = ImGui::CalcTextSize(fps);
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const ImVec2 ca(p.x, p.y + (d - ts.y - em * 0.6f) * 0.5f), cb(ca.x + ts.x + em * 1.6f, ca.y + ts.y + em * 0.6f);
+    dl->AddRectFilled(ca, cb, IM_COL32(16, 16, 22, 190), (cb.y - ca.y) * 0.5f);
+    dl->AddRect(ca, cb, IM_COL32(255, 255, 255, 40), (cb.y - ca.y) * 0.5f);
+    dl->AddCircleFilled(ImVec2(ca.x + em * 0.55f, (ca.y + cb.y) * 0.5f), em * 0.2f, fc);
+    dl->AddText(ImVec2(ca.x + em * 0.95f, ca.y + em * 0.3f), IM_COL32_WHITE, fps);
+    ImGui::Dummy(ImVec2(cb.x - ca.x, d));
+    ImGui::SameLine(0, em * 0.6f);
+
+    // Big round pause / resume button.
+    const ImVec2 bp = ImGui::GetCursorScreenPos();
+    if (ImGui::InvisibleButton("pause", ImVec2(d, d))) paused_ = !paused_;
+    const bool hov = ImGui::IsItemHovered();
+    if (hov) ImGui::SetTooltip(paused_ ? "Resume everything (P)" : "Pause everything (P)");
+    const ImVec2 c(bp.x + d * 0.5f, bp.y + d * 0.5f);
+    for (int i = 4; i >= 1; --i) dl->AddCircleFilled(ImVec2(c.x, c.y + 3), d * 0.5f + i * 2.0f, IM_COL32(0, 0, 0, 18));
+    dl->AddCircleFilled(c, d * 0.5f, paused_ ? Glass::Alpha(Glass::kGreen, hov ? 1.0f : 0.9f) : IM_COL32(28, 28, 36, hov ? 240 : 215), 48);
+    dl->AddCircle(c, d * 0.5f, IM_COL32(255, 255, 255, 60), 48, 1.5f);
+    if (paused_) {                                                // play triangle
+        const float r = d * 0.22f;
+        dl->AddTriangleFilled(ImVec2(c.x - r * 0.7f, c.y - r), ImVec2(c.x - r * 0.7f, c.y + r), ImVec2(c.x + r * 1.05f, c.y), IM_COL32_WHITE);
+    } else {                                                      // pause bars
+        const float h = d * 0.22f, w = d * 0.09f, g = d * 0.07f;
+        dl->AddRectFilled(ImVec2(c.x - g - w, c.y - h), ImVec2(c.x - g, c.y + h), IM_COL32_WHITE, w * 0.4f);
+        dl->AddRectFilled(ImVec2(c.x + g, c.y - h), ImVec2(c.x + g + w, c.y + h), IM_COL32_WHITE, w * 0.4f);
+    }
+    ImGui::End();
+
+    if (paused_) {                                                // "PAUSED" banner, top centre
+        ImDrawList* fg = ImGui::GetForegroundDrawList();
+        const char* t = "PAUSED  \xC2\xB7  press P or the button to resume";
+        const ImVec2 s2 = ImGui::CalcTextSize(t);
+        const ImVec2 a(vp->Size.x * 0.5f - s2.x * 0.5f - em, vp->Size.y - 18 - d * 0.5f - s2.y * 0.5f - em * 0.35f);
+        const ImVec2 b(a.x + s2.x + em * 2, a.y + s2.y + em * 0.7f);
+        fg->AddRectFilled(a, b, Glass::Alpha(Glass::kGreen, 0.85f), (b.y - a.y) * 0.5f);
+        fg->AddText(ImVec2(a.x + em, a.y + em * 0.35f), IM_COL32(10, 20, 12, 255), t);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Controls
 // ---------------------------------------------------------------------------
 void App::UiControls()
@@ -168,7 +266,7 @@ void App::UiControls()
     const float em = Glass::Em();
     const Tier active = ActiveTier();
     ImGui::SetNextWindowPos(ImVec2(14, 14), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowSizeConstraints(ImVec2(em * 24, 0), ImVec2(em * 24, ImGui::GetIO().DisplaySize.y - 28));
+    ImGui::SetNextWindowSizeConstraints(ImVec2(em * 24, 0), ImVec2(em * 24, MaxHeightFor("SIMD Showcase", 14)));
     Glass::Begin("SIMD Showcase", nullptr, ImGuiWindowFlags_AlwaysAutoResize, nullptr, TierAccent(active));
     ImDrawList* dl = ImGui::GetWindowDrawList();
     {
@@ -189,7 +287,7 @@ void App::UiControls()
     Glass::ToggleRow("Automatic: best enabled", &autoTier_, true, "Picks the fastest mode you've left switched on (A)");
 
     const float rowH = em * 2.4f, icon = em * 1.75f;
-    ImGui::BeginChild("modes", ImVec2(0, em * 12.5f), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
+    ImGui::BeginChild("modes", ImVec2(0, (rowH + em * 0.15f) * 5), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
     {
         ImDrawList* cdl = ImGui::GetWindowDrawList();
         const float th = em * 1.35f, tw = th * 1.72f;
@@ -240,7 +338,16 @@ void App::UiControls()
     ImGui::EndChild();
 
     Glass::Section("THREADS");
-    Glass::SliderInt("Threads", &threads_, 1, (int)cpu_.logical.size(), "%d", false, !benchRunning_);
+    // Which cores may run work: big/small (hybrid CPUs) and SMT / Hyper-Threading.
+    Glass::Secondary(cpu_.hybrid ? "Cores" : "Cores  (not a hybrid CPU: all cores are the same type)");
+    static const char* coreOpts[] = { "All", "Big (P)", "Small (E)" };
+    if (cpu_.hybrid && !benchRunning_) Glass::Segmented("cores", &coreSel_, coreOpts, 3);
+    if (!cpu_.hybrid) coreSel_ = 0;
+    Glass::ToggleRow(cpu_.vendor == "GenuineIntel" ? "Hyper-Threading" : "SMT (2 threads per core)", &smt_, !benchRunning_,
+                     "Off = one thread per physical core. Compare to see how much the second thread helps.");
+    const int maxThreads = (int)AllowedCpus().size();
+    threads_ = std::clamp(threads_, 1, maxThreads);
+    Glass::SliderInt("Threads", &threads_, 1, maxThreads, "%d", false, !benchRunning_);
     Glass::Secondary("Affinity");
     static const char* pins[] = { "OS", "Spread", "Packed" };
     if (!benchRunning_) Glass::Segmented("aff", &pinMode_, pins, 3);
@@ -285,7 +392,7 @@ void App::UiStats()
     const TierInfo& ti = GetTier(shownTier_);
     const ImU32 acc = TierAccent(shownTier_);
     ImGui::SetNextWindowPos(ImVec2(vp->Size.x * 0.5f, 14), ImGuiCond_FirstUseEver, ImVec2(0.5f, 0));
-    ImGui::SetNextWindowSizeConstraints(ImVec2(em * 22, 0), ImVec2(em * 22, ImGui::GetIO().DisplaySize.y - 28));
+    ImGui::SetNextWindowSizeConstraints(ImVec2(em * 22, 0), ImVec2(em * 22, MaxHeightFor("Throughput", 14)));
     const bool vis = visMode_ && !benchRunning_;
     char sub[96];
     if (vis) std::snprintf(sub, sizeof(sub), "Visualizer  \xC2\xB7  %s  \xC2\xB7  D3D11 compute", GetVisScene(scene_).name);
@@ -366,7 +473,7 @@ void App::UiFeatureWall()
     const float em = Glass::Em();
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(ImVec2(vp->Size.x - 14, em * 7), ImGuiCond_FirstUseEver, ImVec2(1, 0));
-    ImGui::SetNextWindowSizeConstraints(ImVec2(em * 24, 0), ImVec2(em * 24, ImGui::GetIO().DisplaySize.y - 28));
+    ImGui::SetNextWindowSizeConstraints(ImVec2(em * 24, 0), ImVec2(em * 24, MaxHeightFor("Feature Wall", em * 7, em * 4.2f)));
     char sub[96]; std::snprintf(sub, sizeof(sub), "%s  \xC2\xB7  AVX10 version %d", cpu_.vendor.c_str(), cpu_.avx10Version);
     Glass::Begin("Feature Wall", &showWall_, ImGuiWindowFlags_AlwaysAutoResize, sub, Glass::kGreen);
     const TierInfo& active = GetTier(shownTier_);
@@ -530,7 +637,7 @@ void App::UiGallery()
         const bool sup = TierSupported(t, cpu_, caps_);
         if (i % 2) ImGui::SameLine(0, em);
         const ImVec2 p = ImGui::GetCursorScreenPos();
-        const ImVec2 cell(colW, kBadgeH * s * 1.75f + em * 1.2f);
+        const ImVec2 cell(colW, kBadgeH * s * 1.12f + em * 2.4f);
         ImGui::PushID(i);
         if (ImGui::InvisibleButton("badge", cell) && sup) { manualTier_ = t; autoTier_ = false; }
         const bool hov = ImGui::IsItemHovered();
@@ -546,15 +653,16 @@ void App::UiGallery()
             fx.yaw = 0.06f * std::sin(time_ * 0.7f + i);
             fx.holo = 0.3f; fx.glow = 0.25f;
         }
-        fx.reflection = true;
+        fx.reflection = false;   // a tight grid reads better; the hardware cards keep their reflections
         DrawBadgeFx(dl, t, c, s, sup ? 1.0f : 0.32f, hov ? std::fmod(time_ * 0.8f, 1.4f) : -1, time_, fx);
         const char* name = GetTier(t).name;
         const ImVec2 ns = ImGui::CalcTextSize(name);
-        dl->AddText(Glass::GetFonts().semibold, em, ImVec2(c.x - ns.x * 0.5f, p.y + cell.y - em * 1.4f), IM_COL32(255, 255, 255, sup ? 230 : 110), name);
+        const float capY = c.y + kBadgeH * s * 0.5f + em * 0.45f;   // caption right under the badge
+        dl->AddText(Glass::GetFonts().semibold, em, ImVec2(c.x - ns.x * 0.5f, capY), IM_COL32(255, 255, 255, sup ? 230 : 110), name);
         if (!sup) {
             const char* ns2 = "not on this machine";
             const ImVec2 n2 = ImGui::CalcTextSize(ns2);
-            dl->AddText(nullptr, em * 0.8f, ImVec2(c.x - n2.x * 0.4f, p.y + cell.y - em * 0.45f), IM_COL32(255, 140, 120, 200), ns2);
+            dl->AddText(nullptr, em * 0.8f, ImVec2(c.x - n2.x * 0.4f, capY + em * 1.15f), IM_COL32(255, 140, 120, 200), ns2);
         }
     }
     ImGui::EndChild();

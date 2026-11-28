@@ -10,6 +10,28 @@ self-tests the exe, and publishes the release with this section as its notes.
 
 ## [Unreleased]
 
+### Added
+- **Audio input picker.**
+  - Captures system output by default, live.
+  - The dropdown also lists every output device (to hear what that output plays) and every microphone or line-in.
+  - The status reads Live, No signal or Device error.
+- **Reactivity weights.** Separate sliders for bass, mids, treble and beat set what the visuals respond to. Presets: Balanced, Beat, Bass, Mids and Highs.
+- **Pause and resume.** A big pause button in the bottom-right, or `P`, freezes everything: fractal jobs, auto-zoom, the benchmark and the visualizer.
+- **FPS counter** beside the pause button, colour-coded by frame rate.
+- **Core selection.**
+  - Big (P) or small (E) cores only, on hybrid CPUs.
+  - SMT / Hyper-Threading on or off.
+  - Worker threads are confined to the chosen cores, and the thread slider limit follows the selection.
+
+### Changed
+- **No synthetic motion:** with no audio, the visualizer's audio inputs settle to zero instead of following a fake rhythm.
+- **Panels stay on screen:** they cap their height to the visible screen (the Feature Wall leaves room for the HUD) and scroll instead.
+
+### Fixed
+- **Badge gallery layout:** captions sit right under each badge, and the grid is tight, so the lower captions are no longer cut off.
+- **Hardware card text** shortens with an ellipsis instead of spilling past the card. The GPU's API list is compact.
+- **Mode list** shows whole rows rather than a half-cut row at the bottom.
+
 ## [0.5.0] - 2026-11-28
 
 ### Added

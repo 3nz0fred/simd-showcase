@@ -124,8 +124,17 @@ void App::InitHardwareCards()
         f->Release();
     }
     std::string apis;
-    for (int i = 1; i < kGpuApiCount; ++i)
-        if (caps_.ok[i]) apis += (apis.empty() ? "" : " \xC2\xB7 ") + std::string(GpuApiName((GpuApi)i));
+    // Compact list: "D3D9-12 · GL · CL · VK · CUDA" so it fits on the card.
+    int firstDx = 0, lastDx = 0;
+    for (int v : { 9, 10, 11, 12 }) {
+        const GpuApi a = v == 9 ? GpuApi::D3D9 : v == 10 ? GpuApi::D3D10 : v == 11 ? GpuApi::D3D11 : GpuApi::D3D12;
+        if (caps_.Has(a)) { if (!firstDx) firstDx = v; lastDx = v; }
+    }
+    if (firstDx) apis = firstDx == lastDx ? "D3D" + std::to_string(firstDx) : "D3D" + std::to_string(firstDx) + "-" + std::to_string(lastDx);
+    const struct { GpuApi a; const char* s; } shortNames[] = { { GpuApi::OpenGL, "GL" }, { GpuApi::OpenCL, "CL" }, { GpuApi::Vulkan, "VK" },
+                                                                { GpuApi::Cuda, "CUDA" }, { GpuApi::Hip, "HIP" } };
+    for (auto& n : shortNames)
+        if (caps_.Has(n.a)) apis += (apis.empty() ? "" : " \xC2\xB7 ") + std::string(n.s);
     gpuCard_.apis = apis;
 }
 
@@ -151,7 +160,7 @@ void App::UpdateHardwareCards(float dt)
 void App::UpdateVisualizer(float dt)
 {
     bands_ = audio_.Get();
-    if (!visMode_ || benchRunning_ || !vis_.Ok()) return;
+    if (!visMode_ || benchRunning_ || !vis_.Ok() || paused_) return;   // paused: keep showing the last frame
     if (visCycle_ && (visCycleT_ += dt) > 30.0f) {        // auto-cycle scenes
         visCycleT_ = 0;
         scene_ = (VisScene)(((int)scene_ + 1) % kVisSceneCount);
@@ -159,8 +168,10 @@ void App::UpdateVisualizer(float dt)
     }
     sceneTitleT_ += dt;
     VisInputs in;
-    in.bass = bands_.bass; in.mid = bands_.mid; in.treble = bands_.treble;
-    in.level = bands_.level; in.beat = bands_.beat; in.synthetic = bands_.synthetic;
+    // Reactivity weights let the user choose what drives the visuals.
+    in.bass = std::min(1.5f, bands_.bass * visWeight_[0]); in.mid = std::min(1.5f, bands_.mid * visWeight_[1]);
+    in.treble = std::min(1.5f, bands_.treble * visWeight_[2]); in.beat = std::min(1.5f, bands_.beat * visWeight_[3]);
+    in.level = bands_.level; in.synthetic = !bands_.live;
     std::memcpy(in.spectrum, bands_.spectrum, sizeof(in.spectrum));
     const int w = std::max(64, (int)(winW_ * visRes_)), h = std::max(64, (int)(winH_ * visRes_));
     visSrv_ = vis_.Render(scene_, in, w, h, dt, visQuality_, visIntensity_);
@@ -208,7 +219,7 @@ void App::DrawVisualizerOverlay()
         const ImVec2 p((winW_ - ts.x) * 0.5f, winH_ * 0.70f - (1 - k) * 20);
         dl->AddText(f, fs, ImVec2(p.x + 3, p.y + 4), IM_COL32(0, 0, 0, (int)(140 * k)), si.name);
         dl->AddText(f, fs, p, Glass::Alpha(IM_COL32_WHITE, k), si.name);
-        const char* sub = bands_.synthetic ? "synthetic rhythm  \xC2\xB7  play some music" : "live audio";
+        const char* sub = bands_.live ? "live audio" : "waiting for audio  \xC2\xB7  play some music";
         const ImVec2 ss = ImGui::CalcTextSize(sub);
         dl->AddText(ImVec2((winW_ - ss.x) * 0.5f, p.y + ts.y + 6), Glass::Alpha(acc, k), sub);
     }
@@ -277,13 +288,42 @@ void App::ApplyThreadSettings()
     if (job_ != Job::Idle) return;
     const int want = benchRunning_ && benchIdx_ < benchQueue_.size() && !IsGpuTier(benchQueue_[benchIdx_].tier)
                          ? benchQueue_[benchIdx_].threads : threads_;
-    if (want == appliedThreads_ && pinMode_ == appliedPin_) return;
+    if (want == appliedThreads_ && pinMode_ == appliedPin_ && coreSel_ == appliedCoreSel_ && smt_ == appliedSmt_) return;
+    const std::vector<int> allowed = AllowedCpus();
     std::vector<int> order;
-    if (pinMode_ == 1) order = cpu_.spreadOrder;
-    else if (pinMode_ == 2) for (auto& l : cpu_.logical) order.push_back(l.index);
-    pool_.Resize(want, order);
+    if (pinMode_ == 1) { for (int c : cpu_.spreadOrder) if (std::find(allowed.begin(), allowed.end(), c) != allowed.end()) order.push_back(c); }
+    else if (pinMode_ == 2) order = allowed;
+    // "OS" scheduling still has to respect a core/SMT restriction: confine the
+    // threads to the allowed set and let Windows place them within it.
+    uint64_t mask = 0;
+    if (pinMode_ == 0 && (int)allowed.size() < (int)cpu_.logical.size())
+        for (int c : allowed) mask |= 1ull << c;
+    pool_.Resize(want, order, mask);
     appliedThreads_ = want;
     appliedPin_ = pinMode_;
+    appliedCoreSel_ = coreSel_;
+    appliedSmt_ = smt_;
+}
+
+// Logical processors the user has allowed: big/small core filter (hybrid CPUs)
+// and SMT/Hyper-Threading on or off (off = the first thread of each core only).
+std::vector<int> App::AllowedCpus() const
+{
+    int maxEff = 0, minEff = 255;
+    for (auto& l : cpu_.logical) { maxEff = std::max(maxEff, l.efficiencyClass); minEff = std::min(minEff, l.efficiencyClass); }
+    std::vector<int> out;
+    std::vector<bool> coreUsed(1024, false);
+    for (auto& l : cpu_.logical) {
+        if (cpu_.hybrid && coreSel_ == 1 && l.efficiencyClass != maxEff) continue;   // big (P) cores only
+        if (cpu_.hybrid && coreSel_ == 2 && l.efficiencyClass != minEff) continue;   // small (E) cores only
+        if (!smt_) {
+            if (l.core < 1024 && coreUsed[l.core]) continue;
+            if (l.core < 1024) coreUsed[l.core] = true;
+        }
+        out.push_back(l.index);
+    }
+    if (out.empty()) for (auto& l : cpu_.logical) out.push_back(l.index);
+    return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -292,7 +332,7 @@ void App::ApplyThreadSettings()
 
 void App::StartJob()
 {
-    if (job_ != Job::Idle || labRunning_ || labPending_ || (visMode_ && !benchRunning_)) return;
+    if (job_ != Job::Idle || labRunning_ || labPending_ || paused_ || (visMode_ && !benchRunning_)) return;
     ApplyThreadSettings();
 
     FractalParams p{};
@@ -563,6 +603,7 @@ void App::Frame()
     if (showBench_) UiBenchmark();
     if (showGallery_) UiGallery();
     if (showLab_) UiLab();
+    UiHud();
 
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     badge_.Draw(ImGui::GetForegroundDrawList(), vp->Pos, vp->Size, dt, time_);
@@ -571,7 +612,7 @@ void App::Frame()
 void App::HandleInput(float dt)
 {
     ImGuiIO& io = ImGui::GetIO();
-    if (autoZoom_ && !benchRunning_) {
+    if (autoZoom_ && !benchRunning_ && !paused_) {
         span_ *= std::exp(-zoomSpeed_ * dt);
         if (span_ < 2e-13) span_ = 3.5;
     }
@@ -586,6 +627,7 @@ void App::HandleInput(float dt)
         if (ImGui::IsKeyPressed(ImGuiKey_B, false)) showBench_ = !showBench_;
         if (ImGui::IsKeyPressed(ImGuiKey_L, false)) showLab_ = !showLab_;
         if (ImGui::IsKeyPressed(ImGuiKey_V, false)) visMode_ = !visMode_;
+        if (ImGui::IsKeyPressed(ImGuiKey_P, false) || ImGui::IsKeyPressed(ImGuiKey_Pause, false)) paused_ = !paused_;
         if (ImGui::IsKeyPressed(ImGuiKey_N, false) && visMode_) { scene_ = (VisScene)(((int)scene_ + 1) % kVisSceneCount); sceneTitleT_ = 0; visCycleT_ = 0; }
     }
     if (io.WantCaptureMouse || benchRunning_) return;
