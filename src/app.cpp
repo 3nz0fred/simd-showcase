@@ -296,6 +296,13 @@ void App::ApplyArgs(const wchar_t* cmd)
     if (s.find(L"--bench") != std::wstring::npos) { showBench_ = true; BenchStart(); }
     if (s.find(L"--lab") != std::wstring::npos) { showLab_ = true; labPending_ = true; }
     if (s.find(L"--lowp") != std::wstring::npos) { showPrec_ = true; precPending_ = true; }
+    if (s.find(L"--modeflip") != std::wstring::npos) {
+        modeFlip_ = true; showWall_ = false; autoZoom_ = false; g_poisonNewTextures = true;
+        wchar_t buf[MAX_PATH];
+        GetModuleFileNameW(nullptr, buf, MAX_PATH);
+        std::error_code ec;
+        fs::remove(fs::path(buf).parent_path() / "modeflip.txt", ec);
+    }
     const size_t vp = s.find(L"--vis=");
     if (vp != std::wstring::npos) {
         visMode_ = true; visCycle_ = false;
@@ -303,8 +310,111 @@ void App::ApplyArgs(const wchar_t* cmd)
     }
 }
 
+// ---------------------------------------------------------------------------
+// --modeflip: debug repro for blank / solid-colour frames on mode switches
+// ---------------------------------------------------------------------------
+static void FlipLog(const std::string& line)
+{
+    wchar_t buf[MAX_PATH];
+    GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    std::ofstream f(fs::path(buf).parent_path() / "modeflip.txt", std::ios::app);
+    f << line << "\n";
+}
+
+void App::ModeFlipStep()
+{
+    ++flipFrame_; ++flipSince_;
+    // Switch a few frames after the previous one, normally once the in-flight job has landed
+    // (like a user click), but force a switch mid-job now and then.
+    if (flipFrame_ < 20 || flipSince_ < 3 || (job_ != Job::Idle && flipSince_ < 90 && flipStep_ % 3 != 0)) return;
+    std::vector<Tier> ts;
+    for (int i = 0; i < kTierCount; ++i)
+        if (TierSupported((Tier)i, cpu_, caps_)) ts.push_back((Tier)i);
+    if (ts.empty()) return;
+    const int n = (int)ts.size();
+    const int s = flipStep_++;
+    const bool visStep = (s % 5) == 4;                       // every 5th step toggles the visualizer
+    char b[160];
+    std::string t;
+    if (visStep) {
+        visMode_ = !visMode_;
+        if (visMode_) { scene_ = (VisScene)((s / 10) % kVisSceneCount); visCycle_ = false; }
+        std::snprintf(b, sizeof b, "visualizer %s", visMode_ ? "ON" : "OFF");
+        t = b;
+    } else {
+        const Tier nt = ts[(size_t)(s * 7 + s / n) % n];
+        std::snprintf(b, sizeof b, "tier %s -> %s", GetTier(manualTier_).name, GetTier(nt).name);
+        manualTier_ = nt; autoTier_ = false; t = b;
+    }
+    if (s % 23 == 22) { resScale_ = resScale_ > 0.75f ? 0.5f : 1.0f; t += " +resScale"; }
+    if (s % 11 == 10) {                                      // resize the window (new display textures everywhere)
+        static bool shrunk = false; shrunk = !shrunk;
+        if (HWND h = (HWND)ImGui::GetMainViewport()->PlatformHandle)
+            SetWindowPos(h, nullptr, 0, 0, shrunk ? 1000 : 1400, shrunk ? 600 : 800, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        t += shrunk ? " +window 1000x600" : " +window 1400x800";
+    }
+    flipTransition_ = t; flipSince_ = 0;
+    FlipLog("step " + std::to_string(s) + ": " + t);
+}
+
+void App::ModeFlipCheck(ID3D11ShaderResourceView* srv)
+{
+    ++flipChecked_;
+    char hdr[256];
+    auto bad = [&](const char* why, const std::string& detail) {
+        ++flipBad_;
+        std::snprintf(hdr, sizeof hdr, "frame %d BAD(%s) %d frames after [%s] showingGpu=%d vis=%d ", flipFrame_, why, flipSince_,
+                      flipTransition_.c_str(), showingGpu_ ? 1 : 0, visMode_ ? 1 : 0);
+        FlipLog(std::string(hdr) + detail);
+    };
+    if (!srv) { bad("no image", ""); return; }
+    ID3D11Resource* res = nullptr; srv->GetResource(&res);
+    ID3D11Texture2D* tex = nullptr;
+    if (!res || FAILED(res->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&tex))) { if (res) res->Release(); return; }
+    res->Release();
+    D3D11_TEXTURE2D_DESC d; tex->GetDesc(&d);
+    if (!flipStaging_ || flipStageW_ != (int)d.Width || flipStageH_ != (int)d.Height || flipStageFmt_ != (int)d.Format) {
+        if (flipStaging_) { flipStaging_->Release(); flipStaging_ = nullptr; }
+        D3D11_TEXTURE2D_DESC sd = d;
+        sd.Usage = D3D11_USAGE_STAGING; sd.BindFlags = 0; sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ; sd.MiscFlags = 0;
+        if (FAILED(dev_->CreateTexture2D(&sd, nullptr, &flipStaging_))) { tex->Release(); return; }
+        flipStageW_ = d.Width; flipStageH_ = d.Height; flipStageFmt_ = d.Format;
+    }
+    ctx_->CopyResource(flipStaging_, tex);
+    tex->Release();
+    D3D11_MAPPED_SUBRESOURCE m;
+    if (FAILED(ctx_->Map(flipStaging_, 0, D3D11_MAP_READ, 0, &m))) return;
+    const int bpp = d.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8 : 4;
+    uint8_t first[8] = {}; bool uniform = true; std::string px;
+    for (int gy = 0; gy < 24 && uniform; ++gy)
+        for (int gx = 0; gx < 24; ++gx) {
+            const uint8_t* p = (const uint8_t*)m.pData + (size_t)((gy * (int)d.Height) / 24) * m.RowPitch + (size_t)((gx * (int)d.Width) / 24) * bpp;
+            if (gy == 0 && gx == 0) std::memcpy(first, p, bpp);
+            else if (std::memcmp(first, p, bpp) != 0) { uniform = false; break; }
+        }
+    if (uniform) {
+        char hx[40] = {};
+        for (int i = 0; i < bpp; ++i) std::snprintf(hx + i * 2, 4, "%02X", first[i]);
+        px = std::string("uniform pixel bytes=") + hx + " tex=" + std::to_string(d.Width) + "x" + std::to_string(d.Height);
+    }
+    int poisoned = 0;                                         // pixels still holding the creation-time turquoise fill
+    if (bpp == 4)
+        for (int gy = 0; gy < 24; ++gy)
+            for (int gx = 0; gx < 24; ++gx) {
+                const uint32_t v = *(const uint32_t*)((const uint8_t*)m.pData + (size_t)((gy * (int)d.Height) / 24) * m.RowPitch + (size_t)((gx * (int)d.Width) / 24) * 4);
+                if (v == 0xFFC8C800u) ++poisoned;
+            }
+    ctx_->Unmap(flipStaging_, 0);
+    if (poisoned) bad("uninitialised", std::to_string(poisoned) + "/576 samples are the turquoise creation fill; tex=" + std::to_string(d.Width) + "x" + std::to_string(d.Height));
+    else if (uniform) bad("uniform", px);
+}
+
 void App::Shutdown()
 {
+    if (modeFlip_) {
+        FlipLog("SUMMARY frames checked=" + std::to_string(flipChecked_) + " bad=" + std::to_string(flipBad_) + " steps=" + std::to_string(flipStep_));
+        if (flipStaging_) { flipStaging_->Release(); flipStaging_ = nullptr; }
+    }
     // Let in-flight work finish before the pool and backends are destroyed.
     while ((job_ == Job::Cpu || job_ == Job::Colorize) && !pool_.Done()) Sleep(1);
     if (labThread_.joinable()) labThread_.join();
@@ -494,9 +604,10 @@ void App::StartCpuJob(Tier t, const FractalParams& p)
 void App::UploadCpuImage()
 {
     const int w = jobParams_.width, h = jobParams_.height;
+    if ((size_t)w * h != rgba_.size()) return;   // buffers belong to a different job: nothing valid to show
     if (w != cpuTexW_ || h != cpuTexH_ || !cpuTex_) {
-        if (cpuSrv_) { cpuSrv_->Release(); cpuSrv_ = nullptr; }
-        if (cpuTex_) { cpuTex_->Release(); cpuTex_ = nullptr; }
+        // Build the replacement with the finished image as its initial data and only then retire the
+        // old texture, so the screen never holds a texture whose contents are undefined.
         D3D11_TEXTURE2D_DESC td = {};
         td.Width = w; td.Height = h; td.MipLevels = 1; td.ArraySize = 1;
         td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -504,9 +615,17 @@ void App::UploadCpuImage()
         td.Usage = D3D11_USAGE_DYNAMIC;
         td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
         td.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-        if (FAILED(dev_->CreateTexture2D(&td, nullptr, &cpuTex_))) return;
-        dev_->CreateShaderResourceView(cpuTex_, nullptr, &cpuSrv_);
+        D3D11_SUBRESOURCE_DATA sd = { rgba_.data(), (UINT)w * 4, 0 };
+        ID3D11Texture2D* nt = nullptr; ID3D11ShaderResourceView* ns = nullptr;
+        if (FAILED(dev_->CreateTexture2D(&td, &sd, &nt))) return;
+        if (FAILED(dev_->CreateShaderResourceView(nt, nullptr, &ns))) { nt->Release(); return; }
+        if (cpuSrv_) cpuSrv_->Release();
+        if (cpuTex_) cpuTex_->Release();
+        cpuTex_ = nt; cpuSrv_ = ns;
         cpuTexW_ = w; cpuTexH_ = h;
+        shownTileOwner_ = tileOwner_;
+        shownTilesX_ = tilesX_; shownTilesY_ = tilesY_;
+        return;
     }
     D3D11_MAPPED_SUBRESOURCE m;
     if (SUCCEEDED(ctx_->Map(cpuTex_, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
@@ -637,6 +756,7 @@ void App::Frame()
     winW_ = io.DisplaySize.x; winH_ = io.DisplaySize.y;
 
     PollStartup();
+    if (modeFlip_) ModeFlipStep();
     HandleInput(dt);
     UpdateHardwareCards(dt);
     UpdateVisualizer(dt);
@@ -705,9 +825,15 @@ void App::DrawBackground()
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
     const ImVec2 p0(0, 0), p1(winW_, winH_);
     dl->AddRectFilled(p0, p1, IM_COL32(0, 0, 0, 255));
+    // Show the newest complete image. Whichever source is current may not have delivered a frame
+    // yet (first use, or just after a resize), so fall back to the other fractal image and finally
+    // to the last visualizer frame rather than showing nothing or an uninitialised texture.
     ID3D11ShaderResourceView* srv = showingGpu_ ? gpu_.Srv() : cpuSrv_;
+    if (!srv) srv = showingGpu_ ? cpuSrv_ : gpu_.Srv();
     if (visMode_ && !benchRunning_ && visSrv_) srv = visSrv_;
+    else if (!srv && visSrv_ && !visMode_) srv = visSrv_;   // fractal not ready after leaving the visualizer: hold its last frame
     if (srv) dl->AddImage((ImTextureID)(intptr_t)srv, p0, p1);
+    if (modeFlip_) ModeFlipCheck(srv);
     Glass::UpdateBackdrop(srv);   // frosted-glass panels sample a blurred copy of this
     if (visMode_ && !benchRunning_) { DrawVisualizerOverlay(); return; }
 
