@@ -96,12 +96,13 @@ void App::DrawHardwareCards(float width, bool reflection)
         const float shine = hov ? std::fmod(time_ * 0.8f, 1.4f) : -1;
         if (i == 0) DrawCpuCard(dl, cpuCard_, c, s, 1.0f, shine, time_, fx);
         else DrawGpuCard(dl, gpuCard_, c, s, caps_.Has(GpuApi::D3D11) ? 1.0f : 0.4f, shine, time_, fx);
-        if (hov) {
-            if (i == 0) ImGui::SetTooltip("%s\n%d cores, %d threads, %d L3 domains%s\nCores light up with each thread's share of the last frame.",
-                                          cpu_.brand.c_str(), cpu_.physicalCores, (int)cpu_.logical.size(), cpu_.l3Groups,
-                                          cpu_.hybrid ? ", hybrid P+E" : "");
-            else ImGui::SetTooltip("%s %s\n%s\nFans spin up and the compute grid lights while a GPU mode runs.",
-                                   gpuCard_.vendor.c_str(), gpuCard_.model.c_str(), gpuCard_.apis.c_str());
+        if (hov && Glass::TipBegin()) {
+            if (i == 0) ImGui::Text("%s\n%d cores, %d threads, %d L3 domains%s\nCores light up with each thread's share of the last frame.",
+                                    cpu_.brand.c_str(), cpu_.physicalCores, (int)cpu_.logical.size(), cpu_.l3Groups,
+                                    cpu_.hybrid ? ", hybrid P+E" : "");
+            else ImGui::Text("%s %s\n%s\nFans spin up and the compute grid lights while a GPU mode runs.",
+                             gpuCard_.vendor.c_str(), gpuCard_.model.c_str(), gpuCard_.apis.c_str());
+            Glass::TipEnd();
         }
     }
 }
@@ -135,6 +136,7 @@ void App::UiVisualizerControls()
             ImGui::EndCombo();
         }
         ImGui::PopStyleVar(2);
+        Glass::Tip("Where the visuals get their sound. System output (loopback) listens to whatever you are playing, no cable needed; or pick a specific output, microphone or line-in.");
     }
     const std::string status = audio_.Status();
     if (bands_.live) Glass::Capsule(("Live  \xC2\xB7  " + status).c_str(), Glass::kGreen);
@@ -154,17 +156,26 @@ void App::UiVisualizerControls()
             dl->AddRectFilled(ImVec2(x0, y), ImVec2(x0 + (x1 - x0) * std::clamp(vals[i], 0.0f, 1.0f), y + h), cols[i], h);
         }
         ImGui::Dummy(ImVec2(W, 4 * (h + em * 0.35f)));
+        Glass::Tip("Live analysis of the audio: bass, mids and treble energy, and a beat detector. These drive the scenes, scaled by the weights below.");
     }
 
     // Reactivity weights: what the visuals respond to.
     Glass::Section("REACT TO");
     static const char* presets[] = { "Balanced", "Beat", "Bass", "Mids", "Highs" };
     static const float presetW[5][4] = { { 1, 1, 1, 1 }, { 0.5f, 0.4f, 0.4f, 2 }, { 2, 0.5f, 0.4f, 1 }, { 0.5f, 2, 0.6f, 0.6f }, { 0.4f, 0.6f, 2, 0.6f } };
-    if (Glass::Segmented("react", &visPreset_, presets, 5))
+    if (Glass::Segmented("react", &visPreset_, presets, 5, 0, "Presets for what the visuals respond to most. Pick one, then fine-tune with the sliders; changing a slider makes it custom."))
         for (int k = 0; k < 4; ++k) visWeight_[k] = presetW[visPreset_][k];
     static const char* wNames[4] = { "Bass weight", "Mids weight", "Treble weight", "Beat weight" };
     for (int k = 0; k < 4; ++k)
+    {
+        static const char* wTips[4] = {
+            "How strongly low frequencies (kick, bass lines) push the visuals. Raise it for punchy, heavy music.",
+            "How strongly mid frequencies (vocals, guitars, snares) drive the visuals.",
+            "How strongly high frequencies (hi-hats, cymbals, sparkle) drive the visuals.",
+            "How strongly detected beats trigger flashes and pulses. Higher makes the scene hit on every kick." };
         if (Glass::SliderFloat(wNames[k], &visWeight_[k], 0.0f, 2.0f, "%.2fx")) visPreset_ = -1;   // custom mix
+        Glass::Tip(wTips[k]);
+    }
 
     Glass::Section("SCENE");
     const float rowH = em * 2.4f, icon = em * 1.75f;
@@ -176,7 +187,7 @@ void App::UiVisualizerControls()
         const float w = ImGui::GetContentRegionAvail().x;
         if (ImGui::InvisibleButton("scene", ImVec2(w, rowH))) { scene_ = (VisScene)i; sceneTitleT_ = 0; visCycleT_ = 0; }
         const bool hov = ImGui::IsItemHovered();
-        if (hov) { ImGui::BeginTooltip(); ImGui::PushTextWrapPos(em * 20); ImGui::TextUnformatted(si.blurb); ImGui::PopTextWrapPos(); ImGui::EndTooltip(); }
+        Glass::Tip(si.blurb);
         const ImVec2 b(p.x + w, p.y + rowH);
         if ((int)scene_ == i) {
             dl->AddRectFilled(p, b, Glass::Alpha(sceneCol[i], 0.22f), em * 0.7f);
@@ -191,14 +202,16 @@ void App::UiVisualizerControls()
         ImGui::Dummy(ImVec2(0, 0));
         ImGui::PopID();
     }
-    Glass::ToggleRow("Auto-cycle scenes (30 s)", &visCycle_);
+    Glass::ToggleRow("Auto-cycle scenes (30 s)", &visCycle_, true, "Switches to the next scene every 30 seconds so you can sit back and watch.");
 
     Glass::Section("LOOK");
     Glass::SliderFloat("Quality", &visQuality_, 0.0f, 2.0f, visQuality_ > 1.0f ? "%.2f  extreme" : "%.2f");
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Supersampling, iteration counts and sample budgets.\nAbove 1.0 is the extreme range (up to 36 samples per pixel).");
+    Glass::Tip("Supersampling, iteration counts and sample budgets.\nAbove 1.0 is the extreme range (up to 36 samples per pixel), which costs GPU time.");
     Glass::SliderFloat("Resolution", &visRes_, 0.25f, 1.0f, "%.2fx");
+    Glass::Tip("Internal render size relative to the window. Lower is faster but softer; the GPU cost scales with pixel count.");
     Glass::SliderFloat("Audio intensity", &visIntensity_, 0.0f, 2.0f, "%.2f");
-    Glass::ToggleRow("Spectrum bars", &visSpectrum_);
+    Glass::Tip("Overall gain on how hard the audio pushes the visuals, on top of the per-band weights.");
+    Glass::ToggleRow("Spectrum bars", &visSpectrum_, true, "Overlays a frequency spectrum along the bottom of the scene.");
     if (!vis_.Ok()) Glass::Capsule(vis_.Error(), Glass::kRed);
 }
 
@@ -228,13 +241,14 @@ void App::UiHud()
     dl->AddCircleFilled(ImVec2(ca.x + em * 0.55f, (ca.y + cb.y) * 0.5f), em * 0.2f, fc);
     dl->AddText(ImVec2(ca.x + em * 0.95f, ca.y + em * 0.3f), IM_COL32_WHITE, fps);
     ImGui::Dummy(ImVec2(cb.x - ca.x, d));
+    Glass::Tip("App frame rate: UI plus display, not the compute rate (see the Throughput panel). Green is 100+ FPS, yellow 45+, red below.");
     ImGui::SameLine(0, em * 0.6f);
 
     // Big round pause / resume button.
     const ImVec2 bp = ImGui::GetCursorScreenPos();
     if (ImGui::InvisibleButton("pause", ImVec2(d, d))) paused_ = !paused_;
     const bool hov = ImGui::IsItemHovered();
-    if (hov) ImGui::SetTooltip(paused_ ? "Resume everything (P)" : "Pause everything (P)");
+    Glass::Tip(paused_ ? "Resume everything (P)" : "Pause everything (P): freezes zoom, animation and audio reaction so you can inspect a frame.");
     const ImVec2 c(bp.x + d * 0.5f, bp.y + d * 0.5f);
     for (int i = 4; i >= 1; --i) dl->AddCircleFilled(ImVec2(c.x, c.y + 3), d * 0.5f + i * 2.0f, IM_COL32(0, 0, 0, 18));
     dl->AddCircleFilled(c, d * 0.5f, paused_ ? Glass::Alpha(Glass::kGreen, hov ? 1.0f : 0.9f) : IM_COL32(28, 28, 36, hov ? 240 : 215), 48);
@@ -282,11 +296,11 @@ void App::UiControls()
 
     static const char* modes[] = { "Fractal Bench", "Visualizer" };
     int mode = visMode_ ? 1 : 0;
-    if (Glass::Segmented("mode", &mode, modes, 2)) { visMode_ = mode == 1; sceneTitleT_ = 0; }
+    if (Glass::Segmented("mode", &mode, modes, 2, 0, "Fractal Bench renders a Mandelbrot set on the chosen CPU or GPU path. Visualizer turns GPU compute into music-reactive scenes.")) { visMode_ = mode == 1; sceneTitleT_ = 0; }
     if (visMode_) UiVisualizerControls();
     else {
     Glass::Section("ACCELERATOR");
-    Glass::ToggleRow("Automatic: best enabled", &autoTier_, true, "Picks the fastest mode you've left switched on (A)");
+    Glass::ToggleRow("Automatic: best enabled", &autoTier_, true, "Picks the fastest mode you've left switched on (A). Switch it off to pin a mode by clicking it and compare paths.");
 
     const float rowH = em * 2.4f, icon = em * 1.75f;
     ImGui::BeginChild("modes", ImVec2(0, (rowH + em * 0.15f) * 5), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
@@ -303,14 +317,13 @@ void App::UiControls()
             const float w = ImGui::GetContentRegionAvail().x;
             if (ImGui::InvisibleButton("row", ImVec2(w - tw - em * 0.6f, rowH)) && sup) { manualTier_ = t; autoTier_ = false; }
             const bool hov = ImGui::IsItemHovered();
-            if (hov) {
-                ImGui::BeginTooltip();
-                ImGui::PushTextWrapPos(em * 20);
+            if (hov && Glass::TipBegin()) {
                 ImGui::Text("%s  \xC2\xB7  %s  \xC2\xB7  %s", ti.name, ti.vendor, ti.year);
                 Glass::Secondary("%s  |  %s", ti.lanes, ti.precision);
                 ImGui::TextUnformatted(ti.blurb);
-                ImGui::PopTextWrapPos();
-                ImGui::EndTooltip();
+                if (TierIsFp64Gpu(t)) Glass::Secondary("Double precision: deeper zooms before pixels go blocky, at a fraction of the FP32 rate on consumer GPUs.");
+                if (!sup) Glass::Secondary("Not available on this machine.");
+                Glass::TipEnd();
             }
             const ImVec2 b(p.x + w, p.y + rowH);
             if (t == active) {
@@ -332,6 +345,7 @@ void App::UiControls()
             }
             ImGui::SetCursorScreenPos(ImVec2(b.x - tw - em * 0.3f, p.y + (rowH - th) * 0.5f));
             Glass::Toggle("en", &enabled_[i], sup);
+            Glass::Tip("Include this mode when Automatic picks the fastest one. Switch off to skip it in auto and the benchmark.");
             ImGui::SetCursorScreenPos(ImVec2(p.x, b.y + em * 0.15f));
             ImGui::Dummy(ImVec2(0, 0));
             ImGui::PopID();
@@ -343,39 +357,44 @@ void App::UiControls()
     // Which cores may run work: big/small (hybrid CPUs) and SMT / Hyper-Threading.
     Glass::Secondary(cpu_.hybrid ? "Cores" : "Cores  (not a hybrid CPU: all cores are the same type)");
     static const char* coreOpts[] = { "All", "Big (P)", "Small (E)" };
-    if (cpu_.hybrid && !benchRunning_) Glass::Segmented("cores", &coreSel_, coreOpts, 3);
+    if (cpu_.hybrid && !benchRunning_) Glass::Segmented("cores", &coreSel_, coreOpts, 3, 0, "Which cores may run work. Big (P) cores are fast and wide; Small (E) cores are efficient. Compare them to see the performance gap.");
     if (!cpu_.hybrid) coreSel_ = 0;
     Glass::ToggleRow(cpu_.vendor == "GenuineIntel" ? "Hyper-Threading" : "SMT (2 threads per core)", &smt_, !benchRunning_,
-                     "Off = one thread per physical core. Compare to see how much the second thread helps.");
+                     "SMT: two threads share one core's execution units. Off = one thread per physical core. Compare to see how much the second thread helps.");
     const int maxThreads = (int)AllowedCpus().size();
     threads_ = std::clamp(threads_, 1, maxThreads);
     Glass::SliderInt("Threads", &threads_, 1, maxThreads, "%d", false, !benchRunning_);
+    Glass::Tip("Worker threads rendering tiles in parallel. Scaling is near-linear until you run out of physical cores, then SMT adds a smaller bonus.");
     Glass::Secondary("Affinity");
     static const char* pins[] = { "OS", "Spread", "Packed" };
-    if (!benchRunning_) Glass::Segmented("aff", &pinMode_, pins, 3);
+    if (!benchRunning_) Glass::Segmented("aff", &pinMode_, pins, 3, 0, "Thread pinning. OS lets Windows schedule freely; Spread puts one thread per core first; Packed fills SMT siblings and neighbours. Matters for caches and SMT.");
     Glass::Secondary("ILP interleave");
     static const char* ilp[] = { "x1", "x2", "x4" };
     int ilpIdx = unroll_ == 4 ? 2 : (unroll_ == 2 ? 1 : 0);
-    if (Glass::Segmented("ilp", &ilpIdx, ilp, 3) && !benchRunning_) unroll_ = ilpIdx == 2 ? 4 : (ilpIdx == 1 ? 2 : 1);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Independent vector chains per loop. One chain is latency-bound;\nseveral keep the FMA pipes full.");
+    if (Glass::Segmented("ilp", &ilpIdx, ilp, 3, 0, "Instruction-level parallelism: independent vector chains per loop. One chain is latency-bound; several keep the FMA pipes full by hiding dependency latency.") && !benchRunning_) unroll_ = ilpIdx == 2 ? 4 : (ilpIdx == 1 ? 2 : 1);
 
     Glass::Section("VIEW");
-    Glass::ToggleRow("Auto iterations", &autoIter_);
+    Glass::ToggleRow("Auto iterations", &autoIter_, true, "Raises the iteration cap as you zoom in, since deeper views need more iterations to resolve detail.");
     Glass::SliderInt("Iterations", &maxIter_, 32, 8000, "%d", true, !autoIter_);
+    Glass::Tip("Maximum iterations per pixel. More means finer detail near the set's edge but proportionally more work.");
     Glass::SliderFloat("Resolution", &resScale_, 0.25f, 1.0f, "%.2fx");
-    Glass::ToggleRow("Auto zoom", &autoZoom_);
+    Glass::Tip("Render size relative to the window. Lower is faster but softer; work scales with pixel count.");
+    Glass::ToggleRow("Auto zoom", &autoZoom_, true, "Keeps zooming into the set. Eventually the precision limit of the chosen mode shows up as blocky pixels (Space).");
     Glass::SliderFloat("Zoom speed", &zoomSpeed_, 0.05f, 1.5f, "%.2f", false, autoZoom_);
-    Glass::ToggleRow("Tile heatmap", &showTiles_);
+    Glass::Tip("How fast Auto zoom dives. Available when Auto zoom is off.");
+    Glass::ToggleRow("Tile heatmap", &showTiles_, true, "Colours each tile by the thread that rendered it, showing how work is shared across cores (T).");
     if (Glass::Button("Reset view", false, ImGui::GetContentRegionAvail().x)) { cx_ = -0.743643887037151; cy_ = 0.131825904205330; span_ = 3.5; }
+    Glass::Tip("Jump back to the starting view of the Mandelbrot set.");
     }   // fractal-bench controls
 
     Glass::Section("PANELS");
     const float tileW = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
     const ImVec2 ts(tileW, em * 2.6f);
-    Glass::Tile("Features", "F", &showWall_, ts, Glass::kGreen);  ImGui::SameLine();
-    Glass::Tile("Benchmark", "B", &showBench_, ts, Glass::kOrange);
-    Glass::Tile("Badges", "G", &showGallery_, ts, Glass::kPurple); ImGui::SameLine();
-    Glass::Tile("Lab", "L", &showLab_, ts, Glass::kPink);
+    Glass::Tile("Features", "F", &showWall_, ts, Glass::kGreen);  Glass::Tip("Feature wall: every CPU instruction-set extension this machine supports, and which ones the current mode uses."); ImGui::SameLine();
+    Glass::Tile("Benchmark", "B", &showBench_, ts, Glass::kOrange); Glass::Tip("Runs every supported mode on a fixed scene and ranks them against scalar code (B).");
+    Glass::Tile("Badges", "G", &showGallery_, ts, Glass::kPurple); Glass::Tip("Gallery of a badge per mode. Click a supported one to engage it."); ImGui::SameLine();
+    Glass::Tile("Lab", "L", &showLab_, ts, Glass::kPink); Glass::Tip("Extensions Lab: oddball extensions doing the job they were designed for, against portable C++ (L).");
+    if (Glass::ToggleRow("Tooltips", &Glass::tooltipsEnabled, true, "Show these explanations when you hover a control.")) ImGui::MarkIniSettingsDirty();
     ImGui::Dummy(ImVec2(0, em * 0.2f));
     ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 0.78f);
     Glass::Secondary("1-9, 0 modes  \xC2\xB7  A auto  \xC2\xB7  Space zoom  \xC2\xB7  T tiles  \xC2\xB7  B bench  \xC2\xB7  L lab");
@@ -404,18 +423,22 @@ void App::UiStats()
     const float cw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
     char v[32];
     std::snprintf(v, sizeof(v), lastGiter_ >= 100 ? "%.0f" : "%.2f", lastGiter_);
-    Glass::StatCard(vis ? "GPU RATE" : "ITERATIONS", v, vis ? "fps" : "G/s", acc, cw); ImGui::SameLine();
+    Glass::StatCard(vis ? "GPU RATE" : "ITERATIONS", v, vis ? "fps" : "G/s", acc, cw);
+    Glass::Tip(vis ? "How many frames per second the GPU could produce for this scene." : "Billions of Mandelbrot iterations per second: the raw throughput of the chosen mode, the headline number for comparing SIMD widths."); ImGui::SameLine();
     std::snprintf(v, sizeof(v), "%.0f", lastGiter_ * 8.0);
-    if (vis) { std::snprintf(v, sizeof(v), "%.0f", bands_.level * 100.0f); Glass::StatCard("AUDIO LEVEL", v, "%", Glass::kOrange, cw); }
-    else Glass::StatCard("COMPUTE", v, "GFLOP/s", Glass::kOrange, cw);
+    if (vis) { std::snprintf(v, sizeof(v), "%.0f", bands_.level * 100.0f); Glass::StatCard("AUDIO LEVEL", v, "%", Glass::kOrange, cw); Glass::Tip("Current loudness of the captured audio."); }
+    else { Glass::StatCard("COMPUTE", v, "GFLOP/s", Glass::kOrange, cw); Glass::Tip("Estimated floating-point operations per second (about 8 per iteration). Compare with your CPU's or GPU's theoretical peak."); }
     std::snprintf(v, sizeof(v), lastMs_ >= 10 ? "%.1f" : "%.2f", lastMs_);
-    Glass::StatCard(vis ? "GPU TIME" : "FRAME", v, "ms", Glass::kTeal, cw); ImGui::SameLine();
+    Glass::StatCard(vis ? "GPU TIME" : "FRAME", v, "ms", Glass::kTeal, cw);
+    Glass::Tip(vis ? "Time the GPU spent on the last frame of this scene." : "Time to compute one full frame. Lower is better; this is what the SIMD width and thread count shrink."); ImGui::SameLine();
     std::snprintf(v, sizeof(v), "%.0f", lastMpix_);
     Glass::StatCard("PIXELS", v, "Mpix/s", Glass::kPurple, cw);
+    Glass::Tip("Millions of pixels finished per second. Differs from iterations because deep pixels need more iterations than shallow ones.");
 
     float hmax = 0;
     for (float h : history_) hmax = std::max(hmax, h);
     Glass::AreaChart(history_.data(), (int)history_.size(), histPos_, hmax * 1.15f + 0.01f, ImVec2(ImGui::GetContentRegionAvail().x, em * 3.2f), acc);
+    Glass::Tip("Recent throughput over time. Dips usually mean a heavier view, a mode switch or a throttling clock.");
 
     const double pixelStep = span_ / std::max(64.0f, winW_ * resScale_);
     const double mag = std::max({ std::fabs(cx_), std::fabs(cy_), 0.5 });
@@ -427,14 +450,17 @@ void App::UiStats()
     } else if (!benchRunning_ && pixelStep < limit * 4) {
         std::snprintf(cap, sizeof(cap), "Precision limit  \xC2\xB7  %s", ti.precision);
         Glass::Capsule(cap, Glass::kRed);
+        Glass::Tip("The pixel spacing is now near this precision's smallest resolvable step, so the image goes blocky. Pick a wider format (FP64) to zoom deeper.");
     } else {
         std::snprintf(cap, sizeof(cap), "Zoom %.1e", 3.5 / span_);
         Glass::Capsule(cap, Glass::kGreen);
+        Glass::Tip("Magnification relative to the full set. Deep zoom is where number precision starts to matter.");
     }
     if (!vis) {
         ImGui::SameLine();
         std::snprintf(cap, sizeof(cap), "step %.1e", pixelStep);
         Glass::Capsule(cap, IM_COL32(200, 200, 210, 255));
+        Glass::Tip("Distance between neighbouring pixels in the complex plane. Compare to the precision's epsilon to see how close to the limit you are.");
     }
 
     if (!vis && !IsGpuTier(shownTier_) && !lastWorkers_.empty()) {
@@ -455,13 +481,14 @@ void App::UiStats()
             ImGui::ShadeVertsLinearColorGradientKeepAlpha(dl, v0, dl->VtxBuffer.Size, a, ImVec2(a.x, b.y), WorkerColor(i, n, 1.0f), WorkerColor(i, n, 0.35f));
         }
         ImGui::InvisibleButton("##workers", ImVec2(W, H));
-        if (ImGui::IsItemHovered()) {
+        if (Glass::TipBegin()) {
             const int i = std::clamp((int)((ImGui::GetIO().MousePos.x - p.x) / bw), 0, n - 1);
             const auto& w = lastWorkers_[i];
             std::string where = w.cpu >= 0 ? "CPU " + std::to_string(w.cpu) : "unpinned";
             if (w.cpu >= 0 && cpu_.hybrid)
                 for (auto& l : cpu_.logical) if (l.index == w.cpu) where += l.efficiencyClass > 0 ? " (P-core)" : " (E-core)";
-            ImGui::SetTooltip("Thread %d  |  %s\n%d tiles, busy %.2f ms", i, where.c_str(), w.tiles, w.busyMs);
+            ImGui::Text("Thread %d  |  %s\n%d tiles, busy %.2f ms\nEven bars mean the work was shared well; efficiency compares total busy time to the slowest thread.", i, where.c_str(), w.tiles, w.busyMs);
+            Glass::TipEnd();
         }
     }
     Glass::End();
@@ -524,7 +551,11 @@ void App::UiFeatureWall()
             dl->AddRectFilled(p, b, IM_COL32(255, 255, 255, 8), r);
             dl->AddText(ImVec2(p.x + em * 0.5f, p.y + em * 0.21f), IM_COL32(255, 255, 255, 80), c.name);
         }
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s: %s%s", c.name, on ? "supported" : "not supported", used && on ? " - in use right now" : "");
+        if (Glass::TipBegin()) {
+            ImGui::Text("%s: %s%s", c.name, on ? "supported" : "not supported", used && on ? " - in use right now" : "");
+            Glass::Secondary("CPU instruction-set extension; a lit chip means this CPU reports it.");
+            Glass::TipEnd();
+        }
     }
     Glass::End();
 }
@@ -544,14 +575,16 @@ void App::UiBenchmark()
 
     if (!benchRunning_) {
         if (Glass::Button("Run all modes", true, em * 9, Glass::kOrange)) BenchStart();
+        Glass::Tip("Renders one fixed scene in every supported mode, best of several runs, and ranks them against scalar code. Results are comparable across machines.");
     } else {
         if (Glass::Button("Stop", true, em * 9, Glass::kRed)) { benchRunning_ = false; benchStatus_ = "Stopped."; appliedThreads_ = -1; }
+        Glass::Tip("Abort the benchmark and keep the results so far.");
         ImGui::SameLine();
         char prog[48]; std::snprintf(prog, sizeof(prog), "%d / %d", (int)benchIdx_ + 1, (int)benchQueue_.size());
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + em * 0.3f);
         Glass::Capsule(prog, Glass::kOrange);
     }
-    Glass::ToggleRow("Include single-thread pass", &benchSingleThread_, !benchRunning_);
+    Glass::ToggleRow("Include single-thread pass", &benchSingleThread_, !benchRunning_, "Also runs each CPU mode on one thread, to isolate SIMD width from thread scaling.");
     if (!benchStatus_.empty()) Glass::Secondary("%s", benchStatus_.c_str());
 
     double scalar1 = 0, best = 0;
@@ -585,6 +618,7 @@ void App::UiBenchmark()
             dl->AddText(Glass::GetFonts().bold, em * 1.05f, ImVec2(p.x + W - ss.x, p.y + (H - ss.y) * 0.5f), acc, sp);
         }
         ImGui::Dummy(ImVec2(W, H + em * 0.2f));
+        Glass::Tip("Bar: throughput in billions of iterations per second (log scale). Right: speed-up over single-thread scalar code.");
     }
     if (!imported_.empty()) {
         Glass::Section("BEST G ITER/S PER MACHINE");
@@ -611,9 +645,11 @@ void App::UiBenchmark()
     ImGui::EndChild();
     ImGui::BeginDisabled(benchRunning_ || benchResults_.empty());
     if (Glass::Button("Export CSV")) BenchExport();
+    Glass::Tip("Save these results to a CSV file so you can compare machines later.");
     ImGui::EndDisabled();
     ImGui::SameLine();
     if (Glass::Button("Compare machines")) BenchImport();
+    Glass::Tip("Load CSVs exported on other computers and show their best results side by side.");
     Glass::End();
 }
 
@@ -643,6 +679,13 @@ void App::UiGallery()
         ImGui::PushID(i);
         if (ImGui::InvisibleButton("badge", cell) && sup) { manualTier_ = t; autoTier_ = false; }
         const bool hov = ImGui::IsItemHovered();
+        if (hov && Glass::TipBegin()) {
+            const TierInfo& gt = GetTier(t);
+            ImGui::Text("%s  \xC2\xB7  %s  \xC2\xB7  %s", gt.name, gt.vendor, gt.year);
+            ImGui::TextUnformatted(gt.blurb);
+            Glass::Secondary(sup ? "Click to engage this mode." : "Not available on this machine.");
+            Glass::TipEnd();
+        }
         ImGui::PopID();
         const ImVec2 c(p.x + colW * 0.5f, p.y + kBadgeH * s * 0.62f);
         BadgeFx fx;
@@ -690,6 +733,7 @@ void App::UiLab()
     } else if (Glass::Button("Run all supported tests", true, em * 12, Glass::kPink)) {
         labPending_ = true;
     }
+    if (!labRunning_) Glass::Tip("Runs each supported extension on the task it was designed for, single-threaded, against portable C++, and verifies the results match.");
 
     const auto& tests = LabTests();
     std::lock_guard<std::mutex> lock(labMutex_);
@@ -711,15 +755,12 @@ void App::UiLab()
             ImGui::TableNextRow(0, em * 1.7f);
             ImGui::TableNextColumn();
             Glass::Capsule(t.ext, sup ? Glass::kGreen : IM_COL32(150, 150, 160, 255));
-            if (ImGui::IsItemHovered()) {
-                ImGui::BeginTooltip();
-                ImGui::PushTextWrapPos(em * 22);
+            if (Glass::TipBegin()) {
                 ImGui::Text("%s  (%s)", t.ext, t.year);
                 ImGui::TextUnformatted(t.blurb);
                 Glass::Secondary("Reference: %s", t.reference);
                 if (!r.note.empty()) ImGui::TextUnformatted(r.note.c_str());
-                ImGui::PopTextWrapPos();
-                ImGui::EndTooltip();
+                Glass::TipEnd();
             }
             ImGui::TableNextColumn();
             ImGui::TextUnformatted(t.name);
@@ -759,10 +800,11 @@ void App::UiLab()
                 const float tw = ImGui::CalcTextSize(buf).x;
                 dl->AddText(Glass::GetFonts().semibold, em, ImVec2(sp >= 1 ? mid - tw - 6 : mid + 6, p.y + (h - em) * 0.5f), IM_COL32_WHITE, buf);
                 ImGui::Dummy(ImVec2(w, h));
-                if (ImGui::IsItemHovered() && !r.note.empty()) ImGui::SetTooltip("%s", r.note.c_str());
+                Glass::Tip(!r.note.empty() ? r.note.c_str() : "Speed-up of the extension over portable C++ for this task. Bars right of centre are faster, left are slower; the scale is logarithmic.");
             }
             ImGui::TableNextColumn();
             Glass::Capsule(r.verified ? "OK" : "FAIL", r.verified ? Glass::kGreen : Glass::kRed, true);
+            Glass::Tip(r.verified ? "The extension's output matched the reference exactly." : "The extension's output differed from the reference: the speed-up is not trustworthy.");
         }
         ImGui::EndTable();
     }

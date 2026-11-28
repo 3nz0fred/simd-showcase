@@ -172,8 +172,52 @@ ImU32 Alpha(ImU32 c, float a)
 }
 float Em() { return ImGui::GetFontSize(); }
 
+bool tooltipsEnabled = true;
+
+bool TipBegin()
+{
+    if (!tooltipsEnabled) return false;
+    if (!ImGui::IsItemHovered(ImGuiHoveredFlags_Stationary | ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_AllowWhenDisabled)) return false;
+    ImGui::BeginTooltip();
+    ImGui::PushTextWrapPos(Em() * 20);
+    return true;
+}
+
+void TipEnd()
+{
+    ImGui::PopTextWrapPos();
+    ImGui::EndTooltip();
+}
+
+void Tip(const char* text)
+{
+    if (!text || !TipBegin()) return;
+    ImGui::TextUnformatted(text);
+    TipEnd();
+}
+
+namespace {
+// "Tooltips" preference stored in the ImGui ini ([Glass][Prefs]).
+void* PrefsReadOpen(ImGuiContext*, ImGuiSettingsHandler*, const char* name) { return std::strcmp(name, "Prefs") == 0 ? (void*)1 : nullptr; }
+void PrefsReadLine(ImGuiContext*, ImGuiSettingsHandler*, void*, const char* line)
+{
+    int v;
+    if (std::sscanf(line, "Tooltips=%d", &v) == 1) tooltipsEnabled = v != 0;
+}
+void PrefsWriteAll(ImGuiContext*, ImGuiSettingsHandler* h, ImGuiTextBuffer* out)
+{
+    out->appendf("[%s][Prefs]\nTooltips=%d\n\n", h->TypeName, tooltipsEnabled ? 1 : 0);
+}
+}
+
 bool Init(ID3D11Device* dev, ID3D11DeviceContext* ctx)
 {
+    if (!ImGui::FindSettingsHandler("Glass")) {
+        ImGuiSettingsHandler h;
+        h.TypeName = "Glass"; h.TypeHash = ImHashStr("Glass");
+        h.ReadOpenFn = PrefsReadOpen; h.ReadLineFn = PrefsReadLine; h.WriteAllFn = PrefsWriteAll;
+        ImGui::AddSettingsHandler(&h);
+    }
     g_bd.dev = dev; g_bd.ctx = ctx;
     g_bd.down = CompileCs("CSDown");
     g_bd.blur = CompileCs("CSBlur");
@@ -240,6 +284,7 @@ void ApplyStyle(float dpi)
 {
     ImGuiStyle& s = ImGui::GetStyle();
     s = ImGuiStyle();
+    s.HoverDelayNormal = 0.45f; s.HoverStationaryDelay = 0.15f;
     ImGui::StyleColorsDark(&s);
     s.WindowRounding = 22; s.ChildRounding = 14; s.FrameRounding = 10; s.PopupRounding = 14;
     s.ScrollbarRounding = 12; s.GrabRounding = 12; s.TabRounding = 10;
@@ -398,15 +443,16 @@ bool ToggleRow(const char* label, bool* v, bool enabled, const char* hint)
     ImGui::SetCursorPosY(y + (h - ImGui::GetTextLineHeight()) * 0.5f);
     ImGui::TextUnformatted(label);
     if (!enabled) ImGui::PopStyleColor();
-    if (hint && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", hint);
+    Tip(hint);
     ImGui::SameLine();
     ImGui::SetCursorPos(ImVec2(ImGui::GetWindowContentRegionMax().x - w, y));
     const bool changed = Toggle("##t", v, enabled);
+    Tip(hint);
     ImGui::PopID();
     return changed;
 }
 
-bool Segmented(const char* id, int* v, const char* const* labels, int count, float width)
+bool Segmented(const char* id, int* v, const char* const* labels, int count, float width, const char* tip)
 {
     ImGui::PushID(id);
     const float w = width > 0 ? width : ImGui::GetContentRegionAvail().x;
@@ -434,6 +480,11 @@ bool Segmented(const char* id, int* v, const char* const* labels, int count, flo
     }
     ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + h));
     ImGui::Dummy(ImVec2(w, ImGui::GetStyle().ItemSpacing.y * 0.25f));
+    if (tip && tooltipsEnabled && ImGui::IsMouseHoveringRect(p, ImVec2(p.x + w, p.y + h)) && ImGui::IsWindowHovered() &&
+        ImGui::GetCurrentContext()->HoveredIdTimer > 0.45f && ImGui::GetCurrentContext()->HoveredIdNotActiveTimer > 0.45f &&
+        ImGui::GetIO().MouseDelta.x == 0 && ImGui::GetIO().MouseDelta.y == 0 && !ImGui::IsMouseDown(0)) {
+        ImGui::BeginTooltip(); ImGui::PushTextWrapPos(Em() * 20); ImGui::TextUnformatted(tip); ImGui::PopTextWrapPos(); ImGui::EndTooltip();
+    }
     ImGui::PopID();
     return changed;
 }
