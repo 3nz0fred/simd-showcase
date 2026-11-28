@@ -1,0 +1,40 @@
+#pragma once
+#include <atomic>
+#include <cstdint>
+#include <string>
+#include <thread>
+#include <vector>
+
+// Live hardware activity for the cards: per-logical-processor CPU load
+// (NtQuerySystemInformation, system-wide, all processor groups in global order)
+// and GPU engine utilisation (PDH "GPU Engine" counters on a background thread).
+class CpuLoadSampler {
+public:
+    // Fills busy[i] (0..1) for global logical processor i, averaged since the last call.
+    // Returns false until two samples exist or if the query is unavailable.
+    bool Sample(std::vector<float>& busy);
+private:
+    std::vector<uint64_t> prevIdle_, prevTotal_;
+};
+
+class GpuUtilSampler {
+public:
+    ~GpuUtilSampler() { Stop(); }
+    void Start(uint32_t luidLow, int32_t luidHigh, bool haveLuid);
+    void Stop();
+    float Get() const { return util_.load(); }   // 0..1
+private:
+    void Run();
+    std::thread th_;
+    std::atomic<bool> stop_{false};
+    std::atomic<float> util_{0};
+    uint32_t luidLow_ = 0; int32_t luidHigh_ = 0; bool haveLuid_ = false;
+};
+
+// Compute-unit layout of a GPU: how many SMs / CUs / Xe-cores, grouped into GPCs / shader arrays.
+struct GpuUnits {
+    int units = 0, groups = 1;
+    const char* unitName = "units";   // "SMs", "CUs", "Xe-cores"
+    bool exact = false;               // read from the driver rather than guessed
+};
+GpuUnits QueryGpuUnits(const std::string& vendor, const std::string& model, uint64_t vramMB);

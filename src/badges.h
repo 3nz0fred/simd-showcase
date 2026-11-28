@@ -40,13 +40,21 @@ struct CpuCardData {
     bool hybrid = false;
     std::vector<int> coreGroup;         // L3 domain of each physical core
     std::vector<int> coreEff;           // efficiency class of each core (hybrid CPUs)
-    std::vector<float> load;            // 0..1 activity per core
+    std::vector<float> load;            // 0..1 activity per core (busiest thread)
+    // Per hardware thread, slot 2*core + k (k = 0 first thread, 1 = SMT sibling).
+    std::vector<float> threadLoad;      // 0..1 load of that logical CPU
+    std::vector<unsigned char> coreSmt; // hardware threads this core has (1 or 2)
+    std::vector<unsigned char> threadOn;// bit k set = thread k is allowed by the core/SMT selector
     std::vector<ImU32> tierDots;        // accent colours of the supported modes
 };
 struct GpuCardData {
     std::string vendor, model, apis;
     uint64_t vramMB = 0;
-    float activity = 0;                 // 0..1, drives fans and the compute grid
+    float activity = 0;                 // 0..1, a GPU mode is running (drives fans and the compute grid)
+    float util = 0;                     // 0..1, measured GPU engine utilisation
+    bool dieView = false;               // draw the compute-unit die instead of the fans
+    int units = 0, groups = 1;          // SMs / CUs / Xe-cores and their GPC / shader-engine groups
+    std::string unitName;               // "SMs", "CUs", "Xe-cores"
 };
 void DrawCpuCard(ImDrawList* dl, const CpuCardData& d, ImVec2 center, float scale, float alpha, float shine, float time, const BadgeFx& fx);
 void DrawGpuCard(ImDrawList* dl, const GpuCardData& d, ImVec2 center, float scale, float alpha, float shine, float time, const BadgeFx& fx);

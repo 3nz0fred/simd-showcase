@@ -96,15 +96,73 @@ void App::DrawHardwareCards(float width, bool reflection)
         const float shine = hov ? std::fmod(time_ * 0.8f, 1.4f) : -1;
         if (i == 0) DrawCpuCard(dl, cpuCard_, c, s, 1.0f, shine, time_, fx);
         else DrawGpuCard(dl, gpuCard_, c, s, caps_.Has(GpuApi::D3D11) ? 1.0f : 0.4f, shine, time_, fx);
+        bool onPill = false;
+        if (i == 1) {   // "Fans | Die" switch, in screen space on the card's top-right corner
+            const float pw = em * 1.55f, ph = em * 0.95f;
+            const ImVec2 pr1(c.x + kBadgeW * s * 0.5f - em * 0.6f, c.y - kBadgeH * s * 0.5f + ph * 0.5f);
+            const ImVec2 pr0(pr1.x - pw * 2, pr1.y - ph);
+            const ImVec2 mp = ImGui::GetIO().MousePos;
+            onPill = hov && mp.x >= pr0.x && mp.x < pr1.x && mp.y >= pr0.y && mp.y < pr1.y;
+            if (onPill) {
+                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                if (ImGui::IsMouseClicked(0)) { gpuCard_.dieView = mp.x >= pr0.x + pw; ImGui::MarkIniSettingsDirty(); }
+            }
+            const float pa = hov ? 1.0f : 0.7f;
+            dl->AddRectFilled(pr0, pr1, IM_COL32(8, 10, 16, (int)(190 * pa)), ph * 0.5f);
+            dl->AddRect(pr0, pr1, IM_COL32(255, 255, 255, (int)(60 * pa)), ph * 0.5f);
+            const ImU32 acc = VendorAccent(gpuCard_.vendor);
+            for (int k = 0; k < 2; ++k) {
+                const bool sel = (k == 1) == gpuCard_.dieView;
+                const ImVec2 q0(pr0.x + k * pw + 2, pr0.y + 2), q1(pr0.x + (k + 1) * pw - 2, pr1.y - 2);
+                if (sel) dl->AddRectFilled(q0, q1, Glass::Alpha(acc, 0.85f * pa), (ph - 4) * 0.5f);
+                const char* lab = k ? "Die" : "Fans";
+                const ImVec2 ts = ImGui::CalcTextSize(lab);
+                const float fs = em * 0.62f, k2 = fs / ImGui::GetFontSize();
+                dl->AddText(nullptr, fs, ImVec2((q0.x + q1.x - ts.x * k2) * 0.5f, (q0.y + q1.y - ts.y * k2) * 0.5f),
+                            sel ? IM_COL32(10, 12, 16, 255) : IM_COL32(255, 255, 255, (int)(170 * pa)), lab);
+            }
+        }
         if (hov && Glass::TipBegin()) {
-            if (i == 0) ImGui::Text("%s\n%d cores, %d threads, %d L3 domains%s\nCores light up with each thread's share of the last frame.",
-                                    cpu_.brand.c_str(), cpu_.physicalCores, (int)cpu_.logical.size(), cpu_.l3Groups,
-                                    cpu_.hybrid ? ", hybrid P+E" : "");
-            else ImGui::Text("%s %s\n%s\nFans spin up and the compute grid lights while a GPU mode runs.",
-                             gpuCard_.vendor.c_str(), gpuCard_.model.c_str(), gpuCard_.apis.c_str());
+            if (onPill) ImGui::Text("GPU card style: spinning fans, or the chip's %s as a die lit by GPU load.",
+                                    gpuCard_.unitName.empty() ? "compute units" : gpuCard_.unitName.c_str());
+            else if (i == 0) ImGui::Text("%s\n%d cores, %d threads, %d L3 domains%s\nEach core shows its hardware threads, lit by live per-thread load. Hatched = SMT switched off, dim = excluded by the core selector%s.",
+                                         cpu_.brand.c_str(), cpu_.physicalCores, (int)cpu_.logical.size(), cpu_.l3Groups,
+                                         cpu_.hybrid ? ", hybrid P+E" : "", cpu_.hybrid ? ", small cores = E" : "");
+            else ImGui::Text("%s %s\n%s\n%s",
+                             gpuCard_.vendor.c_str(), gpuCard_.model.c_str(), gpuCard_.apis.c_str(),
+                             gpuCard_.dieView ? "Compute units light with live GPU utilisation (more while a GPU mode runs)."
+                                              : "Fans spin up and the compute grid lights while a GPU mode runs.");
             Glass::TipEnd();
         }
     }
+}
+
+// The GPU card style lives in the ImGui ini:  [SimdShowcase][Cards]  GpuDie=0/1
+struct CardSettingsAccess {
+    static void* Open(ImGuiContext*, ImGuiSettingsHandler* h, const char* name) { return std::strcmp(name, "Cards") == 0 ? h->UserData : nullptr; }
+    static void Line(ImGuiContext*, ImGuiSettingsHandler*, void* entry, const char* line)
+    {
+        App* app = static_cast<App*>(entry);
+        int v;
+        if (line[0]=='G' && sscanf_s(line, "GpuDie=%d", &v) == 1 && !app->dieArg_) app->gpuCard_.dieView = v != 0;
+    }
+    static void Write(ImGuiContext*, ImGuiSettingsHandler* h, ImGuiTextBuffer* out)
+    {
+        const App* app = static_cast<const App*>(h->UserData);
+        out->appendf("[%s][Cards]\nGpuDie=%d\n\n", h->TypeName, app->gpuCard_.dieView ? 1 : 0);
+    }
+};
+
+void App::RegisterCardSettings()
+{
+    ImGuiSettingsHandler h;
+    h.TypeName = "SimdShowcase";
+    h.TypeHash = ImHashStr(h.TypeName);
+    h.UserData = this;
+    h.ReadOpenFn = CardSettingsAccess::Open;
+    h.ReadLineFn = CardSettingsAccess::Line;
+    h.WriteAllFn = CardSettingsAccess::Write;
+    ImGui::AddSettingsHandler(&h);
 }
 
 // ---------------------------------------------------------------------------

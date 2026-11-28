@@ -15,6 +15,7 @@
 #include "ext_lab.h"
 #include "gpu_backend.h"
 #include "gpu_fractal.h"
+#include "hw_stats.h"
 #include "tensor_lab.h"
 #include "thread_pool.h"
 #include "tiers.h"
@@ -70,6 +71,7 @@ private:
     void InitHardwareCards();
     void UpdateHardwareCards(float dt);
     void DrawHardwareCards(float width, bool reflection);
+    void RegisterCardSettings();   // persists the GPU card style (fans / die) in the ImGui ini
 
     // benchmark
     void BenchStart();
@@ -85,6 +87,13 @@ private:
     double extKernelMs_ = 0;
     CpuCardData cpuCard_;
     GpuCardData gpuCard_;
+    CpuLoadSampler cpuSampler_;
+    GpuUtilSampler gpuSampler_;
+    float cpuSampleT_ = 0;
+    std::vector<float> sysBusy_;                 // latest per-logical-CPU load (global index)
+    std::vector<int> cardLogical_[2];            // per core: logical CPU index of thread 0 / thread 1 (-1 = none)
+    bool dieArg_ = false;                        // --gpudie given: wins over the saved choice
+    friend struct CardSettingsAccess;
 
     // visualizer mode
     Visualizer vis_;
