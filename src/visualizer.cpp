@@ -73,12 +73,12 @@ void CSJulia(uint3 id : SV_DispatchThreadID) {
         }
         float3 col;
         if (n >= maxIt) {
-            col = float3(0.02, 0.01, 0.05) + Pal(trap * 0.8 + p1.y, float3(0.6, 0.7, 0.8)) * exp(-trap * 4) * 0.7;
+            col = float3(0.01, 0.015, 0.04) + Pal(trap * 2.5 + p1.y, float3(0.55, 0.65, 0.85)) * (0.08 + 0.25 * exp(-trap * 6));
         } else {
             float sn = n - log2(log2(m2)) + 4.0;
             col = Pal(sn * 0.018 + p1.y, float3(0.0, 0.10 + 0.15 * treble, 0.25)) * (0.3 + 0.7 * saturate(sn / 50.0));
+            col += float3(1.0, 0.55, 0.25) * exp(-trap * 25.0) * (0.2 + 0.9 * bass * intensity);
         }
-        col += float3(1.0, 0.55, 0.25) * exp(-trap * 18.0) * (0.3 + 1.4 * bass * intensity);
         acc += col;
     }
     acc /= (float)(ss * ss);
@@ -120,9 +120,9 @@ void CSBulb(uint3 id : SV_DispatchThreadID) {
     [loop] for (int sx = 0; sx < ss; ++sx) {
         float2 pix = float2(id.xy) + (float2(sx, sy) + 0.5) / ss;
         float2 uv = (pix - res * 0.5) / res.y;
-        float3 rd = normalize(fw * 1.7 + rt * uv.x - up * uv.y);
+        float3 rd = normalize(fw * 1.05 + rt * uv.x - up * uv.y);
         float3 col = Background(rd);
-        float b = dot(ro, rd), disc = b * b - (dot(ro, ro) - 1.7);
+        float b = dot(ro, rd), disc = b * b - (dot(ro, ro) - 1.8);
         if (disc > 0) {
             float t = max(0.0, -b - sqrt(disc)), tmax = -b + sqrt(disc);
             float trap = 0, glow = 0; bool hit = false;
@@ -476,7 +476,7 @@ ID3D11ShaderResourceView* Visualizer::Render(VisScene scene, const VisInputs& in
     cur_ = 1 - cur_;
     ++frame_;
     time_ += dt;
-    quality = std::clamp(quality, 0.0f, 1.0f);
+    quality = std::clamp(quality, 0.0f, 2.0f);   // above 1 is the 'extreme' range
     // Phases advance faster when the music is louder: smooth and never jumps backwards.
     phase_[0] += dt * (0.10f + 0.55f * in.bass * intensity);
     phase_[1] += dt * (0.12f + 0.50f * in.mid * intensity);
@@ -492,18 +492,18 @@ ID3D11ShaderResourceView* Visualizer::Render(VisScene scene, const VisInputs& in
 
     switch (scene) {
     case VisScene::Julia: {
-        const int ss = 1 + (int)std::lround(quality * 3.0f);
+        const int ss = 1 + (int)std::lround(quality * 2.5f);   // up to 6x6 = 36 samples per pixel
         const int it = 150 + (int)(650 * quality);
-        float p0[4] = { phase_[0], (float)ss, (float)it, 1.35f - 0.22f * in.beat * intensity };
+        float p0[4] = { phase_[0], (float)ss, (float)it, 2.7f - 0.3f * in.beat * intensity };
         float p1[4] = { time_ * 0.04f, phase_[2], 0, 0 };
         std::memcpy(c.p0, p0, 16); std::memcpy(c.p1, p1, 16);
         work_ = px * ss * ss * it;
     } break;
     case VisScene::Mandelbulb: {
-        const int ss = quality > 0.7f ? 2 : 1;
+        const int ss = quality > 1.4f ? 3 : (quality > 0.7f ? 2 : 1);
         const int steps = 80 + (int)(170 * quality);
         float p0[4] = { 8.0f + 1.5f * std::sin(phase_[3]) + 2.5f * in.bass * intensity, (float)ss, (float)steps, 0 };
-        float p1[4] = { phase_[1], 0.45f * std::sin(phase_[1] * 0.7f), 2.45f - 0.25f * in.beat * intensity, 0 };
+        float p1[4] = { phase_[1], 0.45f * std::sin(phase_[1] * 0.7f), 3.4f - 0.3f * in.beat * intensity, 0 };
         float p2[4] = { phase_[2], 0, 0, 0 };
         std::memcpy(c.p0, p0, 16); std::memcpy(c.p1, p1, 16); std::memcpy(c.p2, p2, 16);
         work_ = px * ss * ss * steps * 12;
@@ -516,7 +516,7 @@ ID3D11ShaderResourceView* Visualizer::Render(VisScene scene, const VisInputs& in
         const double hits = (double)threads * per * 0.22 * 28.0 / (px * 0.25) / (1.0 - decay);
         float p0[4] = { (float)maxIt, (float)per, 0, 0 };
         float p1[4] = { phase_[1] * 0.5f, phase_[3] * 0.4f, 1.0f + 0.08f * in.beat * intensity, 0 };
-        float p2[4] = { (float)(1.6 / std::max(1.0, hits)), phase_[2] * 0.3f, 0, 0 };
+        float p2[4] = { (float)(0.30 / std::max(1.0, hits)), phase_[2] * 0.3f, 0, 0 };
         float p3[4] = { decay, 0, 0, 0 };
         std::memcpy(c.p0, p0, 16); std::memcpy(c.p1, p1, 16); std::memcpy(c.p2, p2, 16); std::memcpy(c.p3, p3, 16);
         work_ = (double)threads * per * maxIt * 0.25;
@@ -580,7 +580,7 @@ ID3D11ShaderResourceView* Visualizer::Render(VisScene scene, const VisInputs& in
         const float t = phase_[0];
         const float jx = 0.5f * std::cos(t) - 0.25f * std::cos(2 * t), jy = 0.5f * std::sin(t) - 0.25f * std::sin(2 * t);
         const int it = 48 + (int)(112 * quality);
-        const int ss = quality > 0.6f ? 2 : 1;
+        const int ss = quality > 1.4f ? 3 : (quality > 0.6f ? 2 : 1);
         float p0[4] = { 0.968f - 0.025f * in.bass * intensity, 0.004f + 0.012f * std::sin(phase_[1]), 0.04f * std::sin(phase_[3]), 0.955f };
         float p1[4] = { jx * 0.99f, jy * 0.99f, (float)it, (float)ss };
         std::memcpy(c.p0, p0, 16); std::memcpy(c.p1, p1, 16);

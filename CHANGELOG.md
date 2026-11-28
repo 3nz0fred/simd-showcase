@@ -10,6 +10,27 @@ self-tests the exe, and publishes the release with this section as its notes.
 
 ## [Unreleased]
 
+### Added
+- **Six more GPU paths**, all checked by `--selftest` against the CPU reference:
+  - **D3D9** and **D3D10:** graphics-pipeline modes. Neither API has compute shaders, so the fractal runs in a `ps_3_0` / `ps_4_0` pixel shader on a full-screen quad and is read back as counts.
+  - **OpenGL 4.3:** GLSL compute shader, FP32 and FP64.
+  - **OpenCL:** OpenCL C kernel built by the driver at runtime, FP32 and FP64.
+  - **Vulkan:** compute with hand-assembled SPIR-V (no SDK and no shader compiler), FP32 and FP64. Vulkan grew out of AMD's Mantle.
+  - **HIP:** AMD's CUDA-style API, compiled with hipRTC at runtime when the AMD HIP runtime is installed. It can't be tested on NVIDIA hardware.
+- **Visualizer mode** (`V`): audio-reactive scenes in the spirit of Winamp and Windows Media Player, all as heavy D3D11 compute:
+  - **Julia Dance:** a supersampled Julia set whose constant rides the edge of the Mandelbrot cardioid.
+  - **Mandelbulb:** raymarched, with ambient occlusion and glow, and a power that breathes with the bass.
+  - **Nebulabrot:** a 4D-rotating Buddhabrot, with up to around a million orbit threads per frame splatted with atomics.
+  - **Fractal Flame:** an iterated function system with four morphing transforms and eight non-linear variations, like the Electric Sheep screensaver.
+  - **Liquid Tunnel:** MilkDrop-style feedback with a live spectrum ring.
+  - Also: a Winamp-style spectrum bar overlay, scene title cards, auto-cycling, and a quality range up to "extreme" (36 samples per pixel).
+- **Audio analyser:** WASAPI loopback capture of whatever the PC is playing, run through an FFT to get bass, mid, treble, level, beat and 64 spectrum bands. It falls back to a synthetic rhythm when nothing is playing. Use `--audiotest` to check it.
+- **Self-test filter:** `--selftest --backend=NAME` tests a single GPU backend.
+
+### Changed
+- **GPU capabilities** are now a table indexed by API, rather than one flag per API.
+- **Vulkan timing** comes from a fence waiter thread. On the NVIDIA driver tested, timestamp queries around the dispatch read about 2 µs for a 0.6 ms kernel.
+
 ## [0.4.0] - 2026-11-28
 
 ### Added

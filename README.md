@@ -40,10 +40,21 @@ git clone --recurse-submodules https://github.com/3nz0fred/simd-showcase
 | AVX10.1 | 8 x FP64 | Same instructions as AVX-512, enumerated through CPUID leaf 0x24 |
 | AVX10.2 | 8 x FP64 | Uses the AVX10.2-only `VCVTTPD2QQS` saturating convert |
 | D3D11 FP32 / FP64 | per pixel | Direct3D 11 compute shader |
+| D3D9 PS3 / D3D10 PS4 | per pixel | Graphics-pipeline modes: no compute shaders in these APIs, so a pixel shader on a full-screen quad |
+| OpenGL FP32 / FP64 | per pixel | GLSL 4.3 compute shader, driver-compiled |
+| OpenCL FP32 / FP64 | per pixel | OpenCL C kernel built by the vendor's driver at runtime |
+| Vulkan FP32 / FP64 | per pixel | Hand-assembled SPIR-V: no SDK, no shader compiler |
+| HIP FP32 / FP64 | per pixel | AMD HIP + hipRTC when AMD's runtime is installed (untested on NVIDIA) |
 | D3D12 FP32 / FP64 | per pixel | Direct3D 12: root constants, root UAV, fences, timestamp queries, readback heap |
 | CUDA FP32 / FP64 | per pixel | Hand-written PTX loaded through `nvcuda.dll` and JIT-compiled by the driver, so no CUDA toolkit is needed |
 
 The D3D12 and CUDA modes return raw iteration counts, which the CPU thread pool then colours. Their timings are GPU kernel time only. The FP64 shaders are compiled with FXC's optimiser off, because `--selftest` caught FXC miscompiling the double-precision loop.
+
+## Visualizer
+
+Press `V`, or pick **Visualizer** at the top of the controls, for audio-reactive, compute-heavy scenes: Julia Dance, Mandelbulb, Nebulabrot, Fractal Flame and Liquid Tunnel. They react to whatever your PC is playing, captured with WASAPI loopback and run through an FFT. With no audio they follow a synthetic rhythm.
+
+The **Quality** slider runs up to 2.0 ("extreme"), which allows up to 36 samples per pixel and about a million orbit threads per frame. Press `N` for the next scene.
 
 ## Extensions Lab
 

@@ -96,6 +96,71 @@ void App::DrawHardwareCards(float width, bool reflection)
 }
 
 // ---------------------------------------------------------------------------
+// Visualizer controls (shown in the main panel in Visualizer mode)
+// ---------------------------------------------------------------------------
+void App::UiVisualizerControls()
+{
+    const float em = Glass::Em();
+    static const ImU32 sceneCol[kVisSceneCount] = { Glass::kTeal, Glass::kPurple, Glass::kPink, Glass::kOrange, Glass::kGreen };
+    static const char* sceneGlyph[kVisSceneCount] = { "J", "MB", "NB", "FF", "LT" };
+
+    Glass::Section("AUDIO");
+    if (bands_.synthetic) Glass::Capsule("Synthetic rhythm - play some music", Glass::kOrange);
+    else Glass::Capsule("Live audio (system output)", Glass::kGreen);
+    {   // mini level meters
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        const float W = ImGui::GetContentRegionAvail().x, h = em * 0.45f;
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const float vals[4] = { bands_.bass, bands_.mid, bands_.treble, bands_.beat };
+        const ImU32 cols[4] = { Glass::kPink, Glass::kOrange, Glass::kTeal, IM_COL32_WHITE };
+        const char* names[4] = { "BASS", "MID", "TREBLE", "BEAT" };
+        for (int i = 0; i < 4; ++i) {
+            const float y = p.y + i * (h + em * 0.35f);
+            dl->AddText(nullptr, em * 0.7f, ImVec2(p.x, y - em * 0.12f), IM_COL32(255, 255, 255, 130), names[i]);
+            const float x0 = p.x + em * 3.6f, x1 = p.x + W;
+            dl->AddRectFilled(ImVec2(x0, y), ImVec2(x1, y + h), IM_COL32(255, 255, 255, 18), h);
+            dl->AddRectFilled(ImVec2(x0, y), ImVec2(x0 + (x1 - x0) * std::clamp(vals[i], 0.0f, 1.0f), y + h), cols[i], h);
+        }
+        ImGui::Dummy(ImVec2(W, 4 * (h + em * 0.35f)));
+    }
+
+    Glass::Section("SCENE");
+    const float rowH = em * 2.4f, icon = em * 1.75f;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    for (int i = 0; i < kVisSceneCount; ++i) {
+        const VisSceneInfo& si = GetVisScene((VisScene)i);
+        ImGui::PushID(i + 500);
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        const float w = ImGui::GetContentRegionAvail().x;
+        if (ImGui::InvisibleButton("scene", ImVec2(w, rowH))) { scene_ = (VisScene)i; sceneTitleT_ = 0; visCycleT_ = 0; }
+        const bool hov = ImGui::IsItemHovered();
+        if (hov) { ImGui::BeginTooltip(); ImGui::PushTextWrapPos(em * 20); ImGui::TextUnformatted(si.blurb); ImGui::PopTextWrapPos(); ImGui::EndTooltip(); }
+        const ImVec2 b(p.x + w, p.y + rowH);
+        if ((int)scene_ == i) {
+            dl->AddRectFilled(p, b, Glass::Alpha(sceneCol[i], 0.22f), em * 0.7f);
+            dl->AddRect(p, b, Glass::Alpha(sceneCol[i], 0.55f), em * 0.7f, 0, 1.2f);
+        } else if (hov) dl->AddRectFilled(p, b, IM_COL32(255, 255, 255, 14), em * 0.7f);
+        IconSquare(dl, ImVec2(p.x + em * 0.35f, p.y + (rowH - icon) * 0.5f), icon, sceneCol[i], sceneGlyph[i]);
+        const float tx = p.x + em * 0.35f + icon + em * 0.6f;
+        dl->AddText(Glass::GetFonts().semibold, em, ImVec2(tx, p.y + em * 0.25f), IM_COL32(255, 255, 255, 240), si.name);
+        char sub[64]; std::snprintf(sub, sizeof(sub), "GPU compute  \xC2\xB7  %s", si.metric);
+        dl->AddText(nullptr, em * 0.82f, ImVec2(tx, p.y + em * 1.33f), IM_COL32(255, 255, 255, 125), sub);
+        ImGui::SetCursorScreenPos(ImVec2(p.x, b.y + em * 0.15f));
+        ImGui::Dummy(ImVec2(0, 0));
+        ImGui::PopID();
+    }
+    Glass::ToggleRow("Auto-cycle scenes (30 s)", &visCycle_);
+
+    Glass::Section("LOOK");
+    Glass::SliderFloat("Quality", &visQuality_, 0.0f, 2.0f, visQuality_ > 1.0f ? "%.2f  extreme" : "%.2f");
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Supersampling, iteration counts and sample budgets.\nAbove 1.0 is the extreme range (up to 36 samples per pixel).");
+    Glass::SliderFloat("Resolution", &visRes_, 0.25f, 1.0f, "%.2fx");
+    Glass::SliderFloat("Audio intensity", &visIntensity_, 0.0f, 2.0f, "%.2f");
+    Glass::ToggleRow("Spectrum bars", &visSpectrum_);
+    if (!vis_.Ok()) Glass::Capsule(vis_.Error(), Glass::kRed);
+}
+
+// ---------------------------------------------------------------------------
 // Controls
 // ---------------------------------------------------------------------------
 void App::UiControls()
@@ -115,7 +180,11 @@ void App::UiControls()
     }
     DrawHardwareCards(ImGui::GetContentRegionAvail().x, false);
 
-
+    static const char* modes[] = { "Fractal Bench", "Visualizer" };
+    int mode = visMode_ ? 1 : 0;
+    if (Glass::Segmented("mode", &mode, modes, 2)) { visMode_ = mode == 1; sceneTitleT_ = 0; }
+    if (visMode_) UiVisualizerControls();
+    else {
     Glass::Section("ACCELERATOR");
     Glass::ToggleRow("Automatic: best enabled", &autoTier_, true, "Picks the fastest mode you've left switched on (A)");
 
@@ -189,6 +258,7 @@ void App::UiControls()
     Glass::SliderFloat("Zoom speed", &zoomSpeed_, 0.05f, 1.5f, "%.2f", false, autoZoom_);
     Glass::ToggleRow("Tile heatmap", &showTiles_);
     if (Glass::Button("Reset view", false, ImGui::GetContentRegionAvail().x)) { cx_ = -0.743643887037151; cy_ = 0.131825904205330; span_ = 3.5; }
+    }   // fractal-bench controls
 
     Glass::Section("PANELS");
     const float tileW = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
@@ -216,17 +286,21 @@ void App::UiStats()
     const ImU32 acc = TierAccent(shownTier_);
     ImGui::SetNextWindowPos(ImVec2(vp->Size.x * 0.5f, 14), ImGuiCond_FirstUseEver, ImVec2(0.5f, 0));
     ImGui::SetNextWindowSizeConstraints(ImVec2(em * 22, 0), ImVec2(em * 22, ImGui::GetIO().DisplaySize.y - 28));
-    char sub[96]; std::snprintf(sub, sizeof(sub), "%s  \xC2\xB7  %s  \xC2\xB7  %s", ti.name, ti.lanes, ti.precision);
+    const bool vis = visMode_ && !benchRunning_;
+    char sub[96];
+    if (vis) std::snprintf(sub, sizeof(sub), "Visualizer  \xC2\xB7  %s  \xC2\xB7  D3D11 compute", GetVisScene(scene_).name);
+    else std::snprintf(sub, sizeof(sub), "%s  \xC2\xB7  %s  \xC2\xB7  %s", ti.name, ti.lanes, ti.precision);
     Glass::Begin("Throughput", nullptr, ImGuiWindowFlags_AlwaysAutoResize, sub, acc);
 
     const float cw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
     char v[32];
     std::snprintf(v, sizeof(v), lastGiter_ >= 100 ? "%.0f" : "%.2f", lastGiter_);
-    Glass::StatCard("ITERATIONS", v, "G/s", acc, cw); ImGui::SameLine();
+    Glass::StatCard(vis ? "GPU RATE" : "ITERATIONS", v, vis ? "fps" : "G/s", acc, cw); ImGui::SameLine();
     std::snprintf(v, sizeof(v), "%.0f", lastGiter_ * 8.0);
-    Glass::StatCard("COMPUTE", v, "GFLOP/s", Glass::kOrange, cw);
+    if (vis) { std::snprintf(v, sizeof(v), "%.0f", bands_.level * 100.0f); Glass::StatCard("AUDIO LEVEL", v, "%", Glass::kOrange, cw); }
+    else Glass::StatCard("COMPUTE", v, "GFLOP/s", Glass::kOrange, cw);
     std::snprintf(v, sizeof(v), lastMs_ >= 10 ? "%.1f" : "%.2f", lastMs_);
-    Glass::StatCard("FRAME", v, "ms", Glass::kTeal, cw); ImGui::SameLine();
+    Glass::StatCard(vis ? "GPU TIME" : "FRAME", v, "ms", Glass::kTeal, cw); ImGui::SameLine();
     std::snprintf(v, sizeof(v), "%.0f", lastMpix_);
     Glass::StatCard("PIXELS", v, "Mpix/s", Glass::kPurple, cw);
 
@@ -238,18 +312,23 @@ void App::UiStats()
     const double mag = std::max({ std::fabs(cx_), std::fabs(cy_), 0.5 });
     const double limit = (shownTier_ == Tier::MMX) ? ti.epsilon : ti.epsilon * mag;
     char cap[96];
-    if (!benchRunning_ && pixelStep < limit * 4) {
+    if (vis) {
+        std::snprintf(cap, sizeof(cap), "up to %.2f G %s per frame", vis_.WorkPerFrame() / 1e9, GetVisScene(scene_).metric);
+        Glass::Capsule(cap, acc);
+    } else if (!benchRunning_ && pixelStep < limit * 4) {
         std::snprintf(cap, sizeof(cap), "Precision limit  \xC2\xB7  %s", ti.precision);
         Glass::Capsule(cap, Glass::kRed);
     } else {
         std::snprintf(cap, sizeof(cap), "Zoom %.1e", 3.5 / span_);
         Glass::Capsule(cap, Glass::kGreen);
     }
-    ImGui::SameLine();
-    std::snprintf(cap, sizeof(cap), "step %.1e", pixelStep);
-    Glass::Capsule(cap, IM_COL32(200, 200, 210, 255));
+    if (!vis) {
+        ImGui::SameLine();
+        std::snprintf(cap, sizeof(cap), "step %.1e", pixelStep);
+        Glass::Capsule(cap, IM_COL32(200, 200, 210, 255));
+    }
 
-    if (!IsGpuTier(shownTier_) && !lastWorkers_.empty()) {
+    if (!vis && !IsGpuTier(shownTier_) && !lastWorkers_.empty()) {
         const int n = (int)lastWorkers_.size();
         int maxTiles = 1; double busySum = 0, busyMax = 0;
         for (auto& w : lastWorkers_) { maxTiles = std::max(maxTiles, w.tiles); busySum += w.busyMs; busyMax = std::max(busyMax, w.busyMs); }

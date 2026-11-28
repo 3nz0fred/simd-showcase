@@ -8,7 +8,9 @@
 #include <thread>
 #include <vector>
 
+#include "audio_capture.h"
 #include "badges.h"
+#include "visualizer.h"
 #include "cpu_features.h"
 #include "ext_lab.h"
 #include "gpu_backend.h"
@@ -57,6 +59,9 @@ private:
     void UiGallery();
     void UiLab();
     void LabStart();
+    void UiVisualizerControls();
+    void UpdateVisualizer(float dt);
+    void DrawVisualizerOverlay();
     void InitHardwareCards();
     void UpdateHardwareCards(float dt);
     void DrawHardwareCards(float width, bool reflection);
@@ -75,6 +80,18 @@ private:
     double extKernelMs_ = 0;
     CpuCardData cpuCard_;
     GpuCardData gpuCard_;
+
+    // visualizer mode
+    Visualizer vis_;
+    AudioAnalyzer audio_;
+    AudioBands bands_;
+    bool visMode_ = false;
+    VisScene scene_ = VisScene::Julia;
+    float visQuality_ = 0.6f, visRes_ = 0.75f, visIntensity_ = 1.0f;
+    bool visCycle_ = true, visSpectrum_ = true;
+    float visCycleT_ = 0, sceneTitleT_ = 0;
+    ID3D11ShaderResourceView* visSrv_ = nullptr;
+    double visFrameMs_ = 0;
     ThreadPool pool_;
     BadgeAnimator badge_;
 

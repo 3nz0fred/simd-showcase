@@ -78,6 +78,8 @@ bool App::Init(ID3D11Device* dev, ID3D11DeviceContext* ctx, const BadgeFonts& fo
     caps_.fp64[(int)GpuApi::D3D11] = gpu_.Ok() && gpu_.SupportsDoubles();
     labResults_.resize(LabTests().size());
     InitHardwareCards();
+    vis_.Init(dev, ctx);
+    audio_.Start();
     for (int i = 0; i < kTierCount; ++i) enabled_[i] = !IsGpuTier((Tier)i);
     threads_ = (int)cpu_.logical.size();
     ApplyThreadSettings();
@@ -146,6 +148,72 @@ void App::UpdateHardwareCards(float dt)
     gpuCard_.activity += ((IsGpuTier(shownTier_) ? 1.0f : 0.0f) - gpuCard_.activity) * k;
 }
 
+void App::UpdateVisualizer(float dt)
+{
+    bands_ = audio_.Get();
+    if (!visMode_ || benchRunning_ || !vis_.Ok()) return;
+    if (visCycle_ && (visCycleT_ += dt) > 30.0f) {        // auto-cycle scenes
+        visCycleT_ = 0;
+        scene_ = (VisScene)(((int)scene_ + 1) % kVisSceneCount);
+        sceneTitleT_ = 0;
+    }
+    sceneTitleT_ += dt;
+    VisInputs in;
+    in.bass = bands_.bass; in.mid = bands_.mid; in.treble = bands_.treble;
+    in.level = bands_.level; in.beat = bands_.beat; in.synthetic = bands_.synthetic;
+    std::memcpy(in.spectrum, bands_.spectrum, sizeof(in.spectrum));
+    const int w = std::max(64, (int)(winW_ * visRes_)), h = std::max(64, (int)(winH_ * visRes_));
+    visSrv_ = vis_.Render(scene_, in, w, h, dt, visQuality_, visIntensity_);
+    // Track the visualizer's throughput in the same history graph (G work-units per second).
+    static float acc = 0;
+    acc += dt;
+    if (acc > 0.1f && vis_.GpuMs() > 0) {
+        acc = 0;
+        lastMs_ = vis_.GpuMs();
+        lastGiter_ = 1000.0 / vis_.GpuMs();   // GPU frames per second (the work budget is only an upper bound)
+        lastMpix_ = (double)w * h / (vis_.GpuMs() * 1e3);
+        history_[histPos_] = (float)lastGiter_;
+        histPos_ = (histPos_ + 1) % (int)history_.size();
+    }
+}
+
+void App::DrawVisualizerOverlay()
+{
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    const ImU32 acc = Glass::kPink;
+    if (visSpectrum_) {
+        // Winamp-style spectrum: mirrored bars with peak glow along the bottom edge.
+        const int n = 64;
+        const float W = std::min(winW_ * 0.6f, 1400.0f), H = winH_ * 0.12f;
+        const float x0 = (winW_ - W) * 0.5f, y0 = winH_ - 18.0f, bw = W / n;
+        for (int i = 0; i < n; ++i) {
+            const float v = std::clamp(bands_.spectrum[i], 0.0f, 1.0f);
+            const float h = 3.0f + H * v;
+            const ImVec2 a(x0 + i * bw + bw * 0.15f, y0 - h), b(x0 + (i + 1) * bw - bw * 0.15f, y0);
+            const ImU32 c = ImColor::HSV(0.62f - 0.62f * (float)i / n, 0.7f, 1.0f, 0.85f);
+            dl->AddRectFilled(ImVec2(a.x - 2, a.y - 2), ImVec2(b.x + 2, b.y), Glass::Alpha(c, 0.25f), 3.0f);
+            const int v0 = dl->VtxBuffer.Size;
+            dl->AddRectFilled(a, b, IM_COL32_WHITE, 2.0f);
+            ImGui::ShadeVertsLinearColorGradientKeepAlpha(dl, v0, dl->VtxBuffer.Size, a, ImVec2(a.x, b.y), c, Glass::Alpha(c, 0.35f));
+            dl->AddRectFilled(ImVec2(a.x, y0 + 3), ImVec2(b.x, y0 + 3 + h * 0.25f), Glass::Alpha(c, 0.12f), 2.0f);   // reflection
+        }
+    }
+    // Scene title card fades in and out when a scene starts.
+    if (sceneTitleT_ < 3.5f) {
+        const float k = std::clamp(sceneTitleT_ * 3.0f, 0.0f, 1.0f) * std::clamp((3.5f - sceneTitleT_) * 1.5f, 0.0f, 1.0f);
+        const VisSceneInfo& si = GetVisScene(scene_);
+        ImFont* f = Glass::GetFonts().bold;
+        const float fs = Glass::Em() * 3.2f;
+        const ImVec2 ts = f->CalcTextSizeA(fs, FLT_MAX, 0, si.name);
+        const ImVec2 p((winW_ - ts.x) * 0.5f, winH_ * 0.70f - (1 - k) * 20);
+        dl->AddText(f, fs, ImVec2(p.x + 3, p.y + 4), IM_COL32(0, 0, 0, (int)(140 * k)), si.name);
+        dl->AddText(f, fs, p, Glass::Alpha(IM_COL32_WHITE, k), si.name);
+        const char* sub = bands_.synthetic ? "synthetic rhythm  \xC2\xB7  play some music" : "live audio";
+        const ImVec2 ss = ImGui::CalcTextSize(sub);
+        dl->AddText(ImVec2((winW_ - ss.x) * 0.5f, p.y + ts.y + 6), Glass::Alpha(acc, k), sub);
+    }
+}
+
 void App::ApplyArgs(const wchar_t* cmd)
 {
     if (!cmd) return;
@@ -170,6 +238,11 @@ void App::ApplyArgs(const wchar_t* cmd)
     if (s.find(L"--nowall") != std::wstring::npos) showWall_ = false;
     if (s.find(L"--bench") != std::wstring::npos) { showBench_ = true; BenchStart(); }
     if (s.find(L"--lab") != std::wstring::npos) { showLab_ = true; labPending_ = true; }
+    const size_t vp = s.find(L"--vis=");
+    if (vp != std::wstring::npos) {
+        visMode_ = true; visCycle_ = false;
+        scene_ = (VisScene)std::clamp(_wtoi(s.c_str() + vp + 6), 0, kVisSceneCount - 1);
+    }
 }
 
 void App::Shutdown()
@@ -177,6 +250,8 @@ void App::Shutdown()
     // Let in-flight work finish before the pool and backends are destroyed.
     while ((job_ == Job::Cpu || job_ == Job::Colorize) && !pool_.Done()) Sleep(1);
     if (labThread_.joinable()) labThread_.join();
+    audio_.Stop();
+    vis_.Shutdown();
     gpu_.Shutdown();
     if (cpuSrv_) cpuSrv_->Release();
     if (cpuTex_) cpuTex_->Release();
@@ -217,7 +292,7 @@ void App::ApplyThreadSettings()
 
 void App::StartJob()
 {
-    if (job_ != Job::Idle || labRunning_ || labPending_) return;
+    if (job_ != Job::Idle || labRunning_ || labPending_ || (visMode_ && !benchRunning_)) return;
     ApplyThreadSettings();
 
     FractalParams p{};
@@ -474,6 +549,7 @@ void App::Frame()
 
     HandleInput(dt);
     UpdateHardwareCards(dt);
+    UpdateVisualizer(dt);
     if (autoIter_) maxIter_ = std::clamp((int)(200 + 80 * std::log2(3.5 / span_)), 200, 8000);
 
     PollJob();
@@ -509,6 +585,8 @@ void App::HandleInput(float dt)
         if (ImGui::IsKeyPressed(ImGuiKey_T, false)) showTiles_ = !showTiles_;
         if (ImGui::IsKeyPressed(ImGuiKey_B, false)) showBench_ = !showBench_;
         if (ImGui::IsKeyPressed(ImGuiKey_L, false)) showLab_ = !showLab_;
+        if (ImGui::IsKeyPressed(ImGuiKey_V, false)) visMode_ = !visMode_;
+        if (ImGui::IsKeyPressed(ImGuiKey_N, false) && visMode_) { scene_ = (VisScene)(((int)scene_ + 1) % kVisSceneCount); sceneTitleT_ = 0; visCycleT_ = 0; }
     }
     if (io.WantCaptureMouse || benchRunning_) return;
     const double aspect = (double)winH_ / winW_;
@@ -532,8 +610,10 @@ void App::DrawBackground()
     const ImVec2 p0(0, 0), p1(winW_, winH_);
     dl->AddRectFilled(p0, p1, IM_COL32(0, 0, 0, 255));
     ID3D11ShaderResourceView* srv = showingGpu_ ? gpu_.Srv() : cpuSrv_;
+    if (visMode_ && !benchRunning_ && visSrv_) srv = visSrv_;
     if (srv) dl->AddImage((ImTextureID)(intptr_t)srv, p0, p1);
     Glass::UpdateBackdrop(srv);   // frosted-glass panels sample a blurred copy of this
+    if (visMode_ && !benchRunning_) { DrawVisualizerOverlay(); return; }
 
     if (showTiles_ && !IsGpuTier(shownTier_) && shownTilesX_ > 0) {
         const float tw = winW_ / ((float)cpuTexW_ / kTile), th = winH_ / ((float)cpuTexH_ / kTile);
