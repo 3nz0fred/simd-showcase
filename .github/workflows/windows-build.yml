@@ -14,7 +14,7 @@ jobs:
   build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           submodules: true
 
@@ -49,10 +49,16 @@ jobs:
           Copy-Item build\simd_showcase.exe, build\selftest.txt, README.md dist\
           Compress-Archive -Path dist\* -DestinationPath simd-showcase-win64.zip -Force
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: simd-showcase-win64
-          path: dist/
+      # Published as a release rather than an Actions artifact: release assets
+      # don't count against the account's artifact storage quota.
+      - name: Publish rolling "latest" pre-release
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest --yes --cleanup-tag 2>$null
+          $notes = "Automatic build of main at $env:GITHUB_SHA.`n`nSelf-test on the CI runner:`n``````n$(Get-Content build\selftest.txt -Raw)``````"
+          gh release create latest simd-showcase-win64.zip --prerelease --target $env:GITHUB_SHA --title "Latest main build" --notes $notes
 
       - name: Attach to release
         if: startsWith(github.ref, 'refs/tags/v')
