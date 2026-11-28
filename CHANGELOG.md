@@ -10,6 +10,27 @@ self-tests the exe, and publishes the release with this section as its notes.
 
 ## [Unreleased]
 
+### Added
+- **3DNow! kernel.** It is hand-written MASM using `PFMUL`/`PFADD`/`PFSUB`/`PFCMPGT`, with two FP32 pixels per MMX register, and runs on K6-2 through Phenom II. No modern CPU or emulator can execute 3DNow!, so `--selftest` instead checks the same instruction sequence translated one-for-one into SSE.
+- **AMX in the Extensions Lab.**
+  - INT8 tile GEMM (`TDPBSSD`) and BF16 tile GEMM (`TDPBF16PS`) tests, using tile configuration, `TILELOADD`/`TILESTORED` and VNNI-packed B matrices.
+  - They need Sapphire Rapids or newer, and haven't been run on hardware yet.
+- **Glass UI.**
+  - Panels are frosted glass. A GPU compute blur of the fractal sits behind each one, plus vibrancy, a specular rim, soft shadows and large rounded corners.
+  - New controls: iOS-style toggle switches, sliding segmented controls, thin sliders, Control Center-style panel tiles, big-number stat cards and a gradient area chart.
+  - The mode list shows app-icon chips.
+  - Uses Segoe UI Variable.
+- **Badge effects.**
+  - Badges get a perspective 3D tilt (it follows the mouse in the gallery), extruded and bevelled lettering, a holographic foil sheen, sparkles, a light that runs round the rim, an accent glow and a mirror-floor reflection.
+  - Engaging a mode plays a 3D flip-in with god-rays, a particle burst, shockwave rings, a letter-by-letter caption and motion trails as the badge flies to its dock.
+- **Hardware cards** for the detected CPU and GPU, with the same effects:
+  - The CPU card is an original "delidded chip" drawing that shows the real L3/core topology. Each core lights with its thread's share of the work.
+  - The GPU card shows spinning fans, PCIe fingers, an RGB strip and a compute grid that lights when a GPU mode runs. It also shows VRAM and the available APIs.
+  - The cards appear in the controls panel and in a "Your hardware" section of the gallery.
+
+### Changed
+- All panels were rebuilt on the new Glass widgets (`src/glass_ui.*`, `src/app_ui.cpp`). The window layout file is now `simd_showcase_v2.ini`.
+
 ## [0.3.0] - 2026-11-28
 
 ### Added

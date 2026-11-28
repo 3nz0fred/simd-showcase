@@ -1,0 +1,622 @@
+#include "glass_ui.h"
+
+#include <d3dcompiler.h>
+#include <windows.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+
+#include "imgui_internal.h"
+
+namespace Glass {
+namespace {
+
+Fonts g_fonts;
+
+// ---------------------------------------------------------------------------
+// Backdrop blur: downsample x4, separable Gaussian, then a "vibrancy" boost
+// (more saturation, slightly darker) like the system materials.
+// ---------------------------------------------------------------------------
+const char* kBlurShader = R"(
+Texture2D<float4> src : register(t0);
+SamplerState samp : register(s0);
+RWTexture2D<float4> dst : register(u0);
+cbuffer C : register(b0) { float2 invDst; float2 dir; float vibrancy; float darken; float2 pad; };
+
+[numthreads(8, 8, 1)]
+void CSDown(uint3 id : SV_DispatchThreadID) {
+    float2 uv = (id.xy + 0.5) * invDst;
+    float2 o = invDst * 0.25;
+    float4 c = src.SampleLevel(samp, uv + float2(-o.x, -o.y), 0) + src.SampleLevel(samp, uv + float2(o.x, -o.y), 0)
+             + src.SampleLevel(samp, uv + float2(-o.x,  o.y), 0) + src.SampleLevel(samp, uv + float2(o.x,  o.y), 0);
+    dst[id.xy] = c * 0.25;
+}
+
+[numthreads(8, 8, 1)]
+void CSBlur(uint3 id : SV_DispatchThreadID) {
+    float2 uv = (id.xy + 0.5) * invDst;
+    float4 acc = 0; float wsum = 0;
+    [unroll] for (int i = -10; i <= 10; ++i) {
+        float w = exp(-(i * i) / (2.0 * 5.0 * 5.0));
+        acc += src.SampleLevel(samp, uv + dir * invDst * (i * 1.5), 0) * w;
+        wsum += w;
+    }
+    acc /= wsum;
+    if (vibrancy > 0) {
+        float l = dot(acc.rgb, float3(0.299, 0.587, 0.114));
+        acc.rgb = saturate(lerp(l.xxx, acc.rgb, vibrancy)) * darken;
+    }
+    dst[id.xy] = float4(acc.rgb, 1);
+}
+)";
+
+struct Cb { float invDst[2]; float dir[2]; float vibrancy; float darken; float pad[2]; };
+
+struct Tex {
+    ID3D11Texture2D* tex = nullptr;
+    ID3D11ShaderResourceView* srv = nullptr;
+    ID3D11UnorderedAccessView* uav = nullptr;
+    void Release() { if (srv) srv->Release(); if (uav) uav->Release(); if (tex) tex->Release(); *this = {}; }
+};
+
+struct Backdrop {
+    ID3D11Device* dev = nullptr;
+    ID3D11DeviceContext* ctx = nullptr;
+    ID3D11ComputeShader* down = nullptr;
+    ID3D11ComputeShader* blur = nullptr;
+    ID3D11Buffer* cb = nullptr;
+    ID3D11SamplerState* samp = nullptr;
+    Tex a, b, c;
+    int w = 0, h = 0;
+} g_bd;
+
+ID3D11ComputeShader* CompileCs(const char* entry)
+{
+    ID3DBlob* blob = nullptr; ID3DBlob* err = nullptr;
+    if (FAILED(D3DCompile(kBlurShader, std::strlen(kBlurShader), "glass.hlsl", nullptr, nullptr, entry, "cs_5_0",
+                          D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &err))) {
+        if (err) { OutputDebugStringA((const char*)err->GetBufferPointer()); err->Release(); }
+        return nullptr;
+    }
+    ID3D11ComputeShader* cs = nullptr;
+    g_bd.dev->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &cs);
+    blob->Release();
+    return cs;
+}
+
+bool MakeTex(Tex& t, int w, int h)
+{
+    D3D11_TEXTURE2D_DESC d = {};
+    d.Width = w; d.Height = h; d.MipLevels = 1; d.ArraySize = 1;
+    d.Format = DXGI_FORMAT_R8G8B8A8_UNORM; d.SampleDesc.Count = 1;
+    d.Usage = D3D11_USAGE_DEFAULT;
+    d.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+    if (FAILED(g_bd.dev->CreateTexture2D(&d, nullptr, &t.tex))) return false;
+    g_bd.dev->CreateShaderResourceView(t.tex, nullptr, &t.srv);
+    g_bd.dev->CreateUnorderedAccessView(t.tex, nullptr, &t.uav);
+    return t.srv && t.uav;
+}
+
+void Pass(ID3D11ComputeShader* cs, ID3D11ShaderResourceView* in, Tex& out, float dx, float dy, float vib, float dark)
+{
+    D3D11_MAPPED_SUBRESOURCE m;
+    if (SUCCEEDED(g_bd.ctx->Map(g_bd.cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+        Cb c = { { 1.0f / g_bd.w, 1.0f / g_bd.h }, { dx, dy }, vib, dark, {} };
+        std::memcpy(m.pData, &c, sizeof(c));
+        g_bd.ctx->Unmap(g_bd.cb, 0);
+    }
+    g_bd.ctx->CSSetShader(cs, nullptr, 0);
+    g_bd.ctx->CSSetConstantBuffers(0, 1, &g_bd.cb);
+    g_bd.ctx->CSSetSamplers(0, 1, &g_bd.samp);
+    g_bd.ctx->CSSetShaderResources(0, 1, &in);
+    g_bd.ctx->CSSetUnorderedAccessViews(0, 1, &out.uav, nullptr);
+    g_bd.ctx->Dispatch((g_bd.w + 7) / 8, (g_bd.h + 7) / 8, 1);
+    ID3D11ShaderResourceView* nullSrv = nullptr;
+    ID3D11UnorderedAccessView* nullUav = nullptr;
+    g_bd.ctx->CSSetShaderResources(0, 1, &nullSrv);
+    g_bd.ctx->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+}
+
+// ---------------------------------------------------------------------------
+// Drawing helpers
+// ---------------------------------------------------------------------------
+float Smooth(ImGuiID id, float target, float speed = 14.0f)
+{
+    float* v = ImGui::GetStateStorage()->GetFloatRef(id, target);
+    *v += (target - *v) * std::min(1.0f, ImGui::GetIO().DeltaTime * speed);
+    return *v;
+}
+
+void SoftShadow(ImDrawList* dl, ImVec2 a, ImVec2 b, float rounding, float spread, float alpha, float dy)
+{
+    for (int i = 6; i >= 1; --i) {
+        const float k = i / 6.0f;
+        const float g = spread * k;
+        dl->AddRectFilled(ImVec2(a.x - g, a.y - g + dy), ImVec2(b.x + g, b.y + g + dy),
+                          IM_COL32(0, 0, 0, (int)(255 * alpha * (1 - k) * 0.35f)), rounding + g);
+    }
+}
+
+// Vertical RGBA gradient over shapes drawn (in opaque white) since v0. Unlike
+// ImGui's ShadeVerts...KeepAlpha this also fades alpha, while still respecting
+// the anti-aliasing fringe (whose original alpha is multiplied in).
+void VerticalShade(ImDrawList* dl, int v0, ImVec2 a, ImVec2 b, ImU32 top, ImU32 bottom)
+{
+    const ImVec4 t = ImGui::ColorConvertU32ToFloat4(top), u = ImGui::ColorConvertU32ToFloat4(bottom);
+    const float h = std::max(1.0f, b.y - a.y);
+    for (int i = v0; i < dl->VtxBuffer.Size; ++i) {
+        ImDrawVert& v = dl->VtxBuffer[i];
+        const float k = std::clamp((v.pos.y - a.y) / h, 0.0f, 1.0f);
+        const float fringe = ((v.col >> IM_COL32_A_SHIFT) & 0xFF) / 255.0f;
+        v.col = ImGui::ColorConvertFloat4ToU32(ImVec4(t.x + (u.x - t.x) * k, t.y + (u.y - t.y) * k, t.z + (u.z - t.z) * k,
+                                                      (t.w + (u.w - t.w) * k) * fringe));
+    }
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Public
+// ---------------------------------------------------------------------------
+ImU32 Mix(ImU32 a, ImU32 b, float t)
+{
+    const ImVec4 x = ImGui::ColorConvertU32ToFloat4(a), y = ImGui::ColorConvertU32ToFloat4(b);
+    return ImGui::ColorConvertFloat4ToU32(ImVec4(x.x + (y.x - x.x) * t, x.y + (y.y - x.y) * t, x.z + (y.z - x.z) * t, x.w + (y.w - x.w) * t));
+}
+ImU32 Alpha(ImU32 c, float a)
+{
+    const int ca = (c >> IM_COL32_A_SHIFT) & 0xFF;
+    return (c & ~IM_COL32_A_MASK) | ((ImU32)std::clamp(ca * a, 0.0f, 255.0f) << IM_COL32_A_SHIFT);
+}
+float Em() { return ImGui::GetFontSize(); }
+
+bool Init(ID3D11Device* dev, ID3D11DeviceContext* ctx)
+{
+    g_bd.dev = dev; g_bd.ctx = ctx;
+    g_bd.down = CompileCs("CSDown");
+    g_bd.blur = CompileCs("CSBlur");
+    D3D11_BUFFER_DESC bd = {};
+    bd.ByteWidth = sizeof(Cb); bd.Usage = D3D11_USAGE_DYNAMIC;
+    bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER; bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    dev->CreateBuffer(&bd, nullptr, &g_bd.cb);
+    D3D11_SAMPLER_DESC sd = {};
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.MaxLOD = D3D11_FLOAT32_MAX;
+    dev->CreateSamplerState(&sd, &g_bd.samp);
+    return g_bd.down && g_bd.blur && g_bd.cb && g_bd.samp;
+}
+
+void Shutdown()
+{
+    g_bd.a.Release(); g_bd.b.Release(); g_bd.c.Release();
+    if (g_bd.down) g_bd.down->Release();
+    if (g_bd.blur) g_bd.blur->Release();
+    if (g_bd.cb) g_bd.cb->Release();
+    if (g_bd.samp) g_bd.samp->Release();
+    g_bd = {};
+}
+
+void UpdateBackdrop(ID3D11ShaderResourceView* src)
+{
+    if (!src || !g_bd.down) return;
+    const ImVec2 ds = ImGui::GetIO().DisplaySize;
+    const int w = std::max(1, (int)ds.x / 4), h = std::max(1, (int)ds.y / 4);
+    if (w != g_bd.w || h != g_bd.h) {
+        g_bd.a.Release(); g_bd.b.Release(); g_bd.c.Release();
+        g_bd.w = w; g_bd.h = h;
+        if (!MakeTex(g_bd.a, w, h) || !MakeTex(g_bd.b, w, h) || !MakeTex(g_bd.c, w, h)) { g_bd.w = g_bd.h = 0; return; }
+    }
+    Pass(g_bd.down, src, g_bd.a, 0, 0, 0, 1);
+    Pass(g_bd.blur, g_bd.a.srv, g_bd.b, 1, 0, 0, 1);
+    Pass(g_bd.blur, g_bd.b.srv, g_bd.c, 0, 1, 1.45f, 0.78f);
+    g_bd.ctx->CSSetShader(nullptr, nullptr, 0);
+}
+
+void LoadFonts(float)
+{
+    ImGuiIO& io = ImGui::GetIO();
+    auto load = [&](const char* path, float size) -> ImFont* {
+        if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) return nullptr;
+        return io.Fonts->AddFontFromFileTTF(path, size);
+    };
+    g_fonts.body = load("C:\\Windows\\Fonts\\SegUIVar.ttf", 17.0f);
+    if (!g_fonts.body) g_fonts.body = load("C:\\Windows\\Fonts\\segoeui.ttf", 17.0f);
+    if (!g_fonts.body) g_fonts.body = io.Fonts->AddFontDefault();
+    g_fonts.semibold = load("C:\\Windows\\Fonts\\seguisb.ttf", 17.0f);
+    g_fonts.bold = load("C:\\Windows\\Fonts\\segoeuib.ttf", 17.0f);
+    g_fonts.black = load("C:\\Windows\\Fonts\\seguibl.ttf", 17.0f);
+    if (!g_fonts.semibold) g_fonts.semibold = g_fonts.body;
+    if (!g_fonts.bold) g_fonts.bold = g_fonts.semibold;
+    if (!g_fonts.black) g_fonts.black = g_fonts.bold;
+    io.FontDefault = g_fonts.body;
+}
+
+const Fonts& GetFonts() { return g_fonts; }
+
+void ApplyStyle(float dpi)
+{
+    ImGuiStyle& s = ImGui::GetStyle();
+    s = ImGuiStyle();
+    ImGui::StyleColorsDark(&s);
+    s.WindowRounding = 22; s.ChildRounding = 14; s.FrameRounding = 10; s.PopupRounding = 14;
+    s.ScrollbarRounding = 12; s.GrabRounding = 12; s.TabRounding = 10;
+    s.WindowPadding = ImVec2(18, 16); s.FramePadding = ImVec2(12, 6); s.ItemSpacing = ImVec2(10, 8);
+    s.ItemInnerSpacing = ImVec2(8, 6); s.CellPadding = ImVec2(8, 5); s.ScrollbarSize = 10;
+    s.WindowBorderSize = 0; s.PopupBorderSize = 1; s.FrameBorderSize = 0; s.ChildBorderSize = 0;
+    s.WindowMinSize = ImVec2(120, 60);
+    ImVec4* c = s.Colors;
+    c[ImGuiCol_Text]                 = ImVec4(1, 1, 1, 0.94f);
+    c[ImGuiCol_TextDisabled]         = ImVec4(1, 1, 1, 0.48f);
+    c[ImGuiCol_WindowBg]             = ImVec4(0, 0, 0, 0);
+    c[ImGuiCol_ChildBg]              = ImVec4(0, 0, 0, 0);
+    c[ImGuiCol_PopupBg]              = ImVec4(0.10f, 0.10f, 0.12f, 0.94f);
+    c[ImGuiCol_Border]               = ImVec4(1, 1, 1, 0.12f);
+    c[ImGuiCol_FrameBg]              = ImVec4(1, 1, 1, 0.08f);
+    c[ImGuiCol_FrameBgHovered]       = ImVec4(1, 1, 1, 0.12f);
+    c[ImGuiCol_FrameBgActive]        = ImVec4(1, 1, 1, 0.16f);
+    c[ImGuiCol_TitleBg]              = ImVec4(0, 0, 0, 0);
+    c[ImGuiCol_TitleBgActive]        = ImVec4(0, 0, 0, 0);
+    c[ImGuiCol_TitleBgCollapsed]     = ImVec4(0, 0, 0, 0);
+    c[ImGuiCol_ScrollbarBg]          = ImVec4(0, 0, 0, 0);
+    c[ImGuiCol_ScrollbarGrab]        = ImVec4(1, 1, 1, 0.18f);
+    c[ImGuiCol_ScrollbarGrabHovered] = ImVec4(1, 1, 1, 0.28f);
+    c[ImGuiCol_ScrollbarGrabActive]  = ImVec4(1, 1, 1, 0.36f);
+    c[ImGuiCol_CheckMark]            = ImVec4(0.04f, 0.52f, 1, 1);
+    c[ImGuiCol_SliderGrab]           = ImVec4(1, 1, 1, 0.9f);
+    c[ImGuiCol_Button]               = ImVec4(1, 1, 1, 0.10f);
+    c[ImGuiCol_ButtonHovered]        = ImVec4(1, 1, 1, 0.16f);
+    c[ImGuiCol_ButtonActive]         = ImVec4(1, 1, 1, 0.22f);
+    c[ImGuiCol_Header]               = ImVec4(0.04f, 0.52f, 1, 0.28f);
+    c[ImGuiCol_HeaderHovered]        = ImVec4(1, 1, 1, 0.08f);
+    c[ImGuiCol_HeaderActive]         = ImVec4(1, 1, 1, 0.12f);
+    c[ImGuiCol_Separator]            = ImVec4(1, 1, 1, 0.08f);
+    c[ImGuiCol_ResizeGrip]           = ImVec4(0, 0, 0, 0);
+    c[ImGuiCol_ResizeGripHovered]    = ImVec4(1, 1, 1, 0.15f);
+    c[ImGuiCol_ResizeGripActive]     = ImVec4(1, 1, 1, 0.25f);
+    c[ImGuiCol_TableHeaderBg]        = ImVec4(1, 1, 1, 0.05f);
+    c[ImGuiCol_TableBorderStrong]    = ImVec4(1, 1, 1, 0.08f);
+    c[ImGuiCol_TableBorderLight]     = ImVec4(1, 1, 1, 0.05f);
+    c[ImGuiCol_TableRowBg]           = ImVec4(0, 0, 0, 0);
+    c[ImGuiCol_TableRowBgAlt]        = ImVec4(1, 1, 1, 0.03f);
+    c[ImGuiCol_PlotHistogram]        = ImVec4(0.04f, 0.52f, 1, 1);
+    c[ImGuiCol_PlotLines]            = ImVec4(0.04f, 0.52f, 1, 1);
+    s.ScaleAllSizes(dpi);
+    s.FontScaleDpi = dpi;
+}
+
+bool Begin(const char* title, bool* open, ImGuiWindowFlags flags, const char* subtitle, ImU32 accent)
+{
+    const bool visible = ImGui::Begin(title, open, flags | ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse);
+    ImGuiWindow* win = ImGui::GetCurrentWindow();
+    ImDrawList* dl = win->DrawList;
+    const ImVec2 a = win->Pos, b(win->Pos.x + win->Size.x, win->Pos.y + win->Size.y);
+    const float r = ImGui::GetStyle().WindowRounding;
+
+    dl->PushClipRectFullScreen();
+    SoftShadow(dl, a, b, r, Em() * 1.6f, 0.9f, Em() * 0.5f);
+    dl->PopClipRect();
+
+    // Frosted backdrop: the blurred fractal, positioned exactly behind the panel.
+    if (g_bd.c.srv) {
+        const ImVec2 ds = ImGui::GetIO().DisplaySize;
+        dl->AddImageRounded((ImTextureID)(intptr_t)g_bd.c.srv, a, b, ImVec2(a.x / ds.x, a.y / ds.y), ImVec2(b.x / ds.x, b.y / ds.y),
+                            IM_COL32_WHITE, r);
+    }
+    // Tint, top sheen and a specular rim that fades towards the bottom.
+    dl->AddRectFilled(a, b, IM_COL32(16, 16, 22, 110), r);
+    int v0 = dl->VtxBuffer.Size;
+    dl->AddRectFilled(a, ImVec2(b.x, a.y + std::min(win->Size.y, Em() * 6)), IM_COL32_WHITE, r, ImDrawFlags_RoundCornersTop);
+    VerticalShade(dl, v0, a, ImVec2(b.x, a.y + std::min(win->Size.y, Em() * 6)), IM_COL32(255, 255, 255, 22), IM_COL32(255, 255, 255, 0));
+    v0 = dl->VtxBuffer.Size;
+    dl->AddRect(a, b, IM_COL32_WHITE, r, 0, 1.2f);
+    VerticalShade(dl, v0, a, b, IM_COL32(255, 255, 255, 70), IM_COL32(255, 255, 255, 14));
+    // a whisper of the accent colour along the top edge
+    v0 = dl->VtxBuffer.Size;
+    dl->AddRectFilled(ImVec2(a.x + r, a.y), ImVec2(b.x - r, a.y + 2.0f), IM_COL32_WHITE);
+    for (int i = v0; i < dl->VtxBuffer.Size; ++i) {
+        ImDrawVert& v = dl->VtxBuffer[i];
+        const float k = 1.0f - std::fabs((v.pos.x - (a.x + b.x) * 0.5f) / ((b.x - a.x) * 0.5f - r));
+        v.col = Alpha(accent, std::clamp(k, 0.0f, 1.0f) * 0.85f);
+    }
+
+    // Header: large bold title, optional subtitle, round close button.
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + r * 0.55f);
+    ImGui::PushFont(g_fonts.bold, ImGui::GetStyle().FontSizeBase * 1.3f);
+    ImGui::TextUnformatted(title);
+    ImGui::PopFont();
+    if (open) {
+        const float bs = Em() * 1.45f;
+        const ImVec2 bp(b.x - ImGui::GetStyle().WindowPadding.x - bs, a.y + ImGui::GetStyle().WindowPadding.y);
+        ImGui::SetCursorScreenPos(bp);
+        ImGui::PushID("##close");
+        if (ImGui::InvisibleButton("x", ImVec2(bs, bs))) *open = false;
+        const bool hov = ImGui::IsItemHovered();
+        ImGui::PopID();
+        const ImVec2 c(bp.x + bs * 0.5f, bp.y + bs * 0.5f);
+        dl->AddCircleFilled(c, bs * 0.5f, IM_COL32(255, 255, 255, hov ? 50 : 24));
+        const float k = bs * 0.18f;
+        dl->AddLine(ImVec2(c.x - k, c.y - k), ImVec2(c.x + k, c.y + k), IM_COL32(255, 255, 255, 200), 1.6f);
+        dl->AddLine(ImVec2(c.x - k, c.y + k), ImVec2(c.x + k, c.y - k), IM_COL32(255, 255, 255, 200), 1.6f);
+        ImGui::SetCursorScreenPos(ImVec2(a.x + ImGui::GetStyle().WindowPadding.x, bp.y + bs + 2));
+        ImGui::Dummy(ImVec2(0, 0));
+    }
+    if (subtitle) Secondary("%s", subtitle);
+    ImGui::Spacing();
+    return visible;
+}
+
+void End() { ImGui::End(); }
+
+void Secondary(const char* fmt, ...)
+{
+    va_list args;
+    va_start(args, fmt);
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 1, 1, 0.55f));
+    ImGui::TextV(fmt, args);
+    ImGui::PopStyleColor();
+    va_end(args);
+}
+
+void Section(const char* title)
+{
+    ImGui::Dummy(ImVec2(0, Em() * 0.25f));
+    ImGui::PushFont(g_fonts.semibold, ImGui::GetStyle().FontSizeBase * 0.78f);
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 1, 1, 0.45f));
+    ImGui::TextUnformatted(title);
+    ImGui::PopStyleColor();
+    ImGui::PopFont();
+}
+
+bool Toggle(const char* id, bool* v, bool enabled)
+{
+    const float h = Em() * 1.35f, w = h * 1.72f;
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    ImGui::BeginDisabled(!enabled);
+    bool changed = false;
+    if (ImGui::InvisibleButton(id, ImVec2(w, h)) && enabled) { *v = !*v; changed = true; }
+    ImGui::EndDisabled();
+    const float t = Smooth(ImGui::GetItemID(), *v ? 1.0f : 0.0f);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float a = enabled ? 1.0f : 0.35f;
+    dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), Alpha(Mix(IM_COL32(120, 120, 128, 80), kGreen, t), a), h * 0.5f);
+    const float kr = h * 0.5f - 2.0f;
+    const ImVec2 kc(p.x + h * 0.5f + (w - h) * t, p.y + h * 0.5f);
+    dl->AddCircleFilled(ImVec2(kc.x, kc.y + 1.2f), kr + 0.5f, IM_COL32(0, 0, 0, (int)(70 * a)));
+    dl->AddCircleFilled(kc, kr, Alpha(IM_COL32(255, 255, 255, 255), a));
+    return changed;
+}
+
+bool ToggleRow(const char* label, bool* v, bool enabled, const char* hint)
+{
+    ImGui::PushID(label);
+    const float h = Em() * 1.35f, w = h * 1.72f;
+    const float y = ImGui::GetCursorPosY();
+    if (!enabled) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 1, 1, 0.4f));
+    ImGui::SetCursorPosY(y + (h - ImGui::GetTextLineHeight()) * 0.5f);
+    ImGui::TextUnformatted(label);
+    if (!enabled) ImGui::PopStyleColor();
+    if (hint && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", hint);
+    ImGui::SameLine();
+    ImGui::SetCursorPos(ImVec2(ImGui::GetWindowContentRegionMax().x - w, y));
+    const bool changed = Toggle("##t", v, enabled);
+    ImGui::PopID();
+    return changed;
+}
+
+bool Segmented(const char* id, int* v, const char* const* labels, int count, float width)
+{
+    ImGui::PushID(id);
+    const float w = width > 0 ? width : ImGui::GetContentRegionAvail().x;
+    const float h = Em() * 1.75f;
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), IM_COL32(255, 255, 255, 22), h * 0.5f);
+    const float segW = w / count;
+    const float x = Smooth(ImGui::GetID("sel"), (float)*v);
+    const ImVec2 sa(p.x + 2 + segW * x, p.y + 2), sb(sa.x + segW - 4, p.y + h - 2);
+    dl->AddRectFilled(ImVec2(sa.x, sa.y + 1.5f), ImVec2(sb.x, sb.y + 1.5f), IM_COL32(0, 0, 0, 60), h * 0.5f);
+    const int v0 = dl->VtxBuffer.Size;
+    dl->AddRectFilled(sa, sb, IM_COL32_WHITE, h * 0.5f);
+    VerticalShade(dl, v0, sa, sb, IM_COL32(255, 255, 255, 80), IM_COL32(255, 255, 255, 52));
+    bool changed = false;
+    for (int i = 0; i < count; ++i) {
+        ImGui::SetCursorScreenPos(ImVec2(p.x + segW * i, p.y));
+        ImGui::PushID(i);
+        if (ImGui::InvisibleButton("seg", ImVec2(segW, h)) && *v != i) { *v = i; changed = true; }
+        ImGui::PopID();
+        const ImVec2 ts = ImGui::CalcTextSize(labels[i]);
+        const float sel = 1.0f - std::min(1.0f, std::fabs(x - i));
+        dl->AddText(ImVec2(p.x + segW * i + (segW - ts.x) * 0.5f, p.y + (h - ts.y) * 0.5f),
+                    IM_COL32(255, 255, 255, (int)(150 + 105 * sel)), labels[i]);
+    }
+    ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + h));
+    ImGui::Dummy(ImVec2(w, ImGui::GetStyle().ItemSpacing.y * 0.25f));
+    ImGui::PopID();
+    return changed;
+}
+
+namespace {
+bool SliderCore(const char* label, double* v, double lo, double hi, const char* valueText, bool logarithmic, bool enabled)
+{
+    ImGui::PushID(label);
+    const float w = ImGui::GetContentRegionAvail().x;
+    // Label row
+    if (!enabled) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 1, 1, 0.4f));
+    ImGui::TextUnformatted(label);
+    if (!enabled) ImGui::PopStyleColor();
+    const ImVec2 vs = ImGui::CalcTextSize(valueText);
+    ImGui::SameLine();
+    ImGui::SetCursorPosX(ImGui::GetWindowContentRegionMax().x - vs.x);
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 1, 1, enabled ? 0.6f : 0.3f));
+    ImGui::TextUnformatted(valueText);
+    ImGui::PopStyleColor();
+    // Track
+    const float h = Em() * 1.25f;
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    ImGui::BeginDisabled(!enabled);
+    ImGui::InvisibleButton("track", ImVec2(w, h));
+    ImGui::EndDisabled();
+    bool changed = false;
+    auto toT = [&](double x) {
+        if (logarithmic) return (std::log(x) - std::log(lo)) / (std::log(hi) - std::log(lo));
+        return (x - lo) / (hi - lo);
+    };
+    auto fromT = [&](double t) {
+        t = std::clamp(t, 0.0, 1.0);
+        if (logarithmic) return std::exp(std::log(lo) + t * (std::log(hi) - std::log(lo)));
+        return lo + t * (hi - lo);
+    };
+    const float kr = h * 0.42f;
+    if (enabled && ImGui::IsItemActive()) {
+        const double t = (ImGui::GetIO().MousePos.x - (p.x + kr)) / (w - 2 * kr);
+        const double nv = fromT(t);
+        if (nv != *v) { *v = nv; changed = true; }
+    }
+    const float t = (float)std::clamp(toT(*v), 0.0, 1.0);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float a = enabled ? 1.0f : 0.35f;
+    const float ty = p.y + h * 0.5f, th = Em() * 0.14f;
+    const float kx = p.x + kr + (w - 2 * kr) * t;
+    dl->AddRectFilled(ImVec2(p.x, ty - th), ImVec2(p.x + w, ty + th), Alpha(IM_COL32(255, 255, 255, 40), a), th);
+    dl->AddRectFilled(ImVec2(p.x, ty - th), ImVec2(kx, ty + th), Alpha(kBlue, a), th);
+    const bool hot = ImGui::IsItemHovered() || ImGui::IsItemActive();
+    dl->AddCircleFilled(ImVec2(kx, ty + 1.5f), kr + 1, IM_COL32(0, 0, 0, (int)(80 * a)));
+    dl->AddCircleFilled(ImVec2(kx, ty), hot && enabled ? kr * 1.06f : kr, Alpha(IM_COL32_WHITE, a));
+    ImGui::PopID();
+    return changed;
+}
+}
+
+bool SliderFloat(const char* label, float* v, float lo, float hi, const char* fmt, bool logarithmic, bool enabled)
+{
+    char buf[64]; std::snprintf(buf, sizeof(buf), fmt, *v);
+    double d = *v;
+    const bool c = SliderCore(label, &d, lo, hi, buf, logarithmic, enabled);
+    if (c) *v = (float)d;
+    return c;
+}
+
+bool SliderInt(const char* label, int* v, int lo, int hi, const char* fmt, bool logarithmic, bool enabled)
+{
+    char buf[64]; std::snprintf(buf, sizeof(buf), fmt, *v);
+    double d = *v;
+    const bool c = SliderCore(label, &d, lo, hi, buf, logarithmic, enabled);
+    if (!c) return false;
+    const int nv = (int)std::lround(d);
+    if (nv == *v) return false;
+    *v = nv;
+    return true;
+}
+
+bool Button(const char* label, bool primary, float width, ImU32 color)
+{
+    const ImVec2 ts = ImGui::CalcTextSize(label, nullptr, true);
+    const float h = Em() * 1.9f;
+    const float w = width > 0 ? width : ts.x + Em() * 2.0f;
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const bool pressed = ImGui::InvisibleButton(label, ImVec2(w, h));
+    const bool hov = ImGui::IsItemHovered(), act = ImGui::IsItemActive();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 b(p.x + w, p.y + h);
+    if (primary) {
+        dl->AddRectFilled(ImVec2(p.x, p.y + 2), ImVec2(b.x, b.y + 2), Alpha(color, 0.35f), h * 0.5f);
+        const int v0 = dl->VtxBuffer.Size;
+        dl->AddRectFilled(p, b, IM_COL32_WHITE, h * 0.5f);
+        const ImU32 base = act ? Mix(color, IM_COL32(0, 0, 0, 255), 0.2f) : (hov ? Mix(color, IM_COL32_WHITE, 0.12f) : color);
+        VerticalShade(dl, v0, p, b, Mix(base, IM_COL32_WHITE, 0.15f), base);
+    } else {
+        dl->AddRectFilled(p, b, IM_COL32(255, 255, 255, act ? 60 : (hov ? 42 : 26)), h * 0.5f);
+        dl->AddRect(p, b, IM_COL32(255, 255, 255, 30), h * 0.5f);
+    }
+    dl->AddText(ImVec2(p.x + (w - ts.x) * 0.5f, p.y + (h - ts.y) * 0.5f), IM_COL32_WHITE, label, ImGui::FindRenderedTextEnd(label));
+    return pressed;
+}
+
+bool Tile(const char* label, const char* glyph, bool* v, ImVec2 size, ImU32 color)
+{
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    bool changed = false;
+    if (ImGui::InvisibleButton(label, size)) { *v = !*v; changed = true; }
+    const bool hov = ImGui::IsItemHovered();
+    const float t = Smooth(ImGui::GetItemID(), *v ? 1.0f : 0.0f);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 b(p.x + size.x, p.y + size.y);
+    const float r = Em() * 0.9f;
+    dl->AddRectFilled(p, b, Mix(IM_COL32(255, 255, 255, hov ? 34 : 22), IM_COL32(255, 255, 255, 235), t), r);
+    // glyph bubble
+    const float gr = Em() * 0.95f;
+    const ImVec2 gc(p.x + Em() * 0.6f + gr, p.y + size.y * 0.5f);
+    dl->AddCircleFilled(gc, gr, Mix(IM_COL32(255, 255, 255, 40), color, t));
+    const ImVec2 gs = ImGui::CalcTextSize(glyph);
+    dl->AddText(ImVec2(gc.x - gs.x * 0.5f, gc.y - gs.y * 0.5f), Mix(IM_COL32(255, 255, 255, 230), IM_COL32_WHITE, t), glyph);
+    const ImVec2 ls = ImGui::CalcTextSize(label, nullptr, true);
+    dl->AddText(g_fonts.semibold, Em(), ImVec2(gc.x + gr + Em() * 0.45f, p.y + (size.y - ls.y) * 0.5f),
+                Mix(IM_COL32(255, 255, 255, 235), IM_COL32(20, 20, 24, 255), t), label, ImGui::FindRenderedTextEnd(label));
+    return changed;
+}
+
+void StatCard(const char* label, const char* value, const char* unit, ImU32 accent, float width)
+{
+    const float h = Em() * 3.6f;
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 b(p.x + width, p.y + h);
+    dl->AddRectFilled(p, b, IM_COL32(255, 255, 255, 16), Em() * 0.8f);
+    dl->AddRect(p, b, IM_COL32(255, 255, 255, 18), Em() * 0.8f);
+    dl->AddCircleFilled(ImVec2(p.x + Em() * 0.85f, p.y + Em() * 0.95f), Em() * 0.22f, accent);
+    dl->AddText(g_fonts.semibold, Em() * 0.78f, ImVec2(p.x + Em() * 1.3f, p.y + Em() * 0.5f), IM_COL32(255, 255, 255, 140), label);
+    const float big = Em() * 1.65f;
+    dl->AddText(g_fonts.bold, big, ImVec2(p.x + Em() * 0.7f, p.y + Em() * 1.45f), IM_COL32_WHITE, value);
+    const float vw = g_fonts.bold->CalcTextSizeA(big, FLT_MAX, 0, value).x;
+    dl->AddText(g_fonts.semibold, Em() * 0.8f, ImVec2(p.x + Em() * 0.85f + vw, p.y + Em() * 2.2f), Alpha(accent, 0.95f), unit);
+    ImGui::Dummy(ImVec2(width, h));
+}
+
+void AreaChart(const float* values, int count, int offset, float maxValue, ImVec2 size, ImU32 color)
+{
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 b(p.x + size.x, p.y + size.y);
+    dl->AddRectFilled(p, b, IM_COL32(255, 255, 255, 10), Em() * 0.6f);
+    if (maxValue <= 0) maxValue = 1;
+    const float dx = size.x / (count - 1);
+    auto pt = [&](int i) {
+        const float v = values[(offset + i) % count] / maxValue;
+        return ImVec2(p.x + i * dx, b.y - 3 - (size.y - 8) * std::clamp(v, 0.0f, 1.0f));
+    };
+    // gradient fill: one quad strip, then fade by height
+    const int v0 = dl->VtxBuffer.Size;
+    for (int i = 0; i + 1 < count; ++i) {
+        const ImVec2 a0 = pt(i), a1 = pt(i + 1);
+        // two triangles (AddQuadFilled would anti-alias the seams between strips)
+        dl->PrimReserve(6, 4);
+        const ImVec2 uv = dl->_Data->TexUvWhitePixel;
+        const ImDrawIdx idx = (ImDrawIdx)dl->_VtxCurrentIdx;
+        dl->PrimWriteIdx(idx); dl->PrimWriteIdx(idx + 1); dl->PrimWriteIdx(idx + 2);
+        dl->PrimWriteIdx(idx); dl->PrimWriteIdx(idx + 2); dl->PrimWriteIdx(idx + 3);
+        dl->PrimWriteVtx(a0, uv, IM_COL32_WHITE); dl->PrimWriteVtx(a1, uv, IM_COL32_WHITE);
+        dl->PrimWriteVtx(ImVec2(a1.x, b.y), uv, IM_COL32_WHITE); dl->PrimWriteVtx(ImVec2(a0.x, b.y), uv, IM_COL32_WHITE);
+    }
+    VerticalShade(dl, v0, p, b, Alpha(color, 0.45f), Alpha(color, 0.0f));
+    for (int i = 0; i + 1 < count; ++i) dl->AddLine(pt(i), pt(i + 1), color, 2.0f);
+    const ImVec2 last = pt(count - 1);
+    dl->AddCircleFilled(last, 4.5f, Alpha(color, 0.35f));
+    dl->AddCircleFilled(last, 2.8f, IM_COL32_WHITE);
+    ImGui::Dummy(size);
+}
+
+void Capsule(const char* text, ImU32 color, bool filled)
+{
+    const ImVec2 ts = ImGui::CalcTextSize(text);
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const ImVec2 sz(ts.x + Em() * 1.0f, ts.y + Em() * 0.3f);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(p, ImVec2(p.x + sz.x, p.y + sz.y), filled ? color : Alpha(color, 0.18f), sz.y * 0.5f);
+    dl->AddText(ImVec2(p.x + Em() * 0.5f, p.y + Em() * 0.15f), filled ? IM_COL32(10, 10, 12, 255) : Mix(color, IM_COL32_WHITE, 0.35f), text);
+    ImGui::Dummy(sz);
+}
+
+} // namespace Glass

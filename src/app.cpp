@@ -1,6 +1,7 @@
 #include "app.h"
 
 #include <windows.h>
+#include <dxgi1_6.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -11,6 +12,7 @@
 
 #include "imgui.h"
 #include "imgui_internal.h"
+#include "glass_ui.h"
 #include "version.h"
 
 namespace fs = std::filesystem;
@@ -34,11 +36,6 @@ const Tier kAutoOrder[] = { Tier::CudaFP64, Tier::D3D12FP64, Tier::D3D11FP64, Ti
 const Tier kHotkeys[] = { Tier::Scalar, Tier::MMX, Tier::SSE, Tier::SSE2, Tier::AVX, Tier::AVX2,
                           Tier::AVX512, Tier::AVX10_1, Tier::AVX10_2, Tier::CudaFP32 };
 
-// Benchmark scene: the whole set, fixed size, so results compare across machines.
-constexpr int kBenchW = 1280, kBenchH = 720, kBenchIter = 1024, kBenchReps = 3;
-constexpr double kBenchCx = -0.65, kBenchCy = 0.0, kBenchSpan = 3.2;
-
-ImU32 WorkerColor(int w, int n, float a) { return ImColor::HSV(n > 0 ? (float)w / (float)n : 0.0f, 0.75f, 1.0f, a); }
 
 fs::path ResultsDir()
 {
@@ -74,10 +71,74 @@ bool App::Init(ID3D11Device* dev, ID3D11DeviceContext* ctx, const BadgeFonts& fo
     caps_.d3d12Fp64 = d3d12_->Ok() && d3d12_->SupportsFp64();
     caps_.cuda = cuda_->Ok();
     labResults_.resize(LabTests().size());
+    InitHardwareCards();
     for (int i = 0; i < kTierCount; ++i) enabled_[i] = !IsGpuTier((Tier)i);
     threads_ = (int)cpu_.logical.size();
     ApplyThreadSettings();
     return true;
+}
+
+void App::InitHardwareCards()
+{
+    // CPU: names, topology and the supported modes.
+    SplitDeviceName(cpu_.brand, cpuCard_.vendor, cpuCard_.model);
+    if (cpuCard_.vendor.empty()) cpuCard_.vendor = cpu_.vendor == "AuthenticAMD" ? "AMD" : (cpu_.vendor == "GenuineIntel" ? "Intel" : "");
+    cpuCard_.cores = cpu_.physicalCores;
+    cpuCard_.threads = (int)cpu_.logical.size();
+    cpuCard_.groups = std::max(1, cpu_.l3Groups);
+    cpuCard_.hybrid = cpu_.hybrid;
+    cpuCard_.coreGroup.assign(std::max(1, cpu_.physicalCores), 0);
+    cpuCard_.coreEff.assign(std::max(1, cpu_.physicalCores), 1);
+    for (auto& l : cpu_.logical)
+        if (l.core < (int)cpuCard_.coreGroup.size()) { cpuCard_.coreGroup[l.core] = l.l3Group; cpuCard_.coreEff[l.core] = l.efficiencyClass; }
+    cpuCard_.load.assign(cpuCard_.coreGroup.size(), 0.0f);
+    Tier best = Tier::Scalar;
+    for (int i = 0; i < kTierCount; ++i) {
+        const Tier t = (Tier)i;
+        if (IsGpuTier(t) || !TierSupported(t, cpu_, caps_)) continue;
+        cpuCard_.tierDots.push_back(TierAccent(t));
+        best = t;
+    }
+    cpuCard_.extra = std::string("Top mode: ") + GetTier(best).name + (cpu_.hybrid ? "  \xC2\xB7  P + E cores" : "");
+
+    // GPU: the high-performance adapter's name and dedicated memory.
+    IDXGIFactory6* f = nullptr;
+    if (SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&f)))) {
+        IDXGIAdapter1* ad = nullptr;
+        if (SUCCEEDED(f->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&ad)))) {
+            DXGI_ADAPTER_DESC1 d; ad->GetDesc1(&d);
+            char name[128] = {};
+            WideCharToMultiByte(CP_UTF8, 0, d.Description, -1, name, sizeof(name) - 1, nullptr, nullptr);
+            SplitDeviceName(name, gpuCard_.vendor, gpuCard_.model);
+            gpuCard_.vramMB = d.DedicatedVideoMemory / (1024 * 1024);
+            ad->Release();
+        }
+        f->Release();
+    }
+    std::string apis;
+    if (caps_.d3d11) apis += "D3D11";
+    if (caps_.d3d12) apis += apis.empty() ? "D3D12" : "  \xC2\xB7  D3D12";
+    if (caps_.cuda) apis += apis.empty() ? "CUDA" : "  \xC2\xB7  CUDA";
+    gpuCard_.apis = apis;
+}
+
+void App::UpdateHardwareCards(float dt)
+{
+    // Per-core glow from the last CPU frame: busy time relative to the busiest thread.
+    std::vector<float> target(cpuCard_.load.size(), 0.0f);
+    if (!IsGpuTier(shownTier_) && !lastWorkers_.empty() && !target.empty()) {
+        double maxBusy = 0;
+        for (auto& w : lastWorkers_) maxBusy = std::max(maxBusy, w.busyMs);
+        for (size_t i = 0; i < lastWorkers_.size(); ++i) {
+            const auto& w = lastWorkers_[i];
+            int core = (int)(i % target.size());
+            if (w.cpu >= 0) for (auto& l : cpu_.logical) if (l.index == w.cpu) core = l.core;
+            if (core < (int)target.size()) target[core] = std::max(target[core], maxBusy > 0 ? (float)(w.busyMs / maxBusy) : 0.0f);
+        }
+    }
+    const float k = std::min(1.0f, dt * 6.0f);
+    for (size_t i = 0; i < target.size(); ++i) cpuCard_.load[i] += (target[i] - cpuCard_.load[i]) * k;
+    gpuCard_.activity += ((IsGpuTier(shownTier_) ? 1.0f : 0.0f) - gpuCard_.activity) * k;
 }
 
 void App::ApplyArgs(const wchar_t* cmd)
@@ -407,6 +468,7 @@ void App::Frame()
     winW_ = io.DisplaySize.x; winH_ = io.DisplaySize.y;
 
     HandleInput(dt);
+    UpdateHardwareCards(dt);
     if (autoIter_) maxIter_ = std::clamp((int)(200 + 80 * std::log2(3.5 / span_)), 200, 8000);
 
     PollJob();
@@ -466,6 +528,7 @@ void App::DrawBackground()
     dl->AddRectFilled(p0, p1, IM_COL32(0, 0, 0, 255));
     ID3D11ShaderResourceView* srv = showingGpu_ ? gpu_.Srv() : cpuSrv_;
     if (srv) dl->AddImage((ImTextureID)(intptr_t)srv, p0, p1);
+    Glass::UpdateBackdrop(srv);   // frosted-glass panels sample a blurred copy of this
 
     if (showTiles_ && !IsGpuTier(shownTier_) && shownTilesX_ > 0) {
         const float tw = winW_ / ((float)cpuTexW_ / kTile), th = winH_ / ((float)cpuTexH_ / kTile);
@@ -478,311 +541,6 @@ void App::DrawBackground()
                 dl->AddRect(a, b, IM_COL32(0, 0, 0, 90));
             }
     }
-}
-
-// ---------------------------------------------------------------------------
-// UI panels
-// ---------------------------------------------------------------------------
-
-void App::UiControls()
-{
-    ImGui::SetNextWindowPos(ImVec2(12, 12), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowSize(ImVec2(400, 0), ImGuiCond_FirstUseEver);
-    ImGui::Begin("SIMD Showcase", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
-
-    ImGui::TextColored(ImVec4(0.6f, 0.85f, 1, 1), "%s", cpu_.brand.c_str());
-    ImGui::SameLine(ImGui::GetContentRegionMax().x - ImGui::CalcTextSize("v" SIMD_SHOWCASE_VERSION).x);
-    ImGui::TextDisabled("v" SIMD_SHOWCASE_VERSION);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("SIMD Showcase " SIMD_SHOWCASE_VERSION " (%s)", SIMD_SHOWCASE_GIT_HASH[0] ? SIMD_SHOWCASE_GIT_HASH : "no git");
-    ImGui::TextDisabled("%d cores / %d threads  |  %d L3 domain%s%s", cpu_.physicalCores, (int)cpu_.logical.size(),
-                        cpu_.l3Groups, cpu_.l3Groups == 1 ? "" : "s", cpu_.hybrid ? "  |  hybrid P+E" : "");
-    auto gpuLine = [](const char* api, bool ok, const std::string& name, const std::string& err) {
-        if (ok) ImGui::TextDisabled("%s: %s", api, name.c_str());
-        else ImGui::TextColored(ImVec4(0.8f, 0.45f, 0.4f, 1), "%s: unavailable (%s)", api, err.c_str());
-    };
-    gpuLine("D3D12", caps_.d3d12, d3d12_->DeviceName(), d3d12_->Error());
-    gpuLine("CUDA", caps_.cuda, cuda_->DeviceName(), cuda_->Error());
-    ImGui::Separator();
-
-    ImGui::Checkbox("Auto: best enabled accelerator", &autoTier_);
-    ImGui::SameLine(); ImGui::TextDisabled("(A)");
-    const Tier active = ActiveTier();
-    const float tableH = ImGui::GetTextLineHeightWithSpacing() * 13.5f;
-    if (ImGui::BeginTable("tiers", 4, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY,
-                          ImVec2(ImGui::GetFontSize() * 24, tableH))) {
-        ImGui::TableSetupScrollFreeze(0, 1);
-        ImGui::TableSetupColumn("On");
-        ImGui::TableSetupColumn("Mode", ImGuiTableColumnFlags_WidthFixed, ImGui::GetFontSize() * 7);
-        ImGui::TableSetupColumn("Year");
-        ImGui::TableSetupColumn("Lanes", ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableHeadersRow();
-        for (int i = 0; i < kTierCount; ++i) {
-            const Tier t = (Tier)i;
-            const TierInfo& ti = GetTier(t);
-            const bool sup = TierSupported(t, cpu_, caps_);
-            ImGui::TableNextRow();
-            ImGui::PushID(i);
-            ImGui::TableNextColumn();
-            ImGui::BeginDisabled(!sup);
-            ImGui::Checkbox("##en", &enabled_[i]);
-            ImGui::EndDisabled();
-            ImGui::TableNextColumn();
-            if (!sup) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.45f, 0.45f, 0.48f, 1));
-            if (ImGui::Selectable(ti.name, t == active, ImGuiSelectableFlags_SpanAllColumns) && sup) {
-                manualTier_ = t; autoTier_ = false;
-            }
-            if (!sup) ImGui::PopStyleColor();
-            if (ImGui::IsItemHovered()) {
-                ImGui::BeginTooltip();
-                ImGui::Text("%s  (%s, %s)", ti.name, ti.vendor, ti.year);
-                ImGui::TextDisabled("%s  |  %s", ti.lanes, ti.precision);
-                ImGui::PushTextWrapPos(320);
-                ImGui::TextUnformatted(ti.blurb);
-                if (!sup) ImGui::TextColored(ImVec4(1, 0.5f, 0.4f, 1), t == Tier::AMD3DNow ? "Badge only - no kernel." : "Not supported on this machine.");
-                ImGui::PopTextWrapPos();
-                ImGui::EndTooltip();
-            }
-            ImGui::TableNextColumn(); ImGui::TextDisabled("%s", ti.year);
-            ImGui::TableNextColumn(); ImGui::TextDisabled("%s", ti.lanes);
-            ImGui::PopID();
-        }
-        ImGui::EndTable();
-    }
-    ImGui::TextDisabled("Keys: 1-9 / 0 modes, A auto, Space zoom, T tiles, B bench, L lab");
-    ImGui::Separator();
-
-    ImGui::BeginDisabled(benchRunning_);
-    ImGui::SliderInt("Threads", &threads_, 1, (int)cpu_.logical.size());
-    const char* pins[] = { "OS scheduler", "Pinned: one per core first", "Pinned: packed (SMT pairs)" };
-    ImGui::Combo("Affinity", &pinMode_, pins, 3);
-    ImGui::TextUnformatted("ILP interleave"); ImGui::SameLine();
-    ImGui::RadioButton("x1", &unroll_, 1); ImGui::SameLine();
-    ImGui::RadioButton("x2", &unroll_, 2); ImGui::SameLine();
-    ImGui::RadioButton("x4", &unroll_, 4);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Independent vector chains per loop. One chain is latency-bound;\nseveral keep the FMA pipes full.");
-    ImGui::EndDisabled();
-
-    ImGui::Checkbox("Auto iterations", &autoIter_); ImGui::SameLine();
-    ImGui::BeginDisabled(autoIter_);
-    ImGui::SetNextItemWidth(150);
-    ImGui::SliderInt("##iter", &maxIter_, 32, 8000, "%d iters", ImGuiSliderFlags_Logarithmic);
-    ImGui::EndDisabled();
-    ImGui::SliderFloat("Resolution", &resScale_, 0.25f, 1.0f, "%.2fx");
-    ImGui::Checkbox("Auto zoom", &autoZoom_); ImGui::SameLine();
-    ImGui::SetNextItemWidth(150);
-    ImGui::SliderFloat("##zs", &zoomSpeed_, 0.05f, 1.5f, "speed %.2f");
-    ImGui::Checkbox("Tile heatmap", &showTiles_);
-    ImGui::SameLine();
-    if (ImGui::Button("Reset view")) { cx_ = -0.743643887037151; cy_ = 0.131825904205330; span_ = 3.5; }
-    ImGui::Separator();
-    ImGui::Checkbox("Feature wall", &showWall_); ImGui::SameLine();
-    ImGui::Checkbox("Benchmark", &showBench_); ImGui::SameLine();
-    ImGui::Checkbox("Badge gallery", &showGallery_);
-    ImGui::Checkbox("Extensions Lab", &showLab_);
-    ImGui::End();
-}
-
-void App::UiStats()
-{
-    const ImGuiViewport* vp = ImGui::GetMainViewport();
-    const float dpi = ImGui::GetStyle().FontScaleDpi;
-    ImGui::SetNextWindowPos(ImVec2(vp->Size.x * 0.5f, 12), ImGuiCond_FirstUseEver, ImVec2(0.5f, 0));
-    ImGui::Begin("Throughput", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
-    const TierInfo& ti = GetTier(shownTier_);
-    ImGui::Text("Mode: %s  (%s)", ti.name, ti.lanes);
-    ImGui::Text("%.2f ms / frame   %.0f Mpix/s", lastMs_, lastMpix_);
-    ImGui::TextColored(ImVec4(1, 0.85f, 0.3f, 1), "%.2f G iterations/s   ~%.0f GFLOP/s", lastGiter_, lastGiter_ * 8.0);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Useful iterations only (lanes that already escaped are not counted).\nGFLOP/s assumes 8 floating point ops per iteration.");
-    float hmax = 0;
-    for (float v : history_) hmax = std::max(hmax, v);
-    ImGui::PlotLines("##hist", history_.data(), (int)history_.size(), histPos_, nullptr, 0, hmax * 1.1f + 0.01f, ImVec2(380, 50));
-
-    const double pixelStep = span_ / std::max(64.0f, winW_ * resScale_);
-    const double mag = std::max({ std::fabs(cx_), std::fabs(cy_), 0.5 });
-    const double limit = shownTier_ == Tier::MMX ? ti.epsilon : ti.epsilon * mag;
-    if (!benchRunning_ && pixelStep < limit * 4)
-        ImGui::TextColored(ImVec4(1, 0.35f, 0.3f, 1), "Precision limit reached for %s (%s)", ti.name, ti.precision);
-    else
-        ImGui::TextDisabled("Zoom %.1e   pixel step %.1e", 3.5 / span_, pixelStep);
-
-    if (!IsGpuTier(shownTier_) && !lastWorkers_.empty()) {
-        ImGui::Separator();
-        const int n = (int)lastWorkers_.size();
-        int maxTiles = 1; double busySum = 0, busyMax = 0;
-        for (auto& w : lastWorkers_) { maxTiles = std::max(maxTiles, w.tiles); busySum += w.busyMs; busyMax = std::max(busyMax, w.busyMs); }
-        ImGui::Text("Tiles per thread (%d threads)", n);
-        ImGui::SameLine();
-        ImGui::TextDisabled("efficiency %.0f%%", busyMax > 0 ? 100.0 * busySum / (busyMax * n) : 0.0);
-        const ImVec2 p = ImGui::GetCursorScreenPos();
-        const float W = 380, H = 46, bw = W / n;
-        ImDrawList* dl = ImGui::GetWindowDrawList();
-        dl->AddRectFilled(p, ImVec2(p.x + W, p.y + H), IM_COL32(20, 20, 24, 255), 3);
-        for (int i = 0; i < n; ++i) {
-            const float h = H * lastWorkers_[i].tiles / (float)maxTiles;
-            dl->AddRectFilled(ImVec2(p.x + i * bw + 1, p.y + H - h), ImVec2(p.x + (i + 1) * bw - 1, p.y + H), WorkerColor(i, n, 0.9f));
-        }
-        ImGui::InvisibleButton("##workers", ImVec2(W, H));
-        if (ImGui::IsItemHovered()) {
-            const int i = std::clamp((int)((ImGui::GetIO().MousePos.x - p.x) / bw), 0, n - 1);
-            const auto& w = lastWorkers_[i];
-            std::string where = w.cpu >= 0 ? "CPU " + std::to_string(w.cpu) : "unpinned";
-            if (w.cpu >= 0 && cpu_.hybrid)
-                for (auto& l : cpu_.logical) if (l.index == w.cpu) where += l.efficiencyClass > 0 ? " (P-core)" : " (E-core)";
-            ImGui::SetTooltip("Thread %d  |  %s\n%d tiles, busy %.2f ms", i, where.c_str(), w.tiles, w.busyMs);
-        }
-    }
-    ImGui::End();
-}
-
-void App::UiFeatureWall()
-{
-    const ImGuiViewport* vp = ImGui::GetMainViewport();
-    const float dpi = ImGui::GetStyle().FontScaleDpi;
-    ImGui::SetNextWindowPos(ImVec2(vp->Size.x - 12, 120 * dpi), ImGuiCond_FirstUseEver, ImVec2(1, 0));
-    ImGui::SetNextWindowSize(ImVec2(500 * dpi, 0), ImGuiCond_FirstUseEver);
-    ImGui::Begin("Feature wall", &showWall_);
-    ImGui::TextDisabled("%s  |  AVX10 version: %d", cpu_.vendor.c_str(), cpu_.avx10Version);
-    const TierInfo& active = GetTier(shownTier_);
-    const auto chips = FeatureWall(cpu_);
-    const char* group = "";
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    const float right = ImGui::GetWindowContentRegionMax().x + ImGui::GetWindowPos().x;
-    bool first = true;
-    for (auto& c : chips) {
-        if (std::strcmp(group, c.group) != 0) {
-            group = c.group;
-            ImGui::Spacing();
-            ImGui::TextColored(ImVec4(0.6f, 0.7f, 0.9f, 1), "%s", group);
-            first = true;
-        }
-        bool used = false;
-        for (const char* f : active.features) if (f && std::strcmp(f, c.name) == 0) used = true;
-        const ImVec2 ts = ImGui::CalcTextSize(c.name);
-        const ImVec2 sz(ts.x + 14, ts.y + 6);
-        if (!first) {
-            ImGui::SameLine(0, 5);
-            if (ImGui::GetCursorScreenPos().x + sz.x > right) ImGui::NewLine();
-        }
-        first = false;
-        const ImVec2 p = ImGui::GetCursorScreenPos();
-        ImGui::InvisibleButton(c.name, sz);
-        const bool on = *c.flag;
-        ImU32 bg = on ? IM_COL32(30, 110, 70, 255) : IM_COL32(38, 38, 44, 255);
-        ImU32 fg = on ? IM_COL32(220, 255, 230, 255) : IM_COL32(110, 110, 118, 255);
-        if (used && on) {
-            const float k = 0.5f + 0.5f * std::sin(time_ * 5.0f);
-            bg = IM_COL32(150, 110, 20, 255);
-            dl->AddRect(ImVec2(p.x - 2, p.y - 2), ImVec2(p.x + sz.x + 2, p.y + sz.y + 2), (ImU32)IM_COL32(255, 210, 80, (int)(120 + 135 * k)), 6.0f, ImDrawFlags_None, 2.0f);
-            fg = IM_COL32(255, 245, 210, 255);
-        }
-        dl->AddRectFilled(p, ImVec2(p.x + sz.x, p.y + sz.y), bg, 5);
-        dl->AddText(ImVec2(p.x + 7, p.y + 3), fg, c.name);
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s: %s%s", c.name, on ? "supported" : "not supported", used && on ? " - in use right now" : "");
-    }
-    ImGui::End();
-}
-
-void App::UiBenchmark()
-{
-    const ImGuiViewport* vp = ImGui::GetMainViewport();
-    const float dpi = ImGui::GetStyle().FontScaleDpi;
-    ImGui::SetNextWindowPos(ImVec2(vp->Size.x * 0.5f, vp->Size.y - 12), ImGuiCond_FirstUseEver, ImVec2(0.5f, 1));
-    ImGui::SetNextWindowSize(ImVec2(620 * dpi, 460 * dpi), ImGuiCond_FirstUseEver);
-    ImGui::Begin("Benchmark", &showBench_);
-    ImGui::TextDisabled("Fixed scene: %dx%d, %d iterations, best of %d, ILP x%d", kBenchW, kBenchH, kBenchIter, kBenchReps, unroll_);
-    if (!benchRunning_) {
-        if (ImGui::Button("Run all supported modes")) BenchStart();
-        ImGui::SameLine();
-        ImGui::Checkbox("Include single-thread pass", &benchSingleThread_);
-    } else {
-        if (ImGui::Button("Stop")) { benchRunning_ = false; benchStatus_ = "Stopped."; appliedThreads_ = -1; }
-        ImGui::SameLine();
-        ImGui::Text("%d / %d", (int)benchIdx_ + 1, (int)benchQueue_.size());
-    }
-    if (!benchStatus_.empty()) ImGui::TextDisabled("%s", benchStatus_.c_str());
-
-    double scalar1 = 0, best = 0;
-    for (auto& r : benchResults_) {
-        if (r.tier == Tier::Scalar && (r.threads == 1 || scalar1 == 0)) scalar1 = r.giter;
-        best = std::max(best, r.giter);
-    }
-    if (!benchResults_.empty() && ImGui::BeginTable("bench", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingFixedFit)) {
-        ImGui::TableSetupColumn("Mode", ImGuiTableColumnFlags_WidthFixed, 80);
-        ImGui::TableSetupColumn("Threads");
-        ImGui::TableSetupColumn("Giter/s", ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableSetupColumn("vs scalar");
-        ImGui::TableHeadersRow();
-        for (auto& r : benchResults_) {
-            ImGui::TableNextRow();
-            ImGui::TableNextColumn(); ImGui::TextUnformatted(GetTier(r.tier).name);
-            ImGui::TableNextColumn();
-            if (IsGpuTier(r.tier)) ImGui::TextDisabled("GPU"); else ImGui::Text("%d", r.threads);
-            ImGui::TableNextColumn();
-            char buf[64]; std::snprintf(buf, sizeof(buf), "%.2f  (%.1f ms)", r.giter, r.ms);
-            ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImGui::ColorConvertU32ToFloat4(WorkerColor((int)r.tier, kTierCount, 1)));
-            // log scale so scalar and GPU both stay visible
-            const float frac = best > 0 ? (float)(std::log10(1 + r.giter * 100) / std::log10(1 + best * 100)) : 0;
-            ImGui::ProgressBar(frac, ImVec2(-1, 0), buf);
-            ImGui::PopStyleColor();
-            ImGui::TableNextColumn();
-            if (scalar1 > 0) ImGui::Text("%.1fx", r.giter / scalar1);
-        }
-        ImGui::EndTable();
-    }
-    ImGui::BeginDisabled(benchRunning_ || benchResults_.empty());
-    if (ImGui::Button("Export CSV")) BenchExport();
-    ImGui::EndDisabled();
-    ImGui::SameLine();
-    if (ImGui::Button("Compare machines (load results\\*.csv)")) BenchImport();
-
-    if (!imported_.empty()) {
-        ImGui::Separator();
-        ImGui::TextDisabled("Best Giter/s per machine");
-        const int cols = 1 + (int)imported_.size();
-        if (ImGui::BeginTable("cmp", cols, ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders | ImGuiTableFlags_ScrollX)) {
-            ImGui::TableSetupColumn("Mode");
-            for (auto& [cpu, _] : imported_) ImGui::TableSetupColumn(cpu.c_str());
-            ImGui::TableHeadersRow();
-            for (int i = 0; i < kTierCount; ++i) {
-                bool any = false;
-                for (auto& [cpu, m] : imported_) if (m.count(i)) any = true;
-                if (!any) continue;
-                ImGui::TableNextRow();
-                ImGui::TableNextColumn(); ImGui::TextUnformatted(GetTier((Tier)i).name);
-                for (auto& [cpu, m] : imported_) {
-                    ImGui::TableNextColumn();
-                    auto it = m.find(i);
-                    if (it != m.end()) ImGui::Text("%.2f", it->second); else ImGui::TextDisabled("-");
-                }
-            }
-            ImGui::EndTable();
-        }
-    }
-    ImGui::End();
-}
-
-void App::UiGallery()
-{
-    const float dpi = ImGui::GetStyle().FontScaleDpi;
-    const ImGuiViewport* vp = ImGui::GetMainViewport();
-    ImGui::SetNextWindowPos(ImVec2(vp->Size.x * 0.5f, vp->Size.y * 0.5f), ImGuiCond_FirstUseEver, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(500 * dpi, 720 * dpi), ImGuiCond_FirstUseEver);
-    ImGui::Begin("Badge gallery", &showGallery_);
-    const float s = std::clamp((ImGui::GetContentRegionAvail().x - 10) / kBadgeW, 0.3f, 1.0f);
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    for (int i = 0; i < kTierCount; ++i) {
-        const Tier t = (Tier)i;
-        const bool sup = TierSupported(t, cpu_, caps_);
-        const ImVec2 p = ImGui::GetCursorScreenPos();
-        ImGui::PushID(i);
-        if (ImGui::InvisibleButton("badge", ImVec2(kBadgeW * s, kBadgeH * s + 8)) && sup) { manualTier_ = t; autoTier_ = false; }
-        const bool hov = ImGui::IsItemHovered();
-        ImGui::PopID();
-        DrawBadge(dl, t, ImVec2(p.x + kBadgeW * s * 0.5f, p.y + kBadgeH * s * 0.5f), s * (hov ? 1.0f : 0.97f),
-                  sup ? 1.0f : 0.35f, hov ? std::fmod(time_ * 0.8f, 1.4f) : -1, time_);
-        if (!sup) dl->AddText(ImVec2(p.x + 8, p.y + 6), IM_COL32(255, 140, 120, 255), t == Tier::AMD3DNow ? "badge only" : "not on this machine");
-    }
-    ImGui::End();
 }
 
 // ---------------------------------------------------------------------------
@@ -814,94 +572,3 @@ void App::LabStart()
     });
 }
 
-void App::UiLab()
-{
-    const float dpi = ImGui::GetStyle().FontScaleDpi;
-    const ImGuiViewport* vp = ImGui::GetMainViewport();
-    ImGui::SetNextWindowPos(ImVec2(vp->Size.x * 0.5f, vp->Size.y * 0.5f), ImGuiCond_FirstUseEver, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(820 * dpi, 640 * dpi), ImGuiCond_FirstUseEver);
-    ImGui::Begin("Extensions Lab", &showLab_);
-    ImGui::TextWrapped("Each oddball extension doing the job it was designed for, against a portable C++ version of the same job. "
-                       "Single-threaded; results are checked for correctness. The fractal pauses while the lab runs.");
-    if (labRunning_) {
-        const int c = labCurrent_;
-        ImGui::Text("Running: %s ...", c >= 0 ? LabTests()[c].ext : "");
-    } else if (ImGui::Button("Run all supported tests")) {
-        labPending_ = true;
-    }
-
-    const auto& tests = LabTests();
-    std::lock_guard<std::mutex> lock(labMutex_);
-    double maxLog = 1;
-    for (auto& r : labResults_) if (r.ran && r.extMs > 0) maxLog = std::max(maxLog, std::fabs(std::log10(r.scalarMs / r.extMs)));
-    if (ImGui::BeginTable("lab", 6, ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_BordersInnerV)) {
-        ImGui::TableSetupScrollFreeze(0, 1);
-        ImGui::TableSetupColumn("Extension", ImGuiTableColumnFlags_WidthFixed, ImGui::GetFontSize() * 7.5f);
-        ImGui::TableSetupColumn("Task", ImGuiTableColumnFlags_WidthFixed, ImGui::GetFontSize() * 9);
-        ImGui::TableSetupColumn("Reference");
-        ImGui::TableSetupColumn("Extension ");
-        ImGui::TableSetupColumn("Speed-up", ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableSetupColumn("Check");
-        ImGui::TableHeadersRow();
-        for (size_t i = 0; i < tests.size(); ++i) {
-            const LabTest& t = tests[i];
-            const LabResult& r = labResults_[i];
-            const bool sup = t.supported(cpu_);
-            ImGui::TableNextRow();
-            ImGui::TableNextColumn();
-            if (sup) ImGui::TextColored(ImVec4(0.55f, 0.95f, 0.65f, 1), "%s", t.ext);
-            else ImGui::TextDisabled("%s", t.ext);
-            if (ImGui::IsItemHovered()) {
-                ImGui::BeginTooltip();
-                ImGui::Text("%s  (%s)", t.ext, t.year);
-                ImGui::PushTextWrapPos(ImGui::GetFontSize() * 22);
-                ImGui::TextUnformatted(t.blurb);
-                ImGui::TextDisabled("Reference: %s", t.reference);
-                if (!r.note.empty()) ImGui::TextUnformatted(r.note.c_str());
-                ImGui::PopTextWrapPos();
-                ImGui::EndTooltip();
-            }
-            ImGui::TableNextColumn();
-            ImGui::TextUnformatted(t.name);
-            if (!sup) {
-                ImGui::TableNextColumn(); ImGui::TextDisabled("-");
-                ImGui::TableNextColumn(); ImGui::TextDisabled("-");
-                ImGui::TableNextColumn(); ImGui::TextDisabled("not on this CPU");
-                ImGui::TableNextColumn();
-                continue;
-            }
-            if (!r.ran) {
-                ImGui::TableNextColumn(); ImGui::TextDisabled("...");
-                ImGui::TableNextColumn(); ImGui::TextDisabled("...");
-                ImGui::TableNextColumn(); ImGui::TextDisabled((int)i == labCurrent_ ? "running" : "");
-                ImGui::TableNextColumn();
-                continue;
-            }
-            ImGui::TableNextColumn(); ImGui::Text("%.3f ms", r.scalarMs);
-            ImGui::TableNextColumn(); ImGui::Text("%.3f ms", r.extMs);
-            ImGui::TableNextColumn();
-            {
-                // Centre-anchored log bar: green to the right = faster, red to the left = slower.
-                const double sp = r.scalarMs / std::max(r.extMs, 1e-9);
-                const ImVec2 p = ImGui::GetCursorScreenPos();
-                const float w = ImGui::GetContentRegionAvail().x, h = ImGui::GetTextLineHeight();
-                ImDrawList* dl = ImGui::GetWindowDrawList();
-                const float mid = p.x + w * 0.5f;
-                const float len = (float)(std::log10(sp) / maxLog) * w * 0.5f;
-                dl->AddRectFilled(ImVec2(std::min(mid, mid + len), p.y + 2), ImVec2(std::max(mid, mid + len), p.y + h - 2),
-                                  sp >= 1 ? IM_COL32(60, 200, 110, 220) : IM_COL32(230, 80, 70, 220), 2);
-                dl->AddLine(ImVec2(mid, p.y), ImVec2(mid, p.y + h), IM_COL32(200, 200, 200, 120));
-                char buf[32]; std::snprintf(buf, sizeof(buf), "%.2fx", sp);
-                const float tw = ImGui::CalcTextSize(buf).x;
-                dl->AddText(ImVec2(sp >= 1 ? mid - tw - 4 : mid + 4, p.y), IM_COL32(240, 240, 240, 255), buf);
-                ImGui::Dummy(ImVec2(w, h));
-                if (ImGui::IsItemHovered() && !r.note.empty()) ImGui::SetTooltip("%s", r.note.c_str());
-            }
-            ImGui::TableNextColumn();
-            if (r.verified) ImGui::TextColored(ImVec4(0.4f, 1, 0.5f, 1), "OK");
-            else ImGui::TextColored(ImVec4(1, 0.35f, 0.3f, 1), "FAIL");
-        }
-        ImGui::EndTable();
-    }
-    ImGui::End();
-}

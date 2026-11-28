@@ -22,6 +22,8 @@ set(KERNEL_SOURCES
   src/kernels/k_scalar.cpp
   src/kernels/k_mmx.cpp
   src/kernels/k_mmx.asm
+  src/kernels/k_3dnow.cpp
+  src/kernels/k_3dnow.asm
   src/kernels/k_sse.cpp
   src/kernels/k_sse2.cpp
   src/kernels/k_sse3.cpp
@@ -45,6 +47,8 @@ add_executable(simd_showcase WIN32
   src/gpu_cuda.cpp
   src/ext_lab.cpp
   src/badges.cpp
+  src/glass_ui.cpp
+  src/app_ui.cpp
   src/tiers.cpp
   src/selftest.cpp
   ${CMAKE_BINARY_DIR}/generated/version.rc
@@ -73,3 +77,4 @@ set_source_files_properties(src/kernels/k_avx512vl.cpp PROPERTIES COMPILE_OPTION
 set_source_files_properties(src/kernels/k_avx512.cpp  PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
 set_source_files_properties(src/kernels/k_avx10_1.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX10.1")
 set_source_files_properties(src/kernels/k_avx10_2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX10.2")
+

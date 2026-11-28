@@ -17,6 +17,8 @@ using KernelFn = void (*)(const FractalParams& p, int x0, int y0, int w, int h, 
 
 void kernel_scalar (const FractalParams&, int, int, int, int, uint16_t*);
 void kernel_mmx    (const FractalParams&, int, int, int, int, uint16_t*);
+void kernel_3dnow  (const FractalParams&, int, int, int, int, uint16_t*);
+void kernel_3dnow_logic_check(const FractalParams&, int, int, int, int, uint16_t*);   // SSE stand-in, self-test only
 void kernel_sse    (const FractalParams&, int, int, int, int, uint16_t*);
 void kernel_sse2   (const FractalParams&, int, int, int, int, uint16_t*);
 void kernel_sse3   (const FractalParams&, int, int, int, int, uint16_t*);

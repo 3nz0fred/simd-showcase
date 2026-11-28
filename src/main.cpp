@@ -10,6 +10,7 @@
 #include "imgui_impl_win32.h"
 
 #include "app.h"
+#include "glass_ui.h"
 #include "version.h"
 
 #include <wincodec.h>
@@ -146,28 +147,6 @@ static ImFont* TryFont(const char* path, float size)
     return ImGui::GetIO().Fonts->AddFontFromFileTTF(path, size);
 }
 
-static void ApplyStyle(float dpi)
-{
-    ImGuiStyle& s = ImGui::GetStyle();
-    ImGui::StyleColorsDark();
-    s.WindowRounding = 8; s.FrameRounding = 5; s.GrabRounding = 5; s.PopupRounding = 6; s.ChildRounding = 6;
-    s.WindowBorderSize = 1; s.FramePadding = ImVec2(8, 4); s.ItemSpacing = ImVec2(8, 6);
-    ImVec4* c = s.Colors;
-    c[ImGuiCol_WindowBg]       = ImVec4(0.06f, 0.07f, 0.09f, 0.86f);
-    c[ImGuiCol_Border]         = ImVec4(0.30f, 0.40f, 0.55f, 0.35f);
-    c[ImGuiCol_TitleBg]        = ImVec4(0.08f, 0.10f, 0.14f, 0.95f);
-    c[ImGuiCol_TitleBgActive]  = ImVec4(0.10f, 0.22f, 0.38f, 0.95f);
-    c[ImGuiCol_FrameBg]        = ImVec4(0.14f, 0.16f, 0.20f, 0.90f);
-    c[ImGuiCol_Header]         = ImVec4(0.16f, 0.36f, 0.62f, 0.55f);
-    c[ImGuiCol_HeaderHovered]  = ImVec4(0.20f, 0.45f, 0.75f, 0.70f);
-    c[ImGuiCol_Button]         = ImVec4(0.16f, 0.32f, 0.55f, 0.80f);
-    c[ImGuiCol_ButtonHovered]  = ImVec4(0.22f, 0.42f, 0.70f, 0.90f);
-    c[ImGuiCol_CheckMark]      = ImVec4(0.40f, 0.85f, 1.00f, 1.00f);
-    c[ImGuiCol_SliderGrab]     = ImVec4(0.40f, 0.75f, 1.00f, 1.00f);
-    s.ScaleAllSizes(dpi);
-    s.FontScaleDpi = dpi;
-}
-
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
 {
     if (cmdLine && std::wcsstr(cmdLine, L"--selftest")) return RunSelfTest();
@@ -188,12 +167,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
-    io.IniFilename = "simd_showcase.ini";
-    ApplyStyle(dpi);
+    io.IniFilename = "simd_showcase_v2.ini";   // new layout for the glass UI
+    Glass::ApplyStyle(dpi);
+    Glass::LoadFonts(dpi);
+    Glass::Init(g_device, g_ctx);
 
     BadgeFonts fonts;
-    fonts.ui = TryFont("C:\\Windows\\Fonts\\segoeui.ttf", 17.0f);
-    if (!fonts.ui) io.Fonts->AddFontDefault();
+    fonts.ui = Glass::GetFonts().semibold;
     fonts.heavy = TryFont("C:\\Windows\\Fonts\\ariblk.ttf", 32.0f);
     fonts.impact = TryFont("C:\\Windows\\Fonts\\impact.ttf", 32.0f);
     if (!fonts.heavy) fonts.heavy = fonts.impact;
@@ -246,6 +226,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
     }
 
     app.Shutdown();
+    Glass::Shutdown();
     ImGui_ImplDX11_Shutdown();
     ImGui_ImplWin32_Shutdown();
     ImGui::DestroyContext();

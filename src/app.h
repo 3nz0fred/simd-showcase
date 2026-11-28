@@ -16,6 +16,12 @@
 #include "thread_pool.h"
 #include "tiers.h"
 
+// Benchmark scene: the whole set, fixed size, so results compare across machines.
+inline constexpr int kBenchW = 1280, kBenchH = 720, kBenchIter = 1024, kBenchReps = 3;
+inline constexpr double kBenchCx = -0.65, kBenchCy = 0.0, kBenchSpan = 3.2;
+
+inline ImU32 WorkerColor(int w, int n, float a) { return ImColor::HSV(n > 0 ? (float)w / (float)n : 0.0f, 0.75f, 1.0f, a); }
+
 class App {
 public:
     bool Init(ID3D11Device* dev, ID3D11DeviceContext* ctx, const BadgeFonts& fonts);
@@ -51,6 +57,9 @@ private:
     void UiGallery();
     void UiLab();
     void LabStart();
+    void InitHardwareCards();
+    void UpdateHardwareCards(float dt);
+    void DrawHardwareCards(float width, bool reflection);
 
     // benchmark
     void BenchStart();
@@ -64,6 +73,8 @@ private:
     std::unique_ptr<ComputeBackend> d3d12_, cuda_;
     GpuCaps caps_;
     double extKernelMs_ = 0;
+    CpuCardData cpuCard_;
+    GpuCardData gpuCard_;
     ThreadPool pool_;
     BadgeAnimator badge_;
 

@@ -1020,6 +1020,119 @@ LabResult TestXop()
 }
 
 // ---------------------------------------------------------------------------
+// AMX: tile matrix multiply (Sapphire Rapids and later)
+// Tiles are up to 16 rows x 64 bytes. tmm0 = C accumulator (16x16 int32 or
+// fp32), tmm1 = A block, tmm2 = B block in "VNNI" layout (K grouped in 4s for
+// int8, pairs for bf16, interleaved along each row).
+// ---------------------------------------------------------------------------
+struct alignas(64) TileConfig {
+    uint8_t palette = 1;
+    uint8_t startRow = 0;
+    uint8_t reserved[14] = {};
+    uint16_t colsb[16] = {};
+    uint8_t rows[16] = {};
+};
+
+void AmxConfigure()
+{
+    TileConfig cfg;
+    for (int t = 0; t < 3; ++t) { cfg.colsb[t] = 64; cfg.rows[t] = 16; }
+    _tile_loadconfig(&cfg);
+}
+
+LabResult TestAmxInt8()
+{
+    constexpr int M = 64, N = 64, K = 256;
+    const auto ar = RandomBytes(M * K, 31), br = RandomBytes(K * N, 32);
+    const int8_t* A = (const int8_t*)ar.data();
+    const int8_t* B = (const int8_t*)br.data();   // row-major K x N
+    // Pack B into per-(kb, nb) 16x64-byte tiles: row r holds k = 4r..4r+3 for 16 columns.
+    std::vector<int8_t> bp((size_t)K * N);
+    for (int kb = 0; kb < K / 64; ++kb)
+        for (int nb = 0; nb < N / 16; ++nb)
+            for (int r = 0; r < 16; ++r)
+                for (int n = 0; n < 16; ++n)
+                    for (int j = 0; j < 4; ++j)
+                        bp[(((size_t)kb * (N / 16) + nb) * 16 + r) * 64 + n * 4 + j] = B[(size_t)(kb * 64 + r * 4 + j) * N + nb * 16 + n];
+    std::vector<int32_t> c1(M * N), c2(M * N);
+    auto ref = [&] {
+        for (int m = 0; m < M; ++m)
+            for (int n = 0; n < N; ++n) {
+                int32_t s = 0;
+                for (int k = 0; k < K; ++k) s += (int32_t)A[m * K + k] * B[k * N + n];
+                c1[m * N + n] = s;
+            }
+        return (uint64_t)c1[7];
+    };
+    auto ext = [&] {
+        AmxConfigure();
+        for (int mb = 0; mb < M / 16; ++mb)
+            for (int nb = 0; nb < N / 16; ++nb) {
+                _tile_zero(0);
+                for (int kb = 0; kb < K / 64; ++kb) {
+                    _tile_loadd(1, A + (size_t)mb * 16 * K + kb * 64, K);
+                    _tile_loadd(2, bp.data() + ((size_t)kb * (N / 16) + nb) * 16 * 64, 64);
+                    _tile_dpbssd(0, 1, 2);                                   // TDPBSSD: int8 x int8 -> int32
+                }
+                _tile_stored(0, c2.data() + (size_t)mb * 16 * N + nb * 16, N * 4);
+            }
+        _tile_release();
+        return (uint64_t)c2[7];
+    };
+    ref(); ext();
+    return Result(c1 == c2, TimeMs(ref), TimeMs(ext), "64x256 * 256x64 int8 GEMM with TDPBSSD (a 16x16x64 block per instruction)");
+}
+
+LabResult TestAmxBf16()
+{
+    constexpr int M = 64, N = 64, K = 128;
+    std::vector<float> af(M * K), bf(K * N);
+    Rng r(33);
+    for (auto& x : af) x = RoundBf16((float)((int)(r.next() % 2001) - 1000) / 1000.0f);
+    for (auto& x : bf) x = RoundBf16((float)((int)(r.next() % 2001) - 1000) / 1000.0f);
+    auto toBf = [](float f) { uint32_t x; std::memcpy(&x, &f, 4); return (uint16_t)(x >> 16); };   // already rounded
+    std::vector<uint16_t> A(M * K), bp((size_t)K * N);
+    for (int i = 0; i < M * K; ++i) A[i] = toBf(af[i]);
+    for (int kb = 0; kb < K / 32; ++kb)
+        for (int nb = 0; nb < N / 16; ++nb)
+            for (int rr = 0; rr < 16; ++rr)
+                for (int n = 0; n < 16; ++n)
+                    for (int j = 0; j < 2; ++j)
+                        bp[(((size_t)kb * (N / 16) + nb) * 16 + rr) * 32 + n * 2 + j] = toBf(bf[(size_t)(kb * 32 + rr * 2 + j) * N + nb * 16 + n]);
+    std::vector<float> c1(M * N), c2(M * N);
+    auto ref = [&] {
+        for (int m = 0; m < M; ++m)
+            for (int n = 0; n < N; ++n) {
+                float s = 0;
+                for (int k = 0; k < K; ++k) s += af[m * K + k] * bf[k * N + n];
+                c1[m * N + n] = s;
+            }
+        return (uint64_t)c1[3];
+    };
+    auto ext = [&] {
+        AmxConfigure();
+        for (int mb = 0; mb < M / 16; ++mb)
+            for (int nb = 0; nb < N / 16; ++nb) {
+                _tile_zero(0);
+                for (int kb = 0; kb < K / 32; ++kb) {
+                    _tile_loadd(1, A.data() + (size_t)mb * 16 * K + kb * 32, K * 2);
+                    _tile_loadd(2, bp.data() + ((size_t)kb * (N / 16) + nb) * 16 * 32, 64);
+                    _tile_dpbf16ps(0, 1, 2);                                 // TDPBF16PS: bf16 pairs -> fp32
+                }
+                _tile_stored(0, c2.data() + (size_t)mb * 16 * N + nb * 16, N * 4);
+            }
+        _tile_release();
+        return (uint64_t)c2[3];
+    };
+    ref(); ext();
+    double worst = 0;
+    for (int i = 0; i < M * N; ++i) worst = std::max(worst, (double)std::fabs(c1[i] - c2[i]));
+    char note[128];
+    std::snprintf(note, sizeof(note), "64x128 * 128x64 bfloat16 GEMM with TDPBF16PS, max abs error %.1e", worst);
+    return Result(worst < 1e-3, TimeMs(ref), TimeMs(ext), note);
+}
+
+// ---------------------------------------------------------------------------
 // Registry
 // ---------------------------------------------------------------------------
 const std::vector<LabTest> kTests = {
@@ -1079,6 +1192,10 @@ const std::vector<LabTest> kTests = {
       [](const CpuFeatures& f) { return f.avx512ifma; }, TestIfma },
     { "Byte permute",    "AVX512-VBMI", "2018", "Any-to-any byte shuffle across 64 bytes.", "Table lookup",
       [](const CpuFeatures& f) { return f.avx512vbmi; }, TestVbmi },
+    { "Int8 tile GEMM",  "AMX-INT8",   "2023", "Tile registers + a matrix-multiply unit: 16x16x64 int8 MACs per instruction.", "Triple loop",
+      [](const CpuFeatures& f) { return f.amxTile && f.amxInt8; }, TestAmxInt8 },
+    { "BF16 tile GEMM",  "AMX-BF16",   "2023", "Tile matrix multiply on bfloat16 pairs into FP32.", "Triple loop (FP32)",
+      [](const CpuFeatures& f) { return f.amxTile && f.amxBf16; }, TestAmxBf16 },
 };
 
 } // namespace

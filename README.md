@@ -27,7 +27,7 @@ git clone --recurse-submodules https://github.com/3nz0fred/simd-showcase
 |---|---|---|
 | Scalar | 1 x FP64 | Baseline |
 | MMX | 4 x INT16 | Hand-written MASM, Q3.12 fixed point (`PMADDWD` tricks); goes blocky when you zoom |
-| 3DNow! | 2 x FP32 | Badge and detection only. No x64 CPU since the Phenom II supports it |
+| 3DNow! | 2 x FP32 | Hand-written MASM (PFMUL/PFADD/PFCMPGT). Runs on K6-2 to Phenom II; the self-test checks its logic through a 1:1 SSE translation |
 | SSE | 4 x FP32 | Counters kept in float lanes (SSE1 has no integer SIMD) |
 | SSE2 | 2 x FP64 | |
 | SSE3 | 1 complex per XMM | `ADDSUBPD` + `HADDPD` complex multiply, one `[re, im]` per register |
@@ -55,6 +55,7 @@ A table of micro-benchmarks for the "little" extensions. Each one does the job i
 - **Random numbers:** RDRAND, RDSEED.
 - **Integer dot products:** AVX-VNNI, AVX512-VNNI.
 - **Other AVX-512:** VPOPCNTDQ, BITALG, compress-store, conflict detection, IFMA52, VBMI.
+- **AMX:** INT8 and BF16 tile matrix multiplies (Sapphire Rapids and later).
 
 The results bring out quirks of each chip. Zen 1/2 run `PDEP`/`PEXT` in microcode, about 50x slower than the portable C++ code, and Zen 4's compress-to-memory is notoriously slow. Press `L` to open the lab; `--selftest` runs every lab check too.
 

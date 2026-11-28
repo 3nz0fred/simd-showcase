@@ -70,17 +70,34 @@ int RunSelfTest()
             const double pct = 100.0 * diff / n;
             // FP64 tiers should match almost exactly (FMA rounding can flip a
             // few boundary pixels); FP32 and fixed point are allowed to drift.
-            const double allowed = (t == Tier::MMX) ? 50.0 : (t == Tier::SSE ? 10.0 : 0.5);
+            const double allowed = (t == Tier::MMX) ? 50.0 : ((t == Tier::SSE || t == Tier::AMD3DNow) ? 10.0 : 0.5);
             const bool ok = untouched == 0 && pct <= allowed;
             if (!ok) ++failures;
             Out("%-11s  ILPx%d  %8.2f ms   %6.3f%% pixels differ   %s\n", ti.name, u, ms, pct, ok ? "OK" : "FAIL");
         }
     }
 
+    std::vector<uint16_t> refF(n);
+    p.unroll = 1;
+    kernel_sse(p, 0, 0, p.width, p.height, refF.data());   // FP32 reference for 3DNow! and the FP32 GPU kernels
+
+    // 3DNow! can't run on anything modern; check its exact control flow via
+    // the 1:1 SSE translation in k_3dnow.asm against the FP32 reference.
+    {
+        std::vector<uint16_t> o(n, 0xFFFF);
+        for (int y = 0; y < p.height; y += 37)
+            for (int x = 0; x < p.width; x += 61)
+                kernel_3dnow_logic_check(p, x, y, std::min(61, p.width - x), std::min(37, p.height - y), o.data());
+        size_t diff = 0;
+        for (size_t k = 0; k < n; ++k) if (o[k] != refF[k]) ++diff;
+        const double pct = 100.0 * diff / n;
+        const bool ok = pct <= 1.0;
+        if (!ok) ++failures;
+        Out("3DNow! logic (SSE stand-in)          %6.3f%% pixels differ vs FP32   %s\n", pct, ok ? "OK" : "FAIL");
+    }
+
     // GPU backends (D3D12 / CUDA) produce raw counts we can compare directly.
     Out("\n");
-    std::vector<uint16_t> refF(n);
-    kernel_sse(p, 0, 0, p.width, p.height, refF.data());   // FP32 reference for the FP32 GPU kernels
     struct { const char* name; ComputeBackend* (*make)(); } backends[] = { { "D3D12", CreateD3D12Backend }, { "CUDA", CreateCudaBackend } };
     for (auto& b : backends) {
         std::unique_ptr<ComputeBackend> be(b.make());

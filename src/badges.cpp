@@ -1,6 +1,10 @@
 #include "badges.h"
 #include "imgui_internal.h"
+#include <algorithm>
+#include <cfloat>
 #include <cmath>
+#include <cstdio>
+#include <cstring>
 
 static BadgeFonts g_fonts;
 void Badges_SetFonts(const BadgeFonts& f) { g_fonts = f; }
@@ -12,6 +16,11 @@ ImU32 WithAlpha(ImU32 c, float a)
 {
     const int ca = (c >> IM_COL32_A_SHIFT) & 0xFF;
     return (c & ~IM_COL32_A_MASK) | ((ImU32)(ca * a + 0.5f) << IM_COL32_A_SHIFT);
+}
+ImU32 Mix32(ImU32 x, ImU32 y, float t)
+{
+    const ImVec4 a = ImGui::ColorConvertU32ToFloat4(x), b = ImGui::ColorConvertU32ToFloat4(y);
+    return ImGui::ColorConvertFloat4ToU32(ImVec4(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t, a.w + (b.w - a.w) * t));
 }
 ImU32 Hsv(float h, float s, float v, float a)
 {
@@ -40,6 +49,8 @@ struct TextStyle {
     ImU32 top = IM_COL32_WHITE, bottom = IM_COL32_WHITE;
     bool horizontal = false;    // gradient left->right instead of top->bottom
     float shear = 0;            // italic slant
+    float depth = -1;           // extrusion in px (<0 = default for the size)
+    bool bevel = true;          // light top edge
     ImU32 outline = 0; float outlineW = 0;
     ImU32 shadow = 0; ImVec2 shadowOff = ImVec2(0, 0);
     ImU32 glow = 0; float glowR = 0;
@@ -66,11 +77,26 @@ void FancyText(ImDrawList* dl, ImVec2 c, const char* text, const TextStyle& s, f
         }
     if (s.shadow)
         dl->AddText(f, s.size, ImVec2(p.x + s.shadowOff.x, p.y + s.shadowOff.y), WithAlpha(s.shadow, alpha), text);
+    // Extruded 3D lettering: stacked copies stepping down-right, darkening with depth.
+    const float depth = s.depth >= 0 ? s.depth : std::round(s.size * 0.06f);
+    if (depth >= 1) {
+        const ImU32 deep = ImGui::ColorConvertFloat4ToU32([&] {
+            ImVec4 c = ImGui::ColorConvertU32ToFloat4(s.bottom);
+            return ImVec4(c.x * 0.32f, c.y * 0.32f, c.z * 0.32f, 1.0f);
+        }());
+        const int steps = (int)std::min(depth, 10.0f);
+        for (int i = steps; i >= 1; --i) {
+            const float k = depth * i / steps;
+            dl->AddText(f, s.size, ImVec2(p.x + k * 0.55f, p.y + k), WithAlpha(deep, alpha * (0.85f + 0.15f * (1.0f - (float)i / steps))), text);
+        }
+    }
     if (s.outline && s.outlineW > 0)
         for (int i = 0; i < 8; ++i) {
             const float a = i * 0.7853982f;
             dl->AddText(f, s.size, ImVec2(p.x + std::cos(a) * s.outlineW, p.y + std::sin(a) * s.outlineW), WithAlpha(s.outline, alpha), text);
         }
+    if (s.bevel)   // a bright sliver peeking above the face reads as a bevelled top edge
+        dl->AddText(f, s.size, ImVec2(p.x - s.size * 0.012f, p.y - s.size * 0.022f), Col(255, 255, 255, 0.55f * alpha), text);
     const int vFill = dl->VtxBuffer.Size;
     dl->AddText(f, s.size, p, Col(255, 255, 255, alpha), text);
     const ImVec2 g1 = s.horizontal ? ImVec2(p.x + sz.x, p.y) : ImVec2(p.x, p.y + sz.y);
@@ -254,7 +280,7 @@ void DrawBadge(ImDrawList* dl, Tier t, ImVec2 c, float s, float A, float shine, 
             FancyText(dl, ImVec2(textC.x - 40 * s, textC.y), "AVX2", ts, A);
             const ImVec2 ta(b.x - 118 * s, c.y - 30 * s), tb(b.x - 26 * s, c.y + 4 * s);
             GradRect(dl, ta, tb, 6 * s, Col(255, 170, 60), Col(210, 90, 10), A);
-            TextStyle t2; t2.font = g_fonts.heavy; t2.size = 24 * s; t2.top = t2.bottom = Col(40, 16, 0);
+            TextStyle t2; t2.depth = 0; t2.bevel = false; t2.font = g_fonts.heavy; t2.size = 24 * s; t2.top = t2.bottom = Col(40, 16, 0);
             FancyText(dl, ImVec2((ta.x + tb.x) * 0.5f, (ta.y + tb.y) * 0.5f), "FMA3", t2, A);
             Caption(dl, ImVec2(c.x, capY), "FUSED MULTIPLY-ADD  \xC2\xB7  256-BIT INTEGER  \xC2\xB7  2013", 14 * s, Col(255, 214, 170), A);
         } else {
@@ -291,7 +317,7 @@ void DrawBadge(ImDrawList* dl, Tier t, ImVec2 c, float s, float A, float shine, 
             FancyText(dl, ImVec2(textC.x - 30 * s, textC.y), "AVX-512", ts, A);
             const ImVec2 ta(b.x - 92 * s, c.y - 30 * s), tb(b.x - 22 * s, c.y + 4 * s);
             dl->AddRectFilled(ta, tb, Hsv(time * 0.15f + 0.5f, 0.6f, 1, A), 6 * s);
-            TextStyle t2; t2.font = g_fonts.heavy; t2.size = 24 * s; t2.top = t2.bottom = Col(10, 10, 30);
+            TextStyle t2; t2.depth = 0; t2.bevel = false; t2.font = g_fonts.heavy; t2.size = 24 * s; t2.top = t2.bottom = Col(10, 10, 30);
             FancyText(dl, ImVec2((ta.x + tb.x) * 0.5f, (ta.y + tb.y) * 0.5f), "/256", t2, A);
             Caption(dl, ImVec2(c.x, capY), "AVX-512VL  \xC2\xB7  OPMASKS ON YMM  \xC2\xB7  NO ZMM DOWNCLOCK", 14 * s, Col(200, 220, 255), A);
             Lanes(dl, lanesAt, s, 4, Hsv(time * 0.15f + 0.6f, 0.6f, 1, 1), Col(30, 40, 60), time, A, 7);
@@ -441,7 +467,7 @@ void DrawBadge(ImDrawList* dl, Tier t, ImVec2 c, float s, float A, float shine, 
         FancyText(dl, ImVec2(a.x + 18 * s + std::min(tw, maxW) * 0.5f, textC.y), label, ts, A);
         const ImVec2 ta(b.x - 122 * s, c.y - 32 * s), tb(b.x - 22 * s, c.y + 6 * s);
         dl->AddRectFilled(ta, tb, WithAlpha(accent, A), 6 * s);
-        TextStyle t2; t2.font = g_fonts.heavy; t2.size = 26 * s; t2.top = t2.bottom = bg1;
+        TextStyle t2; t2.depth = 0; t2.bevel = false; t2.font = g_fonts.heavy; t2.size = 26 * s; t2.top = t2.bottom = bg1;
         FancyText(dl, ImVec2((ta.x + tb.x) * 0.5f, (ta.y + tb.y) * 0.5f), dbl ? "FP64" : "FP32", t2, A);
         Caption(dl, ImVec2(c.x, capY), caption, 14 * s, WithAlpha(txtTop, 0.85f), A);
     } break;
@@ -452,6 +478,423 @@ void DrawBadge(ImDrawList* dl, Tier t, ImVec2 c, float s, float A, float shine, 
     Shine(dl, a, b, s, shine, A);
 }
 
+
+// ===========================================================================
+// Accent colours
+// ===========================================================================
+ImU32 TierAccent(Tier t)
+{
+    switch (t) {
+    case Tier::Scalar:    return IM_COL32(170, 174, 184, 255);
+    case Tier::MMX:       return IM_COL32(176, 92, 255, 255);
+    case Tier::AMD3DNow:  return IM_COL32(110, 240, 80, 255);
+    case Tier::SSE:       return IM_COL32(120, 160, 230, 255);
+    case Tier::SSE2:      return IM_COL32(40, 120, 255, 255);
+    case Tier::SSE3:      return IM_COL32(40, 190, 230, 255);
+    case Tier::SSE41:     return IM_COL32(20, 210, 190, 255);
+    case Tier::AVX:       return IM_COL32(41, 211, 255, 255);
+    case Tier::FMA4:      return IM_COL32(255, 90, 40, 255);
+    case Tier::AVX2:      return IM_COL32(255, 138, 31, 255);
+    case Tier::AVX512VL:  return IM_COL32(120, 170, 255, 255);
+    case Tier::AVX512:    return IM_COL32(236, 72, 200, 255);
+    case Tier::AVX10_1:   return IM_COL32(120, 90, 255, 255);
+    case Tier::AVX10_2:   return IM_COL32(255, 196, 40, 255);
+    case Tier::D3D11FP32: case Tier::D3D11FP64: return IM_COL32(32, 224, 160, 255);
+    case Tier::D3D12FP32: case Tier::D3D12FP64: return IM_COL32(150, 120, 255, 255);
+    case Tier::CudaFP32:  case Tier::CudaFP64:  return IM_COL32(170, 230, 40, 255);
+    default:              return IM_COL32(10, 132, 255, 255);
+    }
+}
+
+// ===========================================================================
+// Effects: perspective tilt, holo foil, glow, sparkles, rim comet, reflection
+// ===========================================================================
+namespace {
+
+struct Tilt {
+    ImVec2 c; float cy_, sy_, cp, sp, focal;
+    Tilt(ImVec2 center, float yaw, float pitch, float focalLen)
+        : c(center), cy_(std::cos(yaw)), sy_(std::sin(yaw)), cp(std::cos(pitch)), sp(std::sin(pitch)), focal(focalLen) {}
+    ImVec2 Apply(ImVec2 v) const
+    {
+        const float dx = v.x - c.x, dy = v.y - c.y;
+        const float x1 = dx * cy_, z1 = dx * sy_;
+        const float y2 = dy * cp - z1 * sp, z2 = dy * sp + z1 * cp;
+        const float k = focal / (focal + z2);
+        return ImVec2(c.x + x1 * k, c.y + y2 * k);
+    }
+};
+
+// Transform every vertex added since v0, and the badge-local clip rects of every
+// command added since c0 (those clip rects are subsets of the badge rect).
+void TransformRange(ImDrawList* dl, int v0, int c0, ImVec2 a, ImVec2 b, const Tilt* tilt, float mirrorY, bool mirror)
+{
+    auto xf = [&](ImVec2 p) {
+        if (mirror) p.y = 2 * mirrorY - p.y;
+        return tilt ? tilt->Apply(p) : p;
+    };
+    for (int i = v0; i < dl->VtxBuffer.Size; ++i) dl->VtxBuffer[i].pos = xf(dl->VtxBuffer[i].pos);
+    for (int i = c0; i < dl->CmdBuffer.Size; ++i) {
+        ImVec4& r = dl->CmdBuffer[i].ClipRect;
+        if (r.x >= a.x - 1 && r.y >= a.y - 1 && r.z <= b.x + 1 && r.w <= b.y + 1) {
+            const ImVec2 p[4] = { xf(ImVec2(r.x, r.y)), xf(ImVec2(r.z, r.y)), xf(ImVec2(r.x, r.w)), xf(ImVec2(r.z, r.w)) };
+            ImVec4 o(FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX);
+            for (const ImVec2& q : p) { o.x = std::min(o.x, q.x); o.y = std::min(o.y, q.y); o.z = std::max(o.z, q.x); o.w = std::max(o.w, q.y); }
+            r = o;
+        }
+    }
+    // Keep the draw list's notion of the current clip in sync with its last command.
+    if (dl->CmdBuffer.Size) dl->_CmdHeader.ClipRect = dl->CmdBuffer.back().ClipRect;
+}
+
+void Star(ImDrawList* dl, ImVec2 c, float r, ImU32 col)
+{
+    const float t = r * 0.18f;
+    dl->AddQuadFilled(ImVec2(c.x, c.y - r), ImVec2(c.x + t, c.y), ImVec2(c.x, c.y + r), ImVec2(c.x - t, c.y), col);
+    dl->AddQuadFilled(ImVec2(c.x - r, c.y), ImVec2(c.x, c.y - t), ImVec2(c.x + r, c.y), ImVec2(c.x, c.y + t), col);
+    dl->AddCircleFilled(c, t * 1.4f, col);
+}
+
+void HoloAndSparkles(ImDrawList* dl, ImVec2 a, ImVec2 b, float s, float A, float time, const BadgeFx& fx, ImU32 acc)
+{
+    const float W = b.x - a.x, H = b.y - a.y;
+    dl->PushClipRect(a, b, true);
+    if (fx.holo > 0) {
+        // diagonal rainbow foil bands drifting with time and tilt
+        const float off = std::fmod(time * 60.0f * s + fx.yaw * W * 1.5f, 80.0f * s);
+        for (int k = -6; k < 12; ++k) {
+            const float x = a.x - H + k * 80.0f * s + off;
+            const ImU32 c = Hsv(k * 0.11f + time * 0.05f, 0.65f, 1.0f, 0.09f * fx.holo * A);
+            dl->AddQuadFilled(ImVec2(x, a.y), ImVec2(x + 44 * s, a.y), ImVec2(x + 44 * s + H * 0.6f, b.y), ImVec2(x + H * 0.6f, b.y), c);
+        }
+        // tilt-driven specular hotspot
+        const ImVec2 hp(a.x + W * (0.5f - fx.yaw * 1.1f), a.y + H * (0.35f + fx.pitch * 0.9f));
+        for (int i = 5; i >= 1; --i)
+            dl->AddCircleFilled(hp, H * 0.16f * i, Col(255, 255, 255, 0.028f * fx.holo * A), 40);
+    }
+    if (fx.sparkle > 0) {
+        for (int i = 0; i < 9; ++i) {
+            const unsigned h = Hash(i * 2654435761u + 17u);
+            const ImVec2 p(a.x + W * ((h & 1023) / 1023.0f), a.y + H * (((h >> 10) & 1023) / 1023.0f));
+            const float ph = (h >> 20 & 255) / 40.0f;
+            const float tw = std::pow(std::max(0.0f, std::sin(time * 2.6f + ph)), 10.0f);
+            if (tw > 0.02f) Star(dl, p, (5 + 7 * tw) * s, Col(255, 255, 255, tw * fx.sparkle * A));
+        }
+    }
+    dl->PopClipRect();
+    if (fx.comet) {
+        // a bright point racing around the rounded-rect rim, with a short tail
+        const float per = 2 * (W + H);
+        for (int k = 0; k < 28; ++k) {
+            float u = std::fmod(time * 0.35f * per - k * 2.2f * s, per);
+            if (u < 0) u += per;
+            ImVec2 p;
+            if (u < W) p = ImVec2(a.x + u, a.y);
+            else if (u < W + H) p = ImVec2(b.x, a.y + (u - W));
+            else if (u < 2 * W + H) p = ImVec2(b.x - (u - W - H), b.y);
+            else p = ImVec2(a.x, b.y - (u - 2 * W - H));
+            const float f = 1.0f - k / 28.0f;
+            if (k == 0) dl->AddCircleFilled(p, 7.0f * s, WithAlpha(acc, 0.25f * A));
+            dl->AddCircleFilled(p, (1.0f + 2.6f * f) * s, WithAlpha(Mix32(acc, IM_COL32_WHITE, f * 0.7f), f * f * 0.9f * A));
+        }
+    }
+}
+
+} // namespace
+
+namespace {
+// Shared effect pipeline for any 420x160 card: reflection, glow, body, holo,
+// sparkles, rim comet, then the perspective tilt over everything.
+// body(alpha, shine) draws the card itself centred at c with scale s.
+template <class Body>
+void DrawCardFx(ImDrawList* dl, ImVec2 c, float s, float A, float shine, float time, const BadgeFx& fx, ImU32 acc, Body body)
+{
+    const ImVec2 a(c.x - kBadgeW * s * 0.5f, c.y - kBadgeH * s * 0.5f);
+    const ImVec2 b(c.x + kBadgeW * s * 0.5f, c.y + kBadgeH * s * 0.5f);
+    const bool tilted = std::fabs(fx.yaw) > 1e-4f || std::fabs(fx.pitch) > 1e-4f;
+    const Tilt tilt(c, fx.yaw, fx.pitch, kBadgeW * s * 2.2f);
+
+    // Reflection first (it sits behind): the badge mirrored about a floor line, fading out.
+    if (fx.reflection) {
+        const float floorY = b.y + 10 * s;
+        const int v0 = dl->VtxBuffer.Size, c0 = dl->CmdBuffer.Size;
+        body(A * 0.30f, -1.0f);
+        TransformRange(dl, v0, c0, a, b, nullptr, floorY, true);
+        for (int i = v0; i < dl->VtxBuffer.Size; ++i) {
+            ImDrawVert& v = dl->VtxBuffer[i];
+            const float d = Clamp01((v.pos.y - floorY) / (kBadgeH * s * 0.42f));
+            v.col = WithAlpha(v.col, (1.0f - d) * (1.0f - d));
+        }
+        if (tilted) {
+            const Tilt rt(ImVec2(c.x, 2 * floorY - c.y), fx.yaw, -fx.pitch, kBadgeW * s * 2.2f);
+            const ImVec2 ra(a.x, 2 * floorY - b.y), rb(b.x, 2 * floorY - a.y);
+            TransformRange(dl, v0, c0, ra, rb, &rt, 0, false);
+        }
+    }
+
+    const int v0 = dl->VtxBuffer.Size, c0 = dl->CmdBuffer.Size;
+    if (fx.glow > 0) {
+        const float pulse = 0.75f + 0.25f * std::sin(time * 3.0f);
+        for (int k = 10; k >= 1; --k) {
+            const float g = k * 4.0f * s;
+            dl->AddRectFilled(ImVec2(a.x - g, a.y - g), ImVec2(b.x + g, b.y + g), WithAlpha(acc, 0.045f * fx.glow * pulse * A * (1.0f - k / 11.0f)), 14 * s + g);
+        }
+    }
+    body(A, shine);
+    HoloAndSparkles(dl, a, b, s, A, time, fx, acc);
+    if (tilted) TransformRange(dl, v0, c0, a, b, &tilt, 0, false);
+}
+} // namespace
+
+void DrawBadgeFx(ImDrawList* dl, Tier t, ImVec2 c, float s, float A, float shine, float time, const BadgeFx& fx)
+{
+    DrawCardFx(dl, c, s, A, shine, time, fx, TierAccent(t),
+               [&](float alpha, float sh) { DrawBadge(dl, t, c, s, alpha, sh, time); });
+}
+
+// ===========================================================================
+// Hardware cards: the detected CPU and GPU, drawn as original illustrations
+// (a delidded chip showing the real core/L3 topology, and a graphics card).
+// ===========================================================================
+ImU32 VendorAccent(const std::string& vendor)
+{
+    if (vendor == "AMD") return IM_COL32(255, 86, 60, 255);
+    if (vendor == "Intel") return IM_COL32(40, 150, 255, 255);
+    if (vendor == "NVIDIA") return IM_COL32(170, 230, 40, 255);
+    return IM_COL32(100, 210, 255, 255);
+}
+
+void SplitDeviceName(const std::string& full, std::string& vendor, std::string& model)
+{
+    std::string s = full;
+    auto erase = [&](const char* what) { size_t p; while ((p = s.find(what)) != std::string::npos) s.erase(p, std::strlen(what)); };
+    erase("(R)"); erase("(TM)"); erase("(tm)"); erase(" Processor"); erase(" CPU");
+    // "13th Gen Intel Core i9-14900HX" -> drop the generation prefix
+    const size_t gen = s.find("Gen ");
+    if (gen != std::string::npos && gen < 8) s.erase(0, gen + 4);
+    // "... @ 3.60GHz" and "... 24-Core"
+    size_t at = s.find(" @");
+    if (at != std::string::npos) s.erase(at);
+    size_t core = s.find("-Core");
+    if (core != std::string::npos) { size_t sp = s.rfind(' ', core); if (sp != std::string::npos) s.erase(sp); }
+    vendor.clear();
+    for (const char* v : { "AMD", "Intel", "NVIDIA", "Microsoft", "Qualcomm" }) {
+        const size_t p = s.find(v);
+        if (p != std::string::npos) { vendor = v; s.erase(p, std::strlen(v)); break; }
+    }
+    while (!s.empty() && s.front() == ' ') s.erase(0, 1);
+    while (!s.empty() && s.back() == ' ') s.pop_back();
+    size_t dbl;
+    while ((dbl = s.find("  ")) != std::string::npos) s.erase(dbl, 1);
+    model = s.empty() ? full : s;
+}
+
+namespace {
+
+void CircuitTraces(ImDrawList* dl, ImVec2 a, ImVec2 b, float s, ImU32 acc, float A, float time, unsigned seed)
+{
+    dl->PushClipRect(a, b, true);
+    for (int i = 0; i < 16; ++i) {
+        const unsigned h = Hash(seed + i * 977u);
+        float x = a.x + (h & 1023) / 1023.0f * (b.x - a.x);
+        float y = a.y + ((h >> 10) & 1023) / 1023.0f * (b.y - a.y);
+        const float len1 = (20 + (h >> 20 & 63)) * s, len2 = (14 + (h >> 26 & 31)) * s;
+        const float pulse = 0.5f + 0.5f * std::sin(time * 2.0f + i);
+        const ImU32 col = WithAlpha(acc, (0.10f + 0.10f * pulse) * A);
+        const ImVec2 p1(x + len1, y), p2(x + len1 + len2 * 0.7f, y + ((h & 1) ? len2 : -len2) * 0.7f);
+        dl->AddLine(ImVec2(x, y), p1, col, 1.2f * s);
+        dl->AddLine(p1, p2, col, 1.2f * s);
+        dl->AddCircleFilled(p2, 2.2f * s, col);
+    }
+    dl->PopClipRect();
+}
+
+void HardwareText(ImDrawList* dl, ImVec2 topLeft, float maxW, float s, float A, ImU32 acc,
+                  const std::string& vendor, const std::string& model, const char* line1, const char* line2)
+{
+    std::string up = vendor;
+    for (char& ch : up) ch = (char)toupper((unsigned char)ch);
+    if (up.empty()) up = "PROCESSOR";
+    ImFont* uif = g_fonts.ui ? g_fonts.ui : ImGui::GetFont();
+    dl->AddText(uif, 15 * s, topLeft, WithAlpha(acc, A), up.c_str());
+    TextStyle ts;
+    ts.font = g_fonts.heavy;
+    ts.size = 30 * s;
+    ts.top = Col(255, 255, 255); ts.bottom = Col(190, 196, 210);
+    ts.shadow = Col(0, 0, 0, 0.6f); ts.shadowOff = ImVec2(2 * s, 3 * s);
+    // Wrap the model name onto two lines if needed, shrinking to fit.
+    std::string l1 = model, l2;
+    if (TextSize(ts, model.c_str()).x > maxW) {
+        const size_t mid = model.size() / 2;
+        size_t cut = model.rfind(' ', mid);
+        if (cut == std::string::npos || cut == 0) cut = model.find(' ', mid);
+        if (cut != std::string::npos) { l1 = model.substr(0, cut); l2 = model.substr(cut + 1); }
+    }
+    const float w1 = TextSize(ts, l1.c_str()).x, w2 = l2.empty() ? 0 : TextSize(ts, l2.c_str()).x;
+    const float widest = std::max(w1, w2);
+    if (widest > maxW) ts.size *= maxW / widest;
+    const float lh = ts.size * 1.05f;
+    float y = topLeft.y + 22 * s;
+    FancyText(dl, ImVec2(topLeft.x + TextSize(ts, l1.c_str()).x * 0.5f, y + lh * 0.5f), l1.c_str(), ts, A);
+    if (!l2.empty()) { y += lh; FancyText(dl, ImVec2(topLeft.x + TextSize(ts, l2.c_str()).x * 0.5f, y + lh * 0.5f), l2.c_str(), ts, A); }
+    y += lh + 6 * s;
+    dl->AddText(uif, 14 * s, ImVec2(topLeft.x, y), Col(220, 224, 235, 0.85f * A), line1);
+    if (line2 && *line2) dl->AddText(uif, 13 * s, ImVec2(topLeft.x, y + 17 * s), Col(180, 186, 200, 0.7f * A), line2);
+}
+
+void DrawCpuBody(ImDrawList* dl, const CpuCardData& d, ImVec2 c, float s, float A, float shine, float time)
+{
+    const ImVec2 a(c.x - kBadgeW * s * 0.5f, c.y - kBadgeH * s * 0.5f), b(c.x + kBadgeW * s * 0.5f, c.y + kBadgeH * s * 0.5f);
+    const ImU32 acc = VendorAccent(d.vendor);
+    dl->AddRectFilled(ImVec2(a.x + 6 * s, a.y + 8 * s), ImVec2(b.x + 6 * s, b.y + 8 * s), Col(0, 0, 0, 0.35f * A), 14 * s);
+    GradRect(dl, a, b, 14 * s, Col(34, 36, 44), Col(12, 13, 17), A);
+    CircuitTraces(dl, a, b, s, acc, A, time, 1234u);
+
+    // Chip package: substrate with gold contacts, and the dies (L3 domains) on top.
+    const float P = 128 * s;
+    const ImVec2 pa(a.x + 16 * s, c.y - P * 0.5f), pb(pa.x + P, pa.y + P);
+    dl->AddRectFilled(ImVec2(pa.x + 3 * s, pa.y + 4 * s), ImVec2(pb.x + 3 * s, pb.y + 4 * s), Col(0, 0, 0, 0.5f * A), 8 * s);
+    GradRect(dl, pa, pb, 8 * s, Col(22, 70, 58), Col(8, 34, 28), A);
+    for (int i = 0; i < 14; ++i) {                                  // contact pads around the edge
+        const float t = (i + 0.5f) / 14.0f;
+        const ImU32 gold = Col(230, 190, 90, 0.9f * A);
+        dl->AddRectFilled(ImVec2(pa.x + P * t - 2 * s, pa.y + 2 * s), ImVec2(pa.x + P * t + 2 * s, pa.y + 6 * s), gold);
+        dl->AddRectFilled(ImVec2(pa.x + P * t - 2 * s, pb.y - 6 * s), ImVec2(pa.x + P * t + 2 * s, pb.y - 2 * s), gold);
+        dl->AddRectFilled(ImVec2(pa.x + 2 * s, pa.y + P * t - 2 * s), ImVec2(pa.x + 6 * s, pa.y + P * t + 2 * s), gold);
+        dl->AddRectFilled(ImVec2(pb.x - 6 * s, pa.y + P * t - 2 * s), ImVec2(pb.x - 2 * s, pa.y + P * t + 2 * s), gold);
+    }
+    // Lay the L3 domains out as dies in a near-square grid.
+    const int groups = std::max(1, d.groups);
+    const int cols = (int)std::ceil(std::sqrt((double)groups));
+    const int rows = (groups + cols - 1) / cols;
+    const float inner = P - 22 * s, gap = 5 * s;
+    const float dw = (inner - gap * (cols - 1)) / cols, dh = (inner - gap * (rows - 1)) / rows;
+    for (int g = 0; g < groups; ++g) {
+        const int gx = g % cols, gy = g / cols;
+        const ImVec2 da(pa.x + 11 * s + gx * (dw + gap), pa.y + 11 * s + gy * (dh + gap)), db(da.x + dw, da.y + dh);
+        const int v0 = dl->VtxBuffer.Size;                           // iridescent silicon
+        dl->AddRectFilled(da, db, Col(255, 255, 255, A), 2.5f * s);
+        ImGui::ShadeVertsLinearColorGradientKeepAlpha(dl, v0, dl->VtxBuffer.Size, da, db,
+            Hsv(0.62f + 0.04f * std::sin(time + g), 0.45f, 0.30f, 1), Hsv(0.80f + 0.05f * std::sin(time * 0.7f + g), 0.40f, 0.20f, 1));
+        dl->AddRect(da, db, Col(255, 255, 255, 0.18f * A), 2.5f * s);
+        // cores of this die
+        std::vector<int> cores;
+        for (int k = 0; k < (int)d.coreGroup.size(); ++k) if (d.coreGroup[k] == g) cores.push_back(k);
+        const int n = std::max(1, (int)cores.size());
+        const int cc = (int)std::ceil(std::sqrt(n * dw / std::max(dh, 1.0f)));
+        const int cr = (n + cc - 1) / cc;
+        const float cw = (dw - 4 * s) / cc, ch = (dh - 4 * s) / cr;
+        for (int k = 0; k < (int)cores.size(); ++k) {
+            const int core = cores[k];
+            const ImVec2 ca(da.x + 2 * s + (k % cc) * cw + 1 * s, da.y + 2 * s + (k / cc) * ch + 1 * s);
+            const ImVec2 cb(ca.x + cw - 2 * s, ca.y + ch - 2 * s);
+            const float load = core < (int)d.load.size() ? d.load[core] : 0.0f;
+            const bool eCore = core < (int)d.coreEff.size() && d.hybrid && d.coreEff[core] == 0;
+            const ImU32 lit = eCore ? Mix32(acc, Col(120, 220, 255), 0.6f) : acc;
+            dl->AddRectFilled(ca, cb, Mix32(Col(60, 62, 72, A), WithAlpha(lit, A), Clamp01(load)), 1.2f * s);
+            if (load > 0.05f) dl->AddRect(ImVec2(ca.x - 1, ca.y - 1), ImVec2(cb.x + 1, cb.y + 1), WithAlpha(lit, 0.5f * load * A), 1.5f * s);
+        }
+    }
+    dl->AddRect(pa, pb, Col(255, 255, 255, 0.12f * A), 8 * s);
+
+    char l1[96], l2[96];
+    std::snprintf(l1, sizeof(l1), "%d CORES  \xC2\xB7  %d THREADS  \xC2\xB7  %d L3", d.cores, d.threads, d.groups);
+    std::snprintf(l2, sizeof(l2), "%s", d.extra.c_str());
+    HardwareText(dl, ImVec2(pb.x + 18 * s, a.y + 16 * s), b.x - pb.x - 32 * s, s, A, acc, d.vendor, d.model, l1, l2);
+    // supported mode dots
+    for (int i = 0; i < (int)d.tierDots.size(); ++i)
+        dl->AddCircleFilled(ImVec2(pb.x + 22 * s + i * 11 * s, b.y - 16 * s), 3.6f * s, WithAlpha(d.tierDots[i], A));
+    dl->AddRect(a, b, WithAlpha(acc, 0.75f * A), 14 * s, 0, 1.6f * s);
+    Shine(dl, a, b, s, shine, A);
+}
+
+void Fan(ImDrawList* dl, ImVec2 c, float r, float angle, ImU32 acc, float A, float s)
+{
+    dl->AddCircleFilled(c, r, Col(10, 11, 14, A), 48);
+    dl->AddCircle(c, r, Col(255, 255, 255, 0.15f * A), 48, 1.5f * s);
+    for (int i = 0; i < 9; ++i) {                                    // swept blades
+        const float t0 = angle + i * 6.2831853f / 9;
+        auto P = [&](float rr, float off) { return ImVec2(c.x + std::cos(t0 + off) * rr, c.y + std::sin(t0 + off) * rr); };
+        const ImVec2 q[4] = { P(r * 0.28f, 0.0f), P(r * 0.93f, 0.28f), P(r * 0.93f, 0.52f), P(r * 0.28f, 0.30f) };
+        dl->AddQuadFilled(q[0], q[1], q[2], q[3], Col(70, 74, 86, 0.95f * A));
+    }
+    dl->AddCircleFilled(c, r * 0.3f, Col(30, 32, 38, A), 32);
+    dl->AddCircle(c, r * 0.3f, WithAlpha(acc, 0.9f * A), 32, 2 * s);
+    dl->AddCircleFilled(c, r * 0.12f, WithAlpha(acc, A), 16);
+}
+
+void DrawGpuBody(ImDrawList* dl, const GpuCardData& d, ImVec2 c, float s, float A, float shine, float time)
+{
+    const ImVec2 a(c.x - kBadgeW * s * 0.5f, c.y - kBadgeH * s * 0.5f), b(c.x + kBadgeW * s * 0.5f, c.y + kBadgeH * s * 0.5f);
+    const ImU32 acc = VendorAccent(d.vendor);
+    dl->AddRectFilled(ImVec2(a.x + 6 * s, a.y + 8 * s), ImVec2(b.x + 6 * s, b.y + 8 * s), Col(0, 0, 0, 0.35f * A), 14 * s);
+    GradRect(dl, a, b, 14 * s, Col(30, 32, 40), Col(10, 11, 15), A);
+    CircuitTraces(dl, a, b, s, acc, A, time, 777u);
+
+    // The card: shroud with accent stripes, three fans, gold PCIe fingers.
+    const ImVec2 ca(a.x + 14 * s, a.y + 22 * s), cb(a.x + 222 * s, b.y - 30 * s);
+    GradRect(dl, ca, cb, 10 * s, Col(56, 60, 72), Col(24, 26, 32), A);
+    dl->PushClipRect(ca, cb, true);
+    for (int i = 0; i < 3; ++i) {
+        const float x = ca.x + (40 + i * 16) * s;
+        dl->AddQuadFilled(ImVec2(x, ca.y), ImVec2(x + 8 * s, ca.y), ImVec2(x - 30 * s, cb.y), ImVec2(x - 38 * s, cb.y), WithAlpha(acc, (0.55f - i * 0.15f) * A));
+    }
+    dl->PopClipRect();
+    dl->AddRect(ca, cb, Col(255, 255, 255, 0.18f * A), 10 * s, 0, 1.2f * s);
+    const float spin = time * (1.5f + 10.0f * d.activity);
+    const float fr = (cb.y - ca.y) * 0.40f;
+    for (int i = 0; i < 3; ++i)
+        Fan(dl, ImVec2(ca.x + (cb.x - ca.x) * (0.2f + 0.3f * i), (ca.y + cb.y) * 0.5f), fr, spin + i * 0.7f, acc, A, s);
+    for (int i = 0; i < 22; ++i) {                                  // PCIe edge fingers
+        const float x = ca.x + 30 * s + i * 6.2f * s;
+        if (i == 5) continue;                                        // the key notch
+        dl->AddRectFilled(ImVec2(x, cb.y + 1 * s), ImVec2(x + 4 * s, cb.y + 10 * s), Col(232, 188, 80, 0.95f * A), 1 * s);
+    }
+    // RGB strip along the top edge, breathing with activity
+    {
+        const int v0 = dl->VtxBuffer.Size;
+        dl->AddRectFilled(ImVec2(ca.x + 12 * s, ca.y - 5 * s), ImVec2(cb.x - 12 * s, ca.y - 2 * s), Col(255, 255, 255, A), 2 * s);
+        ImGui::ShadeVertsLinearColorGradientKeepAlpha(dl, v0, dl->VtxBuffer.Size, ImVec2(ca.x, 0), ImVec2(cb.x, 0),
+                                                      Hsv(time * 0.1f, 0.8f, 1, 1), Hsv(time * 0.1f + 0.4f, 0.8f, 1, 1));
+    }
+
+    char l1[96];
+    // Drivers report a little under the marketed size (e.g. 31.5 GB on a 32 GB card).
+    if (d.vramMB >= 1024) std::snprintf(l1, sizeof(l1), "%.0f GB VRAM", std::ceil(d.vramMB / 1024.0 - 0.25));
+    else std::snprintf(l1, sizeof(l1), "%s", "Graphics");
+    HardwareText(dl, ImVec2(cb.x + 18 * s, a.y + 16 * s), b.x - cb.x - 32 * s, s, A, acc, d.vendor, d.model, l1, d.apis.c_str());
+
+    // Compute-unit grid lighting up in waves while a GPU mode runs
+    const int gc = 20, gr = 2;
+    const float gx0 = cb.x + 18 * s, gy0 = b.y - 17 * s, cell = (b.x - 32 * s - gx0) / gc;
+    for (int y = 0; y < gr; ++y)
+        for (int x = 0; x < gc; ++x) {
+            const float wave = 0.5f + 0.5f * std::sin(time * 6.0f - x * 0.6f + y * 1.3f);
+            const float lit = d.activity * (0.35f + 0.65f * wave);
+            const ImVec2 p0(gx0 + x * cell, gy0 + y * cell * 0.85f);
+            dl->AddRectFilled(p0, ImVec2(p0.x + cell * 0.72f, p0.y + cell * 0.6f), Mix32(Col(60, 62, 72, A), WithAlpha(acc, A), lit), 1 * s);
+        }
+    dl->AddRect(a, b, WithAlpha(acc, 0.75f * A), 14 * s, 0, 1.6f * s);
+    Shine(dl, a, b, s, shine, A);
+}
+
+} // namespace
+
+void DrawCpuCard(ImDrawList* dl, const CpuCardData& d, ImVec2 c, float s, float A, float shine, float time, const BadgeFx& fx)
+{
+    DrawCardFx(dl, c, s, A, shine, time, fx, VendorAccent(d.vendor),
+               [&](float alpha, float sh) { DrawCpuBody(dl, d, c, s, alpha, sh, time); });
+}
+
+void DrawGpuCard(ImDrawList* dl, const GpuCardData& d, ImVec2 c, float s, float A, float shine, float time, const BadgeFx& fx)
+{
+    DrawCardFx(dl, c, s, A, shine, time, fx, VendorAccent(d.vendor),
+               [&](float alpha, float sh) { DrawGpuBody(dl, d, c, s, alpha, sh, time); });
+}
+
+// ===========================================================================
+// "Mode engaged" animation
+// ===========================================================================
 void BadgeAnimator::Trigger(Tier t)
 {
     if (has_ && t == tier_) return;
@@ -462,38 +905,132 @@ void BadgeAnimator::Draw(ImDrawList* dl, ImVec2 vpMin, ImVec2 vpSize, float dt, 
 {
     if (!has_) return;
     t_ += dt;
-    const float bigS = std::fmin(1.35f, vpSize.x * 0.6f / kBadgeW);
-    const float dockS = 0.5f;
+    const ImU32 acc = TierAccent(tier_);
+    const float bigS = std::fmin(1.4f, vpSize.x * 0.55f / kBadgeW);
+    const float dockS = 0.48f;
     const ImVec2 mid(vpMin.x + vpSize.x * 0.5f, vpMin.y + vpSize.y * 0.42f);
-    const ImVec2 dock(vpMin.x + vpSize.x - kBadgeW * dockS * 0.5f - 18, vpMin.y + kBadgeH * dockS * 0.5f + 18);
+    const ImVec2 dock(vpMin.x + vpSize.x - kBadgeW * dockS * 0.5f - 22, vpMin.y + kBadgeH * dockS * 0.5f + 22);
+    const ImVec2 vpMax(vpMin.x + vpSize.x, vpMin.y + vpSize.y);
 
-    const float tIn = 0.45f, tHold = 1.6f, tFly = 2.1f;
+    const float tIn = 0.65f, tHold = 2.1f, tFly = 2.65f;
+    BadgeFx fx;
+
+    if (t_ < tFly) {
+        // Dim the scene, with an accent-coloured bloom behind the hero badge.
+        const float d = t_ < tHold ? Clamp01(t_ / 0.25f) : 1 - (t_ - tHold) / (tFly - tHold);
+        dl->AddRectFilled(vpMin, vpMax, Col(0, 0, 0, 0.45f * d));
+        for (int i = 8; i >= 1; --i)
+            dl->AddCircleFilled(mid, kBadgeW * bigS * 0.12f * i, WithAlpha(acc, 0.035f * d), 64);
+    }
+
+    if (t_ < tHold) {
+        // God rays rotating behind the badge
+        const float ra = Clamp01(t_ / 0.3f) * Clamp01((tHold - t_) / 0.4f);
+        const float R = vpSize.x * 0.75f;
+        for (int i = 0; i < 18; ++i) {
+            const float ang = i * 0.349f + time * 0.25f;
+            const float w = 0.07f + 0.03f * std::sin(i * 1.7f);
+            const ImVec2 p1(mid.x + std::cos(ang - w) * R, mid.y + std::sin(ang - w) * R);
+            const ImVec2 p2(mid.x + std::cos(ang + w) * R, mid.y + std::sin(ang + w) * R);
+            const int v0 = dl->VtxBuffer.Size;
+            dl->AddTriangleFilled(mid, p1, p2, IM_COL32_WHITE);
+            // fade from centre outward
+            for (int k = v0; k < dl->VtxBuffer.Size; ++k) {
+                ImDrawVert& v = dl->VtxBuffer[k];
+                const bool centre = std::fabs(v.pos.x - mid.x) < 1 && std::fabs(v.pos.y - mid.y) < 1;
+                v.col = centre ? WithAlpha(Mix32(acc, IM_COL32_WHITE, 0.3f), 0.20f * ra) : WithAlpha(acc, 0.0f);
+            }
+        }
+    }
+
+    // Shockwave rings and particle burst once the card has flipped to face us.
+    const float tb = t_ - 0.28f;
+    if (tb > 0 && tb < 1.4f) {
+        for (int ring = 0; ring < 2; ++ring) {
+            const float rt = tb - ring * 0.12f;
+            if (rt <= 0 || rt > 0.8f) continue;
+            const float p = rt / 0.8f;
+            dl->AddCircle(mid, kBadgeW * bigS * (0.35f + p * 0.9f), WithAlpha(ring ? acc : IM_COL32_WHITE, 0.6f * (1 - p)), 128, (6 - ring * 2) * (1 - p) + 1);
+        }
+        for (int i = 0; i < 90; ++i) {
+            const unsigned h = Hash(i * 7919u + (unsigned)tier_ * 104729u);
+            const float ang = (h & 4095) / 4095.0f * 6.2831853f;
+            const float spd = (380 + (h >> 12 & 511)) * bigS;
+            const float life = 0.7f + (h >> 21 & 255) / 255.0f * 0.7f;
+            if (tb > life) continue;
+            const float k = tb / life;
+            const ImVec2 dir(std::cos(ang), std::sin(ang));
+            const ImVec2 p(mid.x + dir.x * spd * tb, mid.y + dir.y * spd * tb + 260 * tb * tb);
+            const ImVec2 tail(p.x - dir.x * spd * 0.03f, p.y - dir.y * spd * 0.03f);
+            const ImU32 col = (h & 3) ? acc : IM_COL32_WHITE;
+            dl->AddLine(tail, p, WithAlpha(col, (1 - k) * 0.8f), (2.5f - 1.5f * k) * bigS);
+            if ((h & 7) == 0) Star(dl, p, (6 - 4 * k) * bigS, WithAlpha(IM_COL32_WHITE, 1 - k));
+        }
+    }
+
     ImVec2 pos; float sc, alpha = 1, shine = -1;
     if (t_ < tIn) {
-        const float p = t_ / tIn;
-        pos = mid; sc = bigS * (0.25f + 0.75f * EaseOutBack(p)); alpha = Clamp01(p * 2);
-        // shockwave ring
-        const float r = (kBadgeW * 0.35f + p * kBadgeW * 0.6f) * bigS;
-        dl->AddCircle(mid, r, Col(255, 255, 255, 0.5f * (1 - p)), 96, 6 * (1 - p) + 1);
-        dl->AddRectFilled(vpMin, ImVec2(vpMin.x + vpSize.x, vpMin.y + vpSize.y), Col(255, 255, 255, 0.10f * (1 - p)));
+        // 3D flip-in: from edge-on to facing us, overshooting slightly
+        const float p = Clamp01(t_ / tIn);
+        pos = mid; sc = bigS * (0.55f + 0.45f * EaseOutBack(p));
+        fx.yaw = (1.0f - EaseOutBack(p)) * 1.45f;
+        fx.pitch = (1.0f - p) * -0.25f;
+        alpha = Clamp01(p * 3);
+        fx.glow = p; fx.holo = 1; fx.reflection = true;
+        if (t_ < 0.12f) dl->AddRectFilled(vpMin, vpMax, Col(255, 255, 255, 0.35f * (1 - t_ / 0.12f)));
     } else if (t_ < tHold) {
-        pos = mid; sc = bigS; shine = (t_ - tIn) / 0.8f;
+        const float h = t_ - tIn;
+        pos = mid; sc = bigS;
+        fx.yaw = 0.13f * std::sin(h * 2.2f);
+        fx.pitch = 0.06f * std::sin(h * 1.7f + 1.0f);
+        fx.glow = 1; fx.holo = 0.9f; fx.sparkle = 1; fx.reflection = true;
+        shine = (t_ - tIn) / 0.9f;
     } else if (t_ < tFly) {
         const float p = EaseInOut((t_ - tHold) / (tFly - tHold));
         pos = Lerp(mid, dock, p); sc = bigS + (dockS - bigS) * p;
+        fx.yaw = -0.3f * std::sin(p * 3.14159f);
+        fx.glow = 1 - p * 0.6f; fx.holo = 0.5f;
+        // motion trail ghosts
+        for (int g = 3; g >= 1; --g) {
+            const float pg = EaseInOut(Clamp01((t_ - tHold - g * 0.035f) / (tFly - tHold)));
+            BadgeFx gf; gf.yaw = fx.yaw; gf.comet = false;
+            DrawBadgeFx(dl, tier_, Lerp(mid, dock, pg), bigS + (dockS - bigS) * pg, 0.12f * g, -1, time, gf);
+        }
     } else {
         pos = dock; sc = dockS;
-        const float cyc = std::fmod(t_ - tFly, 7.0f);
+        const float h = t_ - tFly;
+        fx.yaw = 0.08f * std::sin(h * 1.3f);
+        fx.glow = 0.45f; fx.holo = 0.35f; fx.sparkle = 0.6f;
+        const float cyc = std::fmod(h, 7.0f);
         shine = cyc < 0.9f ? cyc / 0.9f : -1;
     }
 
-    if (t_ < tFly) {   // dim the fractal behind the hero badge
-        const float d = t_ < tHold ? Clamp01(t_ / tIn) : 1 - (t_ - tHold) / (tFly - tHold);
-        dl->AddRectFilled(vpMin, ImVec2(vpMin.x + vpSize.x, vpMin.y + vpSize.y), Col(0, 0, 0, 0.35f * d));
-    }
-    DrawBadge(dl, tier_, pos, sc, alpha, shine, time);
-    if (t_ > tIn * 0.6f && t_ < tHold) {
-        const float k = Clamp01((t_ - tIn * 0.6f) * 4) * Clamp01((tHold - t_) * 5);
-        Caption(dl, ImVec2(mid.x, mid.y + kBadgeH * bigS * 0.5f + 34), "M O D E    E N G A G E D", 22, Col(255, 255, 255), k);
+    DrawBadgeFx(dl, tier_, pos, sc, alpha, shine, time, fx);
+
+    // Caption: letters fade/slide in one by one, then a tagline in the accent colour.
+    if (t_ > tIn * 0.5f && t_ < tHold) {
+        const float out = Clamp01((tHold - t_) * 4);
+        const char* cap = "M O D E   E N G A G E D";
+        ImFont* f = g_fonts.ui ? g_fonts.ui : ImGui::GetFont();
+        const float fs = 26.0f * std::max(1.0f, bigS);
+        const ImVec2 total = f->CalcTextSizeA(fs, FLT_MAX, 0, cap);
+        float x = mid.x - total.x * 0.5f;
+        const float y = mid.y + kBadgeH * bigS * 0.5f + kBadgeH * bigS * 0.55f;
+        const int n = (int)std::strlen(cap);
+        for (int i = 0; i < n; ++i) {
+            const char ch[2] = { cap[i], 0 };
+            const float w = f->CalcTextSizeA(fs, FLT_MAX, 0, ch).x;
+            const float k = Clamp01((t_ - tIn * 0.5f - i * 0.025f) * 6) * out;
+            if (k > 0) {
+                dl->AddText(f, fs, ImVec2(x, y + (1 - k) * 14 + 1), WithAlpha(acc, 0.6f * k), ch);
+                dl->AddText(f, fs, ImVec2(x, y + (1 - k) * 14), Col(255, 255, 255, k), ch);
+            }
+            x += w;
+        }
+        const TierInfo& ti = GetTier(tier_);
+        char tag[128];
+        std::snprintf(tag, sizeof(tag), "%s  \xC2\xB7  %s  \xC2\xB7  %s", ti.year, ti.lanes, ti.vendor);
+        const float k2 = Clamp01((t_ - tIn - 0.35f) * 4) * out;
+        Caption(dl, ImVec2(mid.x, y + fs * 1.65f), tag, fs * 0.72f, acc, k2);
     }
 }

@@ -8,8 +8,9 @@ static const TierInfo kTiers[kTierCount] = {
       "64-bit integer SIMD, hand-written MASM. Fixed point only - watch it go blocky when you zoom.",
       kernel_mmx, 1.0 / 4096.0, { "MMX" } },
     { Tier::AMD3DNow, "3DNow!", "1998", "AMD", "2 x FP32", "FP32",
-      "AMD's first floating point SIMD. Removed after the Phenom II era; no kernel (nothing you own can run it).",
-      nullptr, 1e-7, { "3DNow!" } },
+      "AMD's first floating point SIMD: 2 x FP32 in MMX registers, hand-written MASM (PFMUL/PFADD/PFCMPGT). "
+      "Runs on K6-2 to Phenom II only - removed from Bulldozer onwards.",
+      kernel_3dnow, 1.2e-7, { "3DNow!", "MMX" } },
     { Tier::SSE,     "SSE",     "1999", "Intel + AMD", "4 x FP32",  "FP32",
       "128-bit XMM registers, single precision only. Counters kept in float lanes.",
       kernel_sse, 1.2e-7, { "SSE" } },
@@ -80,7 +81,7 @@ bool TierSupported(Tier t, const CpuFeatures& f, const GpuCaps& g)
     switch (t) {
     case Tier::Scalar:    return true;
     case Tier::MMX:       return f.mmx;
-    case Tier::AMD3DNow:  return false;   // no kernel: detection shown on the feature wall
+    case Tier::AMD3DNow:  return f.amd3dnow && f.mmx;
     case Tier::SSE:       return f.sse;
     case Tier::SSE2:      return f.sse2;
     case Tier::SSE3:      return f.sse3;
