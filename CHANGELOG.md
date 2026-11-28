@@ -10,6 +10,8 @@ self-tests the exe, and publishes the release with this section as its notes.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-11-28
+
 ### Added
 - **3DNow! kernel.** It is hand-written MASM using `PFMUL`/`PFADD`/`PFSUB`/`PFCMPGT`, with two FP32 pixels per MMX register, and runs on K6-2 through Phenom II. No modern CPU or emulator can execute 3DNow!, so `--selftest` instead checks the same instruction sequence translated one-for-one into SSE.
 - **AMX in the Extensions Lab.**
@@ -79,7 +81,8 @@ self-tests the exe, and publishes the release with this section as its notes.
 - Benchmark over all modes, with CSV export and cross-machine comparison.
 - `--selftest` correctness checks and `--capture` screenshots.
 
-[Unreleased]: https://github.com/3nz0fred/simd-showcase/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/3nz0fred/simd-showcase/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/3nz0fred/simd-showcase/releases/tag/v0.4.0
 [0.3.0]: https://github.com/3nz0fred/simd-showcase/releases/tag/v0.3.0
 [0.2.0]: https://github.com/3nz0fred/simd-showcase/commit/7b7caf7
 [0.1.0]: https://github.com/3nz0fred/simd-showcase/commit/1e2d65e
