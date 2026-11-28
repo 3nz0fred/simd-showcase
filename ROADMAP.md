@@ -45,5 +45,21 @@ them off or move them to "Done" when they ship.
   - They can come from the CUDA attributes or vendor tables.
 - [ ] An option to switch between this "die view" and the current spinning-fans card, which stays the default look. Remember the choice between sessions.
 
+### Low-precision number formats, FP32 down to the smallest NVIDIA supports
+- [ ] New GPU precision modes stepping down from FP32: TF32, FP16, BF16, FP8 (E4M3 / E5M2), FP6 (E3M2 / E2M3) and FP4 (E2M1, plus the block-scaled NVFP4 / MXFP4 variants on Blackwell). The exact list to be confirmed against the RTX 5090 (sm_120) and the driver's PTX support.
+  - **The catch:** the general-purpose CUDA cores only do arithmetic in FP64, FP32 and FP16/BF16. FP16 and BF16 come as packed pairs, two values per instruction. FP8, FP6 and FP4 exist only inside the **tensor cores** (matrix multiply) and in format conversions. So a Mandelbrot iteration can't natively run in FP8 or FP4.
+  - **Fractal side:**
+    - Real FP16 and BF16 Mandelbrot tiers, using hand-written PTX with packed half-precision maths, so two pixels per instruction.
+    - FP8, FP6 and FP4 as clearly labelled *emulated* tiers: the maths runs in FP32 but is rounded to the narrow format after every operation, so you can watch the image fall apart, like the MMX fixed-point tier.
+    - Precision-limit warnings for each format.
+  - **Tensor-core side**, where these formats actually belong:
+    - A "Low-Precision Lab" running matrix multiplies through PTX `mma` instructions in TF32, FP16, BF16, FP8, FP6 and FP4. Same approach as the CUDA tier: driver JIT, no toolkit.
+    - Each format's TFLOPS reported, with results checked against a CPU reference within the format's expected error.
+    - The format bit-layouts drawn as badges.
+  - **CPU counterparts already exist:** AVX512-FP16, AVX512-BF16 and AMX in the Extensions Lab; F16C and BF16 conversions.
+  - **Risks:**
+    - The FP4/FP6 `mma` forms and block scaling are new in PTX. The driver must accept them, so check the PTX ISA version the 5090 driver supports first.
+    - Results can only be verified on Blackwell hardware.
+
 ## Done
 _Moved here when shipped (see the changelog for details)._
