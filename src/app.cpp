@@ -251,6 +251,7 @@ void App::ApplyArgs(const wchar_t* cmd)
     if (s.find(L"--nowall") != std::wstring::npos) showWall_ = false;
     if (s.find(L"--bench") != std::wstring::npos) { showBench_ = true; BenchStart(); }
     if (s.find(L"--lab") != std::wstring::npos) { showLab_ = true; labPending_ = true; }
+    if (s.find(L"--lowp") != std::wstring::npos) { showPrec_ = true; precPending_ = true; }
     const size_t vp = s.find(L"--vis=");
     if (vp != std::wstring::npos) {
         visMode_ = true; visCycle_ = false;
@@ -263,6 +264,7 @@ void App::Shutdown()
     // Let in-flight work finish before the pool and backends are destroyed.
     while ((job_ == Job::Cpu || job_ == Job::Colorize) && !pool_.Done()) Sleep(1);
     if (labThread_.joinable()) labThread_.join();
+    if (precThread_.joinable()) precThread_.join();
     audio_.Stop();
     vis_.Shutdown();
     gpu_.Shutdown();
@@ -334,7 +336,7 @@ std::vector<int> App::AllowedCpus() const
 
 void App::StartJob()
 {
-    if (job_ != Job::Idle || labRunning_ || labPending_ || paused_ || (visMode_ && !benchRunning_)) return;
+    if (job_ != Job::Idle || labRunning_ || labPending_ || precRunning_ || precPending_ || paused_ || (visMode_ && !benchRunning_)) return;
     ApplyThreadSettings();
 
     FractalParams p{};
@@ -596,6 +598,7 @@ void App::Frame()
 
     PollJob();
     if (labPending_ && job_ == Job::Idle && !labRunning_) LabStart();   // lab waits for the in-flight frame
+    if (precPending_ && job_ == Job::Idle && !precRunning_ && !labRunning_) PrecLabStart();
     StartJob();
 
     DrawBackground();
@@ -605,6 +608,7 @@ void App::Frame()
     if (showBench_) UiBenchmark();
     if (showGallery_) UiGallery();
     if (showLab_) UiLab();
+    if (showPrec_) UiPrecisionLab();
     UiHud();
 
     const ImGuiViewport* vp = ImGui::GetMainViewport();
@@ -628,6 +632,7 @@ void App::HandleInput(float dt)
         if (ImGui::IsKeyPressed(ImGuiKey_T, false)) showTiles_ = !showTiles_;
         if (ImGui::IsKeyPressed(ImGuiKey_B, false)) showBench_ = !showBench_;
         if (ImGui::IsKeyPressed(ImGuiKey_L, false)) showLab_ = !showLab_;
+        if (ImGui::IsKeyPressed(ImGuiKey_Q, false)) showPrec_ = !showPrec_;
         if (ImGui::IsKeyPressed(ImGuiKey_V, false)) visMode_ = !visMode_;
         if (ImGui::IsKeyPressed(ImGuiKey_P, false) || ImGui::IsKeyPressed(ImGuiKey_Pause, false)) paused_ = !paused_;
         if (ImGui::IsKeyPressed(ImGuiKey_N, false) && visMode_) { scene_ = (VisScene)(((int)scene_ + 1) % kVisSceneCount); sceneTitleT_ = 0; visCycleT_ = 0; }
@@ -698,6 +703,28 @@ void App::LabStart()
         }
         labCurrent_ = -1;
         labRunning_ = false;
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Low-Precision Lab (tensor cores)
+// ---------------------------------------------------------------------------
+
+void App::PrecLabStart()
+{
+    precPending_ = false;
+    if (precRunning_) return;
+    if (precThread_.joinable()) precThread_.join();
+    {
+        std::lock_guard<std::mutex> lock(precMutex_);
+        precResults_.clear();
+    }
+    precRunning_ = true;
+    precThread_ = std::thread([this] {
+        std::vector<TensorResult> r = RunTensorLab();
+        std::lock_guard<std::mutex> lock(precMutex_);
+        precResults_ = std::move(r);
+        precRunning_ = false;
     });
 }
 

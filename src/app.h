@@ -15,6 +15,7 @@
 #include "ext_lab.h"
 #include "gpu_backend.h"
 #include "gpu_fractal.h"
+#include "tensor_lab.h"
 #include "thread_pool.h"
 #include "tiers.h"
 
@@ -61,6 +62,8 @@ private:
     void UiGallery();
     void UiLab();
     void LabStart();
+    void UiPrecisionLab();
+    void PrecLabStart();
     void UiVisualizerControls();
     void UpdateVisualizer(float dt);
     void DrawVisualizerOverlay();
@@ -170,6 +173,14 @@ private:
     std::atomic<int> labCurrent_{-1};
     std::atomic<bool> labRunning_{false};
     bool labPending_ = false;
+
+    // low-precision lab (tensor-core mma; runs on its own thread, GPU fractal jobs pause meanwhile)
+    bool showPrec_ = false;
+    std::thread precThread_;
+    std::mutex precMutex_;
+    std::vector<TensorResult> precResults_;
+    std::atomic<bool> precRunning_{false};
+    bool precPending_ = false;
 
     float time_ = 0;
 };

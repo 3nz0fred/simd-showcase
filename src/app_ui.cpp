@@ -376,9 +376,10 @@ void App::UiControls()
     Glass::Tile("Benchmark", "B", &showBench_, ts, Glass::kOrange);
     Glass::Tile("Badges", "G", &showGallery_, ts, Glass::kPurple); ImGui::SameLine();
     Glass::Tile("Lab", "L", &showLab_, ts, Glass::kPink);
+    Glass::Tile("Low-Precision Lab", "Q", &showPrec_, ImVec2(ImGui::GetContentRegionAvail().x, ts.y), Glass::kYellow);
     ImGui::Dummy(ImVec2(0, em * 0.2f));
     ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 0.78f);
-    Glass::Secondary("1-9, 0 modes  \xC2\xB7  A auto  \xC2\xB7  Space zoom  \xC2\xB7  T tiles  \xC2\xB7  B bench  \xC2\xB7  L lab");
+    Glass::Secondary("1-9, 0 modes  \xC2\xB7  A auto  \xC2\xB7  Space zoom  \xC2\xB7  T tiles  \xC2\xB7  B bench  \xC2\xB7  L lab  \xC2\xB7  Q low-prec");
     ImGui::PopFont();
     (void)dl;
     Glass::End();
@@ -763,6 +764,185 @@ void App::UiLab()
             }
             ImGui::TableNextColumn();
             Glass::Capsule(r.verified ? "OK" : "FAIL", r.verified ? Glass::kGreen : Glass::kRed, true);
+        }
+        ImGui::EndTable();
+    }
+    Glass::End();
+}
+
+// ---------------------------------------------------------------------------
+// Low-Precision Lab: tensor-core throughput per number format, the formats'
+// bit layouts, and how deep each CUDA-core fractal precision can zoom.
+// ---------------------------------------------------------------------------
+static void DrawBitLayout(ImDrawList* dl, ImVec2 p, float cell, float h, int bits, int expBits, int manBits)
+{
+    const int sign = bits - expBits - manBits;   // 1 for every format here
+    const float gap = std::max(1.0f, cell * 0.12f);
+    for (int b = 0; b < bits; ++b) {
+        const ImU32 col = b < sign ? Glass::kRed : (b < sign + expBits ? Glass::kTeal : Glass::kPurple);
+        const ImVec2 a(p.x + b * cell, p.y), z(a.x + cell - gap, p.y + h);
+        dl->AddRectFilled(a, z, Glass::Alpha(col, 0.55f), cell * 0.18f);
+        dl->AddRect(a, z, Glass::Alpha(col, 0.95f), cell * 0.18f);
+    }
+}
+
+void App::UiPrecisionLab()
+{
+    const float em = Glass::Em();
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(ImVec2(vp->Size.x * 0.5f, vp->Size.y * 0.5f), ImGuiCond_FirstUseEver, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(em * 54, std::min(em * 52, vp->Size.y - 40)), ImGuiCond_FirstUseEver);
+    Glass::Begin("Low-Precision Lab", &showPrec_, 0,
+                 "Tensor-core matrix multiplies from TF32 down to 4-bit floats, checked against a CPU reference. FP32 accumulate.",
+                 Glass::kYellow);
+    if (precRunning_) Glass::Capsule("Running on the tensor cores...", Glass::kYellow);
+    else if (Glass::Button("Run tensor-core tests", true, em * 12, Glass::kYellow)) precPending_ = true;
+    ImGui::SameLine();
+    {
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        const float c = em * 0.55f, y = p.y + em * 0.35f;
+        const struct { const char* t; ImU32 col; } keys[] = { { "sign", Glass::kRed }, { "exponent", Glass::kTeal }, { "mantissa", Glass::kPurple } };
+        float x = p.x + em * 0.5f;
+        for (auto& k : keys) {
+            dl->AddRectFilled(ImVec2(x, y), ImVec2(x + c, y + c), Glass::Alpha(k.col, 0.75f), c * 0.2f);
+            dl->AddText(ImVec2(x + c + 4, y + (c - ImGui::GetFontSize()) * 0.5f), IM_COL32(220, 220, 230, 255), k.t);
+            x += c + 10 + ImGui::CalcTextSize(k.t).x + em;
+        }
+        ImGui::Dummy(ImVec2(x - p.x, em * 1.2f));
+    }
+
+    std::vector<TensorResult> results;
+    { std::lock_guard<std::mutex> lock(precMutex_); results = precResults_; }
+    double maxTf = 1;
+    for (auto& r : results) if (r.supported) maxTf = std::max(maxTf, r.tflops);
+
+    const auto& formats = TensorFormats();
+    const float rowH = em * 1.7f;
+    const float tableH = rowH * (formats.size() + 1.4f);
+    if (ImGui::BeginTable("lowp", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingFixedFit, ImVec2(0, tableH))) {
+        ImGui::TableSetupColumn("Format", ImGuiTableColumnFlags_WidthFixed, em * 6.5f);
+        ImGui::TableSetupColumn("Bit layout", ImGuiTableColumnFlags_WidthFixed, em * 14.0f);
+        ImGui::TableSetupColumn("Tensor-core throughput", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, em * 3.2f);
+        ImGui::TableHeadersRow();
+        for (const TensorFormat& f : formats) {
+            const TensorResult* r = nullptr;
+            for (auto& x : results) if (std::strcmp(x.format.name, f.name) == 0) r = &x;
+            const bool scaled = std::strstr(f.name, "MX") || std::strstr(f.name, "NV");
+            ImGui::TableNextRow(0, rowH);
+            ImGui::TableNextColumn();
+            Glass::Capsule(f.name, r && r->supported ? Glass::kYellow : IM_COL32(150, 150, 160, 255));
+            if (ImGui::IsItemHovered()) {
+                ImGui::BeginTooltip();
+                ImGui::PushTextWrapPos(em * 26);
+                ImGui::Text("%s  -  %d bits: 1 sign, %d exponent, %d mantissa", f.name, f.bits, f.expBits, f.manBits);
+                ImGui::TextUnformatted(f.blurb);
+                if (r) {
+                    if (!r->instruction.empty()) Glass::Secondary("%s", r->instruction.c_str());
+                    if (r->supported) Glass::Secondary("max relative error vs CPU: %.2e", r->maxRelErr);
+                    if (!r->note.empty()) Glass::Secondary("%s", r->note.c_str());
+                }
+                ImGui::PopTextWrapPos();
+                ImGui::EndTooltip();
+            }
+            ImGui::TableNextColumn();
+            {
+                ImDrawList* dl = ImGui::GetWindowDrawList();
+                const ImVec2 p = ImGui::GetCursorScreenPos();
+                const float cell = em * 0.56f, h = em * 1.0f;
+                DrawBitLayout(dl, ImVec2(p.x, p.y + (rowH - h) * 0.5f - em * 0.2f), cell, h, f.bits, f.expBits, f.manBits);
+                float w = cell * f.bits;
+                if (scaled) {
+                    const char* s = std::strstr(f.name, "MX") ? "+ E8M0 / 32" : "+ E4M3 / 16";
+                    dl->AddText(ImVec2(p.x + w + em * 0.4f, p.y + (rowH - em) * 0.5f - em * 0.2f), IM_COL32(200, 200, 210, 255), s);
+                    w += em * 0.4f + ImGui::CalcTextSize(s).x;
+                }
+                ImGui::Dummy(ImVec2(w, rowH * 0.8f));
+                if (scaled && ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Block-scaled: every %s elements share one %s scale factor,\nso 4-bit values cover a much wider range.",
+                                      std::strstr(f.name, "MX") ? "32" : "16", std::strstr(f.name, "MX") ? "power-of-two (E8M0)" : "FP8 (E4M3)");
+            }
+            ImGui::TableNextColumn();
+            if (!r) { Glass::Secondary(precRunning_ ? "..." : "not run yet"); ImGui::TableNextColumn(); continue; }
+            if (!r->supported) { Glass::Secondary("not supported here"); ImGui::TableNextColumn(); continue; }
+            {
+                ImDrawList* dl = ImGui::GetWindowDrawList();
+                const ImVec2 p = ImGui::GetCursorScreenPos();
+                const float w = ImGui::GetContentRegionAvail().x, h = em * 1.1f;
+                const float len = (float)(r->tflops / maxTf) * w;
+                const ImU32 col = f.bits >= 16 ? Glass::kTeal : (f.bits >= 8 ? Glass::kOrange : Glass::kYellow);
+                dl->AddRectFilled(ImVec2(p.x, p.y + h * 0.3f), ImVec2(p.x + w, p.y + h * 0.7f), IM_COL32(255, 255, 255, 10), h);
+                const int v0 = dl->VtxBuffer.Size;
+                dl->AddRectFilled(ImVec2(p.x, p.y + h * 0.18f), ImVec2(p.x + std::max(len, h), p.y + h * 0.82f), IM_COL32_WHITE, h);
+                ImGui::ShadeVertsLinearColorGradientKeepAlpha(dl, v0, dl->VtxBuffer.Size, p, ImVec2(p.x + std::max(len, h), p.y),
+                                                              Glass::Alpha(col, 0.35f), col);
+                char buf[32]; std::snprintf(buf, sizeof(buf), "%.0f TFLOPS", r->tflops);
+                const float tw = ImGui::CalcTextSize(buf).x;
+                const float tx = len > tw + em ? p.x + len - tw - em * 0.4f : p.x + len + em * 0.4f;
+                dl->AddText(Glass::GetFonts().semibold, em, ImVec2(tx, p.y + (h - em) * 0.5f), len > tw + em ? IM_COL32(20, 20, 24, 255) : IM_COL32_WHITE, buf);
+                ImGui::Dummy(ImVec2(w, h));
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%.1f TFLOPS dense  \xC2\xB7  %s", r->tflops, r->instruction.c_str());
+            }
+            ImGui::TableNextColumn();
+            Glass::Capsule(r->verified ? "OK" : "FAIL", r->verified ? Glass::kGreen : Glass::kRed, true);
+        }
+        ImGui::EndTable();
+    }
+
+    // Fractal side: the CUDA-core precision ladder and where each one runs out.
+    Glass::Section("FRACTAL PRECISION LADDER  \xC2\xB7  CUDA CORES");
+    ImGui::PushTextWrapPos(ImGui::GetContentRegionAvail().x);
+    Glass::Secondary("CUDA cores only do arithmetic in FP64, FP32 and packed FP16/BF16. FP8, FP6 and FP4 exist only inside the tensor cores, "
+                     "so those fractal tiers are emulated: FP32 maths rounded to the narrow format after every operation.");
+    ImGui::PopTextWrapPos();
+    const double width = std::max(64.0f, winW_ * resScale_);
+    const double pixelStep = span_ / width;
+    const double mag = std::max({ std::fabs(cx_), std::fabs(cy_), 0.5 });
+    static const struct { Tier t; const char* kind; } ladder[] = {
+        { Tier::CudaFP64, "native" }, { Tier::CudaFP32, "native" }, { Tier::CudaFP16, "native, 2 px / instr" },
+        { Tier::CudaBF16, "native, 2 px / instr" }, { Tier::CudaFP8, "emulated E4M3" }, { Tier::CudaFP6, "emulated E3M2" },
+        { Tier::CudaFP4, "emulated E2M1" } };
+    if (ImGui::BeginTable("ladder", 5, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingFixedFit)) {
+        ImGui::TableSetupColumn("Tier", ImGuiTableColumnFlags_WidthFixed, em * 7.5f);
+        ImGui::TableSetupColumn("Maths", ImGuiTableColumnFlags_WidthFixed, em * 9.0f);
+        ImGui::TableSetupColumn("Deepest zoom", ImGuiTableColumnFlags_WidthFixed, em * 7.0f);
+        ImGui::TableSetupColumn("At this view", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, em * 3.6f);
+        ImGui::TableHeadersRow();
+        for (auto& l : ladder) {
+            const TierInfo& ti = GetTier(l.t);
+            const bool sup = TierSupported(l.t, cpu_, caps_);
+            const double limit = ti.epsilon * mag;
+            const double zoomMax = 3.5 / (limit * width);   // pixel step = one unit of precision
+            ImGui::TableNextRow(0, em * 1.6f);
+            ImGui::TableNextColumn();
+            Glass::Capsule(ti.name, sup ? (l.t == shownTier_ ? Glass::kYellow : Glass::kGreen) : IM_COL32(150, 150, 160, 255), l.t == shownTier_);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("%s\nPixel step must stay above ~%.1e x |c| or neighbouring pixels\ncollapse onto the same number and the image goes blocky.", ti.blurb, ti.epsilon);
+            ImGui::TableNextColumn(); ImGui::TextUnformatted(l.kind);
+            ImGui::TableNextColumn();
+            if (zoomMax < 1) Glass::Secondary("none");
+            else ImGui::Text(zoomMax >= 1000 ? "%.1e" : "%.0fx", zoomMax);
+            ImGui::TableNextColumn();
+            char t[64];
+            if (zoomMax < 1) {
+                Glass::Capsule("blocky at any zoom", Glass::kOrange);
+            } else if (pixelStep < limit) {
+                std::snprintf(t, sizeof(t), "past its limit (%.0fx too deep)", limit / pixelStep);
+                Glass::Capsule(t, Glass::kRed);
+            } else if (pixelStep < limit * 4) {
+                Glass::Capsule("near its limit: grainy", Glass::kYellow);
+            } else {
+                const double head = pixelStep / limit;
+                std::snprintf(t, sizeof(t), head >= 1e4 ? "OK  \xC2\xB7  %.0e x headroom" : "OK  \xC2\xB7  %.0fx headroom", head);
+                Glass::Capsule(t, Glass::kGreen);
+            }
+            ImGui::TableNextColumn();
+            ImGui::PushID((int)l.t);
+            if (sup && Glass::Button("Use", false, em * 3.2f)) { manualTier_ = l.t; autoTier_ = false; }
+            else if (!sup) Glass::Secondary("n/a");
+            ImGui::PopID();
         }
         ImGui::EndTable();
     }
