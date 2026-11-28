@@ -13,6 +13,7 @@
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "glass_ui.h"
+#include "startup.h"
 #include "version.h"
 
 namespace fs = std::filesystem;
@@ -64,28 +65,45 @@ bool App::Init(ID3D11Device* dev, ID3D11DeviceContext* ctx, const BadgeFonts& fo
     dev_ = dev; ctx_ = ctx;
     Badges_SetFonts(fonts);
     cpu_ = DetectCpu();
-    gpu_.Init(dev, ctx);
-    static ComputeBackend* (*const factories[kGpuApiCount])() = {
-        nullptr, CreateD3D9Backend, CreateD3D10Backend, nullptr, CreateD3D12Backend,
-        CreateOpenGLBackend, CreateOpenCLBackend, CreateVulkanBackend, CreateCudaBackend, CreateHipBackend };
-    for (int i = 0; i < kGpuApiCount; ++i) {
-        if (!factories[i]) continue;
-        backends_[i].reset(factories[i]());
-        caps_.ok[i] = backends_[i]->Ok();
-        caps_.fp64[i] = backends_[i]->Ok() && backends_[i]->SupportsFp64();
-        if (i == (int)GpuApi::Cuda && backends_[i]->Ok())
-            for (int p = 2; p < kGpuPrecisionCount; ++p) caps_.cudaLowp[p] = backends_[i]->SupportsPrecision((GpuPrecision)p);
-    }
+    // The other GPU backends compile on worker threads (started in WinMain); PollStartup() adopts them
+    // as they finish and, until then, caps_ says they are unsupported.
+    { Startup::Phase p("D3D11"); gpu_.Init(dev, ctx); }
     caps_.ok[(int)GpuApi::D3D11] = gpu_.Ok();
     caps_.fp64[(int)GpuApi::D3D11] = gpu_.Ok() && gpu_.SupportsDoubles();
     labResults_.resize(LabTests().size());
     InitHardwareCards();
-    vis_.Init(dev, ctx);
+    { Startup::Phase p("Visualizer"); vis_.Init(dev, ctx); }
     audio_.Start();
     for (int i = 0; i < kTierCount; ++i) enabled_[i] = !IsGpuTier((Tier)i);
     threads_ = (int)cpu_.logical.size();
     ApplyThreadSettings();
     return true;
+}
+
+// Adopts backends whose startup compile just finished: they become selectable immediately.
+void App::PollStartup()
+{
+    if (!Startup::Collect(backends_)) return;
+    for (int i = 0; i < kGpuApiCount; ++i) {
+        if (!backends_[i]) continue;
+        caps_.ok[i] = backends_[i]->Ok();
+        caps_.fp64[i] = backends_[i]->Ok() && backends_[i]->SupportsFp64();
+        if (i == (int)GpuApi::Cuda && backends_[i]->Ok())
+            for (int p = 2; p < kGpuPrecisionCount; ++p) caps_.cudaLowp[p] = backends_[i]->SupportsPrecision((GpuPrecision)p);
+    }
+    // Refresh the GPU card's API list ("D3D9-12 · GL · CL · VK · CUDA") from the new caps.
+    std::string apis;
+    int firstDx = 0, lastDx = 0;
+    for (int v : { 9, 10, 11, 12 }) {
+        const GpuApi a = v == 9 ? GpuApi::D3D9 : v == 10 ? GpuApi::D3D10 : v == 11 ? GpuApi::D3D11 : GpuApi::D3D12;
+        if (caps_.Has(a)) { if (!firstDx) firstDx = v; lastDx = v; }
+    }
+    if (firstDx) apis = firstDx == lastDx ? "D3D" + std::to_string(firstDx) : "D3D" + std::to_string(firstDx) + "-" + std::to_string(lastDx);
+    const struct { GpuApi a; const char* s; } shortNames[] = { { GpuApi::OpenGL, "GL" }, { GpuApi::OpenCL, "CL" }, { GpuApi::Vulkan, "VK" },
+                                                                { GpuApi::Cuda, "CUDA" }, { GpuApi::Hip, "HIP" } };
+    for (auto& n : shortNames)
+        if (caps_.Has(n.a)) apis += (apis.empty() ? "" : " \xC2\xB7 ") + std::string(n.s);
+    gpuCard_.apis = apis;
 }
 
 void App::InitHardwareCards()
@@ -291,6 +309,7 @@ void App::Shutdown()
     while ((job_ == Job::Cpu || job_ == Job::Colorize) && !pool_.Done()) Sleep(1);
     if (labThread_.joinable()) labThread_.join();
     if (precThread_.joinable()) precThread_.join();
+    Startup::Shutdown();
     audio_.Stop();
     vis_.Shutdown();
     gpu_.Shutdown();
@@ -617,6 +636,7 @@ void App::Frame()
     time_ += dt;
     winW_ = io.DisplaySize.x; winH_ = io.DisplaySize.y;
 
+    PollStartup();
     HandleInput(dt);
     UpdateHardwareCards(dt);
     UpdateVisualizer(dt);
@@ -636,9 +656,10 @@ void App::Frame()
     if (showLab_) UiLab();
     if (showPrec_) UiPrecisionLab();
     UiHud();
+    Startup::DrawSplash(dt);
 
     const ImGuiViewport* vp = ImGui::GetMainViewport();
-    badge_.Draw(ImGui::GetForegroundDrawList(), vp->Pos, vp->Size, dt, time_);
+    if (!Startup::SplashActive()) badge_.Draw(ImGui::GetForegroundDrawList(), vp->Pos, vp->Size, dt, time_);
 }
 
 void App::HandleInput(float dt)

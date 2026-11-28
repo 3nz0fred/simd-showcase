@@ -1,4 +1,5 @@
 #include "gpu_fractal.h"
+#include "shader_cache.h"
 #include <d3dcompiler.h>
 #include <cstring>
 
@@ -83,8 +84,8 @@ static ID3D11ComputeShader* Compile(ID3D11Device* dev, const char* entry)
     // FXC's optimiser miscompiles the FP64 loop (see gpu_d3d12.cpp), so build it unoptimised.
     const UINT flags = std::strcmp(entry, "CSMainD") == 0 ? (D3DCOMPILE_IEEE_STRICTNESS | D3DCOMPILE_SKIP_OPTIMIZATION)
                                                           : D3DCOMPILE_OPTIMIZATION_LEVEL3;
-    HRESULT hr = D3DCompile(kShader, std::strlen(kShader), "mandel.hlsl", nullptr, nullptr, entry, "cs_5_0",
-                            flags, 0, &blob, &err);
+    HRESULT hr = ShaderCache::CompileHlsl(kShader, std::strlen(kShader), "mandel.hlsl", entry, "cs_5_0",
+                            flags, &blob, &err);
     if (err) { OutputDebugStringA((const char*)err->GetBufferPointer()); err->Release(); }
     if (FAILED(hr)) return nullptr;
     ID3D11ComputeShader* cs = nullptr;

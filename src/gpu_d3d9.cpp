@@ -3,6 +3,8 @@
 // vertices) into an R32F render target; iteration counts are read back with
 // GetRenderTargetData. FP32 only (SM3 has no doubles).
 #include "gpu_backend.h"
+#include "shader_cache.h"
+#include "startup.h"
 
 #include <windows.h>
 #include <d3d9.h>
@@ -167,7 +169,8 @@ private:
         D3DADAPTER_IDENTIFIER9 id = {};
         if (SUCCEEDED(d3d_->GetAdapterIdentifier(D3DADAPTER_DEFAULT, 0, &id))) name_ = id.Description;
 
-        hwnd_ = CreateWindowExW(0, L"STATIC", L"d3d9-hidden", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+        // Windows die with the thread that made them, so on the startup worker thread this is a window the main thread pre-created.
+        hwnd_ = Startup::AcquireHiddenWindow(L"STATIC", L"d3d9-hidden", WS_POPUP, 1, 1);
         if (!hwnd_) return Fail("CreateWindow failed");
 
         D3DPRESENT_PARAMETERS pp = {};
@@ -188,8 +191,8 @@ private:
 
         ID3DBlob* code = nullptr; ID3DBlob* err = nullptr;
         // Skip FXC's optimiser: it has miscompiled loops in this project before.
-        if (FAILED(D3DCompile(kShader9, std::strlen(kShader9), "mandel9.hlsl", nullptr, nullptr, "PSMain", "ps_3_0",
-                              D3DCOMPILE_SKIP_OPTIMIZATION | D3DCOMPILE_IEEE_STRICTNESS, 0, &code, &err))) {
+        if (FAILED(ShaderCache::CompileHlsl(kShader9, std::strlen(kShader9), "mandel9.hlsl", "PSMain", "ps_3_0",
+                              D3DCOMPILE_SKIP_OPTIMIZATION | D3DCOMPILE_IEEE_STRICTNESS, &code, &err))) {
             if (err) { error_ = std::string("ps_3_0 compile: ") + (const char*)err->GetBufferPointer(); err->Release(); }
             else error_ = "ps_3_0 compile failed";
             return false;

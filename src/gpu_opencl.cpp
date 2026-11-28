@@ -2,6 +2,7 @@
 // we load it at runtime, declare the tiny slice of the API we need ourselves
 // and compile the kernels from source with the driver's own compiler.
 #include "gpu_backend.h"
+#include "shader_cache.h"
 
 #include <windows.h>
 #include <cstdint>
@@ -82,6 +83,8 @@ struct ClApi {
     cl_int (CLAPI* clReleaseCommandQueue)(cl_command_queue);
     cl_program (CLAPI* clCreateProgramWithSource)(cl_context, cl_uint, const char**, const size_t*, cl_int*);
     cl_int (CLAPI* clBuildProgram)(cl_program, cl_uint, const cl_device_id*, const char*, void*, void*);
+    cl_program (CLAPI* clCreateProgramWithBinary)(cl_context, cl_uint, const cl_device_id*, const size_t*, const unsigned char**, cl_int*, cl_int*);
+    cl_int (CLAPI* clGetProgramInfo)(cl_program, cl_uint, size_t, void*, size_t*);
     cl_int (CLAPI* clGetProgramBuildInfo)(cl_program, cl_device_id, cl_uint, size_t, void*, size_t*);
     cl_int (CLAPI* clReleaseProgram)(cl_program);
     cl_kernel (CLAPI* clCreateKernel)(cl_program, const char*, cl_int*);
@@ -217,9 +220,21 @@ private:
         return s;
     }
 
+    // Device binaries are cached on disk, keyed by source + options + device / driver version. A binary
+    // the driver rejects falls through to a normal source build.
     cl_program Build(const char* src, const char* opts, std::string& log)
     {
         cl_int e = 0;
+        const std::string key = ShaderCache::MakeKey({ src, opts, driverId_ });
+        std::vector<uint8_t> blob;
+        if (ShaderCache::Load("cl", key, blob) && !blob.empty()) {
+            const size_t len = blob.size();
+            const unsigned char* bin = blob.data();
+            cl_int st = 0;
+            cl_program p = api_.clCreateProgramWithBinary(ctx_, 1, &dev_, &len, &bin, &st, &e);
+            if (p && e == CL_SUCCESS && st == CL_SUCCESS && api_.clBuildProgram(p, 1, &dev_, opts, nullptr, nullptr) == CL_SUCCESS) return p;
+            if (p) api_.clReleaseProgram(p);
+        }
         cl_program p = api_.clCreateProgramWithSource(ctx_, 1, &src, nullptr, &e);
         if (!p || e != CL_SUCCESS) { log = "clCreateProgramWithSource failed"; return nullptr; }
         if (api_.clBuildProgram(p, 1, &dev_, opts, nullptr, nullptr) != CL_SUCCESS) {
@@ -229,6 +244,13 @@ private:
             if (n) api_.clGetProgramBuildInfo(p, dev_, CL_PROGRAM_BUILD_LOG, n, log.data(), nullptr);
             api_.clReleaseProgram(p);
             return nullptr;
+        }
+        size_t binSize = 0;
+        if (api_.clGetProgramInfo(p, 0x1165 /*CL_PROGRAM_BINARY_SIZES*/, sizeof(binSize), &binSize, nullptr) == CL_SUCCESS && binSize > 0) {
+            std::vector<uint8_t> bin(binSize);
+            unsigned char* ptr = bin.data();
+            if (api_.clGetProgramInfo(p, 0x1166 /*CL_PROGRAM_BINARIES*/, sizeof(ptr), &ptr, nullptr) == CL_SUCCESS)
+                ShaderCache::Store("cl", key, bin.data(), bin.size());
         }
         return p;
     }
@@ -244,6 +266,7 @@ private:
               Load(api_.clReleaseCommandQueue, "clReleaseCommandQueue") &&
               Load(api_.clCreateProgramWithSource, "clCreateProgramWithSource") &&
               Load(api_.clBuildProgram, "clBuildProgram") && Load(api_.clGetProgramBuildInfo, "clGetProgramBuildInfo") &&
+              Load(api_.clCreateProgramWithBinary, "clCreateProgramWithBinary") && Load(api_.clGetProgramInfo, "clGetProgramInfo") &&
               Load(api_.clReleaseProgram, "clReleaseProgram") && Load(api_.clCreateKernel, "clCreateKernel") &&
               Load(api_.clReleaseKernel, "clReleaseKernel") && Load(api_.clSetKernelArg, "clSetKernelArg") &&
               Load(api_.clCreateBuffer, "clCreateBuffer") && Load(api_.clReleaseMemObject, "clReleaseMemObject") &&
@@ -275,6 +298,8 @@ private:
         name_ = GetStr(dev_, CL_DEVICE_NAME);
         const std::string ext = GetStr(dev_, CL_DEVICE_EXTENSIONS);
         const bool hasFp64 = ext.find("cl_khr_fp64") != std::string::npos;
+        // 0x102D = CL_DRIVER_VERSION, 0x102F = CL_DEVICE_VERSION
+        driverId_ = name_ + "|" + GetStr(dev_, 0x102D) + "|" + GetStr(dev_, 0x102F);
 
         cl_int e = 0;
         ctx_ = api_.clCreateContext(nullptr, 1, &dev_, nullptr, nullptr, &e);
@@ -303,7 +328,7 @@ private:
     HMODULE lib_ = nullptr;
     ClApi api_ = {};
     bool ok_ = false, busy_ = false, fp64_ = false;
-    std::string name_, error_;
+    std::string name_, error_, driverId_;
     cl_device_id dev_ = nullptr;
     cl_context ctx_ = nullptr;
     cl_command_queue queue_ = nullptr;

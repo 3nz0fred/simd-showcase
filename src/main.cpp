@@ -13,6 +13,8 @@
 #include "audio_capture.h"
 #include "tensor_lab.h"
 #include "glass_ui.h"
+#include "shader_cache.h"
+#include "startup.h"
 #include "version.h"
 
 #include <wincodec.h>
@@ -151,10 +153,13 @@ static ImFont* TryFont(const char* path, float size)
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
 {
+    const bool useCache = !(cmdLine && std::wcsstr(cmdLine, L"--nocache"));
+    ShaderCache::SetEnabled(useCache);
     if (cmdLine && std::wcsstr(cmdLine, L"--selftest")) return RunSelfTest();
     if (cmdLine && std::wcsstr(cmdLine, L"--audiotest")) return RunAudioSelfTest();
     if (cmdLine && std::wcsstr(cmdLine, L"--tensorlab")) return RunTensorLabSelfTest();
 
+    Startup::Begin(useCache);   // GPU backends compile their shaders on worker threads from here on
     ImGui_ImplWin32_EnableDpiAwareness();
     const float dpi = ImGui_ImplWin32_GetDpiScaleForMonitor(MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY));
 
@@ -174,7 +179,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
     io.IniFilename = "simd_showcase_v2.ini";   // new layout for the glass UI
     Glass::ApplyStyle(dpi);
     Glass::LoadFonts(dpi);
-    Glass::Init(g_device, g_ctx);
+    { Startup::Phase p("Glass blur"); Glass::Init(g_device, g_ctx); }
 
     BadgeFonts fonts;
     fonts.ui = Glass::GetFonts().semibold;
@@ -224,6 +229,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
         if (!capturePath.empty() && (GetTickCount64() - startTick) / 1000.0 >= captureSeconds) {
             SaveBackbufferPng(g_swap, g_device, g_ctx, capturePath);
+            { wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);   // build\startup.txt next to the exe
+              std::wstring p(exe); p = p.substr(0, p.find_last_of(L'\\') + 1) + L"startup.txt"; Startup::WriteTimings(p.c_str()); }
             done = true;
         }
         g_occluded = g_swap->Present(1, 0) == DXGI_STATUS_OCCLUDED;

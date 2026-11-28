@@ -3,6 +3,7 @@
 // buffer) into an R32_UINT render target, which is copied to a staging texture
 // and read back as raw iteration counts. FP32 only (SM4 has no doubles).
 #include "gpu_backend.h"
+#include "shader_cache.h"
 
 #include <windows.h>
 #include <d3d10.h>
@@ -183,8 +184,8 @@ private:
     {
         ID3DBlob* code = nullptr; ID3DBlob* err = nullptr;
         // Skip FXC's optimiser: it has miscompiled loops in this project before.
-        if (FAILED(D3DCompile(kShader10, std::strlen(kShader10), "mandel10.hlsl", nullptr, nullptr, entry, profile,
-                              D3DCOMPILE_SKIP_OPTIMIZATION | D3DCOMPILE_IEEE_STRICTNESS, 0, &code, &err))) {
+        if (FAILED(ShaderCache::CompileHlsl(kShader10, std::strlen(kShader10), "mandel10.hlsl", entry, profile,
+                              D3DCOMPILE_SKIP_OPTIMIZATION | D3DCOMPILE_IEEE_STRICTNESS, &code, &err))) {
             if (err) { error_ = (const char*)err->GetBufferPointer(); OutputDebugStringA(error_.c_str()); err->Release(); }
             return nullptr;
         }

@@ -68,6 +68,7 @@ private:
     void UiVisualizerControls();
     void UpdateVisualizer(float dt);
     void DrawVisualizerOverlay();
+    void PollStartup();
     void InitHardwareCards();
     void UpdateHardwareCards(float dt);
     void DrawHardwareCards(float width, bool reflection);

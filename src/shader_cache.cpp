@@ -1,0 +1,130 @@
+#include "shader_cache.h"
+
+#include <d3dcompiler.h>
+#include <shlobj.h>
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+
+#include "version.h"
+
+namespace ShaderCache {
+namespace {
+
+std::atomic<bool> g_enabled{ true };
+constexpr uint32_t kMagic = 0x31435353;   // "SSC1"
+
+struct Header { uint32_t magic; uint32_t version; uint64_t size; uint64_t hash; };
+
+const std::wstring& Dir()
+{
+    static const std::wstring dir = [] {
+        std::wstring d;
+        wchar_t buf[MAX_PATH] = {};
+        if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, buf))) d = buf;
+        else if (GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH)) d = buf;
+        if (d.empty()) return d;
+        d += L"\\SimdShowcase";
+        CreateDirectoryW(d.c_str(), nullptr);
+        d += L"\\shadercache";
+        CreateDirectoryW(d.c_str(), nullptr);
+        return d;
+    }();
+    return dir;
+}
+
+std::wstring PathFor(const char* kind, const std::string& key)
+{
+    const std::string name = std::string(kind) + "-" + key + ".bin";
+    return Dir() + L"\\" + std::wstring(name.begin(), name.end());
+}
+
+} // namespace
+
+void SetEnabled(bool on) { g_enabled = on; }
+bool Enabled() { return g_enabled; }
+
+uint64_t Hash64(const void* data, size_t bytes, uint64_t h)
+{
+    const uint8_t* p = (const uint8_t*)data;
+    for (size_t i = 0; i < bytes; ++i) { h ^= p[i]; h *= 1099511628211ull; }
+    return h;
+}
+
+std::string MakeKey(std::initializer_list<std::string_view> parts)
+{
+    uint64_t h = Hash64(std::string_view(SIMD_SHOWCASE_VERSION));
+    for (std::string_view s : parts) {
+        const uint64_t n = s.size();
+        h = Hash64(&n, sizeof(n), h);   // length-prefix so ("ab","c") != ("a","bc")
+        h = Hash64(s, h);
+    }
+    char buf[20];
+    std::snprintf(buf, sizeof(buf), "%016llx", (unsigned long long)h);
+    return buf;
+}
+
+Counters& ThreadCounters() { thread_local Counters c; return c; }
+
+bool Load(const char* kind, const std::string& key, std::vector<uint8_t>& out)
+{
+    if (!g_enabled || Dir().empty()) return false;
+    bool ok = false;
+    HANDLE f = CreateFileW(PathFor(kind, key).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f != INVALID_HANDLE_VALUE) {
+        LARGE_INTEGER sz = {};
+        Header h = {};
+        DWORD got = 0;
+        if (GetFileSizeEx(f, &sz) && sz.QuadPart >= (LONGLONG)sizeof(h) && sz.QuadPart < (1LL << 31) &&
+            ReadFile(f, &h, sizeof(h), &got, nullptr) && got == sizeof(h) &&
+            h.magic == kMagic && h.version == 1 && h.size == (uint64_t)sz.QuadPart - sizeof(h)) {
+            std::vector<uint8_t> data((size_t)h.size);
+            if ((data.empty() || (ReadFile(f, data.data(), (DWORD)data.size(), &got, nullptr) && got == data.size())) &&
+                Hash64(data.data(), data.size()) == h.hash) {
+                out = std::move(data);
+                ok = true;
+            }
+        }
+        CloseHandle(f);
+    }
+    Counters& c = ThreadCounters();
+    (ok ? c.hits : c.misses)++;
+    return ok;
+}
+
+void Store(const char* kind, const std::string& key, const void* data, size_t bytes)
+{
+    if (!g_enabled || Dir().empty() || !data || !bytes) return;
+    const std::wstring path = PathFor(kind, key);
+    const std::wstring tmp = path + L"." + std::to_wstring(GetCurrentThreadId()) + L".tmp";
+    HANDLE f = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return;
+    Header h = { kMagic, 1, bytes, Hash64(data, bytes) };
+    DWORD w1 = 0, w2 = 0;
+    const bool ok = WriteFile(f, &h, sizeof(h), &w1, nullptr) && WriteFile(f, data, (DWORD)bytes, &w2, nullptr) && w2 == bytes;
+    CloseHandle(f);
+    // Write-then-rename so a crash or a second instance never leaves a half-written entry.
+    if (!ok || !MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) DeleteFileW(tmp.c_str());
+}
+
+HRESULT CompileHlsl(const char* src, size_t len, const char* name, const char* entry, const char* profile,
+                    UINT flags, ID3DBlob** code, ID3DBlob** err)
+{
+    std::string key;
+    if (g_enabled) {
+        const std::string fl = std::to_string(flags);
+        key = MakeKey({ std::string_view(src, len), name, entry, profile, fl });
+        std::vector<uint8_t> blob;
+        if (Load("d3d", key, blob) && !blob.empty() && SUCCEEDED(D3DCreateBlob(blob.size(), code))) {
+            std::memcpy((*code)->GetBufferPointer(), blob.data(), blob.size());
+            if (err) *err = nullptr;
+            return S_OK;
+        }
+    }
+    const HRESULT hr = D3DCompile(src, len, name, nullptr, nullptr, entry, profile, flags, 0, code, err);
+    if (SUCCEEDED(hr) && code && *code && !key.empty()) Store("d3d", key, (*code)->GetBufferPointer(), (*code)->GetBufferSize());
+    return hr;
+}
+
+} // namespace ShaderCache

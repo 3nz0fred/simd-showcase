@@ -61,6 +61,8 @@ add_executable(simd_showcase WIN32
   src/app_ui.cpp
   src/tiers.cpp
   src/selftest.cpp
+  src/shader_cache.cpp
+  src/startup.cpp
   ${CMAKE_BINARY_DIR}/generated/version.rc
   ${KERNEL_SOURCES}
   ${IMGUI_DIR}/imgui.cpp

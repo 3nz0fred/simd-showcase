@@ -1,4 +1,5 @@
 #include "glass_ui.h"
+#include "shader_cache.h"
 
 #include <d3dcompiler.h>
 #include <windows.h>
@@ -75,8 +76,8 @@ struct Backdrop {
 ID3D11ComputeShader* CompileCs(const char* entry)
 {
     ID3DBlob* blob = nullptr; ID3DBlob* err = nullptr;
-    if (FAILED(D3DCompile(kBlurShader, std::strlen(kBlurShader), "glass.hlsl", nullptr, nullptr, entry, "cs_5_0",
-                          D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &err))) {
+    if (FAILED(ShaderCache::CompileHlsl(kBlurShader, std::strlen(kBlurShader), "glass.hlsl", entry, "cs_5_0",
+                          D3DCOMPILE_OPTIMIZATION_LEVEL3, &blob, &err))) {
         if (err) { OutputDebugStringA((const char*)err->GetBufferPointer()); err->Release(); }
         return nullptr;
     }
