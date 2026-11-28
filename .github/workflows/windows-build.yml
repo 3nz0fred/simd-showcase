@@ -73,7 +73,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release delete latest --yes --cleanup-tag 2>$null
-          $notes = "Automatic build of main at $env:GITHUB_SHA (version ${{ steps.version.outputs.version }}, unreleased).`n`nSelf-test on the CI runner:`n``````n$(Get-Content build\selftest.txt -Raw)``````"
+          $fence = '```'
+          $notes = "Automatic build of main at $env:GITHUB_SHA (version ${{ steps.version.outputs.version }}, unreleased).`n`nSelf-test on the CI runner:`n$fence`n$(Get-Content build\selftest.txt -Raw)$fence"
           gh release create latest "${{ steps.package.outputs.zip }}" --prerelease --latest=false --target $env:GITHUB_SHA --title "Latest main build" --notes $notes
 
       # Tagged release: notes come from this version's CHANGELOG.md section,
@@ -92,7 +93,8 @@ jobs:
             if ($lines[$i] -match '^## \[' -or $lines[$i] -match '^\[.+\]: ') { break }
             $section += $lines[$i]
           }
-          $notes = ($section -join "`n").Trim() + "`n`n---`n**Self-test on the build machine:**`n``````n" + (Get-Content build\selftest.txt -Raw) + "``````"
+          $fence = '```'
+          $notes = ($section -join "`n").Trim() + "`n`n---`n**Self-test on the build machine:**`n$fence`n" + (Get-Content build\selftest.txt -Raw) + $fence
           Set-Content -Path release_notes.md -Value $notes -Encoding utf8
           gh release view $env:GITHUB_REF_NAME 2>$null
           if ($LASTEXITCODE -eq 0) {
