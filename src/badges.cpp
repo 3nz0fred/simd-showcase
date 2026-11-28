@@ -845,13 +845,39 @@ void DrawCpuBody(ImDrawList* dl, const CpuCardData& d, ImVec2 c, float s, float 
         const float cw = (dw - 4 * s) / cc, ch = (dh - 4 * s) / cr;
         for (int k = 0; k < (int)cores.size(); ++k) {
             const int core = cores[k];
-            const ImVec2 ca(da.x + 2 * s + (k % cc) * cw + 1 * s, da.y + 2 * s + (k / cc) * ch + 1 * s);
-            const ImVec2 cb(ca.x + cw - 2 * s, ca.y + ch - 2 * s);
-            const float load = core < (int)d.load.size() ? d.load[core] : 0.0f;
+            ImVec2 ca(da.x + 2 * s + (k % cc) * cw + 1 * s, da.y + 2 * s + (k / cc) * ch + 1 * s);
+            ImVec2 cb(ca.x + cw - 2 * s, ca.y + ch - 2 * s);
             const bool eCore = core < (int)d.coreEff.size() && d.hybrid && d.coreEff[core] == 0;
+            if (eCore) {                                                // efficiency cores: smaller, cooler tint
+                const float ix = (cb.x - ca.x) * 0.13f, iy = (cb.y - ca.y) * 0.13f;
+                ca.x += ix; ca.y += iy; cb.x -= ix; cb.y -= iy;
+            }
             const ImU32 lit = eCore ? Mix32(acc, Col(120, 220, 255), 0.6f) : acc;
-            dl->AddRectFilled(ca, cb, Mix32(Col(60, 62, 72, A), WithAlpha(lit, A), Clamp01(load)), 1.2f * s);
-            if (load > 0.05f) dl->AddRect(ImVec2(ca.x - 1, ca.y - 1), ImVec2(cb.x + 1, cb.y + 1), WithAlpha(lit, 0.5f * load * A), 1.5f * s);
+            const int smt = core < (int)d.coreSmt.size() ? d.coreSmt[core] : 1;
+            const unsigned on = core < (int)d.threadOn.size() ? d.threadOn[core] : 3u;
+            const bool side = (cb.x - ca.x) >= (cb.y - ca.y);           // split along the longer side
+            const float hg = 0.5f * s;
+            for (int th = 0; th < smt; ++th) {
+                ImVec2 ha = ca, hb = cb;
+                if (smt == 2) {
+                    if (side) { const float mid = (ca.x + cb.x) * 0.5f; if (th == 0) hb.x = mid - hg; else ha.x = mid + hg; }
+                    else      { const float mid = (ca.y + cb.y) * 0.5f; if (th == 0) hb.y = mid - hg; else ha.y = mid + hg; }
+                }
+                const bool allowed = (on >> th) & 1u;
+                const float load = (2 * core + th < (int)d.threadLoad.size()) ? Clamp01(d.threadLoad[2 * core + th])
+                                   : (core < (int)d.load.size() ? Clamp01(d.load[core]) : 0.0f);
+                ImU32 fill = Mix32(Col(60, 62, 72, A), WithAlpha(lit, A), load);
+                if (!allowed) fill = Mix32(fill, Col(14, 16, 22, A), 0.72f);   // switched off in the core selector
+                dl->AddRectFilled(ha, hb, fill, 1.0f * s);
+                if (allowed && load > 0.05f) dl->AddRect(ImVec2(ha.x - 1, ha.y - 1), ImVec2(hb.x + 1, hb.y + 1), WithAlpha(lit, 0.5f * load * A), 1.5f * s);
+                if (!allowed && th == 1 && (on & 1u)) {                       // SMT off: hatch the sibling thread
+                    dl->PushClipRect(ha, hb, true);
+                    const float span = (hb.x - ha.x) + (hb.y - ha.y), step = 3.0f * s;
+                    for (float o = step; o < span; o += step)
+                        dl->AddLine(ImVec2(ha.x + o, ha.y), ImVec2(ha.x + o - (hb.y - ha.y), hb.y), Col(150, 156, 175, 0.38f * A), 1.0f);
+                    dl->PopClipRect();
+                }
+            }
         }
     }
     dl->AddRect(pa, pb, Col(255, 255, 255, 0.12f * A), 8 * s);
@@ -937,6 +963,82 @@ void DrawGpuBody(ImDrawList* dl, const GpuCardData& d, ImVec2 c, float s, float 
     Shine(dl, a, b, s, shine, A);
 }
 
+// The GPU as a die: compute units (SMs / CUs / Xe-cores) grouped into GPCs, lit by real utilisation.
+void DrawGpuDieBody(ImDrawList* dl, const GpuCardData& d, ImVec2 c, float s, float A, float shine, float time)
+{
+    const ImVec2 a(c.x - kBadgeW * s * 0.5f, c.y - kBadgeH * s * 0.5f), b(c.x + kBadgeW * s * 0.5f, c.y + kBadgeH * s * 0.5f);
+    const ImU32 acc = VendorAccent(d.vendor);
+    dl->AddRectFilled(ImVec2(a.x + 6 * s, a.y + 8 * s), ImVec2(b.x + 6 * s, b.y + 8 * s), Col(0, 0, 0, 0.35f * A), 14 * s);
+    GradRect(dl, a, b, 14 * s, Col(34, 36, 44), Col(12, 13, 17), A);
+    CircuitTraces(dl, a, b, s, acc, A, time, 777u);
+
+    const float P = 128 * s;
+    const ImVec2 pa(a.x + 16 * s, c.y - P * 0.5f), pb(pa.x + P, pa.y + P);
+    dl->AddRectFilled(ImVec2(pa.x + 3 * s, pa.y + 4 * s), ImVec2(pb.x + 3 * s, pb.y + 4 * s), Col(0, 0, 0, 0.5f * A), 8 * s);
+    GradRect(dl, pa, pb, 8 * s, Col(30, 34, 50), Col(10, 12, 24), A);
+    for (int i = 0; i < 14; ++i) {                                  // contact pads around the edge
+        const float t = (i + 0.5f) / 14.0f;
+        const ImU32 gold = Col(230, 190, 90, 0.9f * A);
+        dl->AddRectFilled(ImVec2(pa.x + P * t - 2 * s, pa.y + 2 * s), ImVec2(pa.x + P * t + 2 * s, pa.y + 6 * s), gold);
+        dl->AddRectFilled(ImVec2(pa.x + P * t - 2 * s, pb.y - 6 * s), ImVec2(pa.x + P * t + 2 * s, pb.y - 2 * s), gold);
+        dl->AddRectFilled(ImVec2(pa.x + 2 * s, pa.y + P * t - 2 * s), ImVec2(pa.x + 6 * s, pa.y + P * t + 2 * s), gold);
+        dl->AddRectFilled(ImVec2(pb.x - 6 * s, pa.y + P * t - 2 * s), ImVec2(pb.x - 2 * s, pa.y + P * t + 2 * s), gold);
+    }
+    // The die: one slab of silicon holding the GPC blocks.
+    const ImVec2 sa(pa.x + 10 * s, pa.y + 10 * s), sb(pb.x - 10 * s, pb.y - 10 * s);
+    {
+        const int v0 = dl->VtxBuffer.Size;
+        dl->AddRectFilled(sa, sb, Col(255, 255, 255, A), 3 * s);
+        ImGui::ShadeVertsLinearColorGradientKeepAlpha(dl, v0, dl->VtxBuffer.Size, sa, sb,
+            Hsv(0.62f + 0.04f * std::sin(time), 0.45f, 0.26f, 1), Hsv(0.80f + 0.05f * std::sin(time * 0.7f), 0.40f, 0.17f, 1));
+        dl->AddRect(sa, sb, Col(255, 255, 255, 0.2f * A), 3 * s);
+    }
+    const int units = std::max(1, d.units), groups = std::clamp(d.groups, 1, units);
+    const float lvl = Clamp01(std::max(d.util, d.activity * 0.9f));
+    const float pad = 3 * s, gap = 2.5f * s;
+    const float iw = (sb.x - sa.x) - 2 * pad, ih = (sb.y - sa.y) - 2 * pad;
+    const int gcols = (int)std::ceil(std::sqrt((double)groups * iw / ih));
+    const int grows = (groups + gcols - 1) / gcols;
+    const float gw = (iw - gap * (gcols - 1)) / gcols, gh = (ih - gap * (grows - 1)) / grows;
+    int unit = 0;
+    for (int g = 0; g < groups; ++g) {
+        const ImVec2 ga(sa.x + pad + (g % gcols) * (gw + gap), sa.y + pad + (g / gcols) * (gh + gap)), gb(ga.x + gw, ga.y + gh);
+        dl->AddRectFilled(ga, gb, Col(0, 0, 0, 0.30f * A), 1.5f * s);
+        const int n = units / groups + (g < units % groups ? 1 : 0);
+        const int cc = std::max(1, (int)std::ceil(std::sqrt(n * gw / std::max(gh, 1.0f))));
+        const int cr = (n + cc - 1) / cc;
+        const float cw = (gw - 1.5f * s) / cc, ch = (gh - 1.5f * s) / cr;
+        for (int k = 0; k < n; ++k, ++unit) {
+            const ImVec2 ca(ga.x + 0.75f * s + (k % cc) * cw, ga.y + 0.75f * s + (k / cc) * ch);
+            const ImVec2 cb(ca.x + cw - 0.8f * s, ca.y + ch - 0.8f * s);
+            const unsigned h32 = Hash((unsigned)unit * 2654435761u + 17u);
+            const float h = (h32 & 1023) / 1023.0f;
+            float v = 0.05f + 0.04f * std::sin(time * 1.3f + h * 40.0f);             // idle: barely there
+            if (h < lvl * 1.08f) {                                                       // this unit is busy
+                const float shimmer = 0.5f + 0.5f * std::sin(time * (2.5f + h * 3.0f) + h * 40.0f);
+                const float wave = 0.5f + 0.5f * std::sin(time * 4.0f - (g * 1.7f + k * 0.45f));
+                v = Clamp01(0.45f + 0.35f * shimmer + 0.25f * wave * lvl);
+            }
+            dl->AddRectFilled(ca, cb, Mix32(Col(52, 55, 68, A), WithAlpha(acc, A), v), 0.8f * s);
+            if (v > 0.6f) dl->AddRect(ImVec2(ca.x - 0.5f, ca.y - 0.5f), ImVec2(cb.x + 0.5f, cb.y + 0.5f), WithAlpha(acc, 0.35f * (v - 0.6f) * 2.5f * A), 1.0f * s);
+        }
+    }
+    dl->AddRect(pa, pb, Col(255, 255, 255, 0.12f * A), 8 * s);
+
+    char l1[96], l2[128];
+    if (d.vramMB >= 1024) std::snprintf(l1, sizeof(l1), "%d %s  \xC2\xB7  %.0f GB VRAM", units, d.unitName.empty() ? "units" : d.unitName.c_str(), std::ceil(d.vramMB / 1024.0 - 0.25));
+    else std::snprintf(l1, sizeof(l1), "%d %s", units, d.unitName.empty() ? "units" : d.unitName.c_str());
+    std::snprintf(l2, sizeof(l2), "%d %s  \xC2\xB7  %d%% busy", groups, d.unitName == "SMs" ? "GPCs" : "clusters", (int)std::lround(lvl * 100.0f));
+    HardwareText(dl, ImVec2(pb.x + 18 * s, a.y + 16 * s), b.x - pb.x - 32 * s, s, A, acc, d.vendor, d.model, l1, l2);
+    for (int i = 0; i < 12; ++i) {                                  // load meter along the bottom
+        const float on = Clamp01(lvl * 12.0f - i);
+        dl->AddRectFilled(ImVec2(pb.x + 22 * s + i * 11 * s, b.y - 19 * s), ImVec2(pb.x + 22 * s + i * 11 * s + 8 * s, b.y - 13 * s),
+                          Mix32(Col(60, 62, 72, A), WithAlpha(acc, A), on), 1.2f * s);
+    }
+    dl->AddRect(a, b, WithAlpha(acc, 0.75f * A), 14 * s, 0, 1.6f * s);
+    Shine(dl, a, b, s, shine, A);
+}
+
 } // namespace
 
 void DrawCpuCard(ImDrawList* dl, const CpuCardData& d, ImVec2 c, float s, float A, float shine, float time, const BadgeFx& fx)
@@ -948,7 +1050,10 @@ void DrawCpuCard(ImDrawList* dl, const CpuCardData& d, ImVec2 c, float s, float 
 void DrawGpuCard(ImDrawList* dl, const GpuCardData& d, ImVec2 c, float s, float A, float shine, float time, const BadgeFx& fx)
 {
     DrawCardFx(dl, c, s, A, shine, time, fx, VendorAccent(d.vendor),
-               [&](float alpha, float sh) { DrawGpuBody(dl, d, c, s, alpha, sh, time); });
+               [&](float alpha, float sh) {
+                   if (d.dieView && d.units > 0) DrawGpuDieBody(dl, d, c, s, alpha, sh, time);
+                   else DrawGpuBody(dl, d, c, s, alpha, sh, time);
+               });
 }
 
 // ===========================================================================

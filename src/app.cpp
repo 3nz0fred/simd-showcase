@@ -102,6 +102,15 @@ void App::InitHardwareCards()
     for (auto& l : cpu_.logical)
         if (l.core < (int)cpuCard_.coreGroup.size()) { cpuCard_.coreGroup[l.core] = l.l3Group; cpuCard_.coreEff[l.core] = l.efficiencyClass; }
     cpuCard_.load.assign(cpuCard_.coreGroup.size(), 0.0f);
+    cpuCard_.threadLoad.assign(cpuCard_.coreGroup.size() * 2, 0.0f);
+    cpuCard_.coreSmt.assign(cpuCard_.coreGroup.size(), 1);
+    cpuCard_.threadOn.assign(cpuCard_.coreGroup.size(), 3);
+    for (int k = 0; k < 2; ++k) cardLogical_[k].assign(cpuCard_.coreGroup.size(), -1);
+    for (auto& l : cpu_.logical) {                       // first thread of each core, then its SMT sibling
+        if (l.core >= (int)cardLogical_[0].size()) continue;
+        if (cardLogical_[0][l.core] < 0) cardLogical_[0][l.core] = l.index;
+        else if (cardLogical_[1][l.core] < 0) { cardLogical_[1][l.core] = l.index; cpuCard_.coreSmt[l.core] = 2; }
+    }
     Tier best = Tier::Scalar;
     for (int i = 0; i < kTierCount; ++i) {
         const Tier t = (Tier)i;
@@ -121,10 +130,16 @@ void App::InitHardwareCards()
             WideCharToMultiByte(CP_UTF8, 0, d.Description, -1, name, sizeof(name) - 1, nullptr, nullptr);
             SplitDeviceName(name, gpuCard_.vendor, gpuCard_.model);
             gpuCard_.vramMB = d.DedicatedVideoMemory / (1024 * 1024);
+            gpuSampler_.Start(d.AdapterLuid.LowPart, d.AdapterLuid.HighPart, true);
             ad->Release();
         }
         f->Release();
     }
+    {
+        const GpuUnits u = QueryGpuUnits(gpuCard_.vendor, gpuCard_.model, gpuCard_.vramMB);
+        gpuCard_.units = u.units; gpuCard_.groups = u.groups; gpuCard_.unitName = u.unitName;
+    }
+    RegisterCardSettings();
     std::string apis;
     // Compact list: "D3D9-12 · GL · CL · VK · CUDA" so it fits on the card.
     int firstDx = 0, lastDx = 0;
@@ -142,21 +157,30 @@ void App::InitHardwareCards()
 
 void App::UpdateHardwareCards(float dt)
 {
-    // Per-core glow from the last CPU frame: busy time relative to the busiest thread.
-    std::vector<float> target(cpuCard_.load.size(), 0.0f);
-    if (!IsGpuTier(shownTier_) && !lastWorkers_.empty() && !target.empty()) {
-        double maxBusy = 0;
-        for (auto& w : lastWorkers_) maxBusy = std::max(maxBusy, w.busyMs);
-        for (size_t i = 0; i < lastWorkers_.size(); ++i) {
-            const auto& w = lastWorkers_[i];
-            int core = (int)(i % target.size());
-            if (w.cpu >= 0) for (auto& l : cpu_.logical) if (l.index == w.cpu) core = l.core;
-            if (core < (int)target.size()) target[core] = std::max(target[core], maxBusy > 0 ? (float)(w.busyMs / maxBusy) : 0.0f);
-        }
-    }
+    // Real per-logical-CPU load (system-wide), sampled ~8 times a second and smoothed per frame.
+    if ((cpuSampleT_ += dt) > 0.12f) { cpuSampleT_ = 0; cpuSampler_.Sample(sysBusy_); }
+    // Which hardware threads the core / SMT selector allows (dimmed otherwise).
+    const std::vector<int> allowed = AllowedCpus();
     const float k = std::min(1.0f, dt * 6.0f);
-    for (size_t i = 0; i < target.size(); ++i) cpuCard_.load[i] += (target[i] - cpuCard_.load[i]) * k;
+    for (size_t core = 0; core < cpuCard_.load.size(); ++core) {
+        float mx = 0;
+        for (int th = 0; th < 2; ++th) {
+            const int idx = cardLogical_[th][core];
+            const float t = (idx >= 0 && idx < (int)sysBusy_.size()) ? sysBusy_[idx] : 0.0f;
+            float& v = cpuCard_.threadLoad[core * 2 + th];
+            v += (t - v) * k;
+            mx = std::max(mx, v);
+        }
+        cpuCard_.load[core] = mx;
+        unsigned on = 0;
+        for (int th = 0; th < 2; ++th) {
+            const int idx = cardLogical_[th][core];
+            if (idx >= 0 && std::find(allowed.begin(), allowed.end(), idx) != allowed.end()) on |= 1u << th;
+        }
+        cpuCard_.threadOn[core] = (unsigned char)on;
+    }
     gpuCard_.activity += ((IsGpuTier(shownTier_) ? 1.0f : 0.0f) - gpuCard_.activity) * k;
+    gpuCard_.util += (gpuSampler_.Get() - gpuCard_.util) * std::min(1.0f, dt * 3.0f);
 }
 
 void App::UpdateVisualizer(float dt)
@@ -246,6 +270,8 @@ void App::ApplyArgs(const wchar_t* cmd)
             { L"VULKAN", Tier::VulkanFP32 }, { L"VULKAN-64", Tier::VulkanFP64 }, { L"HIP", Tier::HipFP32 }, { L"HIP-64", Tier::HipFP64 } };
         for (auto& a : aliases) if (v == a.alias) { manualTier_ = a.t; autoTier_ = false; }
     }
+    if (s.find(L"--gpudie") != std::wstring::npos) { gpuCard_.dieView = true; dieArg_ = true; }
+    if (s.find(L"--nosmt") != std::wstring::npos) smt_ = false;
     if (s.find(L"--tiles") != std::wstring::npos) showTiles_ = true;
     if (s.find(L"--gallery") != std::wstring::npos) showGallery_ = true;
     if (s.find(L"--nowall") != std::wstring::npos) showWall_ = false;
