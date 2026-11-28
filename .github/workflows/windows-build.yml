@@ -1,0 +1,61 @@
+name: Windows build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write   # only used to attach the exe to a release on v* tags
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Set up MSVC developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Show toolchain
+        run: |
+          cl 2>&1 | Select-Object -First 1
+          cmake --version | Select-Object -First 1
+
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build
+
+      # The exe is a GUI-subsystem app, so start it and wait explicitly.
+      # GitHub's runners are often AVX-512 capable, which exercises tiers
+      # that a desktop Zen 2/3 or Raptor Lake can't run.
+      - name: Kernel self-test
+        run: |
+          $p = Start-Process build\simd_showcase.exe -ArgumentList '--selftest' -Wait -PassThru -NoNewWindow
+          Get-Content build\selftest.txt
+          exit $p.ExitCode
+
+      - name: Package
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item build\simd_showcase.exe, build\selftest.txt, README.md dist\
+          Compress-Archive -Path dist\* -DestinationPath simd-showcase-win64.zip -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: simd-showcase-win64
+          path: dist/
+
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: simd-showcase-win64.zip
