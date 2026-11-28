@@ -7,7 +7,7 @@
 #include <d3d11.h>
 #include <cstdint>
 
-enum class VisScene : int { Julia, Mandelbulb, Nebulabrot, Flame, Tunnel, Count };
+enum class VisScene : int { Julia, Mandelbulb, Nebulabrot, Flame, Tunnel, Coaster, Count };
 constexpr int kVisSceneCount = (int)VisScene::Count;
 
 struct VisSceneInfo {
@@ -53,6 +53,7 @@ private:
     ID3D11ComputeShader* csFlame_ = nullptr;
     ID3D11ComputeShader* csFlameResolve_ = nullptr;
     ID3D11ComputeShader* csTunnel_ = nullptr;
+    ID3D11ComputeShader* csCoaster_ = nullptr;
     ID3D11Buffer* cb_ = nullptr;
     ID3D11SamplerState* samp_ = nullptr;
     Tex tex_[2];                     // ping-pong (feedback scenes read the previous frame)
@@ -63,6 +64,8 @@ private:
     float time_ = 0;
     float phase_[4] = {};            // audio-advanced phases (smooth, monotonic)
     VisScene lastScene_ = VisScene::Count;
+    double coasterS_ = 0;            // position along the rollercoaster track (radians of the closed curve)
+    float coasterE_ = 0;             // smoothed music energy
 
     struct Timer { ID3D11Query* disjoint = nullptr; ID3D11Query* t0 = nullptr; ID3D11Query* t1 = nullptr; bool pending = false; };
     Timer timers_[4];

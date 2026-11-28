@@ -52,7 +52,7 @@ The D3D12 and CUDA modes return raw iteration counts, which the CPU thread pool 
 
 ## Visualizer
 
-Press `V`, or pick **Visualizer** at the top of the controls, for audio-reactive, compute-heavy scenes: Julia Dance, Mandelbulb, Nebulabrot, Fractal Flame and Liquid Tunnel. They react to whatever your PC is playing, captured with WASAPI loopback and run through an FFT. With no audio they follow a synthetic rhythm.
+Press `V`, or pick **Visualizer** at the top of the controls, for audio-reactive, compute-heavy scenes: Julia Dance, Mandelbulb, Nebulabrot, Fractal Flame, Liquid Tunnel and Rollercoaster. They react to whatever your PC is playing, captured with WASAPI loopback and run through an FFT. With no audio they follow a synthetic rhythm.
 
 The **Quality** slider runs up to 2.0 ("extreme"), which allows up to 36 samples per pixel and about a million orbit threads per frame. Press `N` for the next scene.
 

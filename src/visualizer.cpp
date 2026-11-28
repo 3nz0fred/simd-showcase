@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <string>
 
 namespace {
 
@@ -14,6 +15,7 @@ const VisSceneInfo kScenes[kVisSceneCount] = {
     { "Nebulabrot",    "Buddhabrot nebula: millions of escaping orbits per frame splatted with atomics, rotating through 4D (z, c) space.", "orbit steps" },
     { "Fractal Flame", "Electric-Sheep style iterated function system: four morphing transforms with eight non-linear variations, log-density tone mapped.", "chaos-game points" },
     { "Liquid Tunnel", "MilkDrop-style feedback: the last frame warped, swirled and hue-shifted, with a live spectrum ring and Julia petals.", "iterations" },
+    { "Rollercoaster", "Ride a neon coaster through a synthwave night: beats fire the arches and surge the speed, bass pulses the grid, the skyline is the spectrum.", "march steps" },
 };
 
 const char* kShader = R"(
@@ -24,6 +26,8 @@ cbuffer V : register(b0) {
     float4 p0; float4 p1; float4 p2; float4 p3;
     float4 spec[16];
     float4 xf[16];
+    float4 trk[80];
+    float4 arc[16];
 };
 RWTexture2D<float4> outTex : register(u0);
 RWByteAddressBuffer accum : register(u1);
@@ -319,6 +323,230 @@ void CSTunnel(uint3 id : SV_DispatchThreadID) {
 }
 )";
 
+const char* kShaderCoaster = R"(
+// ---------------------------------------------------------------- Rollercoaster
+// trk[2i] = track centre sample i, trk[2i+1] = half-gauge rail offset (banked right vector * 0.9).
+// arc[2k] = arch ring centre (w = hue), arc[2k+1] = track tangent. All built on the CPU from the closed curve P(s).
+static const int NT = 40;
+static const int NA = 8;
+
+float SegD(float3 p, float3 a, float3 b) {
+    float3 pa = p - a, ba = b - a;
+    float h = saturate(dot(pa, ba) / max(dot(ba, ba), 1e-6));
+    return length(pa - ba * h);
+}
+
+float3 ArchCol(float hue) { return Pal(hue * 0.6 + p2.w, float3(0.55, 0.78, 0.93)); }
+
+// dd = (rails, ties, pillars, arches) surface distances; returns the nearest of all.
+float CMap(float3 p, out float4 dd, out float3 acol) {
+    int bi = 0; float bq = 1e9;
+    [loop] for (int i = 0; i < NT; ++i) {
+        float2 d = p.xz - trk[2 * i].xz;
+        float q = dot(d, d);
+        if (q < bq) { bq = q; bi = i; }
+    }
+    float dr = 1e9, dt = 1e9, dp = 1e9;
+    int j0 = clamp(bi - 1, 0, NT - 2);
+    [unroll] for (int k = 0; k < 2; ++k) {
+        int j = j0 + k;
+        float3 c0 = trk[2 * j].xyz, r0 = trk[2 * j + 1].xyz, c1 = trk[2 * j + 2].xyz, r1 = trk[2 * j + 3].xyz;
+        dr = min(dr, min(SegD(p, c0 - r0, c1 - r1), SegD(p, c0 + r0, c1 + r1)));
+    }
+    // Cross-ties are fixed in world space by track parameter s (every 2*pi/864 rad, ~0.6 m), so they scroll past as s advances.
+    float dsT = (bi < 10 ? 1.0 : 6.0) * (TAU / 864.0);
+    [unroll] for (int m = 0; m < 2; ++m) {
+        int j = clamp(bi - 1 + m, 0, NT - 2);
+        float4 c0 = trk[2 * j], c1 = trk[2 * j + 2];
+        float3 e = c1.xyz - c0.xyz;
+        float u = saturate(dot(p - c0.xyz, e) / max(dot(e, e), 1e-6));
+        float k0 = floor(lerp(c0.w, c1.w, u) / dsT + 0.5);
+        [unroll] for (int q = -1; q <= 1; ++q) {
+            float uk = saturate(((k0 + q) * dsT - c0.w) / (c1.w - c0.w));
+            float3 c = lerp(c0.xyz, c1.xyz, uk), r = lerp(trk[2 * j + 1].xyz, trk[2 * j + 3].xyz, uk);
+            dt = min(dt, SegD(p, c - r * 1.08, c + r * 1.08));
+        }
+    }
+    int e0 = bi & ~1;
+    [unroll] for (int n = 0; n < 2; ++n) {
+        int e = min(e0 + 2 * n, NT - 1);
+        float4 c = trk[2 * e];
+        float top = max(c.y - 0.45, 0.1);
+        float rr = length(p.xz - c.xz);
+        dp = min(dp, length(float2(rr, p.y - clamp(p.y, 0.0, top))) - 0.2);
+    }
+    float da = 1e9; acol = 0;
+    [unroll] for (int a = 0; a < NA; ++a) {
+        float4 c = arc[2 * a]; float3 T = arc[2 * a + 1].xyz;
+        float3 q = p - c.xyz;
+        float ax = dot(q, T);
+        float d = length(float2(length(q - T * ax) - 4.3, ax)) - 0.14;
+        if (d < da) { da = d; acol = ArchCol(c.w); }
+    }
+    dd = float4(dr - 0.13, dt - 0.045, dp, da);
+    return min(min(dd.x, dd.y), min(dd.z, dd.w));
+}
+
+float3 SunDir() { return normalize(float3(0.35, 0.17, 0.92)); }
+
+float Ridge(float3 rd) {
+    float az = atan2(rd.z, rd.x);
+    float h = 0.035 + 0.075 * abs(sin(az * 2.0 + 1.0)) + 0.04 * abs(sin(az * 4.7 + 2.0)) + 0.02 * abs(sin(az * 9.3 + 0.5));
+    float b = frac(az / TAU) * 60.0;
+    float sv = lerp(Spec((int)b), Spec((int)b + 1), frac(b));
+    return h + 0.06 * sv * intensity;
+}
+
+float3 SkyCol(float3 rd, float3 cA, float3 cB) {
+    float up = saturate(rd.y);
+    float3 hor = float3(0.85, 0.16, 0.50), top = float3(0.03, 0.0, 0.11);
+    float3 col = lerp(hor * 0.55, top, pow(saturate(up * 1.7), 0.55));
+    col += hor * exp(-abs(rd.y) * 14.0) * (0.45 + 0.5 * bass * intensity);
+    float3 sd = SunDir();
+    float ds = length(rd - sd), sr = 0.17;
+    if (ds < sr) {
+        float s = (sd.y - rd.y) / sr;           // < 0 above the centre, > 0 below
+        float cut = (s > 0.0 && frac(s * 5.0) < 0.32 * s) ? 0.0 : 1.0;
+        float3 sc = lerp(float3(1.0, 0.85, 0.25), float3(1.0, 0.18, 0.55), saturate(0.5 + s * 0.6));
+        col = lerp(col, sc * (1.2 + 0.6 * beat * intensity), cut * smoothstep(sr, sr * 0.93, ds));
+    }
+    col += float3(1.0, 0.3, 0.6) * exp(-ds * 7.0) * (0.25 + 0.5 * bass * intensity);
+    if (rd.y > 0.08) {
+        float2 uv = float2(atan2(rd.z, rd.x) * 140.0, rd.y * 220.0);
+        float2 cell = floor(uv);
+        uint hh = Hash((uint)(cell.x + 8000.0) * 73856093u ^ (uint)(cell.y + 8000.0) * 19349663u);
+        float r = (hh & 0xffffu) / 65535.0;
+        float2 f = frac(uv) - 0.5;
+        float tw = 0.6 + 0.4 * sin(time * 3.0 + r * 80.0);
+        col += (r > 0.985 ? 1.0 : 0.0) * exp(-dot(f, f) * 26.0) * tw * saturate(rd.y * 3.0) * float3(0.8, 0.85, 1.0);
+    }
+    float rh = Ridge(rd);
+    if (rd.y < rh) {
+        float depth = (rh - rd.y) / max(rh, 1e-3);
+        float3 m = lerp(float3(0.05, 0.0, 0.10), float3(0.015, 0.0, 0.04), saturate(depth));
+        m += hor * 0.25 * exp(-depth * 3.0);
+        float edge = exp(-(rh - rd.y) * 140.0);
+        col = m + cB * edge * (0.7 + 1.4 * bass * intensity);
+        float cl = abs(frac((rh - rd.y) * 26.0) - 0.5);       // faint contour lines
+        col += cA * 0.18 * smoothstep(0.06, 0.0, cl) * (1.0 - depth);
+    }
+    return col;
+}
+
+[numthreads(8, 8, 1)]
+void CSCoaster(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= (uint)res.x || id.y >= (uint)res.y) return;
+    float3 ro = p0.xyz, fw = normalize(p1.xyz), upv = p2.xyz;
+    float3 rt = normalize(cross(upv, fw));
+    float3 upc = cross(fw, rt);
+    int ss = (int)p0.w, steps = (int)p1.w;
+    float focal = p3.x, energy = p3.y, archE = p3.z;
+    float hue = p2.w;
+    float3 cRail = HueRotate(float3(0.15, 0.85, 1.0), hue);
+    float3 cTie = HueRotate(float3(1.0, 0.18, 0.70), hue);
+    float3 cPil = HueRotate(float3(0.45, 0.20, 0.95), hue);
+    float pulse = 1.0 + 0.8 * bass * intensity + 0.5 * beat * intensity;
+    float3 fogC = float3(0.55, 0.10, 0.36) * 0.55;
+    float3 acc = 0;
+    [loop] for (int sy = 0; sy < ss; ++sy)
+    [loop] for (int sx = 0; sx < ss; ++sx) {
+        float2 pix = float2(id.xy) + (float2(sx, sy) + 0.5) / ss;
+        float2 uv = (pix - res * 0.5) / res.y;
+        float3 rd = normalize(fw * focal + rt * uv.x - upc * uv.y);
+        float tf = rd.y < -1e-4 ? -ro.y / rd.y : 1e9;
+        float tmax = min(tf, 320.0);
+        float t = 0.05; float3 glow = 0; bool hit = false;
+        float4 dd = 1e9; float3 ac = 0; float3 p = ro;
+        [loop] for (int i = 0; i < steps; ++i) {
+            p = ro + rd * t;
+            float d = CMap(p, dd, ac);
+            if (d < 0.004 + 0.0012 * t) { hit = true; break; }
+            float st = max(d * 0.9, 0.012 + 0.0015 * t);
+            float3 g = cRail * exp(-max(dd.x, 0.0) * 16.0) * 0.9
+                     + cTie * exp(-max(dd.y, 0.0) * 12.0) * 0.4
+                     + cPil * exp(-max(dd.z, 0.0) * 4.0) * 0.10
+                     + ac * exp(-max(dd.w, 0.0) * 3.0) * archE * 0.3;
+            glow += g * min(st, 3.0) * exp(-t * 0.006);
+            t += st;
+            if (t > tmax) break;
+        }
+        float3 col;
+        if (hit) {
+            float h = 0.012 * (1.0 + t * 0.02);
+            float4 d4; float3 a3;
+            float2 k = float2(1, -1);
+            float3 n = normalize(k.xyy * CMap(p + k.xyy * h, d4, a3) + k.yyx * CMap(p + k.yyx * h, d4, a3)
+                               + k.yxy * CMap(p + k.yxy * h, d4, a3) + k.xxx * CMap(p + k.xxx * h, d4, a3));
+            float fres = pow(1.0 - saturate(dot(n, -rd)), 3.0);
+            float lit = 0.3 + 0.7 * saturate(dot(n, normalize(float3(-0.3, 0.7, -0.5))));
+            float m = min(min(dd.x, dd.y), min(dd.z, dd.w));
+            if (m == dd.x)      col = cRail * (0.75 + 0.7 * beat * intensity) * (0.6 + 0.4 * lit) + fres * 0.25;
+            else if (m == dd.y) col = cTie * (0.55 + 0.5 * beat * intensity) * lit + fres * cTie * 0.5;
+            else if (m == dd.z) col = float3(0.07, 0.04, 0.16) * lit + cPil * fres * 0.9 + cPil * 0.10 * pulse * saturate(1.0 - p.y * 0.05);
+            else                col = ac * archE * 0.9 + fres * 0.3;
+            col = lerp(col, fogC, 1.0 - exp(-t * 0.0045));
+        } else if (rd.y < -1e-4) {
+            float3 pf = ro + rd * tf;
+            float w = tf * (2.0 / res.y) / max(-rd.y, 0.03);          // pixel footprint on the floor (m)
+            float2 gq = abs(frac(pf.xz / 6.0 + 0.5) - 0.5) * 6.0;
+            float ld = min(gq.x, gq.y);
+            float lw = 0.07 + w * 0.7;
+            float cov = 1.0 - smoothstep(0.0, lw, ld);
+            cov = lerp(cov, 0.12, saturate(w * 0.22));
+            float2 g5 = abs(frac(pf.xz / 30.0 + 0.5) - 0.5) * 30.0;
+            float major = 1.0 - smoothstep(0.0, lw * 1.6, min(g5.x, g5.y));
+            float wave = 0.5 + 0.5 * sin(tf * 0.09 - time * 2.5);
+            float3 gc = lerp(cTie, cRail, saturate(0.5 + 0.5 * sin(pf.x * 0.02 + pf.z * 0.013 + time * 0.2)));
+            col = float3(0.02, 0.0, 0.05) + gc * (cov * 0.55 + major * 0.7) * (0.35 + 0.75 * bass * intensity * wave + 0.5 * beat * intensity);
+            float hd = 1e9;
+            [loop] for (int q = 0; q < NT; ++q) { float2 dq = pf.xz - trk[2 * q].xz; hd = min(hd, dot(dq, dq)); }
+            hd = sqrt(hd);
+            col += cRail * 0.30 * exp(-hd * 0.10) * pulse + cTie * 0.10 * exp(-hd * 0.03);
+            col = lerp(col, fogC, 1.0 - exp(-tf * 0.0042));
+        } else {
+            col = SkyCol(rd, cRail, cTie);
+        }
+        acc += col + glow * 0.30;
+    }
+    acc /= (float)(ss * ss);
+    acc *= 1.0 + 0.30 * beat * intensity;
+    float2 vq = (float2(id.xy) + 0.5) / res - 0.5;
+    acc *= 1.0 - 0.9 * dot(vq, vq);
+    acc = 1.0 - exp(-acc * 1.25);
+    outTex[id.xy] = float4(pow(saturate(acc), 0.9), 1);
+}
+)";
+
+// ---- rollercoaster track: one closed 3D curve, shared by the ride camera and the track samples
+struct V3 { double x = 0, y = 0, z = 0; };
+V3 operator+(V3 a, V3 b) { return { a.x + b.x, a.y + b.y, a.z + b.z }; }
+V3 operator-(V3 a, V3 b) { return { a.x - b.x, a.y - b.y, a.z - b.z }; }
+V3 operator*(V3 a, double k) { return { a.x * k, a.y * k, a.z * k }; }
+double Dot(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+V3 Cross(V3 a, V3 b) { return { a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x }; }
+V3 Norm(V3 a) { const double l = std::sqrt(Dot(a, a)); return l > 1e-12 ? a * (1.0 / l) : V3{ 0, 1, 0 }; }
+
+V3 TrackP(double s)
+{
+    return { 70.0 * std::cos(s) + 14.0 * std::cos(3.0 * s),
+             20.0 + 12.0 * std::sin(2.0 * s) + 4.0 * std::sin(3.0 * s + 1.0) + 2.0 * std::sin(5.0 * s),
+             70.0 * std::sin(s) + 14.0 * std::sin(2.0 * s) };
+}
+struct TFrame { V3 p, t, r, u; };
+TFrame TrackFrame(double s)
+{
+    const double e = 0.02;
+    const V3 pm = TrackP(s - e), pc = TrackP(s), pp = TrackP(s + e);
+    TFrame f; f.p = pc; f.t = Norm(pp - pm);
+    const V3 a = pc - pm, b = pp - pc;
+    const double cy = (a.z * b.x - a.x * b.z) / std::max(1e-9, std::sqrt(Dot(a, a) * Dot(b, b)));   // horizontal turn rate
+    const double phi = 0.75 * std::tanh(cy * 16.0);                                                   // bank into the turn
+    const V3 r0 = Norm(Cross({ 0, 1, 0 }, f.t)), u0 = Cross(f.t, r0);
+    f.u = u0 * std::cos(phi) + r0 * std::sin(phi);
+    f.r = r0 * std::cos(phi) - u0 * std::sin(phi);
+    return f;
+}
+
 struct Cb {
     float res[2]; float time; float dt;
     float bass, mid, treble, level;
@@ -326,8 +554,10 @@ struct Cb {
     float p0[4], p1[4], p2[4], p3[4];
     float spec[64];
     float xf[64];
+    float trk[320];
+    float arc[64];
 };
-static_assert(sizeof(Cb) == 624, "visualizer cbuffer layout");
+static_assert(sizeof(Cb) == 2160, "visualizer cbuffer layout");
 
 template <class T> void Rel(T*& p) { if (p) { p->Release(); p = nullptr; } }
 
@@ -338,9 +568,10 @@ const VisSceneInfo& GetVisScene(VisScene s) { return kScenes[(int)s]; }
 bool Visualizer::Init(ID3D11Device* dev, ID3D11DeviceContext* ctx)
 {
     dev_ = dev; ctx_ = ctx;
+    static const std::string src = std::string(kShader) + kShaderCoaster;
     auto cs = [&](const char* entry) -> ID3D11ComputeShader* {
         ID3DBlob* blob = nullptr; ID3DBlob* err = nullptr;
-        if (FAILED(D3DCompile(kShader, std::strlen(kShader), "visualizer.hlsl", nullptr, nullptr, entry, "cs_5_0",
+        if (FAILED(D3DCompile(src.data(), src.size(), "visualizer.hlsl", nullptr, nullptr, entry, "cs_5_0",
                               D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &err))) {
             if (err) { OutputDebugStringA((const char*)err->GetBufferPointer()); err->Release(); }
             return nullptr;
@@ -358,7 +589,8 @@ bool Visualizer::Init(ID3D11Device* dev, ID3D11DeviceContext* ctx)
     csFlame_ = cs("CSFlame");
     csFlameResolve_ = cs("CSFlameResolve");
     csTunnel_ = cs("CSTunnel");
-    if (!csJulia_ || !csBulb_ || !csDecay_ || !csBuddha_ || !csBuddhaResolve_ || !csFlame_ || !csFlameResolve_ || !csTunnel_) {
+    csCoaster_ = cs("CSCoaster");
+    if (!csJulia_ || !csBulb_ || !csDecay_ || !csBuddha_ || !csBuddhaResolve_ || !csFlame_ || !csFlameResolve_ || !csTunnel_ || !csCoaster_) {
         error_ = "visualizer shader compile failed";
         return false;
     }
@@ -392,7 +624,7 @@ void Visualizer::Shutdown()
 {
     ReleaseTargets();
     Rel(csJulia_); Rel(csBulb_); Rel(csDecay_); Rel(csBuddha_); Rel(csBuddhaResolve_);
-    Rel(csFlame_); Rel(csFlameResolve_); Rel(csTunnel_); Rel(cb_); Rel(samp_);
+    Rel(csFlame_); Rel(csFlameResolve_); Rel(csTunnel_); Rel(csCoaster_); Rel(cb_); Rel(samp_);
     for (auto& t : timers_) { Rel(t.disjoint); Rel(t.t0); Rel(t.t1); }
     ok_ = false;
 }
@@ -586,6 +818,54 @@ ID3D11ShaderResourceView* Visualizer::Render(VisScene scene, const VisInputs& in
         std::memcpy(c.p0, p0, 16); std::memcpy(c.p1, p1, 16);
         work_ = px * ss * ss * it;
     } break;
+    case VisScene::Coaster: {
+        const float dtc = std::min(dt, 0.1f);
+        const float eRaw = std::clamp(0.7f * in.bass + 0.6f * in.level + 0.2f * in.mid, 0.0f, 1.3f);
+        coasterE_ += (eRaw - coasterE_) * std::min(1.0f, dtc * 3.0f);
+        const double speed = 0.13 + 0.20 * coasterE_ * intensity + 0.10 * in.beat * intensity;   // radians of track per second
+        coasterS_ = std::fmod(coasterS_ + dtc * speed, 6.283185307179586);
+        const double s0 = coasterS_;
+        const float shake = 0.012f + 0.09f * in.beat * intensity + 0.025f * coasterE_ * intensity;
+
+        const TFrame f0 = TrackFrame(s0), f1 = TrackFrame(s0 + 0.10);
+        V3 cam = f0.p + f0.u * 0.7;
+        V3 tgt = f1.p + f1.u * 0.1;
+        V3 fw = Norm(tgt - cam);
+        V3 up = Norm(V3{ 0, 1, 0 } * 0.2 + f0.u * 0.8);
+        up = Norm(up - fw * Dot(up, fw));
+        const V3 rt = Norm(Cross(up, fw));
+        const double ts = time_;
+        cam = cam + rt * (shake * 0.5 * (std::sin(ts * 43.0) + 0.5 * std::sin(ts * 71.3)))
+                  + up * (shake * 0.5 * (std::sin(ts * 51.0) + 0.5 * std::sin(ts * 89.0)));
+        fw = Norm(fw + up * (shake * 0.04 * std::sin(ts * 61.0)) + rt * (shake * 0.04 * std::sin(ts * 47.0)));
+        up = Norm(up - fw * Dot(up, fw));
+
+        const int ss = quality > 1.6f ? 3 : (quality > 0.9f ? 2 : 1);
+        const int steps = 56 + (int)(80 * quality);
+        const float hue = 0.10f * std::sin(phase_[2] * 0.7f) + 0.16f * in.treble * intensity;
+        float p0[4] = { (float)cam.x, (float)cam.y, (float)cam.z, (float)ss };
+        float p1[4] = { (float)fw.x, (float)fw.y, (float)fw.z, (float)steps };
+        float p2[4] = { (float)up.x, (float)up.y, (float)up.z, hue };
+        float p3[4] = { 1.05f - 0.18f * std::min(1.0f, coasterE_), coasterE_, 0.35f + 1.6f * in.beat * intensity + 0.5f * in.bass * intensity, 0 };
+        std::memcpy(c.p0, p0, 16); std::memcpy(c.p1, p1, 16); std::memcpy(c.p2, p2, 16); std::memcpy(c.p3, p3, 16);
+        for (int i = 0; i < 40; ++i) {
+            const double s = s0 - 0.10 + 0.03 * i + 0.0012 * i * i;
+            const TFrame f = TrackFrame(s);
+            c.trk[8 * i + 0] = (float)f.p.x; c.trk[8 * i + 1] = (float)f.p.y; c.trk[8 * i + 2] = (float)f.p.z; c.trk[8 * i + 3] = (float)s;
+            c.trk[8 * i + 4] = (float)(f.r.x * 0.9); c.trk[8 * i + 5] = (float)(f.r.y * 0.9); c.trk[8 * i + 6] = (float)(f.r.z * 0.9);
+        }
+        const double dA = 6.283185307179586 / 24.0;
+        const long k0 = (long)std::ceil((s0 - 0.05) / dA);
+        for (int a = 0; a < 8; ++a) {
+            const long k = k0 + a;
+            const TFrame f = TrackFrame(k * dA);
+            const V3 ctr = f.p + f.u * 2.8;
+            float* o = c.arc + a * 8;
+            o[0] = (float)ctr.x; o[1] = (float)ctr.y; o[2] = (float)ctr.z; o[3] = (float)(((k % 24) + 24) % 24) / 24.0f;
+            o[4] = (float)f.t.x; o[5] = (float)f.t.y; o[6] = (float)f.t.z;
+        }
+        work_ = px * ss * ss * steps;
+    } break;
     default: break;
     }
 
@@ -594,7 +874,7 @@ ID3D11ShaderResourceView* Visualizer::Render(VisScene scene, const VisInputs& in
     auto& tm = timers_[timerIdx_ = (timerIdx_ + 1) % 4];
     const bool timeIt = !tm.pending;
     if (timeIt) { ctx_->Begin(tm.disjoint); ctx_->End(tm.t0); }
-    ID3D11ComputeShader* cs = scene == VisScene::Julia ? csJulia_ : scene == VisScene::Mandelbulb ? csBulb_ : csTunnel_;
+    ID3D11ComputeShader* cs = scene == VisScene::Julia ? csJulia_ : scene == VisScene::Mandelbulb ? csBulb_ : scene == VisScene::Coaster ? csCoaster_ : csTunnel_;
     Dispatch(cs, (w + 7) / 8, (h + 7) / 8, scene == VisScene::Tunnel);
     if (timeIt) { ctx_->End(tm.t1); ctx_->End(tm.disjoint); tm.pending = true; }
     return tex_[cur_].srv;

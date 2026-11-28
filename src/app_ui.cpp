@@ -110,8 +110,8 @@ void App::DrawHardwareCards(float width, bool reflection)
 void App::UiVisualizerControls()
 {
     const float em = Glass::Em();
-    static const ImU32 sceneCol[kVisSceneCount] = { Glass::kTeal, Glass::kPurple, Glass::kPink, Glass::kOrange, Glass::kGreen };
-    static const char* sceneGlyph[kVisSceneCount] = { "J", "MB", "NB", "FF", "LT" };
+    static const ImU32 sceneCol[kVisSceneCount] = { Glass::kTeal, Glass::kPurple, Glass::kPink, Glass::kOrange, Glass::kGreen, Glass::kYellow };
+    static const char* sceneGlyph[kVisSceneCount] = { "J", "MB", "NB", "FF", "LT", "RC" };
 
     Glass::Section("AUDIO INPUT");
     // Device picker: system output (loopback) by default, any other output, or a mic / line-in.

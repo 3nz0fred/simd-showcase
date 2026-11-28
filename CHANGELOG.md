@@ -11,6 +11,10 @@ self-tests the exe, and publishes the release with this section as its notes.
 ## [Unreleased]
 
 ### Added
+- **Rollercoaster visualizer scene.**
+  - You ride a neon track through a synthwave world, past climbs, drops and banked turns, under arches that flash on the beat.
+  - Speed, shake and colour follow the music.
+  - The rungs stream under the camera to sell the speed.
 - **Audio input picker.**
   - Captures system output by default, live.
   - The dropdown also lists every output device (to hear what that output plays) and every microphone or line-in.
