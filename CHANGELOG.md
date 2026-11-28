@@ -10,6 +10,8 @@ self-tests the exe, and publishes the release with this section as its notes.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-11-28
+
 ### Added
 - **Low-precision CUDA fractal tiers.**
   - Real FP16 and BF16 Mandelbrot kernels with packed half2/bf16x2 PTX maths (two pixels per instruction).
@@ -155,7 +157,8 @@ self-tests the exe, and publishes the release with this section as its notes.
 - Benchmark over all modes, with CSV export and cross-machine comparison.
 - `--selftest` correctness checks and `--capture` screenshots.
 
-[Unreleased]: https://github.com/3nz0fred/simd-showcase/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/3nz0fred/simd-showcase/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/3nz0fred/simd-showcase/releases/tag/v0.7.0
 [0.6.0]: https://github.com/3nz0fred/simd-showcase/releases/tag/v0.6.0
 [0.5.0]: https://github.com/3nz0fred/simd-showcase/releases/tag/v0.5.0
 [0.4.0]: https://github.com/3nz0fred/simd-showcase/releases/tag/v0.4.0

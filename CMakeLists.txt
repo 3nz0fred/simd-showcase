@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 # The single source of truth for the version. Bump it here and add a matching
 # "## [x.y.z]" section to CHANGELOG.md; tagging vX.Y.Z publishes a release.
-project(SimdShowcase VERSION 0.6.0 LANGUAGES C CXX ASM_MASM RC)
+project(SimdShowcase VERSION 0.7.0 LANGUAGES C CXX ASM_MASM RC)
 
 # Short commit hash for "About" text (empty when building outside git).
 execute_process(COMMAND git rev-parse --short HEAD
