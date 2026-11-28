@@ -15,6 +15,7 @@
 #include "ext_lab.h"
 #include "gpu_backend.h"
 #include "tiers.h"
+#include "version.h"
 
 #include <cstdarg>
 static FILE* g_log = nullptr;
@@ -36,6 +37,7 @@ int RunSelfTest()
         freopen_s(&f, "CONOUT$", "w", stdout);
     }
     const CpuFeatures cpu = DetectCpu();
+    Out("SIMD Showcase %s (%s) self-test\n", SIMD_SHOWCASE_VERSION, SIMD_SHOWCASE_GIT_HASH);
     Out("CPU: %s (%s)\n", cpu.brand.c_str(), cpu.vendor.c_str());
     Out("AVX10 version %d, 512-bit %d, OS AVX-512 state %d\n\n", cpu.avx10Version, cpu.avx10_512, cpu.osAvx512);
 

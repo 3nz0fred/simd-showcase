@@ -2,6 +2,12 @@
 
 A live Mandelbrot renderer that runs the same workload on every x86 SIMD generation, from MMX (1997) to AVX10.2, plus a D3D11 GPU path. You can switch modes on and off as it runs, scale the thread count, and watch each mode's badge animate in as it engages.
 
+## Download
+
+Prebuilt Windows x64 builds are on the [Releases](https://github.com/3nz0fred/simd-showcase/releases) page:
+- Versioned releases are listed there, and each version's changes are in [CHANGELOG.md](CHANGELOG.md).
+- The `latest` pre-release is rebuilt on every push to `main`.
+
 ## Build and run
 
 ```powershell

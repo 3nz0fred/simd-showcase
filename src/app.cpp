@@ -11,6 +11,7 @@
 
 #include "imgui.h"
 #include "imgui_internal.h"
+#include "version.h"
 
 namespace fs = std::filesystem;
 
@@ -364,9 +365,10 @@ void App::BenchExport()
     const std::string brand = Sanitize(cpu_.brand.empty() ? "Unknown CPU" : cpu_.brand);
     const fs::path file = ResultsDir() / (brand + ".csv");
     std::ofstream out(file);
-    out << "cpu,tier,threads,unroll,ms,giter_per_s\n";
+    out << "cpu,tier,threads,unroll,ms,giter_per_s,app_version\n";
     for (auto& r : benchResults_)
-        out << brand << ',' << GetTier(r.tier).name << ',' << r.threads << ',' << r.unroll << ',' << r.ms << ',' << r.giter << '\n';
+        out << brand << ',' << GetTier(r.tier).name << ',' << r.threads << ',' << r.unroll << ',' << r.ms << ',' << r.giter
+            << ',' << SIMD_SHOWCASE_VERSION << '\n';
     benchStatus_ = "Saved " + file.string();
 }
 
@@ -489,6 +491,9 @@ void App::UiControls()
     ImGui::Begin("SIMD Showcase", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
 
     ImGui::TextColored(ImVec4(0.6f, 0.85f, 1, 1), "%s", cpu_.brand.c_str());
+    ImGui::SameLine(ImGui::GetContentRegionMax().x - ImGui::CalcTextSize("v" SIMD_SHOWCASE_VERSION).x);
+    ImGui::TextDisabled("v" SIMD_SHOWCASE_VERSION);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("SIMD Showcase " SIMD_SHOWCASE_VERSION " (%s)", SIMD_SHOWCASE_GIT_HASH[0] ? SIMD_SHOWCASE_GIT_HASH : "no git");
     ImGui::TextDisabled("%d cores / %d threads  |  %d L3 domain%s%s", cpu_.physicalCores, (int)cpu_.logical.size(),
                         cpu_.l3Groups, cpu_.l3Groups == 1 ? "" : "s", cpu_.hybrid ? "  |  hybrid P+E" : "");
     auto gpuLine = [](const char* api, bool ok, const std::string& name, const std::string& err) {

@@ -10,6 +10,7 @@
 #include "imgui_impl_win32.h"
 
 #include "app.h"
+#include "version.h"
 
 #include <wincodec.h>
 #include <string>
@@ -176,7 +177,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
 
     WNDCLASSEXW wc = { sizeof(wc), CS_CLASSDC, WndProc, 0, 0, inst, nullptr, LoadCursor(nullptr, IDC_ARROW), nullptr, nullptr, L"SimdShowcase", nullptr };
     RegisterClassExW(&wc);
-    HWND hwnd = CreateWindowW(wc.lpszClassName, L"SIMD Showcase - MMX to AVX10 + GPU", WS_OVERLAPPEDWINDOW,
+    const std::string ver = SIMD_SHOWCASE_VERSION;
+    const std::wstring title = L"SIMD Showcase v" + std::wstring(ver.begin(), ver.end()) + L" - MMX to AVX10 + GPU";
+    HWND hwnd = CreateWindowW(wc.lpszClassName, title.c_str(), WS_OVERLAPPEDWINDOW,
                               80, 60, (int)(1600 * dpi), (int)(940 * dpi), nullptr, nullptr, inst, nullptr);
     if (!CreateDevice(hwnd)) { CleanupDevice(); return 1; }
     ShowWindow(hwnd, SW_SHOWDEFAULT);

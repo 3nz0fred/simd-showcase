@@ -1,0 +1,64 @@
+# Changelog
+
+All notable changes to SIMD Showcase are recorded here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+To release: bump `VERSION` in `CMakeLists.txt`, add a section below, commit, then
+push a `vX.Y.Z` tag. CI checks that the tag matches the version, builds and
+self-tests the exe, and publishes the release with this section as its notes.
+
+## [Unreleased]
+
+## [0.3.0] - 2026-11-28
+
+### Added
+- **D3D12 compute mode** (FP32/FP64). It has its own device on the high-performance adapter, root constants, a root UAV, fences, timestamp queries and a readback heap.
+- **CUDA mode** (FP32/FP64). It uses a hand-written PTX kernel that is loaded through `nvcuda.dll` and JIT-compiled by the NVIDIA driver, so no CUDA toolkit is needed.
+- **New Mandelbrot tiers:**
+  - SSE3: `ADDSUBPD`/`HADDPD` complex arithmetic.
+  - SSE4.1: `BLENDVPD` lane freezing and a `PTEST` exit check.
+  - FMA4: AMD Bulldozer's four-operand FMA.
+  - AVX-512/256: AVX-512VL opmasks on YMM registers.
+- **Extensions Lab** (`L`). It holds 28 verified micro-benchmarks, each timed against a plain C++ version of the same task:
+  - Bit manipulation: POPCNT, LZCNT, BMI1, BMI2, ADX+MULX, MOVBE.
+  - Checksums and crypto: SSE4.2 CRC-32C, PCLMULQDQ, AES-NI (checked against FIPS-197), SHA-256 (checked against the "abc" test vector), VAES, VPCLMULQDQ, GFNI.
+  - AMD-only: SSE4a, XOP.
+  - Number formats and random numbers: F16C, RDRAND, RDSEED.
+  - Vector maths: AVX-VNNI, AVX512-VNNI, BF16, FP16, VPOPCNTDQ, BITALG, compress-store, conflict detection, IFMA52, VBMI.
+- **Self-test additions.** `--selftest` now checks D3D12 and CUDA output against the CPU reference and runs every supported lab test.
+- **New badges** for every new mode, with per-API styles for D3D11, D3D12 and CUDA.
+- **Version information:**
+  - The version is set once in CMake and shown in the window title, the UI, the self-test output, the exe's file properties and benchmark CSV exports.
+  - This changelog was added.
+  - Tagged releases are published automatically.
+- **Feature wall:** new "Bits & misc" group (LZCNT, ADX, MOVBE, RDRAND, RDSEED) and an AMD TBM chip.
+
+### Fixed
+- FP64 GPU shaders produced wrong images (about 55% of pixels), because FXC's optimiser miscompiles the double-precision loop. The FP64 entry points are now compiled unoptimised, in both D3D11 and D3D12.
+
+### Changed
+- The GPU tiers are now named by API (`D3D11 FP32` and so on) instead of `GPU FP32`/`GPU FP64`.
+- The mode table scrolls, so the larger list fits at high DPI.
+
+## [0.2.0] - 2026-11-28
+
+### Added
+- GitHub Actions Windows build: MSVC + Ninja, with `--selftest` run on the build machine.
+- Each push to `main` publishes the zip to a rolling `latest` pre-release. Release assets avoid the Actions artifact storage quota.
+
+## [0.1.0] - 2026-11-28
+
+### Added
+- Live Mandelbrot renderer with switchable ISA tiers: Scalar, MMX (hand-written MASM, Q3.12 fixed point), SSE, SSE2, AVX, AVX2+FMA3, AVX-512, AVX10.1 and AVX10.2 (using `VCVTTPD2QQS`), plus D3D11 GPU FP32/FP64.
+- Each tier is compiled in its own translation unit with its own `/arch` flag, and the app dispatches to it at runtime from CPUID and XGETBV.
+- Tile-based thread pool with affinity modes (OS scheduler, one thread per core first, or SMT pairs packed together), a tile heatmap and per-thread load bars.
+- ILP interleave control (x1/x2/x4).
+- Animated original badges for each mode, a badge gallery, and a CPU feature wall.
+- Benchmark over all modes, with CSV export and cross-machine comparison.
+- `--selftest` correctness checks and `--capture` screenshots.
+
+[Unreleased]: https://github.com/3nz0fred/simd-showcase/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/3nz0fred/simd-showcase/releases/tag/v0.3.0
+[0.2.0]: https://github.com/3nz0fred/simd-showcase/commit/7b7caf7
+[0.1.0]: https://github.com/3nz0fred/simd-showcase/commit/1e2d65e

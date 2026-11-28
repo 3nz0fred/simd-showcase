@@ -1,5 +1,14 @@
 cmake_minimum_required(VERSION 3.24)
-project(SimdShowcase LANGUAGES C CXX ASM_MASM)
+# The single source of truth for the version. Bump it here and add a matching
+# "## [x.y.z]" section to CHANGELOG.md; tagging vX.Y.Z publishes a release.
+project(SimdShowcase VERSION 0.3.0 LANGUAGES C CXX ASM_MASM RC)
+
+# Short commit hash for "About" text (empty when building outside git).
+execute_process(COMMAND git rev-parse --short HEAD
+                WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+                OUTPUT_VARIABLE SIMD_GIT_HASH OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+configure_file(src/version.h.in ${CMAKE_BINARY_DIR}/generated/version.h @ONLY)
+configure_file(src/version.rc.in ${CMAKE_BINARY_DIR}/generated/version.rc @ONLY)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -38,6 +47,7 @@ add_executable(simd_showcase WIN32
   src/badges.cpp
   src/tiers.cpp
   src/selftest.cpp
+  ${CMAKE_BINARY_DIR}/generated/version.rc
   ${KERNEL_SOURCES}
   ${IMGUI_DIR}/imgui.cpp
   ${IMGUI_DIR}/imgui_draw.cpp
@@ -47,7 +57,7 @@ add_executable(simd_showcase WIN32
   ${IMGUI_DIR}/backends/imgui_impl_dx11.cpp
 )
 
-target_include_directories(simd_showcase PRIVATE src ${IMGUI_DIR} ${IMGUI_DIR}/backends)
+target_include_directories(simd_showcase PRIVATE src ${CMAKE_BINARY_DIR}/generated ${IMGUI_DIR} ${IMGUI_DIR}/backends)
 target_compile_definitions(simd_showcase PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(simd_showcase PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W3 /utf-8 /permissive- /EHsc>)
 target_link_libraries(simd_showcase PRIVATE d3d11 d3d12 dxgi d3dcompiler windowscodecs ole32)
