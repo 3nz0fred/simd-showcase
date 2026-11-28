@@ -6,6 +6,7 @@ A live Mandelbrot renderer that runs the same workload on every x86 SIMD generat
 
 Prebuilt Windows x64 builds are on the [Releases](https://github.com/3nz0fred/simd-showcase/releases) page:
 - Versioned releases are listed there, and each version's changes are in [CHANGELOG.md](CHANGELOG.md).
+- Ideas for upcoming versions live in [ROADMAP.md](ROADMAP.md).
 - The `latest` pre-release is rebuilt on every push to `main`.
 
 ## Build and run
