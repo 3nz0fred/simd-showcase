@@ -46,6 +46,8 @@ CpuFeatures DetectCpu()
     f.fma    = bit(r1.c, 12);
     f.sse41  = bit(r1.c, 19);
     f.sse42  = bit(r1.c, 20);
+    f.movbe  = bit(r1.c, 22);
+    f.rdrand = bit(r1.c, 30);
     f.popcnt = bit(r1.c, 23);
     f.aes    = bit(r1.c, 25);
     const bool osxsave = bit(r1.c, 27);
@@ -66,6 +68,8 @@ CpuFeatures DetectCpu()
         f.bmi2         = bit(r7.b, 8);
         f.avx512f      = bit(r7.b, 16);
         f.avx512dq     = bit(r7.b, 17);
+        f.rdseed       = bit(r7.b, 18);
+        f.adx          = bit(r7.b, 19);
         f.avx512ifma   = bit(r7.b, 21);
         f.avx512cd     = bit(r7.b, 28);
         f.sha          = bit(r7.b, 29);
@@ -102,7 +106,9 @@ CpuFeatures DetectCpu()
 
     if (maxExt >= (int)0x80000001) {
         Regs re = cpuid(0x80000001);
+        f.lzcnt       = bit(re.c, 5);
         f.sse4a       = bit(re.c, 6);
+        f.tbm         = bit(re.c, 21);
         f.xop         = bit(re.c, 11);
         f.fma4        = bit(re.c, 16);
         f.mmxExt      = bit(re.d, 22);
@@ -181,11 +187,14 @@ std::vector<FeatureChip> FeatureWall(const CpuFeatures& f)
 
         { "3DNow!", &f.amd3dnow, "AMD only" }, { "3DNow!+", &f.amd3dnowExt, "AMD only" },
         { "MMX+", &f.mmxExt, "AMD only" }, { "SSE4a", &f.sse4a, "AMD only" },
-        { "XOP", &f.xop, "AMD only" }, { "FMA4", &f.fma4, "AMD only" },
+        { "XOP", &f.xop, "AMD only" }, { "FMA4", &f.fma4, "AMD only" }, { "TBM", &f.tbm, "AMD only" },
+
+        { "LZCNT", &f.lzcnt, "Bits & misc" }, { "BMI1", &f.bmi1, "Bits & misc" }, { "BMI2", &f.bmi2, "Bits & misc" },
+        { "ADX", &f.adx, "Bits & misc" }, { "MOVBE", &f.movbe, "Bits & misc" }, { "RDRAND", &f.rdrand, "Bits & misc" },
+        { "RDSEED", &f.rdseed, "Bits & misc" },
 
         { "AVX", &f.avx, "AVX" }, { "F16C", &f.f16c, "AVX" }, { "FMA3", &f.fma, "AVX" },
-        { "AVX2", &f.avx2, "AVX" }, { "BMI1", &f.bmi1, "AVX" }, { "BMI2", &f.bmi2, "AVX" },
-        { "AVX-VNNI", &f.avxVnni, "AVX" }, { "AVX-IFMA", &f.avxIfma, "AVX" },
+        { "AVX2", &f.avx2, "AVX" }, { "AVX-VNNI", &f.avxVnni, "AVX" }, { "AVX-IFMA", &f.avxIfma, "AVX" },
 
         { "512F", &f.avx512f, "AVX-512" }, { "512CD", &f.avx512cd, "AVX-512" }, { "512DQ", &f.avx512dq, "AVX-512" },
         { "512BW", &f.avx512bw, "AVX-512" }, { "512VL", &f.avx512vl, "AVX-512" }, { "IFMA", &f.avx512ifma, "AVX-512" },

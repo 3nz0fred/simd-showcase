@@ -24,12 +24,33 @@ git clone --recurse-submodules https://github.com/3nz0fred/simd-showcase
 | 3DNow! | 2 x FP32 | Badge and detection only. No x64 CPU since the Phenom II supports it |
 | SSE | 4 x FP32 | Counters kept in float lanes (SSE1 has no integer SIMD) |
 | SSE2 | 2 x FP64 | |
+| SSE3 | 1 complex per XMM | `ADDSUBPD` + `HADDPD` complex multiply, one `[re, im]` per register |
+| SSE4.1 | 2 x FP64 | `BLENDVPD` freezes escaped lanes, `PTEST` checks them |
 | AVX | 4 x FP64 | No FMA, no 256-bit integer ops |
+| FMA4 | 4 x FP64 | AMD Bulldozer-family only, four-operand FMA |
 | AVX2 + FMA3 | 4 x FP64 | |
+| AVX-512/256 | 4 x FP64 | AVX-512VL: opmasks on YMM, avoiding the old 512-bit downclock |
 | AVX-512 | 8 x FP64 | Opmask escape test, masked adds, `VPMOVQW` |
 | AVX10.1 | 8 x FP64 | Same instructions as AVX-512, enumerated through CPUID leaf 0x24 |
 | AVX10.2 | 8 x FP64 | Uses the AVX10.2-only `VCVTTPD2QQS` saturating convert |
-| GPU FP32 / FP64 | per pixel | D3D11 compute shader |
+| D3D11 FP32 / FP64 | per pixel | Direct3D 11 compute shader |
+| D3D12 FP32 / FP64 | per pixel | Direct3D 12: root constants, root UAV, fences, timestamp queries, readback heap |
+| CUDA FP32 / FP64 | per pixel | Hand-written PTX loaded through `nvcuda.dll` and JIT-compiled by the driver, so no CUDA toolkit is needed |
+
+The D3D12 and CUDA modes return raw iteration counts, which the CPU thread pool then colours. Their timings are GPU kernel time only. The FP64 shaders are compiled with FXC's optimiser off, because `--selftest` caught FXC miscompiling the double-precision loop.
+
+## Extensions Lab
+
+A table of micro-benchmarks for the "little" extensions. Each one does the job its instruction was designed for, runs a plain C++ version of the same job, and checks that both give the same answer. The extensions covered are:
+- **Bit manipulation:** POPCNT, LZCNT, BMI1, BMI2 (`PDEP`/`PEXT`), ADX + MULX, MOVBE.
+- **AMD-only:** SSE4a, XOP.
+- **Checksums and crypto:** SSE4.2 CRC-32C, PCLMULQDQ, AES-NI, SHA-256, VAES, VPCLMULQDQ, GFNI.
+- **Number formats:** F16C, AVX512-BF16, AVX512-FP16.
+- **Random numbers:** RDRAND, RDSEED.
+- **Integer dot products:** AVX-VNNI, AVX512-VNNI.
+- **Other AVX-512:** VPOPCNTDQ, BITALG, compress-store, conflict detection, IFMA52, VBMI.
+
+The results bring out quirks of each chip. Zen 1/2 run `PDEP`/`PEXT` in microcode, about 50x slower than the portable C++ code, and Zen 4's compress-to-memory is notoriously slow. Press `L` to open the lab; `--selftest` runs every lab check too.
 
 Each tier is compiled in its own translation unit with its own `/arch` flag (see `CMakeLists.txt`), and the app dispatches to it at runtime from CPUID and XGETBV.
 
@@ -48,6 +69,7 @@ What runs on your machines:
 | `Space` | Toggle auto zoom |
 | `T` | Tile heatmap: which thread rendered which tile |
 | `B` | Benchmark panel |
+| `L` | Extensions Lab |
 
 The mouse wheel zooms and dragging pans.
 
@@ -72,6 +94,6 @@ Replace `-<cpu>` with the flag for a CPU that has the feature (see `sde64 -help`
 
 ## Capture switches (for screenshots)
 
-`--tier=AVX2|MMX|...|GPU32|GPU64  --tiles  --gallery  --bench  --nowall  --capture=out.png --at=<seconds>`
+`--tier=AVX2|MMX|...|D3D11|D3D12|CUDA|CUDA-64  --tiles  --gallery  --bench  --lab  --nowall  --capture=out.png --at=<seconds>`
 
 The badges are original procedural artwork in era-inspired styles. No vendor logos are reproduced.

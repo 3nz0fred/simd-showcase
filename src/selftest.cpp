@@ -9,7 +9,11 @@
 #include <string>
 #include <vector>
 
+#include <memory>
+
 #include "cpu_features.h"
+#include "ext_lab.h"
+#include "gpu_backend.h"
 #include "tiers.h"
 
 #include <cstdarg>
@@ -46,7 +50,7 @@ int RunSelfTest()
         const Tier t = (Tier)i;
         const TierInfo& ti = GetTier(t);
         if (!ti.kernel) continue;
-        if (!TierSupported(t, cpu, false, false)) { Out("%-9s  skipped (not supported)\n", ti.name); continue; }
+        if (!TierSupported(t, cpu, GpuCaps{})) { Out("%-11s  skipped (not supported)\n", ti.name); continue; }
         for (int u : { 1, 2, 4 }) {
             p.unroll = u;
             std::fill(out.begin(), out.end(), (uint16_t)0xFFFF);
@@ -67,9 +71,54 @@ int RunSelfTest()
             const double allowed = (t == Tier::MMX) ? 50.0 : (t == Tier::SSE ? 10.0 : 0.5);
             const bool ok = untouched == 0 && pct <= allowed;
             if (!ok) ++failures;
-            Out("%-9s  ILPx%d  %8.2f ms   %6.3f%% pixels differ   %s\n", ti.name, u, ms, pct, ok ? "OK" : "FAIL");
+            Out("%-11s  ILPx%d  %8.2f ms   %6.3f%% pixels differ   %s\n", ti.name, u, ms, pct, ok ? "OK" : "FAIL");
         }
     }
+
+    // GPU backends (D3D12 / CUDA) produce raw counts we can compare directly.
+    Out("\n");
+    std::vector<uint16_t> refF(n);
+    kernel_sse(p, 0, 0, p.width, p.height, refF.data());   // FP32 reference for the FP32 GPU kernels
+    struct { const char* name; ComputeBackend* (*make)(); } backends[] = { { "D3D12", CreateD3D12Backend }, { "CUDA", CreateCudaBackend } };
+    for (auto& b : backends) {
+        std::unique_ptr<ComputeBackend> be(b.make());
+        if (!be->Ok()) { Out("%-11s  skipped (%s)\n", b.name, be->Error().c_str()); continue; }
+        for (bool fp64 : { false, true }) {
+            if (fp64 && !be->SupportsFp64()) { Out("%s FP64    skipped (no FP64)\n", b.name); continue; }
+            if (!be->Begin(p.cx, p.cy, p.scale, p.width, p.height, p.maxIter, fp64)) { Out("%s Begin failed: %s\n", b.name, be->Error().c_str()); ++failures; continue; }
+            double ms = 0; const uint32_t* counts = nullptr;
+            const auto t0 = std::chrono::steady_clock::now();
+            while (!be->Poll(ms, counts)) {
+                if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(10)) break;
+                Sleep(1);
+            }
+            if (!counts) { Out("%s %s  timed out\n", b.name, fp64 ? "FP64" : "FP32"); ++failures; continue; }
+            const std::vector<uint16_t>& r = fp64 ? ref : refF;
+            size_t diff = 0;
+            for (size_t k = 0; k < n; ++k) if (counts[k] != r[k]) ++diff;
+            const double pct = 100.0 * diff / n;
+            const bool ok = pct <= (fp64 ? 0.5 : 10.0);
+            if (!ok) {
+                ++failures;
+                int shown = 0;
+                for (size_t k = 0; k < n && shown < 6; ++k)
+                    if (counts[k] != r[k]) { Out("    pixel (%d,%d): got %u, expected %u\n", (int)(k % p.width), (int)(k / p.width), counts[k], r[k]); ++shown; }
+            }
+            Out("%-5s %s   %8.3f ms   %6.3f%% pixels differ   %s   [%s]\n", b.name, fp64 ? "FP64" : "FP32", ms, pct,
+                ok ? "OK" : "FAIL", be->DeviceName().c_str());
+        }
+    }
+
+    // Extensions Lab: correctness of every supported oddball-extension test.
+    Out("\nExtensions Lab\n");
+    for (const LabTest& t : LabTests()) {
+        if (!t.supported(cpu)) { Out("  %-12s %-20s skipped\n", t.ext, t.name); continue; }
+        const LabResult r = t.run();
+        if (!r.verified) ++failures;
+        Out("  %-12s %-20s %9.3f ms -> %9.3f ms  (%6.2fx)  %s\n", t.ext, t.name, r.scalarMs, r.extMs,
+            r.scalarMs / std::max(r.extMs, 1e-9), r.verified ? "OK" : ("FAIL: " + r.note).c_str());
+    }
+
     Out("\n%s\n", failures ? "SELFTEST FAILED" : "SELFTEST PASSED");
     std::fflush(stdout);
     if (g_log) std::fclose(g_log);

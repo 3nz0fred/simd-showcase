@@ -15,8 +15,12 @@ set(KERNEL_SOURCES
   src/kernels/k_mmx.asm
   src/kernels/k_sse.cpp
   src/kernels/k_sse2.cpp
+  src/kernels/k_sse3.cpp
+  src/kernels/k_sse41.cpp
   src/kernels/k_avx.cpp
+  src/kernels/k_fma4.cpp
   src/kernels/k_avx2.cpp
+  src/kernels/k_avx512vl.cpp
   src/kernels/k_avx512.cpp
   src/kernels/k_avx10_1.cpp
   src/kernels/k_avx10_2.cpp
@@ -28,6 +32,9 @@ add_executable(simd_showcase WIN32
   src/cpu_features.cpp
   src/thread_pool.cpp
   src/gpu_fractal.cpp
+  src/gpu_d3d12.cpp
+  src/gpu_cuda.cpp
+  src/ext_lab.cpp
   src/badges.cpp
   src/tiers.cpp
   src/selftest.cpp
@@ -43,14 +50,16 @@ add_executable(simd_showcase WIN32
 target_include_directories(simd_showcase PRIVATE src ${IMGUI_DIR} ${IMGUI_DIR}/backends)
 target_compile_definitions(simd_showcase PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(simd_showcase PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W3 /utf-8 /permissive- /EHsc>)
-target_link_libraries(simd_showcase PRIVATE d3d11 dxgi d3dcompiler windowscodecs ole32)
+target_link_libraries(simd_showcase PRIVATE d3d11 d3d12 dxgi d3dcompiler windowscodecs ole32)
 
 # Each ISA tier lives in its own translation unit with its own /arch flag, so the
 # compiler can never leak wider instructions into the narrower tiers. Kernel TUs
 # include no STL headers, which avoids ODR clashes between inline functions
 # compiled for different ISAs. (On x64, SSE/SSE2 are the baseline: no flag.)
 set_source_files_properties(src/kernels/k_avx.cpp     PROPERTIES COMPILE_OPTIONS "/arch:AVX")
+set_source_files_properties(src/kernels/k_fma4.cpp    PROPERTIES COMPILE_OPTIONS "/arch:AVX")
 set_source_files_properties(src/kernels/k_avx2.cpp    PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+set_source_files_properties(src/kernels/k_avx512vl.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
 set_source_files_properties(src/kernels/k_avx512.cpp  PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
 set_source_files_properties(src/kernels/k_avx10_1.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX10.1")
 set_source_files_properties(src/kernels/k_avx10_2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX10.2")

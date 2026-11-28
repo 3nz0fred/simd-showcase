@@ -80,8 +80,11 @@ template <class T> static void SafeRelease(T*& p) { if (p) { p->Release(); p = n
 static ID3D11ComputeShader* Compile(ID3D11Device* dev, const char* entry)
 {
     ID3DBlob* blob = nullptr; ID3DBlob* err = nullptr;
+    // FXC's optimiser miscompiles the FP64 loop (see gpu_d3d12.cpp), so build it unoptimised.
+    const UINT flags = std::strcmp(entry, "CSMainD") == 0 ? (D3DCOMPILE_IEEE_STRICTNESS | D3DCOMPILE_SKIP_OPTIMIZATION)
+                                                          : D3DCOMPILE_OPTIMIZATION_LEVEL3;
     HRESULT hr = D3DCompile(kShader, std::strlen(kShader), "mandel.hlsl", nullptr, nullptr, entry, "cs_5_0",
-                            D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &err);
+                            flags, 0, &blob, &err);
     if (err) { OutputDebugStringA((const char*)err->GetBufferPointer()); err->Release(); }
     if (FAILED(hr)) return nullptr;
     ID3D11ComputeShader* cs = nullptr;

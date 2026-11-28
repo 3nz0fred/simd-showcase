@@ -264,8 +264,10 @@ void DrawBadge(ImDrawList* dl, Tier t, ImVec2 c, float s, float A, float shine, 
         Lanes(dl, lanesAt, s, 4, accent, Col(30, 34, 40), time, A, 12);
     } break;
 
-    case Tier::AVX512: {
-        GradRect(dl, a, b, 12 * s, Col(12, 10, 24), Col(30, 14, 52), A);
+    case Tier::AVX512:
+    case Tier::AVX512VL: {
+        const bool vl = t == Tier::AVX512VL;
+        GradRect(dl, a, b, 12 * s, vl ? Col(8, 16, 28) : Col(12, 10, 24), vl ? Col(12, 30, 52) : Col(30, 14, 52), A);
         dl->PushClipRect(a, b, true);                    // faint hex lattice
         const float hr = 14 * s;
         for (int gy = -1; gy * hr * 1.5f < H + hr; ++gy)
@@ -284,9 +286,20 @@ void DrawBadge(ImDrawList* dl, Tier t, ImVec2 c, float s, float A, float shine, 
         ts.top = Hsv(time * 0.15f + 0.05f, 0.55f, 1, 1); ts.bottom = Hsv(time * 0.15f + 0.45f, 0.55f, 1, 1);
         ts.outline = Col(0, 0, 0); ts.outlineW = 2.5f * s;
         ts.glow = Hsv(time * 0.15f + 0.25f, 0.8f, 1, 0.08f); ts.glowR = 8 * s;
-        FancyText(dl, textC, "AVX-512", ts, A);
-        Caption(dl, ImVec2(c.x, capY), "512-BIT ZMM  \xC2\xB7  32 REGISTERS  \xC2\xB7  OPMASKS  \xC2\xB7  2016", 14 * s, Col(220, 200, 255), A);
-        Lanes(dl, lanesAt, s, 8, Hsv(time * 0.15f + 0.6f, 0.6f, 1, 1), Col(40, 30, 60), time, A, 7);
+        if (vl) {
+            ts.size = 62 * s;
+            FancyText(dl, ImVec2(textC.x - 30 * s, textC.y), "AVX-512", ts, A);
+            const ImVec2 ta(b.x - 92 * s, c.y - 30 * s), tb(b.x - 22 * s, c.y + 4 * s);
+            dl->AddRectFilled(ta, tb, Hsv(time * 0.15f + 0.5f, 0.6f, 1, A), 6 * s);
+            TextStyle t2; t2.font = g_fonts.heavy; t2.size = 24 * s; t2.top = t2.bottom = Col(10, 10, 30);
+            FancyText(dl, ImVec2((ta.x + tb.x) * 0.5f, (ta.y + tb.y) * 0.5f), "/256", t2, A);
+            Caption(dl, ImVec2(c.x, capY), "AVX-512VL  \xC2\xB7  OPMASKS ON YMM  \xC2\xB7  NO ZMM DOWNCLOCK", 14 * s, Col(200, 220, 255), A);
+            Lanes(dl, lanesAt, s, 4, Hsv(time * 0.15f + 0.6f, 0.6f, 1, 1), Col(30, 40, 60), time, A, 7);
+        } else {
+            FancyText(dl, textC, "AVX-512", ts, A);
+            Caption(dl, ImVec2(c.x, capY), "512-BIT ZMM  \xC2\xB7  32 REGISTERS  \xC2\xB7  OPMASKS  \xC2\xB7  2016", 14 * s, Col(220, 200, 255), A);
+            Lanes(dl, lanesAt, s, 8, Hsv(time * 0.15f + 0.6f, 0.6f, 1, 1), Col(40, 30, 60), time, A, 7);
+        }
     } break;
 
     case Tier::AVX10_1:
@@ -321,29 +334,116 @@ void DrawBadge(ImDrawList* dl, Tier t, ImVec2 c, float s, float A, float shine, 
         Lanes(dl, lanesAt, s, 8, c1, Col(30, 30, 40), time, A, 7);
     } break;
 
-    case Tier::GpuFP32:
-    case Tier::GpuFP64: {
-        const bool dbl = t == Tier::GpuFP64;
-        GradRect(dl, a, b, 10 * s, Col(4, 26, 20), Col(2, 12, 9), A);
+    case Tier::SSE3: {
+        // Late chrome with a cool cyan cast, and a complex-plane motif
+        const ImVec2 mid(b.x, c.y + 4 * s);
+        GradRect(dl, a, ImVec2(b.x, mid.y), 12 * s, Col(236, 250, 255), Col(120, 160, 182), A,
+                 ImVec2(-1, -1), ImVec2(-1, -1), ImDrawFlags_RoundCornersTop);
+        GradRect(dl, ImVec2(a.x, mid.y), b, 12 * s, Col(50, 84, 104), Col(196, 226, 238), A,
+                 ImVec2(-1, -1), ImVec2(-1, -1), ImDrawFlags_RoundCornersBottom);
+        const ImVec2 o(a.x + 44 * s, c.y - 6 * s);       // little Argand diagram
+        dl->AddLine(ImVec2(o.x - 26 * s, o.y), ImVec2(o.x + 26 * s, o.y), Col(20, 50, 80, 0.7f * A), 1.5f * s);
+        dl->AddLine(ImVec2(o.x, o.y - 26 * s), ImVec2(o.x, o.y + 26 * s), Col(20, 50, 80, 0.7f * A), 1.5f * s);
+        const float ang = time * 1.3f;
+        dl->AddLine(o, ImVec2(o.x + std::cos(ang) * 20 * s, o.y - std::sin(ang) * 20 * s), Col(0, 140, 200, A), 2.5f * s);
+        dl->AddCircle(o, 20 * s, Col(0, 120, 180, 0.6f * A), 32, 1.2f * s);
+        dl->AddRect(a, b, Col(20, 60, 90, A), 12 * s, 0, 3 * s);
+        ts.size = 80 * s; ts.top = Col(10, 70, 120); ts.bottom = Col(4, 30, 60);
+        ts.outline = Col(255, 255, 255, 0.9f); ts.outlineW = 2.5f * s;
+        ts.shadow = Col(0, 0, 0, 0.3f); ts.shadowOff = ImVec2(3 * s, 4 * s);
+        FancyText(dl, ImVec2(textC.x + 24 * s, textC.y), "SSE3", ts, A);
+        Caption(dl, ImVec2(c.x, capY), "ADDSUBPD + HADDPD  \xC2\xB7  COMPLEX MATHS  \xC2\xB7  2004", 14 * s, Col(10, 40, 70), A);
+    } break;
+
+    case Tier::SSE41: {
+        // Mid-2000s glossy "aqua" capsule in deep teal
+        const float r = H * 0.5f;
+        GradRect(dl, a, b, r, Col(20, 170, 170), Col(2, 50, 60), A);
+        const ImVec2 ga(a.x + 12 * s, a.y + 5 * s), gb(b.x - 12 * s, c.y - 6 * s);
+        const int v0 = dl->VtxBuffer.Size;
+        dl->AddRectFilled(ga, gb, Col(255, 255, 255, A), r * 0.8f);
+        for (int i = v0; i < dl->VtxBuffer.Size; ++i) {
+            ImDrawVert& v = dl->VtxBuffer[i];
+            v.col = WithAlpha(v.col, 0.5f * (1 - Clamp01((v.pos.y - ga.y) / (gb.y - ga.y))) + 0.03f);
+        }
+        dl->AddRect(a, b, Col(140, 255, 240, 0.8f * A), r, 0, 2 * s);
+        ts.size = 76 * s; ts.top = Col(255, 255, 255); ts.bottom = Col(180, 255, 240);
+        ts.glow = Col(80, 255, 220, 0.08f); ts.glowR = 6 * s;
+        ts.shadow = Col(0, 30, 30, 0.6f); ts.shadowOff = ImVec2(2 * s, 4 * s);
+        FancyText(dl, textC, "SSE4.1", ts, A);
+        Caption(dl, ImVec2(c.x, capY), "BLENDVPD  \xC2\xB7  PTEST  \xC2\xB7  DPPS  \xC2\xB7  2007", 14 * s, Col(200, 255, 245), A);
+        Lanes(dl, ImVec2(lanesAt.x - 34 * s, lanesAt.y + 6 * s), s, 2, Col(160, 255, 235), Col(0, 60, 60), time, A, 16);
+    } break;
+
+    case Tier::FMA4: {
+        // Heavy-industry: dark red steel with hazard stripes
+        GradRect(dl, a, b, 6 * s, Col(70, 12, 12), Col(24, 4, 4), A);
+        dl->PushClipRect(a, ImVec2(b.x, a.y + 16 * s), true);
+        for (float x = a.x - 20 * s; x < b.x; x += 28 * s)
+            dl->AddQuadFilled(ImVec2(x, a.y + 16 * s), ImVec2(x + 14 * s, a.y + 16 * s), ImVec2(x + 30 * s, a.y), ImVec2(x + 16 * s, a.y), Col(255, 190, 0, 0.85f * A));
+        dl->PopClipRect();
+        for (int i = 0; i < 4; ++i) {                    // rivets
+            const ImVec2 rv((i & 1) ? b.x - 14 * s : a.x + 14 * s, (i & 2) ? b.y - 12 * s : a.y + 28 * s);
+            dl->AddCircleFilled(rv, 4 * s, Col(150, 140, 130, A));
+            dl->AddCircleFilled(ImVec2(rv.x - 1 * s, rv.y - 1 * s), 1.8f * s, Col(230, 220, 210, A));
+        }
+        dl->AddRect(a, b, Col(255, 90, 40, A), 6 * s, 0, 2.5f * s);
+        ts.font = g_fonts.impact ? g_fonts.impact : g_fonts.heavy;
+        ts.size = 92 * s; ts.top = Col(255, 240, 220); ts.bottom = Col(255, 110, 40);
+        ts.shear = 0.12f; ts.outline = Col(20, 0, 0); ts.outlineW = 3 * s;
+        ts.shadow = Col(0, 0, 0, 0.7f); ts.shadowOff = ImVec2(4 * s, 5 * s);
+        FancyText(dl, ImVec2(textC.x, textC.y + 6 * s), "FMA4", ts, A);
+        Caption(dl, ImVec2(c.x, capY), "AMD  \xC2\xB7  FOUR-OPERAND FMA  \xC2\xB7  BULLDOZER ERA  \xC2\xB7  2011", 14 * s, Col(255, 200, 170), A);
+        Lanes(dl, lanesAt, s, 4, Col(255, 140, 40), Col(50, 10, 10), time, A, 12);
+    } break;
+
+    case Tier::D3D11FP32: case Tier::D3D11FP64:
+    case Tier::D3D12FP32: case Tier::D3D12FP64:
+    case Tier::CudaFP32:  case Tier::CudaFP64: {
+        const GpuApi api = TierGpuApi(t);
+        const bool dbl = TierIsFp64Gpu(t);
+        ImU32 accent, bg0, bg1, txtTop, txtBot;
+        const char* label; const char* caption;
+        float cellSize = 7, gap = 2;
+        if (api == GpuApi::D3D11) {
+            accent = Col(32, 224, 160); bg0 = Col(4, 26, 20); bg1 = Col(2, 12, 9);
+            txtTop = Col(220, 255, 240); txtBot = Col(40, 220, 150);
+            label = "D3D11"; caption = "DIRECT3D 11 COMPUTE  \xC2\xB7  ONE THREAD PER PIXEL";
+        } else if (api == GpuApi::D3D12) {
+            accent = Col(150, 120, 255); bg0 = Col(16, 10, 40); bg1 = Col(6, 4, 18);
+            txtTop = Col(240, 236, 255); txtBot = Col(150, 120, 255);
+            label = "D3D12"; caption = "COMMAND LISTS  \xC2\xB7  ROOT SIGNATURES  \xC2\xB7  FENCES";
+            cellSize = 9; gap = 3;
+        } else {
+            accent = Col(170, 230, 40); bg0 = Col(22, 24, 18); bg1 = Col(8, 9, 6);
+            txtTop = Col(246, 255, 220); txtBot = Col(170, 230, 40);
+            label = "CUDA"; caption = "HAND-WRITTEN PTX  \xC2\xB7  DRIVER JIT  \xC2\xB7  NO TOOLKIT";
+            cellSize = 13; gap = 4;   // chunkier "streaming multiprocessor" blocks
+        }
+        GradRect(dl, a, b, 10 * s, bg0, bg1, A);
         dl->PushClipRect(a, b, true);                    // a sea of tiny threads
-        const float cell = 7 * s;
+        const float cell = cellSize * s;
         for (int gy = 0; gy * cell < H; ++gy)
             for (int gx = 0; gx * cell < W; ++gx) {
-                const unsigned hsh = Hash(gx * 92837111u ^ gy * 689287499u);
+                const unsigned hsh = Hash(gx * 92837111u ^ gy * 689287499u ^ (unsigned)api * 7919u);
                 const float k = 0.5f + 0.5f * std::sin(time * (3.0f + (hsh & 7)) + (hsh >> 8 & 255) * 0.05f);
-                const ImVec2 p0(a.x + gx * cell + 1, a.y + gy * cell + 1);
-                dl->AddRectFilled(p0, ImVec2(p0.x + cell - 2, p0.y + cell - 2), Col(32, 224, 160, (0.03f + 0.10f * k * k) * A));
+                const ImVec2 p0(a.x + gx * cell + gap * 0.5f * s, a.y + gy * cell + gap * 0.5f * s);
+                dl->AddRectFilled(p0, ImVec2(p0.x + cell - gap * s, p0.y + cell - gap * s), WithAlpha(accent, (0.03f + 0.10f * k * k) * A),
+                                  api == GpuApi::Cuda ? 2 * s : 0);
             }
         dl->PopClipRect();
-        dl->AddRect(a, b, Col(32, 224, 160, A), 10 * s, 0, 2 * s);
-        ts.size = 86 * s; ts.top = Col(220, 255, 240); ts.bottom = Col(40, 220, 150);
-        ts.outline = Col(0, 20, 12); ts.outlineW = 3 * s;
-        FancyText(dl, ImVec2(textC.x - 50 * s, textC.y), "GPU", ts, A);
-        const ImVec2 ta(b.x - 126 * s, c.y - 32 * s), tb(b.x - 30 * s, c.y + 6 * s);
-        dl->AddRectFilled(ta, tb, Col(32, 224, 160, A), 6 * s);
-        TextStyle t2; t2.font = g_fonts.heavy; t2.size = 26 * s; t2.top = t2.bottom = Col(0, 30, 20);
+        dl->AddRect(a, b, WithAlpha(accent, A), 10 * s, 0, 2 * s);
+        ts.top = txtTop; ts.bottom = txtBot; ts.outline = Col(0, 0, 0, 0.8f); ts.outlineW = 3 * s;
+        ts.size = 80 * s;
+        const float maxW = W - 150 * s;
+        const float tw = TextSize(ts, label).x;
+        if (tw > maxW) ts.size *= maxW / tw;
+        FancyText(dl, ImVec2(a.x + 18 * s + std::min(tw, maxW) * 0.5f, textC.y), label, ts, A);
+        const ImVec2 ta(b.x - 122 * s, c.y - 32 * s), tb(b.x - 22 * s, c.y + 6 * s);
+        dl->AddRectFilled(ta, tb, WithAlpha(accent, A), 6 * s);
+        TextStyle t2; t2.font = g_fonts.heavy; t2.size = 26 * s; t2.top = t2.bottom = bg1;
         FancyText(dl, ImVec2((ta.x + tb.x) * 0.5f, (ta.y + tb.y) * 0.5f), dbl ? "FP64" : "FP32", t2, A);
-        Caption(dl, ImVec2(c.x, capY), "D3D11 COMPUTE  \xC2\xB7  ONE THREAD PER PIXEL", 14 * s, Col(170, 255, 220), A);
+        Caption(dl, ImVec2(c.x, capY), caption, 14 * s, WithAlpha(txtTop, 0.85f), A);
     } break;
 
     default: break;

@@ -26,11 +26,12 @@ uint32_t Palette(int i)
 }
 
 // Tier priority for "auto" mode, best first.
-const Tier kAutoOrder[] = { Tier::GpuFP64, Tier::GpuFP32, Tier::AVX10_2, Tier::AVX10_1, Tier::AVX512,
-                            Tier::AVX2, Tier::AVX, Tier::SSE2, Tier::SSE, Tier::MMX, Tier::Scalar };
+const Tier kAutoOrder[] = { Tier::CudaFP64, Tier::D3D12FP64, Tier::D3D11FP64, Tier::CudaFP32, Tier::D3D12FP32, Tier::D3D11FP32,
+                            Tier::AVX10_2, Tier::AVX10_1, Tier::AVX512, Tier::AVX512VL, Tier::AVX2, Tier::FMA4, Tier::AVX,
+                            Tier::SSE41, Tier::SSE3, Tier::SSE2, Tier::SSE, Tier::MMX, Tier::Scalar };
 // Number-key shortcuts 1..9, 0
 const Tier kHotkeys[] = { Tier::Scalar, Tier::MMX, Tier::SSE, Tier::SSE2, Tier::AVX, Tier::AVX2,
-                          Tier::AVX512, Tier::AVX10_1, Tier::AVX10_2, Tier::GpuFP32 };
+                          Tier::AVX512, Tier::AVX10_1, Tier::AVX10_2, Tier::CudaFP32 };
 
 // Benchmark scene: the whole set, fixed size, so results compare across machines.
 constexpr int kBenchW = 1280, kBenchH = 720, kBenchIter = 1024, kBenchReps = 3;
@@ -64,6 +65,14 @@ bool App::Init(ID3D11Device* dev, ID3D11DeviceContext* ctx, const BadgeFonts& fo
     Badges_SetFonts(fonts);
     cpu_ = DetectCpu();
     gpu_.Init(dev, ctx);
+    d3d12_.reset(CreateD3D12Backend());
+    cuda_.reset(CreateCudaBackend());
+    caps_.d3d11 = gpu_.Ok();
+    caps_.d3d11Fp64 = gpu_.SupportsDoubles();
+    caps_.d3d12 = d3d12_->Ok();
+    caps_.d3d12Fp64 = d3d12_->Ok() && d3d12_->SupportsFp64();
+    caps_.cuda = cuda_->Ok();
+    labResults_.resize(LabTests().size());
     for (int i = 0; i < kTierCount; ++i) enabled_[i] = !IsGpuTier((Tier)i);
     threads_ = (int)cpu_.logical.size();
     ApplyThreadSettings();
@@ -81,19 +90,24 @@ void App::ApplyArgs(const wchar_t* cmd)
             const char* n = GetTier((Tier)i).name;
             if (std::wstring(n, n + std::strlen(n)) == v) { manualTier_ = (Tier)i; autoTier_ = false; }
         }
-        if (v == L"GPU32") { manualTier_ = Tier::GpuFP32; autoTier_ = false; }
-        if (v == L"GPU64") { manualTier_ = Tier::GpuFP64; autoTier_ = false; }
+        static const struct { const wchar_t* alias; Tier t; } aliases[] = {
+            { L"D3D11", Tier::D3D11FP32 }, { L"D3D11-64", Tier::D3D11FP64 }, { L"D3D12", Tier::D3D12FP32 },
+            { L"D3D12-64", Tier::D3D12FP64 }, { L"CUDA", Tier::CudaFP32 }, { L"CUDA-64", Tier::CudaFP64 },
+            { L"AVX512VL", Tier::AVX512VL } };
+        for (auto& a : aliases) if (v == a.alias) { manualTier_ = a.t; autoTier_ = false; }
     }
     if (s.find(L"--tiles") != std::wstring::npos) showTiles_ = true;
     if (s.find(L"--gallery") != std::wstring::npos) showGallery_ = true;
     if (s.find(L"--nowall") != std::wstring::npos) showWall_ = false;
     if (s.find(L"--bench") != std::wstring::npos) { showBench_ = true; BenchStart(); }
+    if (s.find(L"--lab") != std::wstring::npos) { showLab_ = true; labPending_ = true; }
 }
 
 void App::Shutdown()
 {
-    // Let an in-flight CPU job finish before the pool is destroyed.
-    while (job_ == Job::Cpu && !pool_.Done()) Sleep(1);
+    // Let in-flight work finish before the pool and backends are destroyed.
+    while ((job_ == Job::Cpu || job_ == Job::Colorize) && !pool_.Done()) Sleep(1);
+    if (labThread_.joinable()) labThread_.join();
     gpu_.Shutdown();
     if (cpuSrv_) cpuSrv_->Release();
     if (cpuTex_) cpuTex_->Release();
@@ -101,11 +115,19 @@ void App::Shutdown()
 
 Tier App::ActiveTier() const
 {
-    const bool gpu = gpu_.Ok(), dbl = gpu_.SupportsDoubles();
-    if (!autoTier_) return TierSupported(manualTier_, cpu_, gpu, dbl) ? manualTier_ : Tier::Scalar;
+    if (!autoTier_) return TierSupported(manualTier_, cpu_, caps_) ? manualTier_ : Tier::Scalar;
     for (Tier t : kAutoOrder)
-        if (enabled_[(int)t] && TierSupported(t, cpu_, gpu, dbl)) return t;
+        if (enabled_[(int)t] && TierSupported(t, cpu_, caps_)) return t;
     return Tier::Scalar;
+}
+
+ComputeBackend* App::BackendFor(Tier t) const
+{
+    switch (TierGpuApi(t)) {
+    case GpuApi::D3D12: return d3d12_.get();
+    case GpuApi::Cuda:  return cuda_.get();
+    default:            return nullptr;
+    }
 }
 
 void App::ApplyThreadSettings()
@@ -128,7 +150,7 @@ void App::ApplyThreadSettings()
 
 void App::StartJob()
 {
-    if (job_ != Job::Idle) return;
+    if (job_ != Job::Idle || labRunning_ || labPending_) return;
     ApplyThreadSettings();
 
     FractalParams p{};
@@ -154,9 +176,16 @@ void App::StartJob()
     jobParams_ = p;
     badge_.Trigger(t);
 
-    if (IsGpuTier(t)) {
-        if (gpu_.Begin(p.cx, p.cy, p.scale, p.width, p.height, p.maxIter, t == Tier::GpuFP64)) {
-            job_ = Job::Gpu;
+    if (TierGpuApi(t) == GpuApi::D3D11) {
+        if (gpu_.Begin(p.cx, p.cy, p.scale, p.width, p.height, p.maxIter, TierIsFp64Gpu(t))) {
+            job_ = Job::Gpu11;
+            jobThreads_ = 0;
+        }
+        return;
+    }
+    if (ComputeBackend* be = BackendFor(t)) {
+        if (be->Begin(p.cx, p.cy, p.scale, p.width, p.height, p.maxIter, TierIsFp64Gpu(t))) {
+            job_ = Job::GpuExt;
             jobThreads_ = 0;
         }
         return;
@@ -164,7 +193,7 @@ void App::StartJob()
     StartCpuJob(t, p);
 }
 
-void App::StartCpuJob(Tier t, const FractalParams& p)
+void App::PrepareCpuBuffers(const FractalParams& p)
 {
     const size_t px = (size_t)p.width * p.height;
     if (iters_.size() != px) { iters_.assign(px, 0); rgba_.assign(px, 0); }
@@ -178,6 +207,35 @@ void App::StartCpuJob(Tier t, const FractalParams& p)
         lutIter_ = p.maxIter;
     }
     iterSum_ = 0;
+}
+
+// D3D12 / CUDA hand back raw counts; colour them on the CPU pool.
+void App::StartColorizeJob(const uint32_t* counts)
+{
+    PrepareCpuBuffers(jobParams_);
+    const FractalParams params = jobParams_;
+    pool_.Start(tilesX_ * tilesY_, [this, counts, params](int tile, int worker) {
+        const int tx = tile % tilesX_, ty = tile / tilesX_;
+        const int x0 = tx * kTile, y0 = ty * kTile;
+        const int w = std::min(kTile, params.width - x0), h = std::min(kTile, params.height - y0);
+        uint64_t sum = 0;
+        for (int y = y0; y < y0 + h; ++y) {
+            const size_t row = (size_t)y * params.width;
+            for (int x = x0; x < x0 + w; ++x) {
+                const uint32_t c = counts[row + x];
+                sum += c;
+                rgba_[row + x] = lut_[std::min<uint32_t>(c, (uint32_t)params.maxIter)];
+            }
+        }
+        tileOwner_[tile] = (uint8_t)worker;
+        iterSum_.fetch_add(sum, std::memory_order_relaxed);
+    });
+    job_ = Job::Colorize;
+}
+
+void App::StartCpuJob(Tier t, const FractalParams& p)
+{
+    PrepareCpuBuffers(p);
     jobThreads_ = pool_.Threads();
 
     const KernelFn kernel = GetTier(t).kernel;
@@ -237,7 +295,16 @@ void App::PollJob()
         showingGpu_ = false;
         job_ = Job::Idle;
         RecordResult(pool_.LastJobMs(), iterSum_.load());
-    } else if (job_ == Job::Gpu) {
+    } else if (job_ == Job::GpuExt) {
+        const uint32_t* counts = nullptr;
+        if (BackendFor(jobTier_)->Poll(extKernelMs_, counts)) StartColorizeJob(counts);
+    } else if (job_ == Job::Colorize && pool_.Done()) {
+        UploadCpuImage();
+        lastWorkers_.clear();          // the pool only coloured this frame
+        showingGpu_ = false;
+        job_ = Job::Idle;
+        RecordResult(extKernelMs_, iterSum_.load());
+    } else if (job_ == Job::Gpu11) {
         double ms; uint64_t iters;
         if (gpu_.Poll(ms, iters)) {
             showingGpu_ = true;
@@ -278,10 +345,9 @@ void App::BenchStart()
 {
     benchQueue_.clear();
     benchResults_.clear();
-    const bool gpu = gpu_.Ok(), dbl = gpu_.SupportsDoubles();
     for (int i = 0; i < kTierCount; ++i) {
         const Tier t = (Tier)i;
-        if (!TierSupported(t, cpu_, gpu, dbl)) continue;
+        if (!TierSupported(t, cpu_, caps_)) continue;
         if (IsGpuTier(t)) { benchQueue_.push_back({ t, 0 }); continue; }
         if (benchSingleThread_ && threads_ > 1) benchQueue_.push_back({ t, 1 });
         benchQueue_.push_back({ t, threads_ });
@@ -342,6 +408,7 @@ void App::Frame()
     if (autoIter_) maxIter_ = std::clamp((int)(200 + 80 * std::log2(3.5 / span_)), 200, 8000);
 
     PollJob();
+    if (labPending_ && job_ == Job::Idle && !labRunning_) LabStart();   // lab waits for the in-flight frame
     StartJob();
 
     DrawBackground();
@@ -350,6 +417,7 @@ void App::Frame()
     if (showWall_) UiFeatureWall();
     if (showBench_) UiBenchmark();
     if (showGallery_) UiGallery();
+    if (showLab_) UiLab();
 
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     badge_.Draw(ImGui::GetForegroundDrawList(), vp->Pos, vp->Size, dt, time_);
@@ -371,6 +439,7 @@ void App::HandleInput(float dt)
         if (ImGui::IsKeyPressed(ImGuiKey_Space, false)) autoZoom_ = !autoZoom_;
         if (ImGui::IsKeyPressed(ImGuiKey_T, false)) showTiles_ = !showTiles_;
         if (ImGui::IsKeyPressed(ImGuiKey_B, false)) showBench_ = !showBench_;
+        if (ImGui::IsKeyPressed(ImGuiKey_L, false)) showLab_ = !showLab_;
     }
     if (io.WantCaptureMouse || benchRunning_) return;
     const double aspect = (double)winH_ / winW_;
@@ -396,7 +465,7 @@ void App::DrawBackground()
     ID3D11ShaderResourceView* srv = showingGpu_ ? gpu_.Srv() : cpuSrv_;
     if (srv) dl->AddImage((ImTextureID)(intptr_t)srv, p0, p1);
 
-    if (showTiles_ && !showingGpu_ && shownTilesX_ > 0) {
+    if (showTiles_ && !IsGpuTier(shownTier_) && shownTilesX_ > 0) {
         const float tw = winW_ / ((float)cpuTexW_ / kTile), th = winH_ / ((float)cpuTexH_ / kTile);
         const int n = std::max(1, (int)lastWorkers_.size());
         for (int ty = 0; ty < shownTilesY_; ++ty)
@@ -422,22 +491,30 @@ void App::UiControls()
     ImGui::TextColored(ImVec4(0.6f, 0.85f, 1, 1), "%s", cpu_.brand.c_str());
     ImGui::TextDisabled("%d cores / %d threads  |  %d L3 domain%s%s", cpu_.physicalCores, (int)cpu_.logical.size(),
                         cpu_.l3Groups, cpu_.l3Groups == 1 ? "" : "s", cpu_.hybrid ? "  |  hybrid P+E" : "");
+    auto gpuLine = [](const char* api, bool ok, const std::string& name, const std::string& err) {
+        if (ok) ImGui::TextDisabled("%s: %s", api, name.c_str());
+        else ImGui::TextColored(ImVec4(0.8f, 0.45f, 0.4f, 1), "%s: unavailable (%s)", api, err.c_str());
+    };
+    gpuLine("D3D12", caps_.d3d12, d3d12_->DeviceName(), d3d12_->Error());
+    gpuLine("CUDA", caps_.cuda, cuda_->DeviceName(), cuda_->Error());
     ImGui::Separator();
 
     ImGui::Checkbox("Auto: best enabled accelerator", &autoTier_);
     ImGui::SameLine(); ImGui::TextDisabled("(A)");
-    const bool gpu = gpu_.Ok(), dbl = gpu_.SupportsDoubles();
     const Tier active = ActiveTier();
-    if (ImGui::BeginTable("tiers", 4, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg)) {
+    const float tableH = ImGui::GetTextLineHeightWithSpacing() * 13.5f;
+    if (ImGui::BeginTable("tiers", 4, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY,
+                          ImVec2(ImGui::GetFontSize() * 24, tableH))) {
+        ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableSetupColumn("On");
-        ImGui::TableSetupColumn("Mode", ImGuiTableColumnFlags_WidthFixed, 110);
+        ImGui::TableSetupColumn("Mode", ImGuiTableColumnFlags_WidthFixed, ImGui::GetFontSize() * 7);
         ImGui::TableSetupColumn("Year");
         ImGui::TableSetupColumn("Lanes", ImGuiTableColumnFlags_WidthStretch);
         ImGui::TableHeadersRow();
         for (int i = 0; i < kTierCount; ++i) {
             const Tier t = (Tier)i;
             const TierInfo& ti = GetTier(t);
-            const bool sup = TierSupported(t, cpu_, gpu, dbl);
+            const bool sup = TierSupported(t, cpu_, caps_);
             ImGui::TableNextRow();
             ImGui::PushID(i);
             ImGui::TableNextColumn();
@@ -466,7 +543,7 @@ void App::UiControls()
         }
         ImGui::EndTable();
     }
-    ImGui::TextDisabled("Keys: 1-9 / 0 pick a mode, A auto, Space zoom, T tiles, B bench");
+    ImGui::TextDisabled("Keys: 1-9 / 0 modes, A auto, Space zoom, T tiles, B bench, L lab");
     ImGui::Separator();
 
     ImGui::BeginDisabled(benchRunning_);
@@ -496,6 +573,7 @@ void App::UiControls()
     ImGui::Checkbox("Feature wall", &showWall_); ImGui::SameLine();
     ImGui::Checkbox("Benchmark", &showBench_); ImGui::SameLine();
     ImGui::Checkbox("Badge gallery", &showGallery_);
+    ImGui::Checkbox("Extensions Lab", &showLab_);
     ImGui::End();
 }
 
@@ -522,7 +600,7 @@ void App::UiStats()
     else
         ImGui::TextDisabled("Zoom %.1e   pixel step %.1e", 3.5 / span_, pixelStep);
 
-    if (!showingGpu_ && !lastWorkers_.empty()) {
+    if (!IsGpuTier(shownTier_) && !lastWorkers_.empty()) {
         ImGui::Separator();
         const int n = (int)lastWorkers_.size();
         int maxTiles = 1; double busySum = 0, busyMax = 0;
@@ -685,12 +763,11 @@ void App::UiGallery()
     ImGui::SetNextWindowPos(ImVec2(vp->Size.x * 0.5f, vp->Size.y * 0.5f), ImGuiCond_FirstUseEver, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowSize(ImVec2(500 * dpi, 720 * dpi), ImGuiCond_FirstUseEver);
     ImGui::Begin("Badge gallery", &showGallery_);
-    const bool gpu = gpu_.Ok(), dbl = gpu_.SupportsDoubles();
     const float s = std::clamp((ImGui::GetContentRegionAvail().x - 10) / kBadgeW, 0.3f, 1.0f);
     ImDrawList* dl = ImGui::GetWindowDrawList();
     for (int i = 0; i < kTierCount; ++i) {
         const Tier t = (Tier)i;
-        const bool sup = TierSupported(t, cpu_, gpu, dbl);
+        const bool sup = TierSupported(t, cpu_, caps_);
         const ImVec2 p = ImGui::GetCursorScreenPos();
         ImGui::PushID(i);
         if (ImGui::InvisibleButton("badge", ImVec2(kBadgeW * s, kBadgeH * s + 8)) && sup) { manualTier_ = t; autoTier_ = false; }
@@ -699,6 +776,127 @@ void App::UiGallery()
         DrawBadge(dl, t, ImVec2(p.x + kBadgeW * s * 0.5f, p.y + kBadgeH * s * 0.5f), s * (hov ? 1.0f : 0.97f),
                   sup ? 1.0f : 0.35f, hov ? std::fmod(time_ * 0.8f, 1.4f) : -1, time_);
         if (!sup) dl->AddText(ImVec2(p.x + 8, p.y + 6), IM_COL32(255, 140, 120, 255), t == Tier::AMD3DNow ? "badge only" : "not on this machine");
+    }
+    ImGui::End();
+}
+
+// ---------------------------------------------------------------------------
+// Extensions Lab
+// ---------------------------------------------------------------------------
+
+void App::LabStart()
+{
+    labPending_ = false;
+    if (labRunning_) return;
+    if (labThread_.joinable()) labThread_.join();
+    {
+        std::lock_guard<std::mutex> lock(labMutex_);
+        for (auto& r : labResults_) r = LabResult{};
+    }
+    labRunning_ = true;
+    labThread_ = std::thread([this] {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        const auto& tests = LabTests();
+        for (size_t i = 0; i < tests.size(); ++i) {
+            if (!tests[i].supported(cpu_)) continue;
+            labCurrent_ = (int)i;
+            LabResult r = tests[i].run();
+            std::lock_guard<std::mutex> lock(labMutex_);
+            labResults_[i] = std::move(r);
+        }
+        labCurrent_ = -1;
+        labRunning_ = false;
+    });
+}
+
+void App::UiLab()
+{
+    const float dpi = ImGui::GetStyle().FontScaleDpi;
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(ImVec2(vp->Size.x * 0.5f, vp->Size.y * 0.5f), ImGuiCond_FirstUseEver, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(820 * dpi, 640 * dpi), ImGuiCond_FirstUseEver);
+    ImGui::Begin("Extensions Lab", &showLab_);
+    ImGui::TextWrapped("Each oddball extension doing the job it was designed for, against a portable C++ version of the same job. "
+                       "Single-threaded; results are checked for correctness. The fractal pauses while the lab runs.");
+    if (labRunning_) {
+        const int c = labCurrent_;
+        ImGui::Text("Running: %s ...", c >= 0 ? LabTests()[c].ext : "");
+    } else if (ImGui::Button("Run all supported tests")) {
+        labPending_ = true;
+    }
+
+    const auto& tests = LabTests();
+    std::lock_guard<std::mutex> lock(labMutex_);
+    double maxLog = 1;
+    for (auto& r : labResults_) if (r.ran && r.extMs > 0) maxLog = std::max(maxLog, std::fabs(std::log10(r.scalarMs / r.extMs)));
+    if (ImGui::BeginTable("lab", 6, ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_BordersInnerV)) {
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableSetupColumn("Extension", ImGuiTableColumnFlags_WidthFixed, ImGui::GetFontSize() * 7.5f);
+        ImGui::TableSetupColumn("Task", ImGuiTableColumnFlags_WidthFixed, ImGui::GetFontSize() * 9);
+        ImGui::TableSetupColumn("Reference");
+        ImGui::TableSetupColumn("Extension ");
+        ImGui::TableSetupColumn("Speed-up", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("Check");
+        ImGui::TableHeadersRow();
+        for (size_t i = 0; i < tests.size(); ++i) {
+            const LabTest& t = tests[i];
+            const LabResult& r = labResults_[i];
+            const bool sup = t.supported(cpu_);
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            if (sup) ImGui::TextColored(ImVec4(0.55f, 0.95f, 0.65f, 1), "%s", t.ext);
+            else ImGui::TextDisabled("%s", t.ext);
+            if (ImGui::IsItemHovered()) {
+                ImGui::BeginTooltip();
+                ImGui::Text("%s  (%s)", t.ext, t.year);
+                ImGui::PushTextWrapPos(ImGui::GetFontSize() * 22);
+                ImGui::TextUnformatted(t.blurb);
+                ImGui::TextDisabled("Reference: %s", t.reference);
+                if (!r.note.empty()) ImGui::TextUnformatted(r.note.c_str());
+                ImGui::PopTextWrapPos();
+                ImGui::EndTooltip();
+            }
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(t.name);
+            if (!sup) {
+                ImGui::TableNextColumn(); ImGui::TextDisabled("-");
+                ImGui::TableNextColumn(); ImGui::TextDisabled("-");
+                ImGui::TableNextColumn(); ImGui::TextDisabled("not on this CPU");
+                ImGui::TableNextColumn();
+                continue;
+            }
+            if (!r.ran) {
+                ImGui::TableNextColumn(); ImGui::TextDisabled("...");
+                ImGui::TableNextColumn(); ImGui::TextDisabled("...");
+                ImGui::TableNextColumn(); ImGui::TextDisabled((int)i == labCurrent_ ? "running" : "");
+                ImGui::TableNextColumn();
+                continue;
+            }
+            ImGui::TableNextColumn(); ImGui::Text("%.3f ms", r.scalarMs);
+            ImGui::TableNextColumn(); ImGui::Text("%.3f ms", r.extMs);
+            ImGui::TableNextColumn();
+            {
+                // Centre-anchored log bar: green to the right = faster, red to the left = slower.
+                const double sp = r.scalarMs / std::max(r.extMs, 1e-9);
+                const ImVec2 p = ImGui::GetCursorScreenPos();
+                const float w = ImGui::GetContentRegionAvail().x, h = ImGui::GetTextLineHeight();
+                ImDrawList* dl = ImGui::GetWindowDrawList();
+                const float mid = p.x + w * 0.5f;
+                const float len = (float)(std::log10(sp) / maxLog) * w * 0.5f;
+                dl->AddRectFilled(ImVec2(std::min(mid, mid + len), p.y + 2), ImVec2(std::max(mid, mid + len), p.y + h - 2),
+                                  sp >= 1 ? IM_COL32(60, 200, 110, 220) : IM_COL32(230, 80, 70, 220), 2);
+                dl->AddLine(ImVec2(mid, p.y), ImVec2(mid, p.y + h), IM_COL32(200, 200, 200, 120));
+                char buf[32]; std::snprintf(buf, sizeof(buf), "%.2fx", sp);
+                const float tw = ImGui::CalcTextSize(buf).x;
+                dl->AddText(ImVec2(sp >= 1 ? mid - tw - 4 : mid + 4, p.y), IM_COL32(240, 240, 240, 255), buf);
+                ImGui::Dummy(ImVec2(w, h));
+                if (ImGui::IsItemHovered() && !r.note.empty()) ImGui::SetTooltip("%s", r.note.c_str());
+            }
+            ImGui::TableNextColumn();
+            if (r.verified) ImGui::TextColored(ImVec4(0.4f, 1, 0.5f, 1), "OK");
+            else ImGui::TextColored(ImVec4(1, 0.35f, 0.3f, 1), "FAIL");
+        }
+        ImGui::EndTable();
     }
     ImGui::End();
 }

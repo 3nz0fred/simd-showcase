@@ -2,11 +2,16 @@
 #include <d3d11.h>
 #include <atomic>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "badges.h"
 #include "cpu_features.h"
+#include "ext_lab.h"
+#include "gpu_backend.h"
 #include "gpu_fractal.h"
 #include "thread_pool.h"
 #include "tiers.h"
@@ -20,7 +25,7 @@ public:
     void ApplyArgs(const wchar_t* cmdLine);
 
 private:
-    enum class Job { Idle, Cpu, Gpu };
+    enum class Job { Idle, Cpu, Gpu11, GpuExt, Colorize };
     struct BenchItem { Tier tier; int threads; };
     struct BenchResult { Tier tier; int threads; int unroll; double ms; double giter; };
 
@@ -28,6 +33,9 @@ private:
     void PollJob();
     void StartJob();
     void StartCpuJob(Tier t, const FractalParams& p);
+    void PrepareCpuBuffers(const FractalParams& p);
+    void StartColorizeJob(const uint32_t* counts);
+    ComputeBackend* BackendFor(Tier t) const;
     void UploadCpuImage();
     void RecordResult(double ms, uint64_t iterations);
     Tier ActiveTier() const;
@@ -41,6 +49,8 @@ private:
     void UiFeatureWall();
     void UiBenchmark();
     void UiGallery();
+    void UiLab();
+    void LabStart();
 
     // benchmark
     void BenchStart();
@@ -51,6 +61,9 @@ private:
     ID3D11DeviceContext* ctx_ = nullptr;
     CpuFeatures cpu_;
     GpuFractal gpu_;
+    std::unique_ptr<ComputeBackend> d3d12_, cuda_;
+    GpuCaps caps_;
+    double extKernelMs_ = 0;
     ThreadPool pool_;
     BadgeAnimator badge_;
 
@@ -67,7 +80,7 @@ private:
     bool autoZoom_ = true;
     float zoomSpeed_ = 0.35f;
     bool showTiles_ = false;
-    bool showWall_ = true, showBench_ = false, showGallery_ = false;
+    bool showWall_ = true, showBench_ = false, showGallery_ = false, showLab_ = false;
     int appliedThreads_ = -1, appliedPin_ = -1;
 
     // view
@@ -112,6 +125,14 @@ private:
     std::string benchStatus_;
     // imported: cpu brand -> tier -> best Giter/s (max threads)
     std::map<std::string, std::map<int, double>> imported_;
+
+    // extensions lab (runs on its own thread; fractal jobs pause meanwhile)
+    std::thread labThread_;
+    std::mutex labMutex_;
+    std::vector<LabResult> labResults_;
+    std::atomic<int> labCurrent_{-1};
+    std::atomic<bool> labRunning_{false};
+    bool labPending_ = false;
 
     float time_ = 0;
 };

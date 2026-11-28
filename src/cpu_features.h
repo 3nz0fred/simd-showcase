@@ -23,8 +23,9 @@ struct CpuFeatures {
     // AVX10 / next
     bool avx10 = false; int avx10Version = 0; bool avx10_512 = false;
     bool apx = false, amxTile = false, amxBf16 = false, amxInt8 = false;
-    // Crypto / bit
+    // Crypto / bit / misc
     bool aes = false, pclmul = false, sha = false, gfni = false, vaes = false, vpclmul = false;
+    bool lzcnt = false, movbe = false, rdrand = false, rdseed = false, adx = false, tbm = false;
 
     // Topology
     struct Logical { int index; int core; int efficiencyClass; int l3Group; };

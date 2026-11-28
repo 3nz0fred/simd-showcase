@@ -1,0 +1,286 @@
+// Direct3D 12 compute backend: its own device on the high-performance adapter,
+// a root signature with 32-bit root constants + a root UAV, one command list,
+// a fence, timestamp queries and a readback heap.
+#include "gpu_backend.h"
+
+#include <d3d12.h>
+#include <d3dcompiler.h>
+#include <dxgi1_6.h>
+#include <cstring>
+#include <vector>
+
+namespace {
+
+const char* kShader12 = R"(
+cbuffer P : register(b0) {
+    uint2 cxBits; uint2 cyBits; uint2 scBits;
+    uint width; uint height; uint maxIter;
+    float cxF; float cyF; float scF;
+};
+RWStructuredBuffer<uint> outCounts : register(u0);
+
+[numthreads(16, 16, 1)]
+void CSMainF(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= width || id.y >= height) return;
+    float cr = cxF + ((float)id.x - width * 0.5) * scF;
+    float ci = cyF - ((float)id.y - height * 0.5) * scF;
+    float zr = 0, zi = 0;
+    uint i = 0;
+    for (; i < maxIter; ++i) {
+        float zr2 = zr * zr, zi2 = zi * zi;
+        if (zr2 + zi2 > 4.0) break;
+        zi = 2.0 * zr * zi + ci;
+        zr = zr2 - zi2 + cr;
+    }
+    outCounts[id.y * width + id.x] = i;
+}
+
+[numthreads(16, 16, 1)]
+void CSMainD(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= width || id.y >= height) return;
+    double sc = asdouble(scBits.x, scBits.y);
+    double cr = asdouble(cxBits.x, cxBits.y) + (double)((float)id.x - width * 0.5) * sc;
+    double ci = asdouble(cyBits.x, cyBits.y) - (double)((float)id.y - height * 0.5) * sc;
+    double zr = 0, zi = 0;
+    uint i = 0;
+    for (; i < maxIter; ++i) {
+        double zr2 = zr * zr, zi2 = zi * zi;
+        if (zr2 + zi2 > 4.0) break;
+        zi = 2.0 * zr * zi + ci;
+        zr = zr2 - zi2 + cr;
+    }
+    outCounts[id.y * width + id.x] = i;
+}
+)";
+
+struct RootConsts {
+    uint32_t cx[2], cy[2], sc[2];
+    uint32_t width, height, maxIter;
+    float cxF, cyF, scF;
+};
+constexpr UINT kNumConsts = sizeof(RootConsts) / 4;
+
+template <class T> void Rel(T*& p) { if (p) { p->Release(); p = nullptr; } }
+
+class D3D12Backend final : public ComputeBackend {
+public:
+    D3D12Backend() { ok_ = Init(); }
+    ~D3D12Backend() override
+    {
+        if (busy_) WaitIdle();
+        Rel(out_); Rel(readback_); Rel(tsReadback_); Rel(queryHeap_);
+        Rel(psoF_); Rel(psoD_); Rel(rootSig_);
+        Rel(list_); Rel(alloc_); Rel(fence_); Rel(queue_); Rel(device_);
+        if (event_) CloseHandle(event_);
+    }
+
+    bool Ok() const override { return ok_; }
+    bool SupportsFp64() const override { return psoD_ != nullptr; }
+    const std::string& DeviceName() const override { return name_; }
+    const std::string& Error() const override { return error_; }
+    bool Busy() const override { return busy_; }
+
+    bool Begin(double cx, double cy, double scale, int w, int h, int maxIter, bool fp64) override
+    {
+        if (!ok_ || busy_ || (fp64 && !psoD_)) return false;
+        if (!EnsureBuffers(w, h)) return false;
+
+        RootConsts rc = {};
+        std::memcpy(rc.cx, &cx, 8); std::memcpy(rc.cy, &cy, 8); std::memcpy(rc.sc, &scale, 8);
+        rc.width = w; rc.height = h; rc.maxIter = maxIter;
+        rc.cxF = (float)cx; rc.cyF = (float)cy; rc.scF = (float)scale;
+
+        alloc_->Reset();
+        list_->Reset(alloc_, fp64 ? psoD_ : psoF_);
+        list_->SetComputeRootSignature(rootSig_);
+        list_->SetComputeRoot32BitConstants(0, kNumConsts, &rc, 0);
+        list_->SetComputeRootUnorderedAccessView(1, out_->GetGPUVirtualAddress());
+        list_->EndQuery(queryHeap_, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+        list_->Dispatch((w + 15) / 16, (h + 15) / 16, 1);
+        list_->EndQuery(queryHeap_, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+
+        D3D12_RESOURCE_BARRIER b = {};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = out_;
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        list_->ResourceBarrier(1, &b);
+        list_->CopyBufferRegion(readback_, 0, out_, 0, (UINT64)w * h * 4);
+        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+        list_->ResourceBarrier(1, &b);
+        list_->ResolveQueryData(queryHeap_, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, tsReadback_, 0);
+        if (FAILED(list_->Close())) { error_ = "Close failed"; return false; }
+
+        ID3D12CommandList* lists[] = { list_ };
+        queue_->ExecuteCommandLists(1, lists);
+        queue_->Signal(fence_, ++fenceValue_);
+        busy_ = true;
+        pixels_ = (size_t)w * h;
+        return true;
+    }
+
+    bool Poll(double& kernelMs, const uint32_t*& counts) override
+    {
+        if (!busy_ || fence_->GetCompletedValue() < fenceValue_) return false;
+        busy_ = false;
+        const D3D12_RANGE readRange = { 0, pixels_ * 4 };
+        void* p = nullptr;
+        if (FAILED(readback_->Map(0, &readRange, &p))) return false;
+        host_.resize(pixels_);
+        std::memcpy(host_.data(), p, pixels_ * 4);
+        const D3D12_RANGE none = { 0, 0 };
+        readback_->Unmap(0, &none);
+
+        uint64_t ts[2] = {};
+        const D3D12_RANGE tsRange = { 0, 16 };
+        if (SUCCEEDED(tsReadback_->Map(0, &tsRange, &p))) { std::memcpy(ts, p, 16); tsReadback_->Unmap(0, &none); }
+        kernelMs = tsFreq_ ? double(ts[1] - ts[0]) * 1000.0 / double(tsFreq_) : 0.0;
+        counts = host_.data();
+        return true;
+    }
+
+private:
+    bool Fail(const char* why) { error_ = why; return false; }
+
+    bool Init()
+    {
+        IDXGIFactory6* factory = nullptr;
+        if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)))) return Fail("No DXGI 1.6 factory");
+        IDXGIAdapter1* adapter = nullptr;
+        for (UINT i = 0; factory->EnumAdapterByGpuPreference(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter)) != DXGI_ERROR_NOT_FOUND; ++i) {
+            DXGI_ADAPTER_DESC1 d; adapter->GetDesc1(&d);
+            if (!(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) && SUCCEEDED(D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device_)))) {
+                char buf[128] = {};
+                WideCharToMultiByte(CP_UTF8, 0, d.Description, -1, buf, sizeof(buf) - 1, nullptr, nullptr);
+                name_ = buf;
+                adapter->Release();
+                break;
+            }
+            adapter->Release();
+            adapter = nullptr;
+        }
+        factory->Release();
+        if (!device_) return Fail("No D3D12 hardware device");
+
+        D3D12_COMMAND_QUEUE_DESC qd = {};
+        qd.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+        if (FAILED(device_->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue_)))) return Fail("CreateCommandQueue");
+        queue_->GetTimestampFrequency(&tsFreq_);
+        device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE, IID_PPV_ARGS(&alloc_));
+        device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, alloc_, nullptr, IID_PPV_ARGS(&list_));
+        if (!list_) return Fail("CreateCommandList");
+        list_->Close();
+        device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_));
+        event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+
+        // Root signature: b0 = root constants, u0 = root UAV
+        D3D12_ROOT_PARAMETER params[2] = {};
+        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        params[0].Constants.Num32BitValues = kNumConsts;
+        params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+        params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        D3D12_ROOT_SIGNATURE_DESC rsd = {};
+        rsd.NumParameters = 2;
+        rsd.pParameters = params;
+        ID3DBlob* sig = nullptr; ID3DBlob* err = nullptr;
+        if (FAILED(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err))) {
+            if (err) err->Release();
+            return Fail("Root signature");
+        }
+        device_->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&rootSig_));
+        sig->Release();
+
+        D3D12_FEATURE_DATA_D3D12_OPTIONS opts = {};
+        device_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &opts, sizeof(opts));
+        psoF_ = MakePso("CSMainF");
+        if (opts.DoublePrecisionFloatShaderOps) psoD_ = MakePso("CSMainD");
+        if (!psoF_) return Fail("Shader compile");
+
+        D3D12_QUERY_HEAP_DESC qh = {};
+        qh.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+        qh.Count = 2;
+        device_->CreateQueryHeap(&qh, IID_PPV_ARGS(&queryHeap_));
+        tsReadback_ = MakeBuffer(16, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_NONE);
+        return queryHeap_ && tsReadback_;
+    }
+
+    ID3D12PipelineState* MakePso(const char* entry)
+    {
+        ID3DBlob* cs = nullptr; ID3DBlob* err = nullptr;
+        if (FAILED(D3DCompile(kShader12, std::strlen(kShader12), "mandel12.hlsl", nullptr, nullptr, entry, "cs_5_0",
+                              // FXC's optimiser miscompiles the FP64 loop (verified by --selftest:
+                              // ~55% of pixels wrong), so the double entry point is built unoptimised.
+                              std::strcmp(entry, "CSMainD") == 0 ? (D3DCOMPILE_IEEE_STRICTNESS | D3DCOMPILE_SKIP_OPTIMIZATION)
+                                                                 : D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &cs, &err))) {
+            if (err) { OutputDebugStringA((const char*)err->GetBufferPointer()); err->Release(); }
+            return nullptr;
+        }
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {};
+        pd.pRootSignature = rootSig_;
+        pd.CS = { cs->GetBufferPointer(), cs->GetBufferSize() };
+        ID3D12PipelineState* pso = nullptr;
+        device_->CreateComputePipelineState(&pd, IID_PPV_ARGS(&pso));
+        cs->Release();
+        return pso;
+    }
+
+    ID3D12Resource* MakeBuffer(UINT64 size, D3D12_HEAP_TYPE heap, D3D12_RESOURCE_STATES state, D3D12_RESOURCE_FLAGS flags)
+    {
+        D3D12_HEAP_PROPERTIES hp = {};
+        hp.Type = heap;
+        D3D12_RESOURCE_DESC rd = {};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rd.Width = size; rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+        rd.SampleDesc.Count = 1;
+        rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        rd.Flags = flags;
+        ID3D12Resource* r = nullptr;
+        device_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, state, nullptr, IID_PPV_ARGS(&r));
+        return r;
+    }
+
+    bool EnsureBuffers(int w, int h)
+    {
+        const UINT64 bytes = (UINT64)w * h * 4;
+        if (bytes <= capacity_ && out_) return true;
+        Rel(out_); Rel(readback_);
+        out_ = MakeBuffer(bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        readback_ = MakeBuffer(bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_NONE);
+        capacity_ = (out_ && readback_) ? bytes : 0;
+        return capacity_ != 0;
+    }
+
+    void WaitIdle()
+    {
+        if (fence_->GetCompletedValue() < fenceValue_) {
+            fence_->SetEventOnCompletion(fenceValue_, event_);
+            WaitForSingleObject(event_, 5000);
+        }
+    }
+
+    bool ok_ = false, busy_ = false;
+    std::string name_, error_;
+    ID3D12Device* device_ = nullptr;
+    ID3D12CommandQueue* queue_ = nullptr;
+    ID3D12CommandAllocator* alloc_ = nullptr;
+    ID3D12GraphicsCommandList* list_ = nullptr;
+    ID3D12Fence* fence_ = nullptr;
+    HANDLE event_ = nullptr;
+    UINT64 fenceValue_ = 0, tsFreq_ = 0;
+    ID3D12RootSignature* rootSig_ = nullptr;
+    ID3D12PipelineState* psoF_ = nullptr;
+    ID3D12PipelineState* psoD_ = nullptr;
+    ID3D12QueryHeap* queryHeap_ = nullptr;
+    ID3D12Resource* tsReadback_ = nullptr;
+    ID3D12Resource* out_ = nullptr;
+    ID3D12Resource* readback_ = nullptr;
+    UINT64 capacity_ = 0;
+    size_t pixels_ = 0;
+    std::vector<uint32_t> host_;
+};
+
+} // namespace
+
+ComputeBackend* CreateD3D12Backend() { return new D3D12Backend(); }

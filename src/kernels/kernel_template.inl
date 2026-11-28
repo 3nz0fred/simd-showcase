@@ -11,6 +11,14 @@
 //   czero() -> Count, inc(Count, Mask) -> Count (adds 1 where mask set)
 //   store(Count, uint16_t* out)  writes N counts
 
+// Optional hook: V::keep(mask, newValue, oldValue) lets a tier freeze escaped
+// lanes (e.g. SSE4.1 BLENDVPD). Tiers without it just take the new value.
+template <class V>
+static auto mandel_keep(int, typename V::Mask m, typename V::Real n, typename V::Real o) -> decltype(V::keep(m, n, o))
+{ return V::keep(m, n, o); }
+template <class V>
+static typename V::Real mandel_keep(long, typename V::Mask, typename V::Real n, typename V::Real) { return n; }
+
 template <class V, int U>
 static void mandel_run(const FractalParams& p, int x0, int y0, int w, int h, uint16_t* iters)
 {
@@ -40,8 +48,10 @@ static void mandel_run(const FractalParams& p, int x0, int y0, int w, int h, uin
                     const typename V::Mask m   = V::le(V::add(zr2, zi2), four);
                     cnt[u] = V::inc(cnt[u], m);
                     active |= V::any(m);
-                    zi[u] = V::fma(V::add(zr[u], zr[u]), zi[u], ci);   // 2*zr*zi + ci
-                    zr[u] = V::add(V::sub(zr2, zi2), cr[u]);           // zr^2 - zi^2 + cr
+                    const typename V::Real nzi = V::fma(V::add(zr[u], zr[u]), zi[u], ci);   // 2*zr*zi + ci
+                    const typename V::Real nzr = V::add(V::sub(zr2, zi2), cr[u]);           // zr^2 - zi^2 + cr
+                    zi[u] = mandel_keep<V>(0, m, nzi, zi[u]);
+                    zr[u] = mandel_keep<V>(0, m, nzr, zr[u]);
                 }
                 if (!active) break;
             }

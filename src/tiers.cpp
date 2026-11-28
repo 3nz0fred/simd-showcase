@@ -16,12 +16,24 @@ static const TierInfo kTiers[kTierCount] = {
     { Tier::SSE2,    "SSE2",    "2000", "Intel + AMD", "2 x FP64",  "FP64",
       "Double precision and integer SIMD in XMM. The x86-64 baseline.",
       kernel_sse2, 1e-16, { "SSE2" } },
+    { Tier::SSE3,    "SSE3",    "2004", "Intel + AMD", "1 complex / XMM", "FP64",
+      "ADDSUBPD + HADDPD: built for complex maths. One [re,im] pair per register.",
+      kernel_sse3, 1e-16, { "SSE3" } },
+    { Tier::SSE41,   "SSE4.1",  "2007", "Intel + AMD", "2 x FP64",  "FP64",
+      "BLENDVPD freezes escaped lanes, PTEST checks them in one instruction.",
+      kernel_sse41, 1e-16, { "SSE4.1" } },
     { Tier::AVX,     "AVX",     "2011", "Intel + AMD", "4 x FP64",  "FP64",
       "256-bit YMM, VEX encoding. No FMA and no 256-bit integers yet.",
       kernel_avx, 1e-16, { "AVX" } },
+    { Tier::FMA4,    "FMA4",    "2011", "AMD", "4 x FP64 + FMA4", "FP64",
+      "AMD Bulldozer's 4-operand fused multiply-add. Lost to Intel's FMA3; Bulldozer-family only.",
+      kernel_fma4, 1e-16, { "FMA4", "AVX" } },
     { Tier::AVX2,    "AVX2",    "2013", "Intel + AMD", "4 x FP64 + FMA", "FP64",
       "Fused multiply-add and 256-bit integer ops.",
       kernel_avx2, 1e-16, { "AVX2", "FMA3" } },
+    { Tier::AVX512VL, "AVX-512/256", "2017", "Intel + AMD", "4 x FP64 + k-masks", "FP64",
+      "AVX-512VL: opmasks and masked ops on 256-bit YMM - avoids the old 512-bit downclock.",
+      kernel_avx512vl, 1e-16, { "512F", "512VL" } },
     { Tier::AVX512,  "AVX-512", "2016", "Intel + AMD", "8 x FP64",  "FP64",
       "512-bit ZMM, 32 registers, opmask registers for per-lane escape.",
       kernel_avx512, 1e-16, { "512F", "512DQ", "512BW", "512VL" } },
@@ -31,31 +43,61 @@ static const TierInfo kTiers[kTierCount] = {
     { Tier::AVX10_2, "AVX10.2", "2026", "Intel", "8 x FP64",  "FP64",
       "Adds saturating converts, minmax and more. Uses VCVTTPD2QQS for counters.",
       kernel_avx10_2, 1e-16, { "AVX10", "AVX10/512" } },
-    { Tier::GpuFP32, "GPU FP32", "now",  "GPU", "1000s x FP32", "FP32",
-      "D3D11 compute shader, one GPU thread per pixel, single precision.",
+    { Tier::D3D11FP32, "D3D11 FP32", "2009", "GPU", "1000s x FP32", "FP32",
+      "Direct3D 11 compute shader, one GPU thread per pixel, single precision.",
       nullptr, 1.2e-7, {} },
-    { Tier::GpuFP64, "GPU FP64", "now",  "GPU", "1000s x FP64", "FP64",
+    { Tier::D3D11FP64, "D3D11 FP64", "2009", "GPU", "1000s x FP64", "FP64",
       "Same shader in double precision. Consumer GPUs run FP64 at a fraction of FP32 speed.",
+      nullptr, 1e-16, {} },
+    { Tier::D3D12FP32, "D3D12 FP32", "2015", "GPU", "1000s x FP32", "FP32",
+      "Direct3D 12: explicit command lists, root signatures, fences and readback heaps.",
+      nullptr, 1.2e-7, {} },
+    { Tier::D3D12FP64, "D3D12 FP64", "2015", "GPU", "1000s x FP64", "FP64",
+      "Direct3D 12 in double precision.",
+      nullptr, 1e-16, {} },
+    { Tier::CudaFP32, "CUDA FP32", "2007", "GPU", "1000s x FP32", "FP32",
+      "Hand-written PTX, JIT-compiled by the NVIDIA driver at startup. No CUDA toolkit needed.",
+      nullptr, 1.2e-7, {} },
+    { Tier::CudaFP64, "CUDA FP64", "2007", "GPU", "1000s x FP64", "FP64",
+      "The PTX kernel in double precision.",
       nullptr, 1e-16, {} },
 };
 
 const TierInfo& GetTier(Tier t) { return kTiers[(int)t]; }
 
-bool TierSupported(Tier t, const CpuFeatures& f, bool gpu, bool gpuDoubles)
+GpuApi TierGpuApi(Tier t)
 {
     switch (t) {
-    case Tier::Scalar:   return true;
-    case Tier::MMX:      return f.mmx;
-    case Tier::AMD3DNow: return false;   // no kernel: detection shown on the feature wall
-    case Tier::SSE:      return f.sse;
-    case Tier::SSE2:     return f.sse2;
-    case Tier::AVX:      return f.avx;
-    case Tier::AVX2:     return f.avx2 && f.fma;
-    case Tier::AVX512:   return f.avx512f && f.avx512cd && f.avx512dq && f.avx512bw && f.avx512vl;
-    case Tier::AVX10_1:  return f.avx10 && f.avx10Version >= 1 && f.avx10_512;
-    case Tier::AVX10_2:  return f.avx10 && f.avx10Version >= 2;
-    case Tier::GpuFP32:  return gpu;
-    case Tier::GpuFP64:  return gpu && gpuDoubles;
-    default:             return false;
+    case Tier::D3D11FP32: case Tier::D3D11FP64: return GpuApi::D3D11;
+    case Tier::D3D12FP32: case Tier::D3D12FP64: return GpuApi::D3D12;
+    case Tier::CudaFP32:  case Tier::CudaFP64:  return GpuApi::Cuda;
+    default: return GpuApi::None;
+    }
+}
+
+bool TierSupported(Tier t, const CpuFeatures& f, const GpuCaps& g)
+{
+    switch (t) {
+    case Tier::Scalar:    return true;
+    case Tier::MMX:       return f.mmx;
+    case Tier::AMD3DNow:  return false;   // no kernel: detection shown on the feature wall
+    case Tier::SSE:       return f.sse;
+    case Tier::SSE2:      return f.sse2;
+    case Tier::SSE3:      return f.sse3;
+    case Tier::SSE41:     return f.sse41;
+    case Tier::AVX:       return f.avx;
+    case Tier::FMA4:      return f.fma4 && f.avx;
+    case Tier::AVX2:      return f.avx2 && f.fma;
+    case Tier::AVX512VL:
+    case Tier::AVX512:    return f.avx512f && f.avx512cd && f.avx512dq && f.avx512bw && f.avx512vl;
+    case Tier::AVX10_1:   return f.avx10 && f.avx10Version >= 1 && f.avx10_512;
+    case Tier::AVX10_2:   return f.avx10 && f.avx10Version >= 2;
+    case Tier::D3D11FP32: return g.d3d11;
+    case Tier::D3D11FP64: return g.d3d11 && g.d3d11Fp64;
+    case Tier::D3D12FP32: return g.d3d12;
+    case Tier::D3D12FP64: return g.d3d12 && g.d3d12Fp64;
+    case Tier::CudaFP32:
+    case Tier::CudaFP64:  return g.cuda;
+    default:              return false;
     }
 }
