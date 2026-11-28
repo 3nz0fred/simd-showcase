@@ -10,6 +10,7 @@
 #include "imgui_impl_win32.h"
 
 #include "app.h"
+#include "audio_capture.h"
 #include "glass_ui.h"
 #include "version.h"
 
@@ -150,6 +151,7 @@ static ImFont* TryFont(const char* path, float size)
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
 {
     if (cmdLine && std::wcsstr(cmdLine, L"--selftest")) return RunSelfTest();
+    if (cmdLine && std::wcsstr(cmdLine, L"--audiotest")) return RunAudioSelfTest();
 
     ImGui_ImplWin32_EnableDpiAwareness();
     const float dpi = ImGui_ImplWin32_GetDpiScaleForMonitor(MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY));

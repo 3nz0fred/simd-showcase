@@ -1,0 +1,73 @@
+#pragma once
+// Audio-reactive "visualizer" scenes in the spirit of the Winamp / Windows Media
+// Player plug-ins - but deliberately compute-heavy, all on the GPU via D3D11
+// compute shaders: supersampled Julia sets, a raymarched Mandelbulb, a 4D
+// rotating Nebulabrot (millions of orbits per frame), an Electric-Sheep style
+// fractal flame, and a MilkDrop-style feedback tunnel.
+#include <d3d11.h>
+#include <cstdint>
+
+enum class VisScene : int { Julia, Mandelbulb, Nebulabrot, Flame, Tunnel, Count };
+constexpr int kVisSceneCount = (int)VisScene::Count;
+
+struct VisSceneInfo {
+    const char* name;
+    const char* blurb;
+    const char* metric;      // what the "work" counter measures
+};
+const VisSceneInfo& GetVisScene(VisScene s);
+
+// Everything the scenes react to (filled from the audio analyser each frame).
+struct VisInputs {
+    float bass = 0, mid = 0, treble = 0, level = 0, beat = 0;
+    float spectrum[64] = {};
+    bool synthetic = true;
+};
+
+class Visualizer {
+public:
+    bool Init(ID3D11Device* dev, ID3D11DeviceContext* ctx);
+    void Shutdown();
+    // Renders one frame at width x height. quality 0..1 scales supersampling,
+    // iteration counts and sample budgets. Returns the frame to display.
+    ID3D11ShaderResourceView* Render(VisScene scene, const VisInputs& in, int width, int height, float dt, float quality, float intensity);
+    double GpuMs() const { return gpuMs_; }          // last measured GPU time
+    double WorkPerFrame() const { return work_; }    // samples/iterations launched last frame
+    bool Ok() const { return ok_; }
+    const char* Error() const { return error_; }
+
+private:
+    struct Tex { ID3D11Texture2D* t = nullptr; ID3D11ShaderResourceView* srv = nullptr; ID3D11UnorderedAccessView* uav = nullptr; };
+    bool Resize(int w, int h);
+    void ReleaseTargets();
+    void Dispatch(ID3D11ComputeShader* cs, int gx, int gy, bool usePrev);
+    void PollTimers();
+
+    ID3D11Device* dev_ = nullptr;
+    ID3D11DeviceContext* ctx_ = nullptr;
+    ID3D11ComputeShader* csJulia_ = nullptr;
+    ID3D11ComputeShader* csBulb_ = nullptr;
+    ID3D11ComputeShader* csDecay_ = nullptr;
+    ID3D11ComputeShader* csBuddha_ = nullptr;
+    ID3D11ComputeShader* csBuddhaResolve_ = nullptr;
+    ID3D11ComputeShader* csFlame_ = nullptr;
+    ID3D11ComputeShader* csFlameResolve_ = nullptr;
+    ID3D11ComputeShader* csTunnel_ = nullptr;
+    ID3D11Buffer* cb_ = nullptr;
+    ID3D11SamplerState* samp_ = nullptr;
+    Tex tex_[2];                     // ping-pong (feedback scenes read the previous frame)
+    ID3D11Buffer* accum_ = nullptr;  // 4 x uint per pixel for the splatting scenes
+    ID3D11UnorderedAccessView* accumUav_ = nullptr;
+    int cur_ = 0, w_ = 0, h_ = 0;
+    uint32_t frame_ = 0;
+    float time_ = 0;
+    float phase_[4] = {};            // audio-advanced phases (smooth, monotonic)
+    VisScene lastScene_ = VisScene::Count;
+
+    struct Timer { ID3D11Query* disjoint = nullptr; ID3D11Query* t0 = nullptr; ID3D11Query* t1 = nullptr; bool pending = false; };
+    Timer timers_[4];
+    int timerIdx_ = 0;
+    double gpuMs_ = 0, work_ = 0;
+    bool ok_ = false;
+    const char* error_ = "";
+};

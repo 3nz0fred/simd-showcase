@@ -1,0 +1,601 @@
+#include "visualizer.h"
+
+#include <d3dcompiler.h>
+#include <windows.h>
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+namespace {
+
+const VisSceneInfo kScenes[kVisSceneCount] = {
+    { "Julia Dance",   "Supersampled Julia set whose constant c rides the Mandelbrot cardioid; bass pushes it, mids bend the orbit-trap glow.", "iterations" },
+    { "Mandelbulb",    "Raymarched power-n Mandelbulb with soft AO, rim light and glow. The power breathes with the bass; mids fly the camera.", "DE iterations" },
+    { "Nebulabrot",    "Buddhabrot nebula: millions of escaping orbits per frame splatted with atomics, rotating through 4D (z, c) space.", "orbit steps" },
+    { "Fractal Flame", "Electric-Sheep style iterated function system: four morphing transforms with eight non-linear variations, log-density tone mapped.", "chaos-game points" },
+    { "Liquid Tunnel", "MilkDrop-style feedback: the last frame warped, swirled and hue-shifted, with a live spectrum ring and Julia petals.", "iterations" },
+};
+
+const char* kShader = R"(
+cbuffer V : register(b0) {
+    float2 res; float time; float dt;
+    float bass; float mid; float treble; float level;
+    float beat; uint frame; float quality; float intensity;
+    float4 p0; float4 p1; float4 p2; float4 p3;
+    float4 spec[16];
+    float4 xf[16];
+};
+RWTexture2D<float4> outTex : register(u0);
+RWByteAddressBuffer accum : register(u1);
+Texture2D<float4> prevTex : register(t0);
+SamplerState linSamp : register(s0);
+
+static const float TAU = 6.2831853;
+
+float3 Pal(float t, float3 d) { return 0.5 + 0.5 * cos(TAU * (t + d)); }
+float Spec(int i) { i = clamp(i, 0, 63); return spec[i >> 2][i & 3]; }
+uint Hash(uint x) { x ^= x >> 16; x *= 0x7feb352d; x ^= x >> 15; x *= 0x846ca68b; x ^= x >> 16; return x; }
+float Rnd(inout uint s) {
+    s = s * 747796405u + 2891336453u;
+    uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+    w = (w >> 22u) ^ w;
+    return w * (1.0 / 4294967296.0);
+}
+float3 HueRotate(float3 c, float h) {
+    const float3 k = 0.57735;
+    float ch = cos(h * TAU), sh = sin(h * TAU);
+    return c * ch + cross(k, c) * sh + k * dot(k, c) * (1 - ch);
+}
+float2 Cmul(float2 a, float2 b) { return float2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x); }
+
+// ---------------------------------------------------------------- Julia Dance
+[numthreads(8, 8, 1)]
+void CSJulia(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= (uint)res.x || id.y >= (uint)res.y) return;
+    float t = p0.x;
+    float2 e1 = float2(cos(t), sin(t)), e2 = float2(cos(2 * t), sin(2 * t));
+    float2 c = (e1 * 0.5 - e2 * 0.25) * (0.985 - 0.025 * bass * intensity);
+    int ss = (int)p0.y, maxIt = (int)p0.z;
+    float zoom = p0.w, rot = p1.x;
+    float cr = cos(rot), sr = sin(rot);
+    float3 acc = 0;
+    [loop] for (int sy = 0; sy < ss; ++sy)
+    [loop] for (int sx = 0; sx < ss; ++sx) {
+        float2 pix = float2(id.xy) + (float2(sx, sy) + 0.5) / ss;
+        float2 u = (pix - res * 0.5) / res.y * zoom;
+        float2 z = float2(u.x * cr - u.y * sr, u.x * sr + u.y * cr);
+        float trap = 1e9, m2 = 0; int n = 0;
+        [loop] for (; n < maxIt; ++n) {
+            z = float2(z.x * z.x - z.y * z.y, 2 * z.x * z.y) + c;
+            m2 = dot(z, z);
+            trap = min(trap, abs(sqrt(m2) - 0.55 - 0.35 * mid));
+            if (m2 > 1024) break;
+        }
+        float3 col;
+        if (n >= maxIt) {
+            col = float3(0.02, 0.01, 0.05) + Pal(trap * 0.8 + p1.y, float3(0.6, 0.7, 0.8)) * exp(-trap * 4) * 0.7;
+        } else {
+            float sn = n - log2(log2(m2)) + 4.0;
+            col = Pal(sn * 0.018 + p1.y, float3(0.0, 0.10 + 0.15 * treble, 0.25)) * (0.3 + 0.7 * saturate(sn / 50.0));
+        }
+        col += float3(1.0, 0.55, 0.25) * exp(-trap * 18.0) * (0.3 + 1.4 * bass * intensity);
+        acc += col;
+    }
+    acc /= (float)(ss * ss);
+    acc *= 1.0 + 0.6 * beat * intensity;
+    outTex[id.xy] = float4(acc, 1);
+}
+
+// ---------------------------------------------------------------- Mandelbulb
+float BulbDE(float3 p, float power, out float trap) {
+    float3 z = p; float dr = 1.0, r = 0.0; trap = 1e9;
+    [loop] for (int i = 0; i < 12; ++i) {
+        r = length(z);
+        if (r > 2.0) break;
+        float th = acos(clamp(z.z / max(r, 1e-6), -1.0, 1.0));
+        float ph = atan2(z.y, z.x);
+        dr = pow(r, power - 1.0) * power * dr + 1.0;
+        float zr = pow(r, power);
+        th *= power; ph *= power;
+        z = zr * float3(sin(th) * cos(ph), sin(ph) * sin(th), cos(th)) + p;
+        trap = min(trap, dot(z, z));
+    }
+    return 0.5 * log(max(r, 1e-6)) * r / dr;
+}
+
+float3 Background(float3 rd) {
+    float g = saturate(rd.y * 0.5 + 0.5);
+    return lerp(float3(0.01, 0.0, 0.03), float3(0.04, 0.06, 0.14), g) + Pal(p2.x + rd.x * 0.2, float3(0.6, 0.7, 0.9)) * 0.03;
+}
+
+[numthreads(8, 8, 1)]
+void CSBulb(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= (uint)res.x || id.y >= (uint)res.y) return;
+    float power = p0.x; int ss = (int)p0.y, steps = (int)p0.z;
+    float3 ro = p1.z * float3(cos(p1.x) * cos(p1.y), sin(p1.y), sin(p1.x) * cos(p1.y));
+    float3 fw = normalize(-ro), rt = normalize(cross(float3(0, 1, 0), fw)), up = cross(fw, rt);
+    const float3 L = normalize(float3(0.6, 0.8, -0.4));
+    float3 acc = 0;
+    [loop] for (int sy = 0; sy < ss; ++sy)
+    [loop] for (int sx = 0; sx < ss; ++sx) {
+        float2 pix = float2(id.xy) + (float2(sx, sy) + 0.5) / ss;
+        float2 uv = (pix - res * 0.5) / res.y;
+        float3 rd = normalize(fw * 1.7 + rt * uv.x - up * uv.y);
+        float3 col = Background(rd);
+        float b = dot(ro, rd), disc = b * b - (dot(ro, ro) - 1.7);
+        if (disc > 0) {
+            float t = max(0.0, -b - sqrt(disc)), tmax = -b + sqrt(disc);
+            float trap = 0, glow = 0; bool hit = false;
+            [loop] for (int i = 0; i < steps; ++i) {
+                float3 p = ro + rd * t;
+                float d = BulbDE(p, power, trap);
+                glow += exp(-d * 60.0);
+                if (d < 0.0005 * t) { hit = true; break; }
+                t += d * 0.9;
+                if (t > tmax) break;
+            }
+            if (hit) {
+                float3 p = ro + rd * t;
+                float e = 0.0006 * t, tr;
+                float3 n = normalize(float3(
+                    BulbDE(p + float3(e, 0, 0), power, tr) - BulbDE(p - float3(e, 0, 0), power, tr),
+                    BulbDE(p + float3(0, e, 0), power, tr) - BulbDE(p - float3(0, e, 0), power, tr),
+                    BulbDE(p + float3(0, 0, e), power, tr) - BulbDE(p - float3(0, 0, e), power, tr)));
+                float ao = 0;
+                [unroll] for (int k = 1; k <= 5; ++k) { float h = 0.015 * k; ao += (h - BulbDE(p + n * h, power, tr)) / h; }
+                ao = saturate(1.0 - ao * 0.18);
+                float diff = saturate(dot(n, L));
+                float rim = pow(1.0 - saturate(dot(n, -rd)), 3.0);
+                float spc = pow(saturate(dot(reflect(-L, n), -rd)), 40.0);
+                float3 base = Pal(sqrt(trap) * 0.55 + p2.x, float3(0.05, 0.22 + 0.2 * treble, 0.45));
+                col = base * (0.12 + 0.88 * diff) * ao + rim * float3(0.5, 0.75, 1.0) * (0.35 + 0.8 * treble * intensity) + spc * 0.6;
+            }
+            col += glow * 0.006 * Pal(p2.x + 0.3, float3(0.6, 0.7, 0.9)) * (0.6 + 1.5 * bass * intensity);
+        }
+        acc += col;
+    }
+    acc /= (float)(ss * ss);
+    acc *= 1.0 + 0.35 * beat * intensity;
+    outTex[id.xy] = float4(pow(saturate(acc), 0.85), 1);
+}
+
+// ---------------------------------------------------------------- splat accumulation (shared)
+[numthreads(8, 8, 1)]
+void CSDecay(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= (uint)res.x || id.y >= (uint)res.y) return;
+    uint addr = (id.y * (uint)res.x + id.x) * 16;
+    uint4 v = accum.Load4(addr);
+    accum.Store4(addr, (uint4)(float4(v) * p3.x));
+}
+
+// ---------------------------------------------------------------- Nebulabrot (4D Buddhabrot)
+[numthreads(64, 1, 1)]
+void CSBuddha(uint3 id : SV_DispatchThreadID) {
+    uint s = Hash(id.x * 9781u + frame * 6271u + 1u);
+    int maxIt = (int)p0.x, perThread = (int)p0.y;
+    float ca = cos(p1.x), sa = sin(p1.x), cb = cos(p1.y), sb = sin(p1.y);
+    float k = res.y / 2.9 * p1.z;
+    [loop] for (int smp = 0; smp < perThread; ++smp) {
+        float2 c = float2(Rnd(s) * 3.0 - 2.1, Rnd(s) * 3.0 - 1.5);
+        float q = (c.x - 0.25) * (c.x - 0.25) + c.y * c.y;
+        if (q * (q + (c.x - 0.25)) < 0.25 * c.y * c.y) continue;        // main cardioid: never escapes
+        if ((c.x + 1) * (c.x + 1) + c.y * c.y < 0.0625) continue;        // period-2 bulb
+        float2 z = 0; int n = 0;
+        [loop] for (; n < maxIt; ++n) { z = float2(z.x * z.x - z.y * z.y, 2 * z.x * z.y) + c; if (dot(z, z) > 4) break; }
+        if (n >= maxIt || n < 10) continue;
+        uint wR = n > 250 ? 1 : 0, wG = n > 45 ? 1 : 0;
+        z = 0;
+        [loop] for (int i = 0; i < n; ++i) {
+            z = float2(z.x * z.x - z.y * z.y, 2 * z.x * z.y) + c;
+            float x = z.x * ca - c.x * sa;            // rotate (zr, cr) and (zi, ci) planes
+            float y = z.y * cb - c.y * sb;
+            int2 pix = int2(y * k + res.x * 0.5, (x + 0.35) * k + res.y * 0.5);
+            if (pix.x < 0 || pix.y < 0 || pix.x >= (int)res.x || pix.y >= (int)res.y) continue;
+            uint addr = ((uint)pix.y * (uint)res.x + (uint)pix.x) * 16;
+            if (wR) accum.InterlockedAdd(addr + 0, 1);
+            if (wG) accum.InterlockedAdd(addr + 4, 1);
+            accum.InterlockedAdd(addr + 8, 1);
+        }
+    }
+}
+
+[numthreads(8, 8, 1)]
+void CSBuddhaResolve(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= (uint)res.x || id.y >= (uint)res.y) return;
+    uint4 v = accum.Load4((id.y * (uint)res.x + id.x) * 16);
+    float3 e = float3(v.xyz) * p2.x * float3(7.0, 2.2, 1.0);
+    float3 t = 1.0 - exp(-e);
+    float3 col = t.x * float3(1.0, 0.45, 0.15) + t.y * float3(0.25, 0.95, 0.65) + t.z * float3(0.35, 0.45, 1.0);
+    col = HueRotate(col, p2.y);
+    col *= 0.9 + 0.5 * beat * intensity;
+    outTex[id.xy] = float4(col / (1.0 + 0.25 * col), 1);
+}
+
+// ---------------------------------------------------------------- Fractal Flame
+float2 Variations(float2 p, int j) {
+    float4 w0 = xf[j * 4 + 2], w1 = xf[j * 4 + 3];
+    float r2 = dot(p, p) + 1e-6, r = sqrt(r2), th = atan2(p.x, p.y);
+    float2 v = w0.x * p;                                                    // linear
+    v += w0.y * float2(sin(p.x), sin(p.y));                                 // sinusoidal
+    v += w0.z * p / r2;                                                     // spherical
+    float s2 = sin(r2), c2 = cos(r2);
+    v += w0.w * float2(p.x * s2 - p.y * c2, p.x * c2 + p.y * s2);           // swirl
+    v += w1.x * float2((p.x - p.y) * (p.x + p.y), 2 * p.x * p.y) / r;       // horseshoe
+    v += w1.y * float2(th / 3.14159265, r - 1);                             // polar
+    v += w1.z * r * float2(sin(th * r), -cos(th * r));                      // heart
+    v += w1.w * (th / 3.14159265) * float2(sin(3.14159265 * r), cos(3.14159265 * r));   // disc
+    return v;
+}
+
+[numthreads(64, 1, 1)]
+void CSFlame(uint3 id : SV_DispatchThreadID) {
+    uint s = Hash(id.x * 7919u + frame * 104729u + 7u);
+    float2 p = float2(Rnd(s) * 2 - 1, Rnd(s) * 2 - 1);
+    float colIdx = Rnd(s);
+    float w0 = xf[1].w, w1 = xf[5].w, w2 = xf[9].w, w3 = xf[13].w;
+    float wsum = w0 + w1 + w2 + w3;
+    int iters = (int)p0.x, sym = max(1, (int)p1.z);
+    float k = res.y * 0.5 * p1.x;
+    [loop] for (int it = 0; it < iters; ++it) {
+        float r = Rnd(s) * wsum; int j = 0;
+        if (r > w0) { r -= w0; j = 1; if (r > w1) { r -= w1; j = 2; if (r > w2) j = 3; } }
+        float4 A = xf[j * 4], B = xf[j * 4 + 1];
+        float2 q = float2(A.x * p.x + A.y * p.y + A.z, A.w * p.x + B.x * p.y + B.y);
+        p = Variations(q, j);
+        colIdx = (colIdx + B.z) * 0.5;
+        if (any(isnan(p)) || dot(p, p) > 1e8) { p = float2(Rnd(s) * 2 - 1, Rnd(s) * 2 - 1); continue; }
+        if (it < 20) continue;                                 // let the point settle onto the attractor
+        float ang = p1.y + TAU * floor(Rnd(s) * sym) / sym;    // rotational symmetry
+        float2 f = float2(p.x * cos(ang) - p.y * sin(ang), p.x * sin(ang) + p.y * cos(ang));
+        int2 pix = int2(f * k + res * 0.5);
+        if (pix.x < 0 || pix.y < 0 || pix.x >= (int)res.x || pix.y >= (int)res.y) continue;
+        float3 c = Pal(colIdx * 0.9 + p2.x, p2.yzw);
+        uint addr = ((uint)pix.y * (uint)res.x + (uint)pix.x) * 16;
+        accum.InterlockedAdd(addr + 0, (uint)(c.r * 255));
+        accum.InterlockedAdd(addr + 4, (uint)(c.g * 255));
+        accum.InterlockedAdd(addr + 8, (uint)(c.b * 255));
+        accum.InterlockedAdd(addr + 12, 1);
+    }
+}
+
+[numthreads(8, 8, 1)]
+void CSFlameResolve(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= (uint)res.x || id.y >= (uint)res.y) return;
+    uint4 v = accum.Load4((id.y * (uint)res.x + id.x) * 16);
+    float d = (float)v.w;
+    float3 col = float3(0.004, 0.003, 0.012);
+    if (d > 0) {
+        float a = saturate(log(1.0 + d) / log(1.0 + p3.y));
+        a = pow(a, 1.0 / 2.2);
+        float3 rgb = float3(v.xyz) / (255.0 * d);
+        col += rgb * a * (1.0 + 0.45 * beat * intensity);
+    }
+    outTex[id.xy] = float4(col, 1);
+}
+
+// ---------------------------------------------------------------- Liquid Tunnel (feedback)
+[numthreads(8, 8, 1)]
+void CSTunnel(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= (uint)res.x || id.y >= (uint)res.y) return;
+    float aspect = res.x / res.y;
+    float2 uv = (float2(id.xy) + 0.5) / res;
+    float2 q = (uv - 0.5) * float2(aspect, 1);
+    float r = length(q), a = atan2(q.y, q.x);
+
+    // Warp the previous frame: zoom, rotate, swirl and ripple.
+    float rot = p0.y + p0.z * (0.6 - r);
+    float2 w = float2(q.x * cos(rot) - q.y * sin(rot), q.x * sin(rot) + q.y * cos(rot)) * p0.x;
+    w += 0.0035 * float2(sin(q.y * 17 + time * 2.1), cos(q.x * 19 + time * 1.7)) * (0.4 + 2.0 * treble * intensity);
+    float3 prev = prevTex.SampleLevel(linSamp, w / float2(aspect, 1) + 0.5, 0).rgb;
+    prev = HueRotate(prev, 0.006 + 0.02 * mid) * p0.w;
+
+    // Live spectrum ring.
+    float band = abs(frac(a / TAU + 0.25) * 2 - 1) * 63;
+    float sv = lerp(Spec((int)band), Spec((int)band + 1), frac(band));
+    float ringR = 0.10 + 0.24 * sv * intensity + 0.03 * bass;
+    float ring = exp(-abs(r - ringR) * 110) * (0.4 + 1.2 * sv);
+    float3 ringCol = Pal(a / TAU + time * 0.04, float3(0.0, 0.33, 0.67));
+
+    // Julia petals (the heavy bit), supersampled.
+    int maxIt = (int)p1.z, ss = (int)p1.w;
+    float3 jc = 0;
+    [loop] for (int sy = 0; sy < ss; ++sy)
+    [loop] for (int sx = 0; sx < ss; ++sx) {
+        float2 o = (float2(sx, sy) + 0.5) / ss - 0.5;
+        float2 z = (q + o / res.y) * (2.4 - 0.6 * level);
+        float m2 = 0; int n = 0;
+        [loop] for (; n < maxIt; ++n) { z = Cmul(z, z) + p1.xy; m2 = dot(z, z); if (m2 > 64) break; }
+        if (n < maxIt) {
+            float sn = n - log2(log2(m2)) + 4.0;
+            jc += Pal(sn * 0.05 + time * 0.07, float3(0.15, 0.4, 0.65)) * smoothstep(3.0, 14.0, sn) * smoothstep(maxIt, maxIt * 0.4, sn);
+        }
+    }
+    jc /= (float)(ss * ss);
+
+    float3 nw = ringCol * ring + jc * 0.10 + float3(1.0, 0.85, 0.7) * exp(-r * 9.0) * beat * 0.5 * intensity;
+    float3 col = prev + nw;
+    col = col / (1.0 + col * 0.12);
+    outTex[id.xy] = float4(col, 1);
+}
+)";
+
+struct Cb {
+    float res[2]; float time; float dt;
+    float bass, mid, treble, level;
+    float beat; uint32_t frame; float quality; float intensity;
+    float p0[4], p1[4], p2[4], p3[4];
+    float spec[64];
+    float xf[64];
+};
+static_assert(sizeof(Cb) == 624, "visualizer cbuffer layout");
+
+template <class T> void Rel(T*& p) { if (p) { p->Release(); p = nullptr; } }
+
+} // namespace
+
+const VisSceneInfo& GetVisScene(VisScene s) { return kScenes[(int)s]; }
+
+bool Visualizer::Init(ID3D11Device* dev, ID3D11DeviceContext* ctx)
+{
+    dev_ = dev; ctx_ = ctx;
+    auto cs = [&](const char* entry) -> ID3D11ComputeShader* {
+        ID3DBlob* blob = nullptr; ID3DBlob* err = nullptr;
+        if (FAILED(D3DCompile(kShader, std::strlen(kShader), "visualizer.hlsl", nullptr, nullptr, entry, "cs_5_0",
+                              D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &err))) {
+            if (err) { OutputDebugStringA((const char*)err->GetBufferPointer()); err->Release(); }
+            return nullptr;
+        }
+        ID3D11ComputeShader* s = nullptr;
+        dev_->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &s);
+        blob->Release();
+        return s;
+    };
+    csJulia_ = cs("CSJulia");
+    csBulb_ = cs("CSBulb");
+    csDecay_ = cs("CSDecay");
+    csBuddha_ = cs("CSBuddha");
+    csBuddhaResolve_ = cs("CSBuddhaResolve");
+    csFlame_ = cs("CSFlame");
+    csFlameResolve_ = cs("CSFlameResolve");
+    csTunnel_ = cs("CSTunnel");
+    if (!csJulia_ || !csBulb_ || !csDecay_ || !csBuddha_ || !csBuddhaResolve_ || !csFlame_ || !csFlameResolve_ || !csTunnel_) {
+        error_ = "visualizer shader compile failed";
+        return false;
+    }
+    D3D11_BUFFER_DESC bd = {};
+    bd.ByteWidth = sizeof(Cb); bd.Usage = D3D11_USAGE_DYNAMIC;
+    bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER; bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    dev_->CreateBuffer(&bd, nullptr, &cb_);
+    D3D11_SAMPLER_DESC sd = {};
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_MIRROR;
+    sd.MaxLOD = D3D11_FLOAT32_MAX;
+    dev_->CreateSamplerState(&sd, &samp_);
+    for (auto& t : timers_) {
+        D3D11_QUERY_DESC qd = { D3D11_QUERY_TIMESTAMP_DISJOINT, 0 };
+        dev_->CreateQuery(&qd, &t.disjoint);
+        qd.Query = D3D11_QUERY_TIMESTAMP;
+        dev_->CreateQuery(&qd, &t.t0);
+        dev_->CreateQuery(&qd, &t.t1);
+    }
+    ok_ = cb_ && samp_;
+    return ok_;
+}
+
+void Visualizer::ReleaseTargets()
+{
+    for (auto& t : tex_) { Rel(t.srv); Rel(t.uav); Rel(t.t); }
+    Rel(accumUav_); Rel(accum_);
+}
+
+void Visualizer::Shutdown()
+{
+    ReleaseTargets();
+    Rel(csJulia_); Rel(csBulb_); Rel(csDecay_); Rel(csBuddha_); Rel(csBuddhaResolve_);
+    Rel(csFlame_); Rel(csFlameResolve_); Rel(csTunnel_); Rel(cb_); Rel(samp_);
+    for (auto& t : timers_) { Rel(t.disjoint); Rel(t.t0); Rel(t.t1); }
+    ok_ = false;
+}
+
+bool Visualizer::Resize(int w, int h)
+{
+    if (w == w_ && h == h_ && tex_[0].t) return true;
+    ReleaseTargets();
+    w_ = w; h_ = h;
+    for (auto& t : tex_) {
+        D3D11_TEXTURE2D_DESC td = {};
+        td.Width = w; td.Height = h; td.MipLevels = 1; td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+        if (FAILED(dev_->CreateTexture2D(&td, nullptr, &t.t))) return false;
+        dev_->CreateShaderResourceView(t.t, nullptr, &t.srv);
+        dev_->CreateUnorderedAccessView(t.t, nullptr, &t.uav);
+        const float black[4] = { 0, 0, 0, 1 };
+        ctx_->ClearUnorderedAccessViewFloat(t.uav, black);
+    }
+    D3D11_BUFFER_DESC bd = {};
+    bd.ByteWidth = (UINT)w * h * 16;
+    bd.Usage = D3D11_USAGE_DEFAULT;
+    bd.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+    bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
+    if (FAILED(dev_->CreateBuffer(&bd, nullptr, &accum_))) return false;
+    D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
+    ud.Format = DXGI_FORMAT_R32_TYPELESS;
+    ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+    ud.Buffer.NumElements = (UINT)w * h * 4;
+    ud.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
+    dev_->CreateUnorderedAccessView(accum_, &ud, &accumUav_);
+    const UINT zero[4] = {};
+    ctx_->ClearUnorderedAccessViewUint(accumUav_, zero);
+    return accumUav_ != nullptr;
+}
+
+void Visualizer::Dispatch(ID3D11ComputeShader* cs, int gx, int gy, bool usePrev)
+{
+    ctx_->CSSetShader(cs, nullptr, 0);
+    ctx_->CSSetConstantBuffers(0, 1, &cb_);
+    ID3D11UnorderedAccessView* uavs[2] = { tex_[cur_].uav, accumUav_ };
+    ctx_->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
+    ID3D11ShaderResourceView* srv = usePrev ? tex_[1 - cur_].srv : nullptr;
+    ctx_->CSSetShaderResources(0, 1, &srv);
+    ctx_->CSSetSamplers(0, 1, &samp_);
+    ctx_->Dispatch(std::max(1, gx), std::max(1, gy), 1);
+    ID3D11UnorderedAccessView* none[2] = {};
+    ctx_->CSSetUnorderedAccessViews(0, 2, none, nullptr);
+    ID3D11ShaderResourceView* nsrv = nullptr;
+    ctx_->CSSetShaderResources(0, 1, &nsrv);
+}
+
+void Visualizer::PollTimers()
+{
+    for (auto& t : timers_) {
+        if (!t.pending) continue;
+        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj;
+        if (ctx_->GetData(t.disjoint, &dj, sizeof(dj), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) continue;
+        UINT64 a = 0, b = 0;
+        if (ctx_->GetData(t.t0, &a, sizeof(a), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) continue;
+        if (ctx_->GetData(t.t1, &b, sizeof(b), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) continue;
+        t.pending = false;
+        if (!dj.Disjoint && dj.Frequency) gpuMs_ = double(b - a) * 1000.0 / double(dj.Frequency);
+    }
+}
+
+ID3D11ShaderResourceView* Visualizer::Render(VisScene scene, const VisInputs& in, int w, int h, float dt, float quality, float intensity)
+{
+    if (!ok_ || w < 8 || h < 8) return nullptr;
+    if (!Resize(w, h)) return nullptr;
+    PollTimers();
+    const UINT zero[4] = {};
+    if (scene != lastScene_) {                       // fresh canvas for the new scene
+        ctx_->ClearUnorderedAccessViewUint(accumUav_, zero);
+        const float black[4] = { 0, 0, 0, 1 };
+        for (auto& t : tex_) ctx_->ClearUnorderedAccessViewFloat(t.uav, black);
+        lastScene_ = scene;
+    }
+    cur_ = 1 - cur_;
+    ++frame_;
+    time_ += dt;
+    quality = std::clamp(quality, 0.0f, 1.0f);
+    // Phases advance faster when the music is louder: smooth and never jumps backwards.
+    phase_[0] += dt * (0.10f + 0.55f * in.bass * intensity);
+    phase_[1] += dt * (0.12f + 0.50f * in.mid * intensity);
+    phase_[2] += dt * (0.03f + 0.25f * in.treble * intensity);
+    phase_[3] += dt * (0.08f + 0.35f * in.level * intensity);
+
+    Cb c = {};
+    c.res[0] = (float)w; c.res[1] = (float)h; c.time = time_; c.dt = dt;
+    c.bass = in.bass; c.mid = in.mid; c.treble = in.treble; c.level = in.level; c.beat = in.beat;
+    c.frame = frame_; c.quality = quality; c.intensity = intensity;
+    std::memcpy(c.spec, in.spectrum, sizeof(c.spec));
+    const double px = (double)w * h;
+
+    switch (scene) {
+    case VisScene::Julia: {
+        const int ss = 1 + (int)std::lround(quality * 3.0f);
+        const int it = 150 + (int)(650 * quality);
+        float p0[4] = { phase_[0], (float)ss, (float)it, 1.35f - 0.22f * in.beat * intensity };
+        float p1[4] = { time_ * 0.04f, phase_[2], 0, 0 };
+        std::memcpy(c.p0, p0, 16); std::memcpy(c.p1, p1, 16);
+        work_ = px * ss * ss * it;
+    } break;
+    case VisScene::Mandelbulb: {
+        const int ss = quality > 0.7f ? 2 : 1;
+        const int steps = 80 + (int)(170 * quality);
+        float p0[4] = { 8.0f + 1.5f * std::sin(phase_[3]) + 2.5f * in.bass * intensity, (float)ss, (float)steps, 0 };
+        float p1[4] = { phase_[1], 0.45f * std::sin(phase_[1] * 0.7f), 2.45f - 0.25f * in.beat * intensity, 0 };
+        float p2[4] = { phase_[2], 0, 0, 0 };
+        std::memcpy(c.p0, p0, 16); std::memcpy(c.p1, p1, 16); std::memcpy(c.p2, p2, 16);
+        work_ = px * ss * ss * steps * 12;
+    } break;
+    case VisScene::Nebulabrot: {
+        const int threads = 65536 + (int)(quality * 458752);       // up to 512K threads
+        const int per = 6, maxIt = 400 + (int)(1600 * quality);
+        const float decay = 0.90f;
+        // Exposure: aim the steady-state per-pixel density at ~1 for the blue channel.
+        const double hits = (double)threads * per * 0.22 * 28.0 / (px * 0.25) / (1.0 - decay);
+        float p0[4] = { (float)maxIt, (float)per, 0, 0 };
+        float p1[4] = { phase_[1] * 0.5f, phase_[3] * 0.4f, 1.0f + 0.08f * in.beat * intensity, 0 };
+        float p2[4] = { (float)(1.6 / std::max(1.0, hits)), phase_[2] * 0.3f, 0, 0 };
+        float p3[4] = { decay, 0, 0, 0 };
+        std::memcpy(c.p0, p0, 16); std::memcpy(c.p1, p1, 16); std::memcpy(c.p2, p2, 16); std::memcpy(c.p3, p3, 16);
+        work_ = (double)threads * per * maxIt * 0.25;
+        D3D11_MAPPED_SUBRESOURCE m;
+        if (SUCCEEDED(ctx_->Map(cb_, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) { std::memcpy(m.pData, &c, sizeof(c)); ctx_->Unmap(cb_, 0); }
+        auto& tm = timers_[timerIdx_ = (timerIdx_ + 1) % 4];
+        const bool time = !tm.pending;
+        if (time) { ctx_->Begin(tm.disjoint); ctx_->End(tm.t0); }
+        Dispatch(csDecay_, (w + 7) / 8, (h + 7) / 8, false);
+        Dispatch(csBuddha_, threads / 64, 1, false);
+        Dispatch(csBuddhaResolve_, (w + 7) / 8, (h + 7) / 8, false);
+        if (time) { ctx_->End(tm.t1); ctx_->End(tm.disjoint); tm.pending = true; }
+        return tex_[cur_].srv;
+    }
+    case VisScene::Flame: {
+        const int threads = 65536 + (int)(quality * 327680);
+        const int iters = 96;
+        const float decay = 0.86f;
+        // Four transforms whose affine parts and variation blends drift with the music.
+        for (int j = 0; j < 4; ++j) {
+            const float t = phase_[3] * (0.35f + 0.12f * j) + j * 1.9f;
+            const float sc = 0.62f + 0.14f * std::sin(phase_[1] * 0.6f + j) + 0.06f * in.bass * intensity;
+            const float ang = t;
+            float* A = c.xf + j * 16;
+            A[0] = sc * std::cos(ang); A[1] = -sc * std::sin(ang);
+            A[2] = 0.55f * std::cos(j * 1.7f + phase_[0] * 0.3f);
+            A[3] = sc * std::sin(ang);
+            float* B = A + 4;
+            B[0] = sc * std::cos(ang + 0.3f * std::sin(phase_[2] + j));
+            B[1] = 0.55f * std::sin(j * 2.3f + phase_[0] * 0.25f);
+            B[2] = j / 3.0f;                                   // colour index
+            B[3] = 1.0f + 0.5f * std::sin(phase_[1] + j * 1.3f); // selection weight
+            float* V0 = B + 4;   // linear, sinusoidal, spherical, swirl
+            float* V1 = V0 + 4;  // horseshoe, polar, heart, disc
+            auto blend = [&](float k) { return 0.5f + 0.5f * std::sin(phase_[3] * 0.5f + k); };
+            V0[0] = 0.4f * blend(j);           V0[1] = 0.6f * blend(j + 1.1f);
+            V0[2] = 0.35f * blend(j + 2.3f);   V0[3] = 0.25f * blend(j + 3.7f) * (0.6f + in.mid);
+            V1[0] = 0.2f * blend(j + 4.1f);    V1[1] = 0.15f * blend(j + 5.3f);
+            V1[2] = 0.15f * blend(j + 0.7f);   V1[3] = 0.2f * blend(j + 2.9f);
+        }
+        const double pts = (double)threads * (iters - 20);
+        const double avg = pts / (px * 0.3) / (1.0 - decay);
+        float p0[4] = { (float)iters, 0, 0, 0 };
+        float p1[4] = { 0.55f + 0.04f * in.beat * intensity, phase_[1] * 0.15f, (float)(2 + ((int)(time_ / 25.0f) % 4)), 0 };
+        float p2[4] = { phase_[2], 0.0f, 0.25f + 0.15f * std::sin(phase_[3] * 0.2f), 0.55f };
+        float p3[4] = { decay, (float)(avg * 8.0), 0, 0 };
+        std::memcpy(c.p0, p0, 16); std::memcpy(c.p1, p1, 16); std::memcpy(c.p2, p2, 16); std::memcpy(c.p3, p3, 16);
+        work_ = (double)threads * iters;
+        D3D11_MAPPED_SUBRESOURCE m;
+        if (SUCCEEDED(ctx_->Map(cb_, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) { std::memcpy(m.pData, &c, sizeof(c)); ctx_->Unmap(cb_, 0); }
+        auto& tm = timers_[timerIdx_ = (timerIdx_ + 1) % 4];
+        const bool time = !tm.pending;
+        if (time) { ctx_->Begin(tm.disjoint); ctx_->End(tm.t0); }
+        Dispatch(csDecay_, (w + 7) / 8, (h + 7) / 8, false);
+        Dispatch(csFlame_, threads / 64, 1, false);
+        Dispatch(csFlameResolve_, (w + 7) / 8, (h + 7) / 8, false);
+        if (time) { ctx_->End(tm.t1); ctx_->End(tm.disjoint); tm.pending = true; }
+        return tex_[cur_].srv;
+    }
+    case VisScene::Tunnel: {
+        const float t = phase_[0];
+        const float jx = 0.5f * std::cos(t) - 0.25f * std::cos(2 * t), jy = 0.5f * std::sin(t) - 0.25f * std::sin(2 * t);
+        const int it = 48 + (int)(112 * quality);
+        const int ss = quality > 0.6f ? 2 : 1;
+        float p0[4] = { 0.968f - 0.025f * in.bass * intensity, 0.004f + 0.012f * std::sin(phase_[1]), 0.04f * std::sin(phase_[3]), 0.955f };
+        float p1[4] = { jx * 0.99f, jy * 0.99f, (float)it, (float)ss };
+        std::memcpy(c.p0, p0, 16); std::memcpy(c.p1, p1, 16);
+        work_ = px * ss * ss * it;
+    } break;
+    default: break;
+    }
+
+    D3D11_MAPPED_SUBRESOURCE m;
+    if (SUCCEEDED(ctx_->Map(cb_, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) { std::memcpy(m.pData, &c, sizeof(c)); ctx_->Unmap(cb_, 0); }
+    auto& tm = timers_[timerIdx_ = (timerIdx_ + 1) % 4];
+    const bool timeIt = !tm.pending;
+    if (timeIt) { ctx_->Begin(tm.disjoint); ctx_->End(tm.t0); }
+    ID3D11ComputeShader* cs = scene == VisScene::Julia ? csJulia_ : scene == VisScene::Mandelbulb ? csBulb_ : csTunnel_;
+    Dispatch(cs, (w + 7) / 8, (h + 7) / 8, scene == VisScene::Tunnel);
+    if (timeIt) { ctx_->End(tm.t1); ctx_->End(tm.disjoint); tm.pending = true; }
+    return tex_[cur_].srv;
+}
