@@ -52,6 +52,7 @@ add_executable(simd_showcase WIN32
   src/gpu_hip.cpp
   src/audio_capture.cpp
   src/visualizer.cpp
+  src/tensor_lab.cpp
   src/gpu_cuda.cpp
   src/ext_lab.cpp
   src/badges.cpp

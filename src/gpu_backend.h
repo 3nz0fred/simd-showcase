@@ -5,9 +5,23 @@
 // A GPU compute path that produces raw iteration counts (one uint32 per pixel)
 // which the app then colours on the CPU thread pool. Used by D3D12 and CUDA;
 // asynchronous: Begin() submits, Poll() returns true once results are back.
+// Arithmetic precision for a fractal kernel. FP16/BF16 are real packed
+// half-precision maths; FP8 (E4M3), FP6 (E3M2) and FP4 (E2M1) have no
+// scalar arithmetic on NVIDIA GPUs, so those kernels compute in FP32 and round
+// every intermediate through the hardware format converters (emulation).
+enum class GpuPrecision { FP64, FP32, FP16, BF16, FP8, FP6, FP4, Count };
+constexpr int kGpuPrecisionCount = (int)GpuPrecision::Count;
+
 class ComputeBackend {
 public:
     virtual ~ComputeBackend() = default;
+    // Low-precision support (only the CUDA backend implements the extra formats).
+    virtual bool SupportsPrecision(GpuPrecision p) const { return p == GpuPrecision::FP32 || (p == GpuPrecision::FP64 && SupportsFp64()); }
+    virtual bool BeginPrecision(double cx, double cy, double scale, int width, int height, int maxIter, GpuPrecision p)
+    {
+        if (p == GpuPrecision::FP32 || p == GpuPrecision::FP64) return Begin(cx, cy, scale, width, height, maxIter, p == GpuPrecision::FP64);
+        return false;
+    }
     virtual bool Ok() const = 0;
     virtual bool SupportsFp64() const = 0;
     virtual const std::string& DeviceName() const = 0;

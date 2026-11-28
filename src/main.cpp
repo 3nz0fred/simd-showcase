@@ -11,6 +11,7 @@
 
 #include "app.h"
 #include "audio_capture.h"
+#include "tensor_lab.h"
 #include "glass_ui.h"
 #include "version.h"
 
@@ -152,6 +153,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
 {
     if (cmdLine && std::wcsstr(cmdLine, L"--selftest")) return RunSelfTest();
     if (cmdLine && std::wcsstr(cmdLine, L"--audiotest")) return RunAudioSelfTest();
+    if (cmdLine && std::wcsstr(cmdLine, L"--tensorlab")) return RunTensorLabSelfTest();
 
     ImGui_ImplWin32_EnableDpiAwareness();
     const float dpi = ImGui_ImplWin32_GetDpiScaleForMonitor(MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY));

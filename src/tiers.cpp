@@ -87,6 +87,21 @@ static const TierInfo kTiers[kTierCount] = {
     { Tier::CudaFP64, "CUDA FP64", "2007", "GPU", "1000s x FP64", "FP64",
       "The PTX kernel in double precision.",
       nullptr, 1e-16, {} },
+    { Tier::CudaFP16, "CUDA FP16", "2016", "GPU", "2 px / instr (half2)", "FP16",
+      "Real half-precision maths: packed half2 FMA, two pixels per instruction. 10-bit mantissa - blocky fast.",
+      nullptr, 1e-3, {} },
+    { Tier::CudaBF16, "CUDA BF16", "2020", "GPU", "2 px / instr (bf16x2)", "BF16",
+      "bfloat16: FP32's range with only a 7-bit mantissa. The AI training format, as real packed maths.",
+      nullptr, 8e-3, {} },
+    { Tier::CudaFP8, "CUDA FP8", "2022", "GPU", "emulated E4M3", "FP8 E4M3",
+      "FP8 has no scalar maths on NVIDIA GPUs (tensor cores only), so FP32 maths is rounded through the hardware FP8 converter after every step.",
+      nullptr, 0.0625, {} },
+    { Tier::CudaFP6, "CUDA FP6", "2024", "GPU", "emulated E3M2", "FP6 E3M2",
+      "Blackwell's 6-bit float, emulated by rounding every step through the hardware FP6 converter.",
+      nullptr, 0.125, {} },
+    { Tier::CudaFP4, "CUDA FP4", "2024", "GPU", "emulated E2M1", "FP4 E2M1",
+      "4-bit float: just 16 values (0, 0.5, 1, 1.5, 2, 3, 4, 6). Emulated through the hardware FP4 converter.",
+      nullptr, 0.25, {} },
     { Tier::HipFP32, "HIP FP32", "2016", "GPU", "1000s x FP32", "FP32",
       "AMD's CUDA-style API (ROCm). Kernel compiled at runtime with hipRTC when AMD's HIP runtime is installed.",
       nullptr, 1.2e-7, {} },
@@ -110,6 +125,7 @@ GpuApi TierGpuApi(Tier t)
     case Tier::OpenCLFP32: case Tier::OpenCLFP64: return GpuApi::OpenCL;
     case Tier::VulkanFP32: case Tier::VulkanFP64: return GpuApi::Vulkan;
     case Tier::CudaFP32:  case Tier::CudaFP64:  return GpuApi::Cuda;
+    case Tier::CudaFP16: case Tier::CudaBF16: case Tier::CudaFP8: case Tier::CudaFP6: case Tier::CudaFP4: return GpuApi::Cuda;
     case Tier::HipFP32:   case Tier::HipFP64:   return GpuApi::Hip;
     default: return GpuApi::None;
     }
@@ -121,6 +137,16 @@ bool TierIsFp64Gpu(Tier t)
     case Tier::D3D11FP64: case Tier::D3D12FP64: case Tier::OpenGLFP64: case Tier::OpenCLFP64:
     case Tier::VulkanFP64: case Tier::CudaFP64: case Tier::HipFP64: return true;
     default: return false;
+    }
+}
+
+int TierGpuPrecision(Tier t)
+{
+    // Values match GpuPrecision: FP64 0, FP32 1, FP16 2, BF16 3, FP8 4, FP6 5, FP4 6.
+    switch (t) {
+    case Tier::CudaFP16: return 2; case Tier::CudaBF16: return 3; case Tier::CudaFP8: return 4;
+    case Tier::CudaFP6: return 5;  case Tier::CudaFP4: return 6;
+    default: return TierIsFp64Gpu(t) ? 0 : 1;
     }
 }
 
@@ -139,6 +165,8 @@ bool TierSupported(Tier t, const CpuFeatures& f, const GpuCaps& g)
     const GpuApi api = TierGpuApi(t);
     if (api != GpuApi::None) {
         const int i = (int)api;
+        const int p = TierGpuPrecision(t);
+        if (p >= 2) return g.ok[i] && g.cudaLowp[p];
         return g.ok[i] && (!TierIsFp64Gpu(t) || g.fp64[i]);
     }
     switch (t) {

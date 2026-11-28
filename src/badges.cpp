@@ -430,13 +430,15 @@ void DrawBadge(ImDrawList* dl, Tier t, ImVec2 c, float s, float A, float shine, 
     case Tier::OpenCLFP32: case Tier::OpenCLFP64:
     case Tier::VulkanFP32: case Tier::VulkanFP64:
     case Tier::HipFP32:   case Tier::HipFP64:
+    case Tier::CudaFP16:  case Tier::CudaBF16: case Tier::CudaFP8: case Tier::CudaFP6: case Tier::CudaFP4:
     case Tier::CudaFP32:  case Tier::CudaFP64: {
         const GpuApi api = TierGpuApi(t);
         const bool dbl = TierIsFp64Gpu(t);
         ImU32 accent, bg0, bg1, txtTop, txtBot;
         const char* label; const char* caption;
         float cellSize = 7, gap = 2;
-        const char* tag = dbl ? "FP64" : "FP32";
+        static const char* kPrecTags[] = { "FP64", "FP32", "FP16", "BF16", "FP8", "FP6", "FP4" };
+        const char* tag = kPrecTags[TierGpuPrecision(t)];
         if (api == GpuApi::D3D9) {
             accent = Col(255, 120, 200); bg0 = Col(34, 8, 30); bg1 = Col(12, 2, 10);
             txtTop = Col(255, 235, 250); txtBot = Col(255, 120, 200);
@@ -543,6 +545,11 @@ ImU32 TierAccent(Tier t)
     case Tier::D3D11FP32: case Tier::D3D11FP64: return IM_COL32(32, 224, 160, 255);
     case Tier::D3D12FP32: case Tier::D3D12FP64: return IM_COL32(150, 120, 255, 255);
     case Tier::CudaFP32:  case Tier::CudaFP64:  return IM_COL32(170, 230, 40, 255);
+    case Tier::CudaFP16: return IM_COL32(120, 230, 120, 255);
+    case Tier::CudaBF16: return IM_COL32(80, 220, 170, 255);
+    case Tier::CudaFP8:  return IM_COL32(255, 200, 60, 255);
+    case Tier::CudaFP6:  return IM_COL32(255, 140, 60, 255);
+    case Tier::CudaFP4:  return IM_COL32(255, 80, 80, 255);
     default:              return IM_COL32(10, 132, 255, 255);
     }
 }

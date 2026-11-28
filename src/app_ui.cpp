@@ -39,6 +39,8 @@ const char* TierGlyph(Tier t)
     case Tier::D3D11FP32: case Tier::D3D11FP64: return "11";
     case Tier::D3D12FP32: case Tier::D3D12FP64: return "12";
     case Tier::CudaFP32: case Tier::CudaFP64: return "CU";
+    case Tier::CudaFP16: return "F16"; case Tier::CudaBF16: return "BF";
+    case Tier::CudaFP8: return "F8";   case Tier::CudaFP6: return "F6"; case Tier::CudaFP4: return "F4";
     default: return "?";
     }
 }

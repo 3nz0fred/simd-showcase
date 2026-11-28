@@ -147,6 +147,34 @@ int RunSelfTest()
             Out("%-6s %s   %8.3f ms   %6.3f%% pixels differ   %s   [%s]\n", b.name, fp64 ? "FP64" : "FP32", ms, pct,
                 ok ? "OK" : "FAIL", be->DeviceName().c_str());
         }
+        // Low-precision formats: images are expected to differ from FP32 (that's the
+        // point), so check they run, produce structure, and stay roughly recognisable.
+        static const char* kPrecNames[] = { "FP64", "FP32", "FP16", "BF16", "FP8", "FP6", "FP4" };
+        for (int pi = 2; pi < kGpuPrecisionCount; ++pi) {
+            if (!be->SupportsPrecision((GpuPrecision)pi)) continue;
+            if (!be->BeginPrecision(p.cx, p.cy, p.scale, p.width, p.height, p.maxIter, (GpuPrecision)pi)) {
+                Out("%s %s Begin failed: %s\n", b.name, kPrecNames[pi], be->Error().c_str()); ++failures; continue;
+            }
+            double ms = 0; const uint32_t* counts = nullptr;
+            const auto t0 = std::chrono::steady_clock::now();
+            while (!be->Poll(ms, counts)) {
+                if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(10)) break;
+                Sleep(1);
+            }
+            if (!counts) { Out("%s %s  timed out\n", b.name, kPrecNames[pi]); ++failures; continue; }
+            size_t diff = 0, inside = 0, refInside = 0;
+            for (size_t k = 0; k < n; ++k) {
+                if (counts[k] != refF[k]) ++diff;
+                if (counts[k] >= (uint32_t)p.maxIter) ++inside;
+                if (refF[k] >= (uint16_t)p.maxIter) ++refInside;
+            }
+            const double pct = 100.0 * diff / n;
+            // Recognisable = the "inside the set" area is within a factor of two of FP32's.
+            const double ratio = refInside ? (double)inside / refInside : 0.0;
+            const bool ok = pi <= 3 ? (pct <= 70.0 && ratio > 0.5 && ratio < 2.0) : (inside > 0 && inside < n);
+            if (!ok) ++failures;
+            Out("%-6s %-5s %8.3f ms   %6.2f%% differ from FP32, set area x%.2f   %s\n", b.name, kPrecNames[pi], ms, pct, ratio, ok ? "OK" : "FAIL");
+        }
     }
 
     // Extensions Lab: correctness of every supported oddball-extension test.

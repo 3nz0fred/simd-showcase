@@ -73,6 +73,8 @@ bool App::Init(ID3D11Device* dev, ID3D11DeviceContext* ctx, const BadgeFonts& fo
         backends_[i].reset(factories[i]());
         caps_.ok[i] = backends_[i]->Ok();
         caps_.fp64[i] = backends_[i]->Ok() && backends_[i]->SupportsFp64();
+        if (i == (int)GpuApi::Cuda && backends_[i]->Ok())
+            for (int p = 2; p < kGpuPrecisionCount; ++p) caps_.cudaLowp[p] = backends_[i]->SupportsPrecision((GpuPrecision)p);
     }
     caps_.ok[(int)GpuApi::D3D11] = gpu_.Ok();
     caps_.fp64[(int)GpuApi::D3D11] = gpu_.Ok() && gpu_.SupportsDoubles();
@@ -366,7 +368,7 @@ void App::StartJob()
         return;
     }
     if (ComputeBackend* be = BackendFor(t)) {
-        if (be->Begin(p.cx, p.cy, p.scale, p.width, p.height, p.maxIter, TierIsFp64Gpu(t))) {
+        if (be->BeginPrecision(p.cx, p.cy, p.scale, p.width, p.height, p.maxIter, (GpuPrecision)TierGpuPrecision(t))) {
             job_ = Job::GpuExt;
             jobThreads_ = 0;
         }
