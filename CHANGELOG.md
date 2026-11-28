@@ -10,6 +10,29 @@ self-tests the exe, and publishes the release with this section as its notes.
 
 ## [Unreleased]
 
+### Added
+- **Low-precision CUDA fractal tiers.**
+  - Real FP16 and BF16 Mandelbrot kernels with packed half2/bf16x2 PTX maths (two pixels per instruction).
+  - Emulated FP8 (E4M3), FP6 (E3M2) and FP4 (E2M1) tiers: FP32 maths rounded through the GPU's own format converters after every operation, so you can watch the image fall apart.
+  - Each format is its own PTX module, so a driver that rejects one keeps the rest. On an RTX 5090: FP16 sm_53, BF16 sm_90, FP8 sm_120, FP6 and FP4 sm_120a.
+- **Low-Precision Lab** (`Q`, or the PANELS tile; `--lowp` opens and runs it).
+  - Tensor-core `mma.sync` matrix multiplies in TF32, FP16, BF16, FP8 E4M3/E5M2, FP6 E3M2/E2M3, FP4 E2M1 and the block-scaled MXFP4/NVFP4, through hand-written PTX and the driver JIT (no toolkit).
+  - Reports TFLOPS per format and checks every result against a CPU reference.
+  - Draws each format's sign/exponent/mantissa bit layout.
+  - A fractal precision ladder shows how deep each CUDA precision can zoom, and warns when the current view is past a format's limit.
+  - `--tensorlab` prints the table and writes `tensorlab.txt`.
+- **Hover explanations on every control**, after a short delay, saying what the control does and why it matters. A Tooltips toggle under PANELS turns them off, and the choice is remembered.
+- **CPU card shows the SMT split.** Each core is drawn as its hardware threads, lit by live per-thread load. The second thread is hatched when SMT is off, cores excluded by the selector dim, and E-cores are drawn smaller on hybrid CPUs.
+- **GPU die view.** An alternative GPU card draws the chip's compute units (SMs, CUs or Xe-cores) grouped into a die and lit by live GPU utilisation. A Fans | Die switch on the card picks the style; spinning fans stay the default and the choice is remembered. `--gpudie` starts in die view.
+- **Parallel, cached shader compilation with a start-up splash.**
+  - The GPU backends compile on worker threads, and a mode becomes selectable as soon as its own backend is ready.
+  - A Shaders panel lists each API's status and time.
+  - Results are cached in `%LOCALAPPDATA%\SimdShowcase\shadercache`: D3D blobs, the Vulkan pipeline cache, GL program binaries, OpenCL and HIP binaries. CUDA uses the driver's own JIT cache.
+  - Warm starts take about 0.46 s instead of about 4 s. `--nocache` bypasses the cache.
+
+### Fixed
+- **Blank frames when switching modes.** The previous image now stays up until the new mode delivers a complete frame. New display textures are cleared on creation, CPU textures are swapped only after the new one exists, and the backdrop blur never samples a missing image. `--modeflip` is a stress test that flips modes, scenes and window sizes and logs any bad frame to `modeflip.txt`.
+
 ## [0.6.0] - 2026-11-28
 
 ### Added
