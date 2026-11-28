@@ -4,6 +4,7 @@
 // load the resulting code object. Mirrors the CUDA driver-API backend. If no HIP
 // runtime is present the tier simply reports unsupported.
 #include "gpu_backend.h"
+#include "shader_cache.h"
 
 #include <windows.h>
 #include <algorithm>
@@ -254,6 +255,12 @@ private:
         if (rtc.empty()) { error_ = "AMD HIP runtime compiler (hiprtc) not found"; return false; }
         rtcLib_ = LoadFrom(rtc);
         if (!rtcLib_) { error_ = "Could not load hipRTC"; return false; }
+        {
+            WIN32_FILE_ATTRIBUTE_DATA fa = {};
+            GetFileAttributesExW(rtc.c_str(), GetFileExInfoStandard, &fa);
+            rtcId_ = std::string((const char*)rtc.c_str(), rtc.size() * sizeof(wchar_t)) + "|" + std::to_string(fa.nFileSizeLow) + "|" +
+                     std::to_string(fa.ftLastWriteTime.dwLowDateTime) + "|" + std::to_string(fa.ftLastWriteTime.dwHighDateTime);
+        }
         return true;
     }
 
@@ -340,8 +347,20 @@ private:
         name_ = name;
         if (api_.hipSetDevice(devIndex_) != hipSuccess) { error_ = "hipSetDevice failed"; return false; }
 
-        if (!Compile()) return false;
-        if (api_.hipModuleLoadData(&module_, code_.data()) != hipSuccess) {
+        // The code object is cached on disk, keyed by source + device + hipRTC build (path, size, timestamp).
+        const std::string cacheKey = ShaderCache::MakeKey({ kHipSource, name_, rtcId_ });
+        std::vector<uint8_t> cached;
+        bool fromCache = false;
+        if (ShaderCache::Load("hip", cacheKey, cached) && !cached.empty()) {
+            code_.assign(cached.begin(), cached.end());
+            if (api_.hipModuleLoadData(&module_, code_.data()) == hipSuccess) fromCache = true;
+            else module_ = nullptr;
+        }
+        if (!fromCache) {
+            if (!Compile()) return false;
+            ShaderCache::Store("hip", cacheKey, code_.data(), code_.size());
+        }
+        if (!module_ && api_.hipModuleLoadData(&module_, code_.data()) != hipSuccess) {
             module_ = nullptr;
             error_ = "hipModuleLoadData failed";
             return false;
@@ -360,7 +379,7 @@ private:
     HipApi api_ = {};
     RtcApi rtc_ = {};
     bool ok_ = false, busy_ = false;
-    std::string name_, error_;
+    std::string name_, error_, rtcId_;
     std::vector<char> code_;
     int devIndex_ = 0;
     hipModule_t module_ = nullptr;

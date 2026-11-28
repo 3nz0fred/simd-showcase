@@ -4,6 +4,8 @@
 // The app's main thread also uses D3D11 etc., so our context is made current
 // at the start of every entry point. All GL entry points are loaded manually.
 #include "gpu_backend.h"
+#include "shader_cache.h"
+#include "startup.h"
 
 #include <windows.h>
 #include <cstring>
@@ -49,6 +51,8 @@ constexpr GLenum GL_ALREADY_SIGNALED = 0x911A;
 constexpr GLenum GL_CONDITION_SATISFIED = 0x911C;
 constexpr GLenum GL_RENDERER = 0x1F01;
 constexpr GLenum GL_NO_ERROR = 0;
+constexpr GLenum GL_VENDOR = 0x1F00, GL_VERSION = 0x1F02;
+constexpr GLenum GL_PROGRAM_BINARY_LENGTH = 0x8741, GL_PROGRAM_BINARY_RETRIEVABLE_HINT = 0x8257;
 
 constexpr int WGL_CONTEXT_MAJOR_VERSION_ARB = 0x2091;
 constexpr int WGL_CONTEXT_MINOR_VERSION_ARB = 0x2092;
@@ -96,7 +100,10 @@ constexpr int WGL_CONTEXT_CORE_PROFILE_BIT_ARB = 0x1;
     X(void, glDeleteSync, (GLsync)) \
     X(void, glGenVertexArrays, (GLsizei, GLuint*)) \
     X(void, glBindVertexArray, (GLuint)) \
-    X(void, glDeleteVertexArrays, (GLsizei, const GLuint*))
+    X(void, glDeleteVertexArrays, (GLsizei, const GLuint*)) \
+    X(void, glGetProgramBinary, (GLuint, GLsizei, GLsizei*, GLenum*, void*)) \
+    X(void, glProgramBinary, (GLuint, GLenum, const void*, GLsizei)) \
+    X(void, glProgramParameteri, (GLuint, GLenum, GLint))
 
 struct GlApi {
 #define X(ret, name, args) ret (GLAPI_CALL* name) args = nullptr;
@@ -300,7 +307,41 @@ private:
         return fn != nullptr;
     }
 
+    // Driver program binaries are cached on disk, keyed by source + vendor/renderer/version. A binary
+    // the driver rejects (new driver, corrupt file) just falls through to a normal compile.
     GLuint BuildProgram(const char* src, std::string& log)
+    {
+        const std::string key = ShaderCache::MakeKey({ src, driverId_ });
+        std::vector<uint8_t> blob;
+        if (ShaderCache::Load("gl", key, blob) && blob.size() > 4) {
+            const GLuint prog = api_.glCreateProgram();
+            GLenum fmt = 0;
+            std::memcpy(&fmt, blob.data(), 4);
+            api_.glProgramBinary(prog, fmt, blob.data() + 4, (GLsizei)(blob.size() - 4));
+            GLint ok = 0;
+            api_.glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+            if (ok && api_.glGetError() == GL_NO_ERROR) return prog;
+            api_.glDeleteProgram(prog);
+            while (api_.glGetError() != GL_NO_ERROR) {}
+        }
+        const GLuint prog = BuildProgramFromSource(src, log);
+        if (prog) {
+            GLint len = 0;
+            api_.glGetProgramiv(prog, GL_PROGRAM_BINARY_LENGTH, &len);
+            if (len > 0) {
+                std::vector<uint8_t> bin((size_t)len + 4);
+                GLsizei got = 0; GLenum fmt = 0;
+                api_.glGetProgramBinary(prog, len, &got, &fmt, bin.data() + 4);
+                if (got > 0 && api_.glGetError() == GL_NO_ERROR) {
+                    std::memcpy(bin.data(), &fmt, 4);
+                    ShaderCache::Store("gl", key, bin.data(), (size_t)got + 4);
+                }
+            }
+        }
+        return prog;
+    }
+
+    GLuint BuildProgramFromSource(const char* src, std::string& log)
     {
         const GLuint sh = api_.glCreateShader(GL_COMPUTE_SHADER);
         api_.glShaderSource(sh, 1, &src, nullptr);
@@ -310,6 +351,7 @@ private:
         if (!ok) { log = InfoLog(sh, true); api_.glDeleteShader(sh); return 0; }
         const GLuint prog = api_.glCreateProgram();
         api_.glAttachShader(prog, sh);
+        api_.glProgramParameteri(prog, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, 1);
         api_.glLinkProgram(prog);
         api_.glDeleteShader(sh);
         api_.glGetProgramiv(prog, GL_LINK_STATUS, &ok);
@@ -352,7 +394,8 @@ private:
         wc.style = CS_OWNDC;
         cls_ = RegisterClassW(&wc) != 0;
         if (!cls_ && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) { error_ = "Window class registration failed"; return false; }
-        hwnd_ = CreateWindowExW(0, kClassName, L"gl", WS_OVERLAPPED, 0, 0, 16, 16, nullptr, nullptr, inst, nullptr);
+        // Windows die with the thread that made them, so on the startup worker thread this is a window the main thread pre-created.
+        hwnd_ = Startup::AcquireHiddenWindow(kClassName, L"gl", WS_OVERLAPPED, 16, 16);
         if (!hwnd_) { error_ = "Hidden window creation failed"; return false; }
         dc_ = GetDC(hwnd_);
         if (!dc_) { error_ = "GetDC failed"; return false; }
@@ -395,6 +438,9 @@ private:
             return false;
 
         if (const unsigned char* r = api_.glGetString(GL_RENDERER)) name_ = (const char*)r;
+        driverId_ = name_;
+        if (const unsigned char* v = api_.glGetString(GL_VENDOR)) driverId_ += std::string("|") + (const char*)v;
+        if (const unsigned char* v = api_.glGetString(GL_VERSION)) driverId_ += std::string("|") + (const char*)v;
 
         // Core profile needs a VAO bound for some drivers even though we draw nothing.
         api_.glGenVertexArrays(1, &vao_);
@@ -422,7 +468,7 @@ private:
     HDC dc_ = nullptr;
     HGLRC rc_ = nullptr;
     bool ok_ = false, fp64_ = false, busy_ = false;
-    std::string name_, error_;
+    std::string name_, error_, driverId_;
     GLuint progF32_ = 0, progF64_ = 0, ssbo_ = 0, query_ = 0, vao_ = 0;
     Uniforms uniF_, uniD_;
     GLsync fence_ = nullptr;

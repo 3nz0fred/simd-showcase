@@ -3,6 +3,7 @@
 // words from a tiny assembler below (no glslc, no glslang). If there is no Vulkan loader or no suitable
 // device the tier simply reports unavailable.
 #include "gpu_backend.h"
+#include "shader_cache.h"
 #include <cstdio>
 
 #include <windows.h>
@@ -364,6 +365,9 @@ struct VkComputePipelineCreateInfo {
     VkStructureType sType; const void* pNext; VkFlags flags; VkPipelineShaderStageCreateInfo stage; VkPipelineLayout layout;
     VkPipeline basePipelineHandle; int32_t basePipelineIndex;
 };
+struct VkPipelineCacheCreateInfo {   // VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO = 17
+    VkStructureType sType; const void* pNext; VkFlags flags; size_t initialDataSize; const void* pInitialData;
+};
 struct VkDescriptorPoolSize { uint32_t type; uint32_t descriptorCount; };
 struct VkDescriptorPoolCreateInfo {
     VkStructureType sType; const void* pNext; VkFlags flags; uint32_t maxSets; uint32_t poolSizeCount;
@@ -432,6 +436,9 @@ constexpr size_t kPropsDeviceType = 16, kPropsDeviceName = 20, kPropsTimestampPe
     X(vkDestroyPipelineLayout, void (VKAPI*)(VkDevice, VkPipelineLayout, const void*)) \
     X(vkCreateComputePipelines, VkResult (VKAPI*)(VkDevice, VkPipelineCache, uint32_t, const VkComputePipelineCreateInfo*, const void*, VkPipeline*)) \
     X(vkDestroyPipeline, void (VKAPI*)(VkDevice, VkPipeline, const void*)) \
+    X(vkCreatePipelineCache, VkResult (VKAPI*)(VkDevice, const VkPipelineCacheCreateInfo*, const void*, VkPipelineCache*)) \
+    X(vkGetPipelineCacheData, VkResult (VKAPI*)(VkDevice, VkPipelineCache, size_t*, void*)) \
+    X(vkDestroyPipelineCache, void (VKAPI*)(VkDevice, VkPipelineCache, const void*)) \
     X(vkCreateDescriptorPool, VkResult (VKAPI*)(VkDevice, const VkDescriptorPoolCreateInfo*, const void*, VkDescriptorPool*)) \
     X(vkDestroyDescriptorPool, void (VKAPI*)(VkDevice, VkDescriptorPool, const void*)) \
     X(vkAllocateDescriptorSets, VkResult (VKAPI*)(VkDevice, const VkDescriptorSetAllocateInfo*, VkDescriptorSet*)) \
@@ -584,6 +591,7 @@ private:
                 const bool discrete = type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
                 if (!best || (discrete && !bestDiscrete)) {
                     best = d; bestQ = i; bestDiscrete = discrete; bestTs = qf[i].timestampValidBits;
+                    cacheId_.assign(props.data(), props.data() + 824);   // VkPhysicalDeviceProperties: driver version, ids, pipelineCacheUUID
                     bestName.assign(props.data() + kPropsDeviceName, strnlen(props.data() + kPropsDeviceName, 256));
                     memcpy(&bestPeriod, props.data() + kPropsTimestampPeriod, 4);
                 }
@@ -624,6 +632,13 @@ private:
         VkDescriptorSetAllocateInfo dsai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, dpool_, 1, &dsl_ };
         if (fn_.vkAllocateDescriptorSets(device_, &dsai, &set_) != VK_SUCCESS) return Fail("vkAllocateDescriptorSets failed");
 
+        // Pipeline cache seeded from disk (the driver validates the blob itself and ignores a mismatch).
+        cacheKey_ = ShaderCache::MakeKey({ "vk-pipeline-cache", std::string_view(cacheId_.data(), cacheId_.size()) });
+        std::vector<uint8_t> cacheBlob;
+        const bool cacheHit = ShaderCache::Load("vk", cacheKey_, cacheBlob);
+        VkPipelineCacheCreateInfo pcci = { (VkStructureType)17, nullptr, 0, cacheHit ? cacheBlob.size() : 0, cacheHit ? cacheBlob.data() : nullptr };
+        if (fn_.vkCreatePipelineCache(device_, &pcci, nullptr, &pcache_) != VK_SUCCESS) pcache_ = 0;
+
         // FP32 pipeline is mandatory; FP64 is optional.
         if (!MakePipeline(false, layoutF_, pipeF_, pushSizeF_)) return false;
         if (wantF64) {
@@ -632,6 +647,13 @@ private:
                 // Not fatal: leave FP64 unsupported.
                 pipeD_ = 0;
                 error_ = keep;
+            }
+        }
+        if (pcache_ && !cacheHit) {   // only a cold run has anything new to save
+            size_t sz = 0;
+            if (fn_.vkGetPipelineCacheData(device_, pcache_, &sz, nullptr) == VK_SUCCESS && sz > 0) {
+                std::vector<uint8_t> data(sz);
+                if (fn_.vkGetPipelineCacheData(device_, pcache_, &sz, data.data()) == VK_SUCCESS) ShaderCache::Store("vk", cacheKey_, data.data(), sz);
             }
         }
 
@@ -663,7 +685,7 @@ private:
         VkComputePipelineCreateInfo cpci = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0,
             { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, mod, "main", nullptr },
             layout, 0, -1 };
-        r = fn_.vkCreateComputePipelines(device_, 0, 1, &cpci, nullptr, &pipe);
+        r = fn_.vkCreateComputePipelines(device_, pcache_, 1, &cpci, nullptr, &pipe);
         fn_.vkDestroyShaderModule(device_, mod, nullptr);
         if (r != VK_SUCCESS) { pipe = 0; return Fail(std::string("vkCreateComputePipelines (") + tag + ") failed (" + std::to_string(r) + ")"); }
         return true;
@@ -711,6 +733,7 @@ private:
             if (cpool_) fn_.vkDestroyCommandPool(device_, cpool_, nullptr);
             if (pipeF_) fn_.vkDestroyPipeline(device_, pipeF_, nullptr);
             if (pipeD_) fn_.vkDestroyPipeline(device_, pipeD_, nullptr);
+            if (pcache_) fn_.vkDestroyPipelineCache(device_, pcache_, nullptr);
             if (layoutF_) fn_.vkDestroyPipelineLayout(device_, layoutF_, nullptr);
             if (layoutD_) fn_.vkDestroyPipelineLayout(device_, layoutD_, nullptr);
             if (dpool_) fn_.vkDestroyDescriptorPool(device_, dpool_, nullptr);
@@ -741,6 +764,7 @@ private:
     VkPhysicalDeviceMemoryProperties memProps_ = {};
     VkDescriptorSetLayout dsl_ = 0; VkDescriptorPool dpool_ = 0; VkDescriptorSet set_ = 0;
     VkPipelineLayout layoutF_ = 0, layoutD_ = 0; VkPipeline pipeF_ = 0, pipeD_ = 0;
+    VkPipelineCache pcache_ = 0; std::string cacheKey_; std::vector<char> cacheId_;
     uint32_t pushSizeF_ = 0, pushSizeD_ = 0;
     VkCommandPool cpool_ = 0; VkCommandBuffer cb_ = nullptr; VkQueryPool qp_ = 0; VkFence fence_ = 0;
     VkBuffer buf_ = 0; VkDeviceMemory mem_ = 0; void* mapped_ = nullptr; size_t capacity_ = 0, pixels_ = 0;

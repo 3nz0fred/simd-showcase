@@ -2,6 +2,7 @@
 // a root signature with 32-bit root constants + a root UAV, one command list,
 // a fence, timestamp queries and a readback heap.
 #include "gpu_backend.h"
+#include "shader_cache.h"
 
 #include <d3d12.h>
 #include <d3dcompiler.h>
@@ -209,11 +210,11 @@ private:
     ID3D12PipelineState* MakePso(const char* entry)
     {
         ID3DBlob* cs = nullptr; ID3DBlob* err = nullptr;
-        if (FAILED(D3DCompile(kShader12, std::strlen(kShader12), "mandel12.hlsl", nullptr, nullptr, entry, "cs_5_0",
+        if (FAILED(ShaderCache::CompileHlsl(kShader12, std::strlen(kShader12), "mandel12.hlsl", entry, "cs_5_0",
                               // FXC's optimiser miscompiles the FP64 loop (verified by --selftest:
                               // ~55% of pixels wrong), so the double entry point is built unoptimised.
                               std::strcmp(entry, "CSMainD") == 0 ? (D3DCOMPILE_IEEE_STRICTNESS | D3DCOMPILE_SKIP_OPTIMIZATION)
-                                                                 : D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &cs, &err))) {
+                                                                 : D3DCOMPILE_OPTIMIZATION_LEVEL3, &cs, &err))) {
             if (err) { OutputDebugStringA((const char*)err->GetBufferPointer()); err->Release(); }
             return nullptr;
         }

@@ -1,10 +1,14 @@
 #include "visualizer.h"
+#include "shader_cache.h"
 
 #include <d3dcompiler.h>
 #include <windows.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
+#include <future>
+#include <map>
 #include <string>
 
 namespace {
@@ -569,13 +573,26 @@ bool Visualizer::Init(ID3D11Device* dev, ID3D11DeviceContext* ctx)
 {
     dev_ = dev; ctx_ = ctx;
     static const std::string src = std::string(kShader) + kShaderCoaster;
+    // The nine entry points compile in parallel (FXC is the slow part); cs() below picks up each finished blob.
+    std::map<std::string, std::future<ID3DBlob*>> pending;
+    static std::atomic<int> cacheHits, cacheMisses;   // lookups happen on the async threads; fold them into this thread's counters
+    cacheHits = cacheMisses = 0;
+    for (const char* e : { "CSJulia", "CSBulb", "CSDecay", "CSBuddha", "CSBuddhaResolve", "CSFlame", "CSFlameResolve", "CSTunnel", "CSCoaster" })
+        pending[e] = std::async(std::launch::async, [e]() -> ID3DBlob* {
+            ShaderCache::ThreadCounters() = {};
+            ID3DBlob* blob = nullptr; ID3DBlob* err = nullptr;
+            const HRESULT hr = ShaderCache::CompileHlsl(src.data(), src.size(), "visualizer.hlsl", e, "cs_5_0",
+                                  D3DCOMPILE_OPTIMIZATION_LEVEL3, &blob, &err);
+            cacheHits += ShaderCache::ThreadCounters().hits; cacheMisses += ShaderCache::ThreadCounters().misses;
+            if (FAILED(hr)) {
+                if (err) { OutputDebugStringA((const char*)err->GetBufferPointer()); err->Release(); }
+                return nullptr;
+            }
+            return blob;
+        });
     auto cs = [&](const char* entry) -> ID3D11ComputeShader* {
-        ID3DBlob* blob = nullptr; ID3DBlob* err = nullptr;
-        if (FAILED(D3DCompile(src.data(), src.size(), "visualizer.hlsl", nullptr, nullptr, entry, "cs_5_0",
-                              D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &blob, &err))) {
-            if (err) { OutputDebugStringA((const char*)err->GetBufferPointer()); err->Release(); }
-            return nullptr;
-        }
+        ID3DBlob* blob = pending[entry].get();
+        if (!blob) return nullptr;
         ID3D11ComputeShader* s = nullptr;
         dev_->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &s);
         blob->Release();
@@ -590,6 +607,7 @@ bool Visualizer::Init(ID3D11Device* dev, ID3D11DeviceContext* ctx)
     csFlameResolve_ = cs("CSFlameResolve");
     csTunnel_ = cs("CSTunnel");
     csCoaster_ = cs("CSCoaster");
+    ShaderCache::ThreadCounters().hits += cacheHits; ShaderCache::ThreadCounters().misses += cacheMisses;
     if (!csJulia_ || !csBulb_ || !csDecay_ || !csBuddha_ || !csBuddhaResolve_ || !csFlame_ || !csFlameResolve_ || !csTunnel_ || !csCoaster_) {
         error_ = "visualizer shader compile failed";
         return false;
