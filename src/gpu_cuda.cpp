@@ -6,6 +6,7 @@
 
 #include <windows.h>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace {
@@ -153,6 +154,297 @@ $D_EXIT:
 }
 )";
 
+// ---- Low-precision kernels, generated as text (one module per precision) ----
+// Lines of the form ADD(d,a,b) / SUB / MUL / FMA(d,a,b,c) / RND(f) are expanded
+// per format by ExpandMacros.
+const char* kPackedBody = R"(
+.visible .entry mandel_lp(
+    .param .u64 p_out, .param .f32 p_cx, .param .f32 p_cy, .param .f32 p_scale,
+    .param .u32 p_width, .param .u32 p_height, .param .u32 p_maxIter)
+{
+    .reg .pred  %p<6>;
+    .reg .b32   %r<24>;
+    .reg .f32   %f<16>;
+    .reg .b64   %rd<4>;
+    .reg .b16   %hl, %hh;
+    .reg .b32   %cr, %ci, %zr, %zi, %zr2, %zi2, %mg, %t1, %t2, %one, %nzero, %mone;
+
+    ld.param.u64    %rd1, [p_out];
+    cvta.to.global.u64 %rd1, %rd1;
+    ld.param.f32    %f1, [p_cx];
+    ld.param.f32    %f2, [p_cy];
+    ld.param.f32    %f3, [p_scale];
+    ld.param.u32    %r1, [p_width];
+    ld.param.u32    %r2, [p_height];
+    ld.param.u32    %r3, [p_maxIter];
+
+    mov.u32         %r4, %ctaid.x;
+    mov.u32         %r5, %ntid.x;
+    mov.u32         %r6, %tid.x;
+    mad.lo.u32      %r7, %r4, %r5, %r6;
+    shl.b32         %r7, %r7, 1;                 // x0 = 2 * thread
+    mov.u32         %r4, %ctaid.y;
+    mov.u32         %r5, %ntid.y;
+    mov.u32         %r6, %tid.y;
+    mad.lo.u32      %r8, %r4, %r5, %r6;          // y
+    setp.ge.u32     %p1, %r7, %r1;
+    setp.ge.u32     %p2, %r8, %r2;
+    or.pred         %p1, %p1, %p2;
+    @%p1 bra        $P_EXIT;
+
+    cvt.rn.f32.u32  %f5, %r1;
+    mul.rn.f32      %f5, %f5, 0f3F000000;        // width * 0.5
+    cvt.rn.f32.u32  %f4, %r7;
+    sub.rn.f32      %f4, %f4, %f5;
+    fma.rn.f32      %f6, %f4, %f3, %f1;          // cr0
+    add.u32         %r10, %r7, 1;
+    cvt.rn.f32.u32  %f4, %r10;
+    sub.rn.f32      %f4, %f4, %f5;
+    fma.rn.f32      %f10, %f4, %f3, %f1;         // cr1
+    cvt.rn.f32.u32  %f4, %r8;
+    cvt.rn.f32.u32  %f5, %r2;
+    mul.rn.f32      %f5, %f5, 0f3F000000;
+    sub.rn.f32      %f4, %f5, %f4;
+    fma.rn.f32      %f7, %f4, %f3, %f2;          // ci
+    PACKCOORDS
+
+    mov.b32         %zr, 0;
+    mov.b32         %zi, 0;
+    mov.b32         %one, ONEBITS;
+    mov.b32         %mone, MONEBITS;
+    mov.b32         %nzero, NZEROBITS;
+    mov.u32         %r11, 1;                     // lane 0 active
+    mov.u32         %r12, 1;                     // lane 1 active
+    mov.u32         %r14, 0;                     // count 0
+    mov.u32         %r15, 0;                     // count 1
+    mov.u32         %r9, 0;                      // i
+$P_LOOP:
+    setp.ge.u32     %p3, %r9, %r3;
+    @%p3 bra        $P_DONE;
+    MUL(%zr2, %zr, %zr)
+    MUL(%zi2, %zi, %zi)
+    ADD(%mg, %zr2, %zi2)
+    UNPACKMAG
+    setp.gtu.f32    %p4, %f11, 0f40800000;       // > 4.0 (or NaN)
+    setp.gtu.f32    %p5, %f12, 0f40800000;
+    @%p4 mov.u32    %r11, 0;
+    @%p5 mov.u32    %r12, 0;
+    or.b32          %r13, %r11, %r12;
+    setp.eq.u32     %p3, %r13, 0;
+    @%p3 bra        $P_DONE;
+    add.u32         %r14, %r14, %r11;
+    add.u32         %r15, %r15, %r12;
+    ADD(%t1, %zr, %zr)
+    FMA(%zi, %t1, %zi, %ci)
+    SUB(%t2, %zr2, %zi2)
+    ADD(%zr, %t2, %cr)
+    add.u32         %r9, %r9, 1;
+    bra             $P_LOOP;
+$P_DONE:
+    mad.lo.u32      %r10, %r8, %r1, %r7;         // y * width + x0
+    mul.wide.u32    %rd2, %r10, 4;
+    add.s64         %rd3, %rd1, %rd2;
+    st.global.u32   [%rd3], %r14;
+    add.u32         %r10, %r7, 1;
+    setp.ge.u32     %p1, %r10, %r1;              // second pixel off the edge
+    @%p1 bra        $P_EXIT;
+    st.global.u32   [%rd3+4], %r15;
+$P_EXIT:
+    ret;
+}
+)";
+
+const char* kEmuBody = R"(
+.visible .entry mandel_lp(
+    .param .u64 p_out, .param .f32 p_cx, .param .f32 p_cy, .param .f32 p_scale,
+    .param .u32 p_width, .param .u32 p_height, .param .u32 p_maxIter)
+{
+    .reg .pred  %p<4>;
+    .reg .b32   %r<12>;
+    .reg .f32   %f<24>;
+    .reg .b64   %rd<4>;
+    .reg .b16   %qh, %qg, %q16;
+    .reg .b8    %q8;
+    .reg .b32   %q32;
+
+    ld.param.u64    %rd1, [p_out];
+    cvta.to.global.u64 %rd1, %rd1;
+    ld.param.f32    %f1, [p_cx];
+    ld.param.f32    %f2, [p_cy];
+    ld.param.f32    %f3, [p_scale];
+    ld.param.u32    %r1, [p_width];
+    ld.param.u32    %r2, [p_height];
+    ld.param.u32    %r3, [p_maxIter];
+
+    mov.u32         %r4, %ctaid.x;
+    mov.u32         %r5, %ntid.x;
+    mov.u32         %r6, %tid.x;
+    mad.lo.u32      %r7, %r4, %r5, %r6;
+    mov.u32         %r4, %ctaid.y;
+    mov.u32         %r5, %ntid.y;
+    mov.u32         %r6, %tid.y;
+    mad.lo.u32      %r8, %r4, %r5, %r6;
+    setp.ge.u32     %p1, %r7, %r1;
+    setp.ge.u32     %p2, %r8, %r2;
+    or.pred         %p1, %p1, %p2;
+    @%p1 bra        $E_EXIT;
+
+    mov.f32         %f20, 0f00000000;
+    cvt.rn.f32.u32  %f4, %r7;
+    cvt.rn.f32.u32  %f5, %r1;
+    mul.rn.f32      %f5, %f5, 0f3F000000;
+    sub.rn.f32      %f4, %f4, %f5;
+    fma.rn.f32      %f6, %f4, %f3, %f1;          // cr
+    cvt.rn.f32.u32  %f4, %r8;
+    cvt.rn.f32.u32  %f5, %r2;
+    mul.rn.f32      %f5, %f5, 0f3F000000;
+    sub.rn.f32      %f4, %f5, %f4;
+    fma.rn.f32      %f7, %f4, %f3, %f2;          // ci
+    RND(%f6)
+    RND(%f7)
+
+    mov.f32         %f8, 0f00000000;             // zr
+    mov.f32         %f9, 0f00000000;             // zi
+    mov.u32         %r9, 0;
+$E_LOOP:
+    setp.ge.u32     %p3, %r9, %r3;
+    @%p3 bra        $E_DONE;
+    mul.rn.f32      %f10, %f8, %f8;
+    RND(%f10)
+    mul.rn.f32      %f11, %f9, %f9;
+    RND(%f11)
+    add.rn.f32      %f12, %f10, %f11;
+    RND(%f12)
+    setp.gtu.f32    %p3, %f12, 0f40800000;
+    @%p3 bra        $E_DONE;
+    add.rn.f32      %f13, %f8, %f8;
+    RND(%f13)
+    mul.rn.f32      %f14, %f13, %f9;
+    RND(%f14)
+    add.rn.f32      %f9, %f14, %f7;
+    RND(%f9)
+    sub.rn.f32      %f15, %f10, %f11;
+    RND(%f15)
+    add.rn.f32      %f8, %f15, %f6;
+    RND(%f8)
+    add.u32         %r9, %r9, 1;
+    bra             $E_LOOP;
+$E_DONE:
+    mad.lo.u32      %r10, %r8, %r1, %r7;
+    mul.wide.u32    %rd2, %r10, 4;
+    add.s64         %rd3, %rd1, %rd2;
+    st.global.u32   [%rd3], %r9;
+$E_EXIT:
+    ret;
+}
+)";
+
+std::string ExpandMacros(const std::string& src, bool bf16, const std::string& rnd)
+{
+    auto trim = [](std::string s) {
+        size_t a = s.find_first_not_of(" \t"), b = s.find_last_not_of(" \t");
+        return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
+    };
+    const char* ty = bf16 ? "bf16x2" : "f16x2";
+    std::string out;
+    size_t pos = 0;
+    while (pos < src.size()) {
+        size_t nl = src.find('\n', pos);
+        if (nl == std::string::npos) nl = src.size();
+        std::string line = src.substr(pos, nl - pos);
+        pos = nl + 1;
+        std::string t = trim(line);
+        size_t lp = t.find('(');
+        std::string op = lp == std::string::npos ? "" : t.substr(0, lp);
+        if ((op == "ADD" || op == "SUB" || op == "MUL" || op == "FMA" || op == "RND") && t.back() == ')') {
+            std::vector<std::string> a;
+            std::string inner = t.substr(lp + 1, t.size() - lp - 2), cur;
+            for (char c : inner) { if (c == ',') { a.push_back(trim(cur)); cur.clear(); } else cur += c; }
+            a.push_back(trim(cur));
+            std::string n = std::string(ty);
+            if (op == "RND") {
+                std::string r = rnd, key = "$";
+                for (size_t p; (p = r.find(key)) != std::string::npos;) r.replace(p, 1, a[0]);
+                out += r;
+            } else if (!bf16) {
+                if (op == "ADD") out += "    add.rn.f16x2 " + a[0] + ", " + a[1] + ", " + a[2] + ";\n";
+                if (op == "SUB") out += "    sub.rn.f16x2 " + a[0] + ", " + a[1] + ", " + a[2] + ";\n";
+                if (op == "MUL") out += "    mul.rn.f16x2 " + a[0] + ", " + a[1] + ", " + a[2] + ";\n";
+                if (op == "FMA") out += "    fma.rn.f16x2 " + a[0] + ", " + a[1] + ", " + a[2] + ", " + a[3] + ";\n";
+            } else {
+                if (op == "ADD") out += "    fma.rn.bf16x2 " + a[0] + ", " + a[1] + ", %one, " + a[2] + ";\n";
+                if (op == "SUB") out += "    fma.rn.bf16x2 " + a[0] + ", " + a[2] + ", %mone, " + a[1] + ";\n";
+                if (op == "MUL") out += "    fma.rn.bf16x2 " + a[0] + ", " + a[1] + ", " + a[2] + ", %nzero;\n";
+                if (op == "FMA") out += "    fma.rn.bf16x2 " + a[0] + ", " + a[1] + ", " + a[2] + ", " + a[3] + ";\n";
+            }
+            continue;
+        }
+        out += line + "\n";
+    }
+    return out;
+}
+
+void ReplaceAll(std::string& s, const std::string& from, const std::string& to)
+{
+    for (size_t p = 0; (p = s.find(from, p)) != std::string::npos; p += to.size()) s.replace(p, from.size(), to);
+}
+
+// A way to build one precision's PTX: version/target to try, in order.
+struct PtxTarget { const char* version; const char* target; };
+
+std::string BuildLowPrecisionPtx(GpuPrecision p, const PtxTarget& t)
+{
+    std::string head = std::string(".version ") + t.version + "\n.target " + t.target + "\n.address_size 64\n";
+    if (p == GpuPrecision::FP16 || p == GpuPrecision::BF16) {
+        const bool bf = p == GpuPrecision::BF16;
+        std::string body = ExpandMacros(kPackedBody, bf, "");
+        if (bf) {
+            ReplaceAll(body, "PACKCOORDS",
+                "cvt.rn.bf16x2.f32 %cr, %f10, %f6;\n    cvt.rn.bf16x2.f32 %ci, %f7, %f7;");
+            ReplaceAll(body, "UNPACKMAG",
+                "shl.b32 %r16, %mg, 16;\n    mov.b32 %f11, %r16;\n    and.b32 %r16, %mg, 0xFFFF0000;\n    mov.b32 %f12, %r16;");
+            ReplaceAll(body, "MONEBITS", "0xBF80BF80");
+            ReplaceAll(body, "ONEBITS", "0x3F803F80");
+            ReplaceAll(body, "MONEBITS", "0xBF80BF80");
+            ReplaceAll(body, "NZEROBITS", "0x80008000");
+        } else {
+            ReplaceAll(body, "PACKCOORDS",
+                "cvt.rn.f16.f32 %hl, %f6;\n    cvt.rn.f16.f32 %hh, %f10;\n    mov.b32 %cr, {%hl,%hh};\n"
+                "    cvt.rn.f16.f32 %hl, %f7;\n    mov.b32 %ci, {%hl,%hl};");
+            ReplaceAll(body, "UNPACKMAG",
+                "mov.b32 {%hl,%hh}, %mg;\n    cvt.f32.f16 %f11, %hl;\n    cvt.f32.f16 %f12, %hh;");
+            ReplaceAll(body, "MONEBITS", "0xBC00BC00");
+            ReplaceAll(body, "ONEBITS", "0x3C003C00");
+            ReplaceAll(body, "MONEBITS", "0xBC00BC00");
+            ReplaceAll(body, "NZEROBITS", "0x80008000");
+        }
+        return head + body;
+    }
+    const char* rnd = nullptr;
+    if (p == GpuPrecision::FP8)
+        rnd = "    cvt.rn.satfinite.e4m3x2.f32 %q16, %f20, $;\n    cvt.rn.f16x2.e4m3x2 %q32, %q16;\n"
+              "    mov.b32 {%qh,%qg}, %q32;\n    cvt.f32.f16 $, %qh;\n";
+    else if (p == GpuPrecision::FP6)
+        rnd = "    cvt.rn.satfinite.e3m2x2.f32 %q16, %f20, $;\n    cvt.rn.f16x2.e3m2x2 %q32, %q16;\n"
+              "    mov.b32 {%qh,%qg}, %q32;\n    cvt.f32.f16 $, %qh;\n";
+    else
+        rnd = "    cvt.rn.satfinite.e2m1x2.f32 %q8, %f20, $;\n    cvt.rn.f16x2.e2m1x2 %q32, %q8;\n"
+              "    mov.b32 {%qh,%qg}, %q32;\n    cvt.f32.f16 $, %qh;\n";
+    return head + ExpandMacros(kEmuBody, false, rnd);
+}
+
+// Targets to try per precision, minimal first.
+std::vector<PtxTarget> TargetsFor(GpuPrecision p)
+{
+    switch (p) {
+    case GpuPrecision::FP16: return { {"7.0", "sm_53"}, {"7.0", "sm_70"}, {"8.0", "sm_80"}, {"8.7", "sm_120"} };
+    case GpuPrecision::BF16: return { {"7.8", "sm_90"}, {"7.0", "sm_80"}, {"8.7", "sm_120"} };
+    case GpuPrecision::FP8:  return { {"7.8", "sm_89"}, {"8.7", "sm_120"}, {"8.7", "sm_120a"}, {"8.6", "sm_120a"} };
+    default:                 return { {"8.7", "sm_120a"}, {"8.6", "sm_120a"}, {"8.8", "sm_120a"},
+                                      {"8.7", "sm_100a"}, {"8.6", "sm_100a"}, {"8.8", "sm_100a"} };
+    }
+}
+
 // Minimal slice of the CUDA driver API, resolved from nvcuda.dll at runtime.
 using CUresult = int;
 using CUdevice = int;
@@ -204,6 +496,7 @@ public:
             for (CUevent e : { evStart_, evStop_, evDone_ }) if (e) api_.cuEventDestroy(e);
             if (stream_) api_.cuStreamDestroy(stream_);
             if (module_) api_.cuModuleUnload(module_);
+            for (CUmodule m : lpMod_) if (m) api_.cuModuleUnload(m);
             api_.cuDevicePrimaryCtxRelease(dev_);
         }
         FreeLibrary(lib_);
@@ -215,7 +508,27 @@ public:
     const std::string& Error() const override { return error_; }
     bool Busy() const override { return busy_; }
 
+    bool SupportsPrecision(GpuPrecision p) const override
+    {
+        if (!ok_) return false;
+        if (p == GpuPrecision::FP32 || p == GpuPrecision::FP64) return true;
+        return (int)p >= 0 && (int)p < kGpuPrecisionCount && lpFn_[(int)p] != nullptr;
+    }
+    bool BeginPrecision(double cx, double cy, double scale, int w, int h, int maxIter, GpuPrecision p) override
+    {
+        if (p == GpuPrecision::FP32 || p == GpuPrecision::FP64) return Begin(cx, cy, scale, w, h, maxIter, p == GpuPrecision::FP64);
+        if (!SupportsPrecision(p)) return false;
+        return BeginImpl(cx, cy, scale, w, h, maxIter, false, p);
+    }
+    // JIT log / accepted target per low-precision format, for diagnostics.
+    const std::string& PrecisionLog(GpuPrecision p) const { return lpLog_[(int)p]; }
+
     bool Begin(double cx, double cy, double scale, int w, int h, int maxIter, bool fp64) override
+    {
+        return BeginImpl(cx, cy, scale, w, h, maxIter, fp64, fp64 ? GpuPrecision::FP64 : GpuPrecision::FP32);
+    }
+
+    bool BeginImpl(double cx, double cy, double scale, int w, int h, int maxIter, bool fp64, GpuPrecision lp)
     {
         if (!ok_ || busy_) return false;
         api_.cuCtxSetCurrent(ctx_);
@@ -234,8 +547,14 @@ public:
         float fx = (float)cx, fy = (float)cy, fs = (float)scale;
         void* argsF[] = { &dOut_, &fx, &fy, &fs, &uw, &uh, &ui };
         void* argsD[] = { &dOut_, &cx, &cy, &scale, &uw, &uh, &ui };
+        CUfunction fn = fp64 ? fnD_ : fnF_;
+        unsigned gridX = (w + 15) / 16;
+        if (lp != GpuPrecision::FP32 && lp != GpuPrecision::FP64) {
+            fn = lpFn_[(int)lp];
+            if (lp == GpuPrecision::FP16 || lp == GpuPrecision::BF16) gridX = ((w + 1) / 2 + 15) / 16;  // 2 pixels/thread
+        }
         api_.cuEventRecord(evStart_, stream_);
-        const CUresult r = api_.cuLaunchKernel(fp64 ? fnD_ : fnF_, (w + 15) / 16, (h + 15) / 16, 1, 16, 16, 1, 0, stream_,
+        const CUresult r = api_.cuLaunchKernel(fn, gridX, (h + 15) / 16, 1, 16, 16, 1, 0, stream_,
                                                fp64 ? argsD : argsF, nullptr);
         if (r != CUDA_SUCCESS) { error_ = "cuLaunchKernel failed (" + std::to_string(r) + ")"; return false; }
         api_.cuEventRecord(evStop_, stream_);
@@ -309,7 +628,38 @@ private:
         api_.cuEventCreate(&evStart_, 0);
         api_.cuEventCreate(&evStop_, 0);
         api_.cuEventCreate(&evDone_, 0);
+        LoadLowPrecision();
         return stream_ && evStart_ && evStop_ && evDone_;
+    }
+
+    // Each low-precision format gets its own module so one failing JIT only
+    // disables that format.
+    void LoadLowPrecision()
+    {
+        for (GpuPrecision p : { GpuPrecision::FP16, GpuPrecision::BF16, GpuPrecision::FP8, GpuPrecision::FP6, GpuPrecision::FP4 }) {
+            const int i = (int)p;
+            std::string& all = lpLog_[i];
+            for (const PtxTarget& t : TargetsFor(p)) {
+                const std::string ptx = BuildLowPrecisionPtx(p, t);
+                char log[4096] = {};
+                int opts[] = { CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES };
+                void* vals[] = { log, (void*)(uintptr_t)sizeof(log) };
+                CUmodule m = nullptr;
+                CUfunction f = nullptr;
+                if (api_.cuModuleLoadDataEx(&m, ptx.c_str(), 2, opts, vals) == CUDA_SUCCESS &&
+                    api_.cuModuleGetFunction(&f, m, "mandel_lp") == CUDA_SUCCESS) {
+                    lpMod_[i] = m; lpFn_[i] = f;
+                    all = std::string("OK ") + t.target + " ptx " + t.version;
+                    break;
+                }
+                if (m) api_.cuModuleUnload(m);
+                all += std::string("[") + t.target + " ptx " + t.version + "] " + log + "\n";
+            }
+            if (!lpFn_[i]) {
+                const std::string msg = "CUDA low-precision JIT failed (precision " + std::to_string(i) + "):\n" + all;
+                OutputDebugStringA(msg.c_str());
+            }
+        }
     }
 
     HMODULE lib_ = nullptr;
@@ -320,6 +670,9 @@ private:
     CUcontext ctx_ = nullptr;
     CUmodule module_ = nullptr;
     CUfunction fnF_ = nullptr, fnD_ = nullptr;
+    CUmodule lpMod_[kGpuPrecisionCount] = {};
+    CUfunction lpFn_[kGpuPrecisionCount] = {};
+    std::string lpLog_[kGpuPrecisionCount];
     CUstream stream_ = nullptr;
     CUevent evStart_ = nullptr, evStop_ = nullptr, evDone_ = nullptr;
     CUdeviceptr dOut_ = 0;
