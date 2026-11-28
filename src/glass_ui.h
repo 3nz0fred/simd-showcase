@@ -42,7 +42,7 @@ void End();
 void Section(const char* title);
 bool Toggle(const char* id, bool* v, bool enabled = true);
 bool ToggleRow(const char* label, bool* v, bool enabled = true, const char* hint = nullptr);
-bool Segmented(const char* id, int* v, const char* const* labels, int count, float width = 0);
+bool Segmented(const char* id, int* v, const char* const* labels, int count, float width = 0, const char* tip = nullptr);
 bool SliderFloat(const char* label, float* v, float lo, float hi, const char* fmt, bool logarithmic = false, bool enabled = true);
 bool SliderInt(const char* label, int* v, int lo, int hi, const char* fmt, bool logarithmic = false, bool enabled = true);
 bool Button(const char* label, bool primary = false, float width = 0, ImU32 color = kBlue);
@@ -51,6 +51,13 @@ void StatCard(const char* label, const char* value, const char* unit, ImU32 acce
 void AreaChart(const float* values, int count, int offset, float maxValue, ImVec2 size, ImU32 color);
 void Capsule(const char* text, ImU32 color, bool filled = false);
 void Secondary(const char* fmt, ...);
+
+// Hover explanations. Tip() explains the last item after a short stationary hover;
+// TipBegin/TipEnd wrap richer tooltips. Both honour tooltipsEnabled (persisted in the ini).
+extern bool tooltipsEnabled;
+void Tip(const char* text);
+bool TipBegin();
+void TipEnd();
 
 // Helpers
 ImU32 Mix(ImU32 a, ImU32 b, float t);
