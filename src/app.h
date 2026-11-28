@@ -45,6 +45,8 @@ private:
     void StartColorizeJob(const uint32_t* counts);
     ComputeBackend* BackendFor(Tier t) const;
     void UploadCpuImage();
+    void ModeFlipStep();                              // --modeflip repro: switch modes every few frames
+    void ModeFlipCheck(ID3D11ShaderResourceView* srv); // --modeflip repro: detect a uniform/uninitialised displayed frame
     void RecordResult(double ms, uint64_t iterations);
     Tier ActiveTier() const;
     void ApplyThreadSettings();
@@ -144,6 +146,13 @@ private:
     int cpuTexW_ = 0, cpuTexH_ = 0;
     bool showingGpu_ = false;
     Tier shownTier_ = Tier::Scalar;
+
+    // --modeflip debug repro
+    bool modeFlip_ = false;
+    int flipFrame_ = 0, flipStep_ = 0, flipSince_ = 0, flipBad_ = 0, flipChecked_ = 0;
+    std::string flipTransition_ = "start";
+    ID3D11Texture2D* flipStaging_ = nullptr;
+    int flipStageW_ = 0, flipStageH_ = 0, flipStageFmt_ = 0;
 
     // stats
     double lastMs_ = 0, lastGiter_ = 0, lastMpix_ = 0;

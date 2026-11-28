@@ -123,6 +123,7 @@ void GpuFractal::Shutdown()
 {
     SafeRelease(csF_); SafeRelease(csD_); SafeRelease(cb_);
     SafeRelease(srv_); SafeRelease(uav_); SafeRelease(tex_);
+    SafeRelease(oldSrv_); SafeRelease(oldTex_);
     SafeRelease(sumsUav_); SafeRelease(sums_); SafeRelease(sumsStaging_);
     SafeRelease(disjoint_); SafeRelease(tsBegin_); SafeRelease(tsEnd_);
 }
@@ -130,7 +131,12 @@ void GpuFractal::Shutdown()
 bool GpuFractal::Resize(int w, int h)
 {
     if (w == w_ && h == h_ && tex_) return true;
-    SafeRelease(srv_); SafeRelease(uav_); SafeRelease(tex_);
+    // Keep the previous complete image on screen until the new texture has had its first full
+    // dispatch; a brand-new texture holds undefined memory until then.
+    SafeRelease(uav_);
+    if (valid_) { SafeRelease(oldSrv_); SafeRelease(oldTex_); oldSrv_ = srv_; oldTex_ = tex_; srv_ = nullptr; tex_ = nullptr; }
+    else { SafeRelease(srv_); SafeRelease(tex_); }
+    valid_ = false;
     SafeRelease(sumsUav_); SafeRelease(sums_); SafeRelease(sumsStaging_);
     w_ = w; h_ = h;
 
@@ -140,9 +146,14 @@ bool GpuFractal::Resize(int w, int h)
     td.SampleDesc.Count = 1;
     td.Usage = D3D11_USAGE_DEFAULT;
     td.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
-    if (FAILED(dev_->CreateTexture2D(&td, nullptr, &tex_))) return false;
+    std::vector<uint32_t> poison;
+    D3D11_SUBRESOURCE_DATA sd = {};
+    if (g_poisonNewTextures) { poison.assign((size_t)w * h, 0xFFC8C800u); sd.pSysMem = poison.data(); sd.SysMemPitch = w * 4; }
+    if (FAILED(dev_->CreateTexture2D(&td, g_poisonNewTextures ? &sd : nullptr, &tex_))) return false;
     dev_->CreateUnorderedAccessView(tex_, nullptr, &uav_);
     dev_->CreateShaderResourceView(tex_, nullptr, &srv_);
+    const float black[4] = { 0, 0, 0, 1 };
+    ctx_->ClearUnorderedAccessViewFloat(uav_, black);   // defined contents from the start
 
     const int gx = (w + 15) / 16, gy = (h + 15) / 16;
     groups_ = gx * gy;
@@ -208,6 +219,8 @@ bool GpuFractal::Poll(double& gpuMs, uint64_t& iterations)
     for (int i = 0; i < groups_; ++i) sum += s[i];
     ctx_->Unmap(sumsStaging_, 0);
     busy_ = false;
+    valid_ = true;                       // the dispatch has finished: this texture is now a complete image
+    SafeRelease(oldSrv_); SafeRelease(oldTex_);
     iterations = sum;
     gpuMs = dj.Disjoint || dj.Frequency == 0 ? 0.0 : double(t1 - t0) * 1000.0 / double(dj.Frequency);
     return true;

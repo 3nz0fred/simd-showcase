@@ -17,7 +17,9 @@ public:
     bool Poll(double& gpuMs, uint64_t& iterations);
     bool Busy() const { return busy_; }
 
-    ID3D11ShaderResourceView* Srv() const { return srv_; }
+    // The last COMPLETE image (nullptr until the first dispatch has finished). While a resized
+    // texture is being rendered for the first time the previous one stays here.
+    ID3D11ShaderResourceView* Srv() const { return valid_ ? srv_ : oldSrv_; }
     int Width() const { return w_; }
     int Height() const { return h_; }
 
@@ -32,6 +34,9 @@ private:
     ID3D11Texture2D* tex_ = nullptr;
     ID3D11UnorderedAccessView* uav_ = nullptr;
     ID3D11ShaderResourceView* srv_ = nullptr;
+    ID3D11Texture2D* oldTex_ = nullptr;            // previous image, kept until srv_'s first frame completes
+    ID3D11ShaderResourceView* oldSrv_ = nullptr;
+    bool valid_ = false;                           // srv_ holds a complete image
     ID3D11Buffer* sums_ = nullptr;
     ID3D11UnorderedAccessView* sumsUav_ = nullptr;
     ID3D11Buffer* sumsStaging_ = nullptr;
@@ -42,3 +47,7 @@ private:
     bool busy_ = false;
     int w_ = 0, h_ = 0, groups_ = 0;
 };
+
+// --modeflip debugging: freshly created display textures are filled with solid turquoise so a
+// frame that shows a texture before its first complete write is plainly detectable.
+inline bool g_poisonNewTextures = false;
