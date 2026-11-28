@@ -1,0 +1,56 @@
+cmake_minimum_required(VERSION 3.24)
+project(SimdShowcase LANGUAGES C CXX ASM_MASM)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
+set(IMGUI_DIR ${CMAKE_SOURCE_DIR}/third_party/imgui)
+
+set(KERNEL_SOURCES
+  src/kernels/k_scalar.cpp
+  src/kernels/k_mmx.cpp
+  src/kernels/k_mmx.asm
+  src/kernels/k_sse.cpp
+  src/kernels/k_sse2.cpp
+  src/kernels/k_avx.cpp
+  src/kernels/k_avx2.cpp
+  src/kernels/k_avx512.cpp
+  src/kernels/k_avx10_1.cpp
+  src/kernels/k_avx10_2.cpp
+)
+
+add_executable(simd_showcase WIN32
+  src/main.cpp
+  src/app.cpp
+  src/cpu_features.cpp
+  src/thread_pool.cpp
+  src/gpu_fractal.cpp
+  src/badges.cpp
+  src/tiers.cpp
+  src/selftest.cpp
+  ${KERNEL_SOURCES}
+  ${IMGUI_DIR}/imgui.cpp
+  ${IMGUI_DIR}/imgui_draw.cpp
+  ${IMGUI_DIR}/imgui_tables.cpp
+  ${IMGUI_DIR}/imgui_widgets.cpp
+  ${IMGUI_DIR}/backends/imgui_impl_win32.cpp
+  ${IMGUI_DIR}/backends/imgui_impl_dx11.cpp
+)
+
+target_include_directories(simd_showcase PRIVATE src ${IMGUI_DIR} ${IMGUI_DIR}/backends)
+target_compile_definitions(simd_showcase PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_options(simd_showcase PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W3 /utf-8 /permissive- /EHsc>)
+target_link_libraries(simd_showcase PRIVATE d3d11 dxgi d3dcompiler windowscodecs ole32)
+
+# Each ISA tier lives in its own translation unit with its own /arch flag, so the
+# compiler can never leak wider instructions into the narrower tiers. Kernel TUs
+# include no STL headers, which avoids ODR clashes between inline functions
+# compiled for different ISAs. (On x64, SSE/SSE2 are the baseline: no flag.)
+set_source_files_properties(src/kernels/k_avx.cpp     PROPERTIES COMPILE_OPTIONS "/arch:AVX")
+set_source_files_properties(src/kernels/k_avx2.cpp    PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+set_source_files_properties(src/kernels/k_avx512.cpp  PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+set_source_files_properties(src/kernels/k_avx10_1.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX10.1")
+set_source_files_properties(src/kernels/k_avx10_2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX10.2")

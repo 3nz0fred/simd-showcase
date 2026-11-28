@@ -1,0 +1,46 @@
+#pragma once
+#include <atomic>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+// A pool that runs one "job" at a time. A job is N tiles handed out dynamically
+// through an atomic counter, so fast cores naturally take more tiles than slow
+// ones (P vs E cores, or a core busy with the UI thread).
+// start() returns immediately; poll done() each frame so the UI never blocks.
+class ThreadPool {
+public:
+    using TileFn = std::function<void(int tile, int worker)>;
+
+    ~ThreadPool();
+    // cpuOrder: logical processors to pin worker i to (cpuOrder[i % size]);
+    // empty = let the OS schedule.
+    void Resize(int threads, const std::vector<int>& cpuOrder);
+    void Start(int tileCount, TileFn fn);
+    bool Done() const { return remainingWorkers_.load(std::memory_order_acquire) == 0; }
+    double LastJobMs() const;
+    int Threads() const { return (int)workers_.size(); }
+
+    struct WorkerStats { int tiles = 0; double busyMs = 0; int cpu = -1; };
+    const std::vector<WorkerStats>& Stats() const { return stats_; }
+
+private:
+    void Stop();
+    void WorkerMain(int id, uint64_t seenGeneration);
+
+    std::vector<std::thread> workers_;
+    std::vector<WorkerStats> stats_;
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    uint64_t generation_ = 0;
+    bool quit_ = false;
+
+    TileFn fn_;
+    int tileCount_ = 0;
+    std::atomic<int> nextTile_{0};
+    std::atomic<int> remainingWorkers_{0};
+    int64_t startTicks_ = 0;
+    std::atomic<int64_t> endTicks_{0};
+};

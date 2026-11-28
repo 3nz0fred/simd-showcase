@@ -1,0 +1,44 @@
+#pragma once
+#include <d3d11.h>
+#include <vector>
+#include <cstdint>
+
+// D3D11 compute-shader Mandelbrot. One GPU thread per pixel; asynchronous like
+// the CPU path: Begin() dispatches, Poll() returns true once timings and the
+// per-group iteration sums are back.
+class GpuFractal {
+public:
+    bool Init(ID3D11Device* dev, ID3D11DeviceContext* ctx);
+    void Shutdown();
+    bool SupportsDoubles() const { return doubles_; }
+    bool Ok() const { return csF_ != nullptr; }
+
+    bool Begin(double cx, double cy, double scale, int width, int height, int maxIter, bool fp64);
+    bool Poll(double& gpuMs, uint64_t& iterations);
+    bool Busy() const { return busy_; }
+
+    ID3D11ShaderResourceView* Srv() const { return srv_; }
+    int Width() const { return w_; }
+    int Height() const { return h_; }
+
+private:
+    bool Resize(int w, int h);
+
+    ID3D11Device* dev_ = nullptr;
+    ID3D11DeviceContext* ctx_ = nullptr;
+    ID3D11ComputeShader* csF_ = nullptr;
+    ID3D11ComputeShader* csD_ = nullptr;
+    ID3D11Buffer* cb_ = nullptr;
+    ID3D11Texture2D* tex_ = nullptr;
+    ID3D11UnorderedAccessView* uav_ = nullptr;
+    ID3D11ShaderResourceView* srv_ = nullptr;
+    ID3D11Buffer* sums_ = nullptr;
+    ID3D11UnorderedAccessView* sumsUav_ = nullptr;
+    ID3D11Buffer* sumsStaging_ = nullptr;
+    ID3D11Query* disjoint_ = nullptr;
+    ID3D11Query* tsBegin_ = nullptr;
+    ID3D11Query* tsEnd_ = nullptr;
+    bool doubles_ = false;
+    bool busy_ = false;
+    int w_ = 0, h_ = 0, groups_ = 0;
+};

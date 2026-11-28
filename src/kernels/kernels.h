@@ -1,0 +1,26 @@
+#pragma once
+// Shared kernel interface. Deliberately free of STL headers: this file is
+// included by translation units compiled with different /arch flags.
+#include <stdint.h>
+
+struct FractalParams {
+    double cx, cy;      // view centre in the complex plane
+    double scale;       // complex units per pixel
+    int width, height;  // full image size in pixels
+    int maxIter;        // iteration cap (<= 65535)
+    int unroll;         // independent vector chains interleaved per loop (1, 2 or 4)
+};
+
+// Computes iteration counts for the rectangle [x0, x0+w) x [y0, y0+h) into
+// `iters`, which is the full image (row stride = params.width).
+using KernelFn = void (*)(const FractalParams& p, int x0, int y0, int w, int h, uint16_t* iters);
+
+void kernel_scalar (const FractalParams&, int, int, int, int, uint16_t*);
+void kernel_mmx    (const FractalParams&, int, int, int, int, uint16_t*);
+void kernel_sse    (const FractalParams&, int, int, int, int, uint16_t*);
+void kernel_sse2   (const FractalParams&, int, int, int, int, uint16_t*);
+void kernel_avx    (const FractalParams&, int, int, int, int, uint16_t*);
+void kernel_avx2   (const FractalParams&, int, int, int, int, uint16_t*);
+void kernel_avx512 (const FractalParams&, int, int, int, int, uint16_t*);
+void kernel_avx10_1(const FractalParams&, int, int, int, int, uint16_t*);
+void kernel_avx10_2(const FractalParams&, int, int, int, int, uint16_t*);

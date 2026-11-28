@@ -1,0 +1,117 @@
+#pragma once
+#include <d3d11.h>
+#include <atomic>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "badges.h"
+#include "cpu_features.h"
+#include "gpu_fractal.h"
+#include "thread_pool.h"
+#include "tiers.h"
+
+class App {
+public:
+    bool Init(ID3D11Device* dev, ID3D11DeviceContext* ctx, const BadgeFonts& fonts);
+    void Shutdown();
+    void Frame();   // between ImGui::NewFrame() and ImGui::Render()
+    // Demo/capture switches from the command line: --tier=AVX2 --tiles --gallery --bench --nowall
+    void ApplyArgs(const wchar_t* cmdLine);
+
+private:
+    enum class Job { Idle, Cpu, Gpu };
+    struct BenchItem { Tier tier; int threads; };
+    struct BenchResult { Tier tier; int threads; int unroll; double ms; double giter; };
+
+    // jobs
+    void PollJob();
+    void StartJob();
+    void StartCpuJob(Tier t, const FractalParams& p);
+    void UploadCpuImage();
+    void RecordResult(double ms, uint64_t iterations);
+    Tier ActiveTier() const;
+    void ApplyThreadSettings();
+
+    // UI
+    void HandleInput(float dt);
+    void DrawBackground();
+    void UiControls();
+    void UiStats();
+    void UiFeatureWall();
+    void UiBenchmark();
+    void UiGallery();
+
+    // benchmark
+    void BenchStart();
+    void BenchExport();
+    void BenchImport();
+
+    ID3D11Device* dev_ = nullptr;
+    ID3D11DeviceContext* ctx_ = nullptr;
+    CpuFeatures cpu_;
+    GpuFractal gpu_;
+    ThreadPool pool_;
+    BadgeAnimator badge_;
+
+    // settings
+    bool enabled_[kTierCount];
+    bool autoTier_ = true;
+    Tier manualTier_ = Tier::Scalar;
+    int threads_ = 1;
+    int pinMode_ = 0;       // 0 = OS, 1 = spread (one per core first), 2 = packed (SMT siblings adjacent)
+    int unroll_ = 2;
+    int maxIter_ = 512;
+    bool autoIter_ = true;
+    float resScale_ = 1.0f;
+    bool autoZoom_ = true;
+    float zoomSpeed_ = 0.35f;
+    bool showTiles_ = false;
+    bool showWall_ = true, showBench_ = false, showGallery_ = false;
+    int appliedThreads_ = -1, appliedPin_ = -1;
+
+    // view
+    double cx_ = -0.743643887037151, cy_ = 0.131825904205330, span_ = 3.5;
+    float winW_ = 1, winH_ = 1;
+
+    // current job
+    Job job_ = Job::Idle;
+    Tier jobTier_ = Tier::Scalar;
+    FractalParams jobParams_{};
+    int jobThreads_ = 1;
+    bool jobIsBench_ = false;
+    std::atomic<uint64_t> iterSum_{0};
+
+    // CPU image
+    std::vector<uint16_t> iters_;
+    std::vector<uint32_t> rgba_;
+    std::vector<uint8_t> tileOwner_, shownTileOwner_;
+    std::vector<uint32_t> lut_;
+    int lutIter_ = -1;
+    int tilesX_ = 0, tilesY_ = 0, shownTilesX_ = 0, shownTilesY_ = 0;
+    ID3D11Texture2D* cpuTex_ = nullptr;
+    ID3D11ShaderResourceView* cpuSrv_ = nullptr;
+    int cpuTexW_ = 0, cpuTexH_ = 0;
+    bool showingGpu_ = false;
+    Tier shownTier_ = Tier::Scalar;
+
+    // stats
+    double lastMs_ = 0, lastGiter_ = 0, lastMpix_ = 0;
+    std::vector<float> history_ = std::vector<float>(180, 0.0f);
+    int histPos_ = 0;
+    std::vector<ThreadPool::WorkerStats> lastWorkers_;
+
+    // benchmark
+    bool benchRunning_ = false;
+    bool benchSingleThread_ = true;
+    std::vector<BenchItem> benchQueue_;
+    size_t benchIdx_ = 0;
+    int benchRep_ = 0;
+    double benchBestMs_ = 0, benchBestGiter_ = 0;
+    std::vector<BenchResult> benchResults_;
+    std::string benchStatus_;
+    // imported: cpu brand -> tier -> best Giter/s (max threads)
+    std::map<std::string, std::map<int, double>> imported_;
+
+    float time_ = 0;
+};
