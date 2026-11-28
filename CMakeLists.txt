@@ -44,6 +44,12 @@ add_executable(simd_showcase WIN32
   src/thread_pool.cpp
   src/gpu_fractal.cpp
   src/gpu_d3d12.cpp
+  src/gpu_d3d9.cpp
+  src/gpu_d3d10.cpp
+  src/gpu_opengl.cpp
+  src/gpu_opencl.cpp
+  src/gpu_vulkan.cpp
+  src/gpu_hip.cpp
   src/gpu_cuda.cpp
   src/ext_lab.cpp
   src/badges.cpp

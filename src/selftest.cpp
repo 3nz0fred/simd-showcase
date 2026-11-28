@@ -47,8 +47,25 @@ int RunSelfTest()
     std::vector<uint16_t> ref(n), out(n);
     kernel_scalar(p, 0, 0, p.width, p.height, ref.data());
 
+    // --backend=NAME runs only that GPU backend (handy while developing one).
+    std::string only;
+    {
+        const std::wstring cl = GetCommandLineW();
+        const size_t at = cl.find(L"--backend=");
+        if (at != std::wstring::npos) {
+            const std::wstring v = cl.substr(at + 10, cl.find(L' ', at) - (at + 10));
+            for (wchar_t ch : v) only += (char)toupper((int)ch);
+        }
+    }
+    auto wanted = [&](const char* name) {
+        if (only.empty()) return true;
+        std::string up(name);
+        for (char& ch : up) ch = (char)toupper((unsigned char)ch);
+        return up == only;
+    };
+
     int failures = 0;
-    for (int i = 0; i < kTierCount; ++i) {
+    for (int i = 0; i < kTierCount && only.empty(); ++i) {
         const Tier t = (Tier)i;
         const TierInfo& ti = GetTier(t);
         if (!ti.kernel) continue;
@@ -83,7 +100,7 @@ int RunSelfTest()
 
     // 3DNow! can't run on anything modern; check its exact control flow via
     // the 1:1 SSE translation in k_3dnow.asm against the FP32 reference.
-    {
+    if (only.empty()) {
         std::vector<uint16_t> o(n, 0xFFFF);
         for (int y = 0; y < p.height; y += 37)
             for (int x = 0; x < p.width; x += 61)
@@ -98,8 +115,12 @@ int RunSelfTest()
 
     // GPU backends (D3D12 / CUDA) produce raw counts we can compare directly.
     Out("\n");
-    struct { const char* name; ComputeBackend* (*make)(); } backends[] = { { "D3D12", CreateD3D12Backend }, { "CUDA", CreateCudaBackend } };
+    struct { const char* name; ComputeBackend* (*make)(); } backends[] = {
+        { "D3D9", CreateD3D9Backend }, { "D3D10", CreateD3D10Backend }, { "D3D12", CreateD3D12Backend },
+        { "OpenGL", CreateOpenGLBackend }, { "OpenCL", CreateOpenCLBackend }, { "Vulkan", CreateVulkanBackend },
+        { "CUDA", CreateCudaBackend }, { "HIP", CreateHipBackend } };
     for (auto& b : backends) {
+        if (!wanted(b.name)) continue;
         std::unique_ptr<ComputeBackend> be(b.make());
         if (!be->Ok()) { Out("%-11s  skipped (%s)\n", b.name, be->Error().c_str()); continue; }
         for (bool fp64 : { false, true }) {
@@ -123,14 +144,15 @@ int RunSelfTest()
                 for (size_t k = 0; k < n && shown < 6; ++k)
                     if (counts[k] != r[k]) { Out("    pixel (%d,%d): got %u, expected %u\n", (int)(k % p.width), (int)(k / p.width), counts[k], r[k]); ++shown; }
             }
-            Out("%-5s %s   %8.3f ms   %6.3f%% pixels differ   %s   [%s]\n", b.name, fp64 ? "FP64" : "FP32", ms, pct,
+            Out("%-6s %s   %8.3f ms   %6.3f%% pixels differ   %s   [%s]\n", b.name, fp64 ? "FP64" : "FP32", ms, pct,
                 ok ? "OK" : "FAIL", be->DeviceName().c_str());
         }
     }
 
     // Extensions Lab: correctness of every supported oddball-extension test.
-    Out("\nExtensions Lab\n");
+    if (only.empty()) Out("\nExtensions Lab\n");
     for (const LabTest& t : LabTests()) {
+        if (!only.empty()) break;
         if (!t.supported(cpu)) { Out("  %-12s %-20s skipped\n", t.ext, t.name); continue; }
         const LabResult r = t.run();
         if (!r.verified) ++failures;

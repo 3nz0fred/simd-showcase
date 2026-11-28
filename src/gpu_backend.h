@@ -19,5 +19,34 @@ public:
     virtual bool Busy() const = 0;
 };
 
-ComputeBackend* CreateD3D12Backend();
-ComputeBackend* CreateCudaBackend();
+// A backend that reports why it can't run (missing driver, no device, ...).
+class UnavailableBackend final : public ComputeBackend {
+public:
+    explicit UnavailableBackend(std::string why) : error_(std::move(why)) {}
+    bool Ok() const override { return false; }
+    bool SupportsFp64() const override { return false; }
+    const std::string& DeviceName() const override { return name_; }
+    const std::string& Error() const override { return error_; }
+    bool Begin(double, double, double, int, int, int, bool) override { return false; }
+    bool Poll(double&, const uint32_t*&) override { return false; }
+    bool Busy() const override { return false; }
+private:
+    std::string name_, error_;
+};
+
+// Factories. Each returns a backend whose Ok() is false (with Error() set) when
+// the API, driver or device isn't available - they never throw or crash.
+ComputeBackend* CreateD3D9Backend();    // gpu_d3d9.cpp   - ps_3_0 pixel shader, FP32 only
+ComputeBackend* CreateD3D10Backend();   // gpu_d3d10.cpp  - ps_4_0 pixel shader, FP32 only
+ComputeBackend* CreateD3D12Backend();   // gpu_d3d12.cpp
+ComputeBackend* CreateOpenGLBackend();  // gpu_opengl.cpp - GL 4.3 compute shader
+ComputeBackend* CreateOpenCLBackend();  // gpu_opencl.cpp
+ComputeBackend* CreateVulkanBackend();  // gpu_vulkan.cpp - hand-assembled SPIR-V
+ComputeBackend* CreateCudaBackend();    // gpu_cuda.cpp   - hand-written PTX
+ComputeBackend* CreateHipBackend();     // gpu_hip.cpp    - AMD HIP + hipRTC
+
+// Kernel contract every backend must match (see the PTX in gpu_cuda.cpp):
+//   cr = cx + (x - width/2) * scale;  ci = cy - (y - height/2) * scale
+//   z = 0; for i < maxIter: if (zr^2 + zi^2 > 4) break; zi = 2 zr zi + ci; zr = zr^2 - zi^2 + cr
+//   counts[y * width + x] = i
+// fp64 = false must use FP32 for everything (including the coordinates).

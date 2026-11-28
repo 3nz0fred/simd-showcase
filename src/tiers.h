@@ -4,12 +4,17 @@
 
 enum class Tier : int {
     Scalar, MMX, AMD3DNow, SSE, SSE2, SSE3, SSE41, AVX, FMA4, AVX2, AVX512VL, AVX512, AVX10_1, AVX10_2,
-    D3D11FP32, D3D11FP64, D3D12FP32, D3D12FP64, CudaFP32, CudaFP64,
+    D3D9FP32, D3D10FP32, D3D11FP32, D3D11FP64, D3D12FP32, D3D12FP64,
+    OpenGLFP32, OpenGLFP64, OpenCLFP32, OpenCLFP64, VulkanFP32, VulkanFP64,
+    CudaFP32, CudaFP64, HipFP32, HipFP64,
     Count
 };
 constexpr int kTierCount = (int)Tier::Count;
 
-enum class GpuApi { None, D3D11, D3D12, Cuda };
+// GPU APIs. D3D11 renders straight into a texture; every other API is a
+// ComputeBackend that returns raw iteration counts (see gpu_backend.h).
+enum class GpuApi { None, D3D9, D3D10, D3D11, D3D12, OpenGL, OpenCL, Vulkan, Cuda, Hip, Count };
+constexpr int kGpuApiCount = (int)GpuApi::Count;
 
 struct TierInfo {
     Tier tier;
@@ -24,15 +29,16 @@ struct TierInfo {
     const char* features[4]; // feature-wall chips this tier exercises
 };
 
-// What the GPU backends report about themselves.
+// What the GPU backends report about themselves, indexed by GpuApi.
 struct GpuCaps {
-    bool d3d11 = false, d3d11Fp64 = false;
-    bool d3d12 = false, d3d12Fp64 = false;
-    bool cuda = false;       // CUDA always has FP64
+    bool ok[kGpuApiCount] = {};
+    bool fp64[kGpuApiCount] = {};
+    bool Has(GpuApi a) const { return ok[(int)a]; }
 };
 
 const TierInfo& GetTier(Tier t);
 bool TierSupported(Tier t, const CpuFeatures& f, const GpuCaps& g);
 GpuApi TierGpuApi(Tier t);
+bool TierIsFp64Gpu(Tier t);
+const char* GpuApiName(GpuApi a);
 inline bool IsGpuTier(Tier t) { return TierGpuApi(t) != GpuApi::None; }
-inline bool TierIsFp64Gpu(Tier t) { return t == Tier::D3D11FP64 || t == Tier::D3D12FP64 || t == Tier::CudaFP64; }

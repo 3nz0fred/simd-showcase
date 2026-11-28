@@ -423,15 +423,50 @@ void DrawBadge(ImDrawList* dl, Tier t, ImVec2 c, float s, float A, float shine, 
         Lanes(dl, lanesAt, s, 4, Col(255, 140, 40), Col(50, 10, 10), time, A, 12);
     } break;
 
+    case Tier::D3D9FP32:  case Tier::D3D10FP32:
     case Tier::D3D11FP32: case Tier::D3D11FP64:
     case Tier::D3D12FP32: case Tier::D3D12FP64:
+    case Tier::OpenGLFP32: case Tier::OpenGLFP64:
+    case Tier::OpenCLFP32: case Tier::OpenCLFP64:
+    case Tier::VulkanFP32: case Tier::VulkanFP64:
+    case Tier::HipFP32:   case Tier::HipFP64:
     case Tier::CudaFP32:  case Tier::CudaFP64: {
         const GpuApi api = TierGpuApi(t);
         const bool dbl = TierIsFp64Gpu(t);
         ImU32 accent, bg0, bg1, txtTop, txtBot;
         const char* label; const char* caption;
         float cellSize = 7, gap = 2;
-        if (api == GpuApi::D3D11) {
+        const char* tag = dbl ? "FP64" : "FP32";
+        if (api == GpuApi::D3D9) {
+            accent = Col(255, 120, 200); bg0 = Col(34, 8, 30); bg1 = Col(12, 2, 10);
+            txtTop = Col(255, 235, 250); txtBot = Col(255, 120, 200);
+            label = "D3D9"; caption = "PIXEL SHADER 3.0  \xC2\xB7  FULL-SCREEN QUAD  \xC2\xB7  2002"; tag = "PS3";
+            cellSize = 16; gap = 1;   // big chunky "pixels"
+        } else if (api == GpuApi::D3D10) {
+            accent = Col(255, 170, 60); bg0 = Col(36, 20, 6); bg1 = Col(14, 7, 2);
+            txtTop = Col(255, 245, 225); txtBot = Col(255, 170, 60);
+            label = "D3D10"; caption = "UNIFIED SHADERS  \xC2\xB7  PIXEL SHADER 4.0  \xC2\xB7  2006"; tag = "PS4";
+            cellSize = 12; gap = 2;
+        } else if (api == GpuApi::OpenGL) {
+            accent = Col(90, 160, 255); bg0 = Col(8, 18, 40); bg1 = Col(3, 7, 18);
+            txtTop = Col(230, 240, 255); txtBot = Col(90, 160, 255);
+            label = "OpenGL"; caption = "GLSL 4.3 COMPUTE  \xC2\xB7  DRIVER-COMPILED";
+        } else if (api == GpuApi::OpenCL) {
+            accent = Col(255, 90, 90); bg0 = Col(38, 8, 8); bg1 = Col(14, 3, 3);
+            txtTop = Col(255, 235, 235); txtBot = Col(255, 90, 90);
+            label = "OpenCL"; caption = "OPENCL C  \xC2\xB7  RUNTIME BUILD  \xC2\xB7  ANY VENDOR";
+            cellSize = 10; gap = 3;
+        } else if (api == GpuApi::Vulkan) {
+            accent = Col(230, 40, 60); bg0 = Col(30, 6, 10); bg1 = Col(10, 2, 4);
+            txtTop = Col(255, 230, 235); txtBot = Col(230, 60, 80);
+            label = "Vulkan"; caption = "HAND-ASSEMBLED SPIR-V  \xC2\xB7  NO SDK";
+            cellSize = 8; gap = 2;
+        } else if (api == GpuApi::Hip) {
+            accent = Col(255, 80, 40); bg0 = Col(34, 10, 4); bg1 = Col(12, 3, 1);
+            txtTop = Col(255, 236, 225); txtBot = Col(255, 100, 50);
+            label = "HIP"; caption = "AMD ROCm  \xC2\xB7  hipRTC  \xC2\xB7  MANTLE'S HEIRS";
+            cellSize = 11; gap = 3;
+        } else if (api == GpuApi::D3D11) {
             accent = Col(32, 224, 160); bg0 = Col(4, 26, 20); bg1 = Col(2, 12, 9);
             txtTop = Col(220, 255, 240); txtBot = Col(40, 220, 150);
             label = "D3D11"; caption = "DIRECT3D 11 COMPUTE  \xC2\xB7  ONE THREAD PER PIXEL";
@@ -468,7 +503,7 @@ void DrawBadge(ImDrawList* dl, Tier t, ImVec2 c, float s, float A, float shine, 
         const ImVec2 ta(b.x - 122 * s, c.y - 32 * s), tb(b.x - 22 * s, c.y + 6 * s);
         dl->AddRectFilled(ta, tb, WithAlpha(accent, A), 6 * s);
         TextStyle t2; t2.depth = 0; t2.bevel = false; t2.font = g_fonts.heavy; t2.size = 26 * s; t2.top = t2.bottom = bg1;
-        FancyText(dl, ImVec2((ta.x + tb.x) * 0.5f, (ta.y + tb.y) * 0.5f), dbl ? "FP64" : "FP32", t2, A);
+        FancyText(dl, ImVec2((ta.x + tb.x) * 0.5f, (ta.y + tb.y) * 0.5f), tag, t2, A);
         Caption(dl, ImVec2(c.x, capY), caption, 14 * s, WithAlpha(txtTop, 0.85f), A);
     } break;
 
@@ -499,6 +534,12 @@ ImU32 TierAccent(Tier t)
     case Tier::AVX512:    return IM_COL32(236, 72, 200, 255);
     case Tier::AVX10_1:   return IM_COL32(120, 90, 255, 255);
     case Tier::AVX10_2:   return IM_COL32(255, 196, 40, 255);
+    case Tier::D3D9FP32:  return IM_COL32(255, 120, 200, 255);
+    case Tier::D3D10FP32: return IM_COL32(255, 170, 60, 255);
+    case Tier::OpenGLFP32: case Tier::OpenGLFP64: return IM_COL32(90, 160, 255, 255);
+    case Tier::OpenCLFP32: case Tier::OpenCLFP64: return IM_COL32(255, 90, 90, 255);
+    case Tier::VulkanFP32: case Tier::VulkanFP64: return IM_COL32(230, 50, 70, 255);
+    case Tier::HipFP32:   case Tier::HipFP64:   return IM_COL32(255, 100, 50, 255);
     case Tier::D3D11FP32: case Tier::D3D11FP64: return IM_COL32(32, 224, 160, 255);
     case Tier::D3D12FP32: case Tier::D3D12FP64: return IM_COL32(150, 120, 255, 255);
     case Tier::CudaFP32:  case Tier::CudaFP64:  return IM_COL32(170, 230, 40, 255);

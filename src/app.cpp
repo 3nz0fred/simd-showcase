@@ -29,7 +29,9 @@ uint32_t Palette(int i)
 }
 
 // Tier priority for "auto" mode, best first.
-const Tier kAutoOrder[] = { Tier::CudaFP64, Tier::D3D12FP64, Tier::D3D11FP64, Tier::CudaFP32, Tier::D3D12FP32, Tier::D3D11FP32,
+const Tier kAutoOrder[] = { Tier::CudaFP64, Tier::HipFP64, Tier::VulkanFP64, Tier::D3D12FP64, Tier::OpenCLFP64, Tier::OpenGLFP64, Tier::D3D11FP64,
+                            Tier::CudaFP32, Tier::HipFP32, Tier::VulkanFP32, Tier::D3D12FP32, Tier::OpenCLFP32, Tier::OpenGLFP32, Tier::D3D11FP32,
+                            Tier::D3D10FP32, Tier::D3D9FP32,
                             Tier::AVX10_2, Tier::AVX10_1, Tier::AVX512, Tier::AVX512VL, Tier::AVX2, Tier::FMA4, Tier::AVX,
                             Tier::SSE41, Tier::SSE3, Tier::SSE2, Tier::SSE, Tier::MMX, Tier::Scalar };
 // Number-key shortcuts 1..9, 0
@@ -63,13 +65,17 @@ bool App::Init(ID3D11Device* dev, ID3D11DeviceContext* ctx, const BadgeFonts& fo
     Badges_SetFonts(fonts);
     cpu_ = DetectCpu();
     gpu_.Init(dev, ctx);
-    d3d12_.reset(CreateD3D12Backend());
-    cuda_.reset(CreateCudaBackend());
-    caps_.d3d11 = gpu_.Ok();
-    caps_.d3d11Fp64 = gpu_.SupportsDoubles();
-    caps_.d3d12 = d3d12_->Ok();
-    caps_.d3d12Fp64 = d3d12_->Ok() && d3d12_->SupportsFp64();
-    caps_.cuda = cuda_->Ok();
+    static ComputeBackend* (*const factories[kGpuApiCount])() = {
+        nullptr, CreateD3D9Backend, CreateD3D10Backend, nullptr, CreateD3D12Backend,
+        CreateOpenGLBackend, CreateOpenCLBackend, CreateVulkanBackend, CreateCudaBackend, CreateHipBackend };
+    for (int i = 0; i < kGpuApiCount; ++i) {
+        if (!factories[i]) continue;
+        backends_[i].reset(factories[i]());
+        caps_.ok[i] = backends_[i]->Ok();
+        caps_.fp64[i] = backends_[i]->Ok() && backends_[i]->SupportsFp64();
+    }
+    caps_.ok[(int)GpuApi::D3D11] = gpu_.Ok();
+    caps_.fp64[(int)GpuApi::D3D11] = gpu_.Ok() && gpu_.SupportsDoubles();
     labResults_.resize(LabTests().size());
     InitHardwareCards();
     for (int i = 0; i < kTierCount; ++i) enabled_[i] = !IsGpuTier((Tier)i);
@@ -116,9 +122,8 @@ void App::InitHardwareCards()
         f->Release();
     }
     std::string apis;
-    if (caps_.d3d11) apis += "D3D11";
-    if (caps_.d3d12) apis += apis.empty() ? "D3D12" : "  \xC2\xB7  D3D12";
-    if (caps_.cuda) apis += apis.empty() ? "CUDA" : "  \xC2\xB7  CUDA";
+    for (int i = 1; i < kGpuApiCount; ++i)
+        if (caps_.ok[i]) apis += (apis.empty() ? "" : " \xC2\xB7 ") + std::string(GpuApiName((GpuApi)i));
     gpuCard_.apis = apis;
 }
 
@@ -155,7 +160,9 @@ void App::ApplyArgs(const wchar_t* cmd)
         static const struct { const wchar_t* alias; Tier t; } aliases[] = {
             { L"D3D11", Tier::D3D11FP32 }, { L"D3D11-64", Tier::D3D11FP64 }, { L"D3D12", Tier::D3D12FP32 },
             { L"D3D12-64", Tier::D3D12FP64 }, { L"CUDA", Tier::CudaFP32 }, { L"CUDA-64", Tier::CudaFP64 },
-            { L"AVX512VL", Tier::AVX512VL } };
+            { L"AVX512VL", Tier::AVX512VL }, { L"D3D9", Tier::D3D9FP32 }, { L"D3D10", Tier::D3D10FP32 },
+            { L"OPENGL", Tier::OpenGLFP32 }, { L"OPENGL-64", Tier::OpenGLFP64 }, { L"OPENCL", Tier::OpenCLFP32 }, { L"OPENCL-64", Tier::OpenCLFP64 },
+            { L"VULKAN", Tier::VulkanFP32 }, { L"VULKAN-64", Tier::VulkanFP64 }, { L"HIP", Tier::HipFP32 }, { L"HIP-64", Tier::HipFP64 } };
         for (auto& a : aliases) if (v == a.alias) { manualTier_ = a.t; autoTier_ = false; }
     }
     if (s.find(L"--tiles") != std::wstring::npos) showTiles_ = true;
@@ -185,11 +192,9 @@ Tier App::ActiveTier() const
 
 ComputeBackend* App::BackendFor(Tier t) const
 {
-    switch (TierGpuApi(t)) {
-    case GpuApi::D3D12: return d3d12_.get();
-    case GpuApi::Cuda:  return cuda_.get();
-    default:            return nullptr;
-    }
+    const GpuApi api = TierGpuApi(t);
+    if (api == GpuApi::None || api == GpuApi::D3D11) return nullptr;
+    return backends_[(int)api].get();
 }
 
 void App::ApplyThreadSettings()

@@ -44,6 +44,13 @@ static const TierInfo kTiers[kTierCount] = {
     { Tier::AVX10_2, "AVX10.2", "2026", "Intel", "8 x FP64",  "FP64",
       "Adds saturating converts, minmax and more. Uses VCVTTPD2QQS for counters.",
       kernel_avx10_2, 1e-16, { "AVX10", "AVX10/512" } },
+    // GPU tiers. Graphics-pipeline APIs (D3D9, D3D10) run the kernel in a pixel shader.
+    { Tier::D3D9FP32,  "D3D9 PS3",   "2002", "GPU", "pixel shader 3.0", "FP32",
+      "Direct3D 9: no compute shaders, so the fractal runs in a ps_3_0 pixel shader on a full-screen quad.",
+      nullptr, 1.2e-7, {} },
+    { Tier::D3D10FP32, "D3D10 PS4",  "2006", "GPU", "pixel shader 4.0", "FP32",
+      "Direct3D 10: unified shaders and integer maths, still no compute - a ps_4_0 pixel shader writes counts to an R32_UINT target.",
+      nullptr, 1.2e-7, {} },
     { Tier::D3D11FP32, "D3D11 FP32", "2009", "GPU", "1000s x FP32", "FP32",
       "Direct3D 11 compute shader, one GPU thread per pixel, single precision.",
       nullptr, 1.2e-7, {} },
@@ -56,28 +63,84 @@ static const TierInfo kTiers[kTierCount] = {
     { Tier::D3D12FP64, "D3D12 FP64", "2015", "GPU", "1000s x FP64", "FP64",
       "Direct3D 12 in double precision.",
       nullptr, 1e-16, {} },
+    { Tier::OpenGLFP32, "OpenGL FP32", "2012", "GPU", "1000s x FP32", "FP32",
+      "OpenGL 4.3 compute shader in GLSL, compiled by the driver at runtime.",
+      nullptr, 1.2e-7, {} },
+    { Tier::OpenGLFP64, "OpenGL FP64", "2012", "GPU", "1000s x FP64", "FP64",
+      "The GLSL kernel with ARB_gpu_shader_fp64 doubles.",
+      nullptr, 1e-16, {} },
+    { Tier::OpenCLFP32, "OpenCL FP32", "2009", "GPU", "1000s x FP32", "FP32",
+      "OpenCL C kernel built by the vendor's ICD at runtime - the cross-vendor compute API.",
+      nullptr, 1.2e-7, {} },
+    { Tier::OpenCLFP64, "OpenCL FP64", "2009", "GPU", "1000s x FP64", "FP64",
+      "The OpenCL kernel with cl_khr_fp64 doubles.",
+      nullptr, 1e-16, {} },
+    { Tier::VulkanFP32, "Vulkan FP32", "2016", "GPU", "1000s x FP32", "FP32",
+      "Vulkan compute with hand-assembled SPIR-V - no SDK, no shader compiler. Vulkan grew out of AMD's Mantle.",
+      nullptr, 1.2e-7, {} },
+    { Tier::VulkanFP64, "Vulkan FP64", "2016", "GPU", "1000s x FP64", "FP64",
+      "The SPIR-V kernel with the Float64 capability.",
+      nullptr, 1e-16, {} },
     { Tier::CudaFP32, "CUDA FP32", "2007", "GPU", "1000s x FP32", "FP32",
       "Hand-written PTX, JIT-compiled by the NVIDIA driver at startup. No CUDA toolkit needed.",
       nullptr, 1.2e-7, {} },
     { Tier::CudaFP64, "CUDA FP64", "2007", "GPU", "1000s x FP64", "FP64",
       "The PTX kernel in double precision.",
       nullptr, 1e-16, {} },
+    { Tier::HipFP32, "HIP FP32", "2016", "GPU", "1000s x FP32", "FP32",
+      "AMD's CUDA-style API (ROCm). Kernel compiled at runtime with hipRTC when AMD's HIP runtime is installed.",
+      nullptr, 1.2e-7, {} },
+    { Tier::HipFP64, "HIP FP64", "2016", "GPU", "1000s x FP64", "FP64",
+      "The HIP kernel in double precision.",
+      nullptr, 1e-16, {} },
 };
 
 const TierInfo& GetTier(Tier t) { return kTiers[(int)t]; }
 
+static_assert(sizeof(kTiers) / sizeof(kTiers[0]) == kTierCount, "tier table out of sync with enum");
+
 GpuApi TierGpuApi(Tier t)
 {
     switch (t) {
+    case Tier::D3D9FP32:  return GpuApi::D3D9;
+    case Tier::D3D10FP32: return GpuApi::D3D10;
     case Tier::D3D11FP32: case Tier::D3D11FP64: return GpuApi::D3D11;
     case Tier::D3D12FP32: case Tier::D3D12FP64: return GpuApi::D3D12;
+    case Tier::OpenGLFP32: case Tier::OpenGLFP64: return GpuApi::OpenGL;
+    case Tier::OpenCLFP32: case Tier::OpenCLFP64: return GpuApi::OpenCL;
+    case Tier::VulkanFP32: case Tier::VulkanFP64: return GpuApi::Vulkan;
     case Tier::CudaFP32:  case Tier::CudaFP64:  return GpuApi::Cuda;
+    case Tier::HipFP32:   case Tier::HipFP64:   return GpuApi::Hip;
     default: return GpuApi::None;
+    }
+}
+
+bool TierIsFp64Gpu(Tier t)
+{
+    switch (t) {
+    case Tier::D3D11FP64: case Tier::D3D12FP64: case Tier::OpenGLFP64: case Tier::OpenCLFP64:
+    case Tier::VulkanFP64: case Tier::CudaFP64: case Tier::HipFP64: return true;
+    default: return false;
+    }
+}
+
+const char* GpuApiName(GpuApi a)
+{
+    switch (a) {
+    case GpuApi::D3D9: return "D3D9";     case GpuApi::D3D10: return "D3D10";   case GpuApi::D3D11: return "D3D11";
+    case GpuApi::D3D12: return "D3D12";   case GpuApi::OpenGL: return "OpenGL"; case GpuApi::OpenCL: return "OpenCL";
+    case GpuApi::Vulkan: return "Vulkan"; case GpuApi::Cuda: return "CUDA";     case GpuApi::Hip: return "HIP";
+    default: return "";
     }
 }
 
 bool TierSupported(Tier t, const CpuFeatures& f, const GpuCaps& g)
 {
+    const GpuApi api = TierGpuApi(t);
+    if (api != GpuApi::None) {
+        const int i = (int)api;
+        return g.ok[i] && (!TierIsFp64Gpu(t) || g.fp64[i]);
+    }
     switch (t) {
     case Tier::Scalar:    return true;
     case Tier::MMX:       return f.mmx;
@@ -93,12 +156,6 @@ bool TierSupported(Tier t, const CpuFeatures& f, const GpuCaps& g)
     case Tier::AVX512:    return f.avx512f && f.avx512cd && f.avx512dq && f.avx512bw && f.avx512vl;
     case Tier::AVX10_1:   return f.avx10 && f.avx10Version >= 1 && f.avx10_512;
     case Tier::AVX10_2:   return f.avx10 && f.avx10Version >= 2;
-    case Tier::D3D11FP32: return g.d3d11;
-    case Tier::D3D11FP64: return g.d3d11 && g.d3d11Fp64;
-    case Tier::D3D12FP32: return g.d3d12;
-    case Tier::D3D12FP64: return g.d3d12 && g.d3d12Fp64;
-    case Tier::CudaFP32:
-    case Tier::CudaFP64:  return g.cuda;
     default:              return false;
     }
 }

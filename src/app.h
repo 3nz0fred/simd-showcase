@@ -70,7 +70,7 @@ private:
     ID3D11DeviceContext* ctx_ = nullptr;
     CpuFeatures cpu_;
     GpuFractal gpu_;
-    std::unique_ptr<ComputeBackend> d3d12_, cuda_;
+    std::unique_ptr<ComputeBackend> backends_[kGpuApiCount];   // all but D3D11 (gpu_)
     GpuCaps caps_;
     double extKernelMs_ = 0;
     CpuCardData cpuCard_;

@@ -22,6 +22,11 @@ const char* TierGlyph(Tier t)
     case Tier::SSE41: return "4.1";    case Tier::AVX: return "AVX";    case Tier::FMA4: return "F4";
     case Tier::AVX2: return "AV2";     case Tier::AVX512VL: return "VL";   case Tier::AVX512: return "512";
     case Tier::AVX10_1: return "10.1"; case Tier::AVX10_2: return "10.2";
+    case Tier::D3D9FP32: return "9";      case Tier::D3D10FP32: return "10";
+    case Tier::OpenGLFP32: case Tier::OpenGLFP64: return "GL";
+    case Tier::OpenCLFP32: case Tier::OpenCLFP64: return "CL";
+    case Tier::VulkanFP32: case Tier::VulkanFP64: return "VK";
+    case Tier::HipFP32: case Tier::HipFP64: return "HIP";
     case Tier::D3D11FP32: case Tier::D3D11FP64: return "11";
     case Tier::D3D12FP32: case Tier::D3D12FP64: return "12";
     case Tier::CudaFP32: case Tier::CudaFP64: return "CU";
@@ -79,7 +84,7 @@ void App::DrawHardwareCards(float width, bool reflection)
         fx.reflection = reflection;
         const float shine = hov ? std::fmod(time_ * 0.8f, 1.4f) : -1;
         if (i == 0) DrawCpuCard(dl, cpuCard_, c, s, 1.0f, shine, time_, fx);
-        else DrawGpuCard(dl, gpuCard_, c, s, caps_.d3d11 ? 1.0f : 0.4f, shine, time_, fx);
+        else DrawGpuCard(dl, gpuCard_, c, s, caps_.Has(GpuApi::D3D11) ? 1.0f : 0.4f, shine, time_, fx);
         if (hov) {
             if (i == 0) ImGui::SetTooltip("%s\n%d cores, %d threads, %d L3 domains%s\nCores light up with each thread's share of the last frame.",
                                           cpu_.brand.c_str(), cpu_.physicalCores, (int)cpu_.logical.size(), cpu_.l3Groups,
@@ -109,7 +114,7 @@ void App::UiControls()
         ImGui::SetCursorPos(back);
     }
     DrawHardwareCards(ImGui::GetContentRegionAvail().x, false);
-    if (!caps_.cuda) Glass::Secondary("CUDA unavailable: %s", cuda_->Error().c_str());
+
 
     Glass::Section("ACCELERATOR");
     Glass::ToggleRow("Automatic: best enabled", &autoTier_, true, "Picks the fastest mode you've left switched on (A)");
