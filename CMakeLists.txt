@@ -65,6 +65,8 @@ add_executable(simd_showcase WIN32
   src/selftest.cpp
   src/shader_cache.cpp
   src/startup.cpp
+  src/logo.cpp
+  src/logo_export.cpp
   ${CMAKE_BINARY_DIR}/generated/version.rc
   ${KERNEL_SOURCES}
   ${IMGUI_DIR}/imgui.cpp
@@ -92,3 +94,6 @@ set_source_files_properties(src/kernels/k_avx512.cpp  PROPERTIES COMPILE_OPTIONS
 set_source_files_properties(src/kernels/k_avx10_1.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX10.1")
 set_source_files_properties(src/kernels/k_avx10_2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX10.2")
 
+
+# Re-embed the icon when the .ico changes.
+set_source_files_properties(${CMAKE_BINARY_DIR}/generated/version.rc PROPERTIES OBJECT_DEPENDS ${CMAKE_SOURCE_DIR}/resources/app.ico)

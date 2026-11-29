@@ -16,6 +16,7 @@
 #include "glass_ui.h"
 #include "imgui.h"
 #include "imgui_internal.h"
+#include "logo.h"
 #include "shader_cache.h"
 #include "updater.h"
 #include "version.h"
@@ -385,13 +386,21 @@ void App::UiSettings()
 
     // ------------------------------------------------------------------ About
     if (settingsTab_ == 3) {
+        const float logoPx = Glass::Em() * 4.6f;
+        const ImVec2 logoPos = ImGui::GetCursorScreenPos();
+        ImGui::Dummy(ImVec2(logoPx, logoPx));
+        DrawAppLogo(ImGui::GetWindowDrawList(), ImVec2(logoPos.x + logoPx * 0.5f, logoPos.y + logoPx * 0.5f), logoPx,
+                    (float)ImGui::GetTime() + 0.001f, AppLogoDetailForPixels(logoPx));
+        ImGui::SameLine();
+        ImGui::BeginGroup();
         ImGui::PushFont(Glass::GetFonts().black, ImGui::GetStyle().FontSizeBase * 1.9f);
         ImGui::TextUnformatted("SIMD Showcase");
         ImGui::PopFont();
-        Glass::Secondary("MMX to AVX10, nine GPU APIs, tensor cores down to FP4, and a music visualizer, all in one exe.");
         Glass::Capsule("v" SIMD_SHOWCASE_VERSION, Glass::kBlue, true); ImGui::SameLine();
         Glass::Capsule(SIMD_SHOWCASE_GIT_HASH, IM_COL32(200, 200, 210, 255)); ImGui::SameLine();
         Glass::Capsule("Built " __DATE__, IM_COL32(200, 200, 210, 255));
+        ImGui::EndGroup();
+        Glass::Secondary("MMX to AVX10, nine GPU APIs, tensor cores down to FP4, and a music visualizer, all in one exe.");
 
         Glass::Section("THIS MACHINE");
         {

@@ -2,6 +2,7 @@ build/
 *.ini
 .claude/
 *.png
+!resources/*.png
 selftest.txt
 updatetest.txt
 tensorlab.txt

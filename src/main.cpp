@@ -17,6 +17,8 @@
 #include "shader_cache.h"
 #include "startup.h"
 #include "version.h"
+#include "app_icon.h"
+#include "logo.h"
 
 #include <wincodec.h>
 #include <string>
@@ -169,12 +171,16 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
     if (cmdLine && std::wcsstr(cmdLine, L"--audiotest")) return RunAudioSelfTest();
     if (cmdLine && std::wcsstr(cmdLine, L"--tensorlab")) return RunTensorLabSelfTest();
     if (cmdLine && std::wcsstr(cmdLine, L"--updatetest")) return Updater::RunUpdaterSelfTest();
+    if (cmdLine && std::wcsstr(cmdLine, L"--rendericon=")) return RenderLogoIcons(std::wcsstr(cmdLine, L"--rendericon=") + 13);   // offscreen: writes the PNGs and app.ico
 
     ImGui_ImplWin32_EnableDpiAwareness();   // before any window exists (Startup::Begin creates hidden ones)
     Startup::Begin(useCache);   // GPU backends compile their shaders on worker threads from here on
     const float dpi = ImGui_ImplWin32_GetDpiScaleForMonitor(MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY));
 
-    WNDCLASSEXW wc = { sizeof(wc), CS_CLASSDC, WndProc, 0, 0, inst, nullptr, LoadCursor(nullptr, IDC_ARROW), nullptr, nullptr, L"SimdShowcase", nullptr };
+    // Taskbar / Alt-Tab icon and title-bar icon, picked from the multi-size .ico embedded in the exe.
+    HICON bigIcon = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(IDI_APPICON), IMAGE_ICON, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR);
+    HICON smallIcon = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(IDI_APPICON), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
+    WNDCLASSEXW wc = { sizeof(wc), CS_CLASSDC, WndProc, 0, 0, inst, bigIcon, LoadCursor(nullptr, IDC_ARROW), nullptr, nullptr, L"SimdShowcase", smallIcon };
     RegisterClassExW(&wc);
     const std::string ver = SIMD_SHOWCASE_VERSION;
     const std::wstring title = L"SIMD Showcase v" + std::wstring(ver.begin(), ver.end()) + L" - MMX to AVX10 + GPU";
