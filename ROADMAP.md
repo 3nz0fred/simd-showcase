@@ -32,7 +32,6 @@ them off or move them to "Done" when they ship.
 - [ ] P/E-core styling and the SMT-off hatching are untested on a hybrid Intel CPU.
 
 ### Low-precision formats
-- [ ] Verify block-scaled MXFP4/NVFP4 with varied per-block scales; the check uses uniform scales today.
 - [ ] Test the HIP shader cache on an AMD GPU.
 
 ## Done
@@ -44,3 +43,4 @@ _Moved here when shipped (see the changelog for details)._
 - [x] **GPU die view** with a Fans | Die switch; fans stay the default and the choice is remembered.
 - [x] **Parallel, cached shader compilation with a start-up splash.**
 - [x] **Blank frame when switching modes**, with the `--modeflip` stress test.
+- [x] **Block-scaled MXFP4/NVFP4 verified with varied per-block scales** (0.8.0); the check now proves the scale layout.
