@@ -331,6 +331,21 @@ void App::UiSettings()
         case Updater::State::Installing:  Glass::Capsule("Installing...", Glass::kYellow); break;
         case Updater::State::Error:       Glass::Capsule("Update failed", Glass::kRed, true); break;
         }
+        {   // Signature: known once the download has been checked (Ready), or when it failed (Error); before that, say what applies.
+            const bool nightly = updateChannel_ != 0;
+            using SS = Updater::SignatureStatus;
+            const SS ss = us.latest.signatureStatus;
+            if (us.state == Updater::State::Ready || (us.state == Updater::State::Error && ss == SS::Invalid)) {
+                if (ss == SS::Verified)         Glass::Capsule("Signed by the maintainer", Glass::kGreen, true);
+                else if (ss == SS::Invalid)     Glass::Capsule("Signature invalid", Glass::kRed, true);
+                else if (nightly)               Glass::Capsule("Unsigned nightly", Glass::kOrange, true);
+                else                            Glass::Capsule("Unsigned (older release, SHA-256 only)", Glass::kOrange, true);
+            } else if (us.state == Updater::State::Available) {
+                if (nightly) Glass::Secondary("Nightly builds are not signed; the download is checked against its SHA-256 digest only.");
+                else if (ss == SS::NotRequired) Glass::Secondary("This older release predates signing; it is checked against its SHA-256 digest only.");
+                else Glass::Secondary("The download's signature is checked against the maintainer's key before it can be installed.");
+            }
+        }
         if (!us.message.empty() && us.state != Updater::State::UpToDate) { ImGui::PushTextWrapPos(0); Glass::Secondary("%s", us.message.c_str()); ImGui::PopTextWrapPos(); }
         if (!us.lastChecked.empty()) Glass::Secondary("Last checked %s via %s", us.lastChecked.c_str(), Updater::AuthSource().c_str());
 

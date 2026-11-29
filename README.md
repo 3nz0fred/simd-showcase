@@ -108,7 +108,16 @@ The gear beside the version (or `S`) opens **Settings**: VSync, a frame-rate cap
 
 The app can update itself from this repository's releases. It checks at start-up (you can turn that off), shows an **Update available** chip, then downloads the release zip, verifies its SHA-256, swaps the files in and restarts. The old files are kept as `.old` until the next launch. Choose **Stable** for tagged releases or **Nightly** for the latest build of `main`.
 
+Stable releases from 0.9.0 on are also **signed**: each carries a `<zip>.sig` file (ECDSA P-256 over the zip's SHA-256) that the app checks against a public key built into it. A bad or missing signature refuses the install; older releases fall back to the digest alone, and the Nightly channel (built by CI) is unsigned by design and says so in Settings.
+
 The **checkboxes** are the on/off switches for each accelerator. Auto mode falls back to the best mode that is still enabled. **ILP interleave** runs 1, 2 or 4 independent vector chains per loop, which shows the difference between being latency-bound and throughput-bound. **Affinity** compares letting the OS schedule threads against pinning one thread per core first, or packing SMT siblings together.
+
+## Releasing
+
+1. Tag and push (`git tag vX.Y.Z; git push origin vX.Y.Z`), then wait for the release workflow to publish the zip.
+2. On your own machine run `.\scripts\Sign-Release.ps1 -Tag vX.Y.Z`. It downloads the zip, checks it against GitHub's digest, signs it with your private key and uploads `<zip>.sig`. `-VerifyOnly` re-checks a published release.
+
+One-time setup: `.\scripts\New-ReleaseKey.ps1` creates the keypair. The private key is saved outside the repo (default `%USERPROFILE%\.simd-showcase\release-signing.key`), DPAPI-encrypted for your Windows user, and never printed or sent to CI. Paste the generated public-key snippet into `src/release_key.h` and release a build with it. **Back the private key file up offline** (and note it only decrypts for this Windows user on this PC, so also keep a way to recreate it): if it is lost, existing installs can never verify a new release signed with a different key, and users must reinstall manually. Key rotation: add the new key to `kReleaseKeys` while keeping the old one.
 
 ## Cross-machine comparison
 
@@ -134,7 +143,7 @@ Replace `-<cpu>` with the flag for a CPU that has the feature (see `sde64 -help`
 | `--selftest` | Check every CPU and GPU kernel against reference images, write `selftest.txt` and exit (`--backend=NAME` tests one GPU API) |
 | `--tensorlab` | Run the Low-Precision Lab headless, write `tensorlab.txt` and exit |
 | `--audiotest` | Check audio capture and exit |
-| `--updatetest` | Check both update channels and exit (developer: `--download`, `--install`, `--pretend-version=X.Y.Z`) |
+| `--updatetest` | Check both update channels and exit (developer: `--download`, `--install`, `--pretend-version=X.Y.Z`; `--sigfile=F.sig --zipfile=F.zip` only verifies a local signature) |
 | `--tier=NAME` | Start in a mode, e.g. `AVX2`, `MMX`, `D3D11`, `CUDA` |
 | `--vis=N` | Start in visualizer scene N |
 | `--bench`, `--lab`, `--lowp`, `--gallery`, `--settings` | Open (and run) that panel; `--settingstab=0..3` picks a Settings tab |
