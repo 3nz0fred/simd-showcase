@@ -11,6 +11,11 @@ self-tests the exe, and publishes the release with this section as its notes.
 ## [Unreleased]
 
 ### Added
+- **App logo and icon.**
+  - The design is a glossy indigo chip with a chrome-to-neon rim. A Mandelbrot silhouette is sliced into cyan-to-pink SIMD lanes, above an 8-cell vector register.
+  - It is drawn procedurally, simplifies itself at small sizes, and animates with a sweeping glint on the About tab.
+  - The exe, window, taskbar and Alt-Tab now show it through a multi-size `resources/app.ico`. The README header uses it too.
+  - `--rendericon=DIR` re-exports the PNGs and the `.ico`.
 - **Signed releases.**
   - Stable releases from 0.9.0 on carry an ECDSA P-256 signature (`<zip>.sig`), made with a key that never touches CI. The updater checks it against a public key built into the app, through Windows CNG.
   - An unsigned or badly signed stable release is refused.

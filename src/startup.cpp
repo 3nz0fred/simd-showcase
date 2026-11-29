@@ -91,6 +91,7 @@ void AsyncWorker(int idx, std::function<bool()> job)
 {
     ShaderCache::ThreadCounters() = {};
     bool ok = false;
+    try { ok = job(); } catch (...) {}
     const ShaderCache::Counters c = ShaderCache::ThreadCounters();
     std::lock_guard<std::mutex> lk(g_mu);
     Item& it = g_items[idx];

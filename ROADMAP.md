@@ -12,7 +12,7 @@ them off or move them to "Done" when they ship.
 - [x] Cache CUDA modules ourselves (cuLink to a cubin) instead of relying on the driver's JIT cache.
 
 ### Logo and app icon
-- [ ] A super snazzy logo, used as the app icon. Today the exe has no icon, so Windows shows the generic one.
+- [x] A super snazzy logo, used as the app icon (`src/logo.cpp`, `resources/app.ico`; `--rendericon=DIR` re-exports it).
   - **Style:** in the spirit of the badges, e.g. a glossy chip or vector "lane" motif with a Mandelbrot silhouette, chrome and neon edges, and the glass UI's colours.
   - **Readability:** it must read clearly at 16x16 in the taskbar, Explorer and Alt-Tab as well as at 256x256.
   - **Formats:**

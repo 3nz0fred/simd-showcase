@@ -3,6 +3,7 @@
 // (e.g.  sde64 -dmr -- simd_showcase.exe --selftest  to emulate AVX10.2).
 #include <windows.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -15,6 +16,7 @@
 #include "ext_lab.h"
 #include "gpu_backend.h"
 #include "tensor_lab.h"
+#include "startup.h"
 #include "tiers.h"
 #include "version.h"
 
@@ -213,6 +215,18 @@ int RunSelfTest()
             if (!r.verified) ++failures;
             Out("  %-9s %8.1f TFLOPS  maxRelErr %.2e  %s\n", r.format.name, r.tflops, r.maxRelErr, r.verified ? "OK" : "FAIL");
         }
+    }
+
+    // Start-up worker jobs (the D3D11, visualizer and glass-blur shaders compile through these):
+    // check a job really runs and its success/failure result is kept.
+    if (only.empty()) {
+        std::atomic<int> ran{0};
+        Startup::Async("selftest ok", [&ran] { ++ran; return true; });
+        Startup::Async("selftest fail", [&ran] { ++ran; return false; });
+        Startup::Shutdown();   // joins the jobs
+        const bool ok = ran == 2;
+        if (!ok) ++failures;
+        Out("\nStart-up jobs: %d of 2 ran   %s\n", ran.load(), ok ? "OK" : "FAIL");
     }
 
     // Extensions Lab: correctness of every supported oddball-extension test.
