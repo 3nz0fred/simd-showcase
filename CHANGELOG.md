@@ -10,6 +10,18 @@ self-tests the exe, and publishes the release with this section as its notes.
 
 ## [Unreleased]
 
+### Added
+- **Signed releases.**
+  - Stable releases from 0.9.0 on carry an ECDSA P-256 signature (`<zip>.sig`), made with a key that never touches CI. The updater checks it against a public key built into the app, through Windows CNG.
+  - An unsigned or badly signed stable release is refused.
+  - Nightly builds are CI-made, so they are unsigned. They are still checked against their SHA-256, and the Updates tab labels them "Unsigned nightly".
+  - `scripts/New-ReleaseKey.ps1` creates the maintainer key, protected with DPAPI. `scripts/Sign-Release.ps1` signs and uploads a release.
+- **CPUs with more than 64 threads.** Topology, thread pinning (`SetThreadGroupAffinity`), the core and SMT selectors, and the CPU card now cover every processor group. The card switches to a dense layout above 40 cores and tints each group. Set `SIMD_FAKE_TOPOLOGY=96x2,groups=3` to try a big layout on any PC, and use `--threads=N` to pick a thread count.
+- **D3D12 pipeline and CUDA module caching.** D3D12 pipeline state goes in an `ID3D12PipelineLibrary`, and CUDA modules are kept as linked cubins in the shader cache. Most of the start-up time is device creation, so the saving is small, but neither recompiles any more.
+
+### Changed
+- **Cold first launch.** The D3D11, visualizer and glass-blur shaders compile on worker threads, so the window and splash appear in under a second on a first launch instead of after about 3.5 s of blank window. Until they're ready, the D3D11 mode is unavailable, the visualizer says it's compiling, and panels draw without the blur. A failed compile shows as "Failed" in the splash.
+
 ## [0.8.0] - 2026-11-29
 
 ### Added

@@ -7,9 +7,9 @@ them off or move them to "Done" when they ship.
 ## Next version (0.9.0) - open ideas and loose ends
 
 ### Shader compilation
-- [ ] Show the splash during a *cold* first launch too. The D3D11, visualizer and glass-blur shaders still compile on the main thread before the first frame, so the window stays blank for about 3.5 s until they are cached. Compiling them off-thread (D3DCompile needs no device context) would fix it.
-- [ ] Cache D3D12 pipeline state (ID3D12PipelineLibrary).
-- [ ] Cache CUDA modules ourselves (cuLink to a cubin) instead of relying on the driver's JIT cache.
+- [x] Show the splash during a *cold* first launch too: the D3D11, visualizer and glass-blur shaders now compile off the main thread, so the first frame appears in under a second instead of after about 3.5 s of blank window.
+- [x] Cache D3D12 pipeline state (ID3D12PipelineLibrary).
+- [x] Cache CUDA modules ourselves (cuLink to a cubin) instead of relying on the driver's JIT cache.
 
 ### Logo and app icon
 - [ ] A super snazzy logo, used as the app icon. Today the exe has no icon, so Windows shows the generic one.
@@ -22,7 +22,8 @@ them off or move them to "Done" when they ship.
   - **Bonus:** draw it procedurally with the same badge renderer (`badges.cpp`) so it can animate on the About tab and the start-up splash.
 
 ### Updater
-- [ ] Sign releases with a key that never touches CI (e.g. minisign/Ed25519, or Authenticode) and have the updater check the signature against a public key built into the app. Today it verifies the zip against GitHub's published SHA-256, which catches corruption and tampering in transit but trusts whoever can publish releases on the repository.
+- [x] Sign releases with a key that never touches CI and have the updater check the signature against a public key built into the app (ECDSA P-256 through Windows CNG; `scripts/New-ReleaseKey.ps1` and `scripts/Sign-Release.ps1`).
+- [ ] Generate the maintainer's real signing key and replace the placeholder in `src/release_key.h` before releasing 0.9.0.
 
 ### Bug watch: turquoise screen
 - [ ] The *blank* frame on mode switches is fixed, but a solid **turquoise** frame was never reproduced. If it shows up again, note what you switched from and to, and run `--modeflip` to check the log in `modeflip.txt`.
