@@ -11,6 +11,16 @@ them off or move them to "Done" when they ship.
 - [ ] Cache D3D12 pipeline state (ID3D12PipelineLibrary).
 - [ ] Cache CUDA modules ourselves (cuLink to a cubin) instead of relying on the driver's JIT cache.
 
+### Logo and app icon
+- [ ] A super snazzy logo, used as the app icon. Today the exe has no icon, so Windows shows the generic one.
+  - **Style:** in the spirit of the badges, e.g. a glossy chip or vector "lane" motif with a Mandelbrot silhouette, chrome and neon edges, and the glass UI's colours.
+  - **Readability:** it must read clearly at 16x16 in the taskbar, Explorer and Alt-Tab as well as at 256x256.
+  - **Formats:**
+    - A multi-size `.ico` (16, 24, 32, 48, 64, 128 and 256 px) embedded through `version.rc`, so it shows on the exe, the window and the taskbar.
+    - Set on the window class and the title bar.
+    - A PNG/SVG master in the repo for the README header and the GitHub social preview.
+  - **Bonus:** draw it procedurally with the same badge renderer (`badges.cpp`) so it can animate on the About tab and the start-up splash.
+
 ### Updater
 - [ ] Sign releases with a key that never touches CI (e.g. minisign/Ed25519, or Authenticode) and have the updater check the signature against a public key built into the app. Today it verifies the zip against GitHub's published SHA-256, which catches corruption and tampering in transit but trusts whoever can publish releases on the repository.
 
