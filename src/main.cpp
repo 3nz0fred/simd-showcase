@@ -12,6 +12,7 @@
 #include "app.h"
 #include "audio_capture.h"
 #include "tensor_lab.h"
+#include "updater.h"
 #include "glass_ui.h"
 #include "shader_cache.h"
 #include "startup.h"
@@ -158,6 +159,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
     if (cmdLine && std::wcsstr(cmdLine, L"--selftest")) return RunSelfTest();
     if (cmdLine && std::wcsstr(cmdLine, L"--audiotest")) return RunAudioSelfTest();
     if (cmdLine && std::wcsstr(cmdLine, L"--tensorlab")) return RunTensorLabSelfTest();
+    if (cmdLine && std::wcsstr(cmdLine, L"--updatetest")) return Updater::RunUpdaterSelfTest();
 
     Startup::Begin(useCache);   // GPU backends compile their shaders on worker threads from here on
     ImGui_ImplWin32_EnableDpiAwareness();
