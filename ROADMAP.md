@@ -28,7 +28,7 @@ them off or move them to "Done" when they ship.
 - [ ] The *blank* frame on mode switches is fixed, but a solid **turquoise** frame was never reproduced. If it shows up again, note what you switched from and to, and run `--modeflip` to check the log in `modeflip.txt`.
 
 ### Hardware cards
-- [ ] The CPU core layout only covers processor group 0, so CPUs with more than 64 threads are cut off on the card. The load sampler already reads every group.
+- [x] The CPU core layout only covers processor group 0, so CPUs with more than 64 threads are cut off on the card. The load sampler already reads every group.
 - [ ] P/E-core styling and the SMT-off hatching are untested on a hybrid Intel CPU.
 
 ### Low-precision formats

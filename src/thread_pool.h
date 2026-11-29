@@ -17,8 +17,11 @@ public:
     ~ThreadPool();
     // cpuOrder: logical processors to pin worker i to (cpuOrder[i % size]);
     // empty = let the OS schedule.
-    // groupMask: when cpuOrder is empty, confine every worker to these CPUs (0 = no restriction).
-    void Resize(int threads, const std::vector<int>& cpuOrder, uint64_t groupMask = 0);
+    // CPU numbers are global (processor group 0 first, then group 1, ...); pinning uses group affinity,
+    // and a CPU that does not exist on this machine (fake topology) is skipped.
+    // confine: when cpuOrder is empty, keep workers inside these CPUs (empty = no restriction);
+    // workers are spread over the processor groups the set touches.
+    void Resize(int threads, const std::vector<int>& cpuOrder, const std::vector<int>& confine = {});
     void Start(int tileCount, TileFn fn);
     bool Done() const { return remainingWorkers_.load(std::memory_order_acquire) == 0; }
     double LastJobMs() const;
