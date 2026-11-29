@@ -5,6 +5,7 @@
 #include "gpu_backend.h"
 
 #include <windows.h>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -453,6 +454,7 @@ struct CUctx_st; struct CUmod_st; struct CUfunc_st; struct CUstream_st; struct C
 using CUcontext = CUctx_st*; using CUmodule = CUmod_st*; using CUfunction = CUfunc_st*;
 using CUstream = CUstream_st*; using CUevent = CUevent_st*;
 constexpr CUresult CUDA_SUCCESS = 0;
+constexpr CUresult kCudaErrorNotReady = 600;   // CUDA_ERROR_NOT_READY
 constexpr int CU_JIT_ERROR_LOG_BUFFER = 5, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES = 6;
 
 struct CudaApi {
@@ -470,6 +472,7 @@ struct CudaApi {
     CUresult (__stdcall* cuMemAllocHost)(void**, size_t);
     CUresult (__stdcall* cuMemFreeHost)(void*);
     CUresult (__stdcall* cuMemcpyDtoHAsync)(void*, CUdeviceptr, size_t, CUstream);
+    CUresult (__stdcall* cuMemsetD32Async)(CUdeviceptr, unsigned, size_t, CUstream);
     CUresult (__stdcall* cuStreamCreate)(CUstream*, unsigned);
     CUresult (__stdcall* cuStreamDestroy)(CUstream);
     CUresult (__stdcall* cuStreamSynchronize)(CUstream);
@@ -553,12 +556,15 @@ public:
             fn = lpFn_[(int)lp];
             if (lp == GpuPrecision::FP16 || lp == GpuPrecision::BF16) gridX = ((w + 1) / 2 + 15) / 16;  // 2 pixels/thread
         }
+        // Sentinel fill: a pixel a kernel never writes (e.g. an odd-width tail) reads back as 0xFFFFFFFF, not stale data.
+        api_.cuMemsetD32Async(dOut_, 0xFFFFFFFFu, (size_t)w * h, stream_);
         api_.cuEventRecord(evStart_, stream_);
         const CUresult r = api_.cuLaunchKernel(fn, gridX, (h + 15) / 16, 1, 16, 16, 1, 0, stream_,
                                                fp64 ? argsD : argsF, nullptr);
         if (r != CUDA_SUCCESS) { error_ = "cuLaunchKernel failed (" + std::to_string(r) + ")"; return false; }
         api_.cuEventRecord(evStop_, stream_);
-        api_.cuMemcpyDtoHAsync(hOut_, dOut_, bytes, stream_);
+        const CUresult cr = api_.cuMemcpyDtoHAsync(hOut_, dOut_, bytes, stream_);
+        if (cr != CUDA_SUCCESS) { error_ = "cuMemcpyDtoHAsync failed (" + std::to_string(cr) + ")"; return false; }
         api_.cuEventRecord(evDone_, stream_);
         busy_ = true;
         return true;
@@ -568,8 +574,15 @@ public:
     {
         if (!busy_) return false;
         api_.cuCtxSetCurrent(ctx_);
-        if (api_.cuEventQuery(evDone_) != CUDA_SUCCESS) return false;
+        const CUresult q = api_.cuEventQuery(evDone_);
+        if (q == kCudaErrorNotReady) return false;
         busy_ = false;
+        if (q != CUDA_SUCCESS) {
+            // Fault / TDR / lost device: report completion with no data so the caller can recover.
+            error_ = "CUDA job failed (cuEventQuery " + std::to_string(q) + ")";
+            counts = nullptr;
+            return true;
+        }
         float ms = 0;
         api_.cuEventElapsedTime(&ms, evStart_, evStop_);
         kernelMs = ms;
@@ -598,7 +611,7 @@ private:
               Load(api_.cuModuleGetFunction, "cuModuleGetFunction") &&
               Load(api_.cuMemAlloc, "cuMemAlloc_v2") && Load(api_.cuMemFree, "cuMemFree_v2") &&
               Load(api_.cuMemAllocHost, "cuMemAllocHost_v2") && Load(api_.cuMemFreeHost, "cuMemFreeHost") &&
-              Load(api_.cuMemcpyDtoHAsync, "cuMemcpyDtoHAsync_v2") &&
+              Load(api_.cuMemcpyDtoHAsync, "cuMemcpyDtoHAsync_v2") && Load(api_.cuMemsetD32Async, "cuMemsetD32Async") &&
               Load(api_.cuStreamCreate, "cuStreamCreate") && Load(api_.cuStreamDestroy, "cuStreamDestroy_v2") &&
               Load(api_.cuStreamSynchronize, "cuStreamSynchronize") &&
               Load(api_.cuEventCreate, "cuEventCreate") && Load(api_.cuEventDestroy, "cuEventDestroy_v2") &&

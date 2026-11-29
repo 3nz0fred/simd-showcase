@@ -3,6 +3,7 @@
 // format the hardware supports, from TF32 down to FP4, via hand-written PTX
 // `mma` instructions JIT-compiled by the driver (no CUDA toolkit). Each result
 // is checked against a CPU reference that applies the same format rounding.
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -25,6 +26,9 @@ struct TensorResult {
 
 // Probes and runs every format; blocking (seconds). Safe to call from a worker thread.
 std::vector<TensorResult> RunTensorLab();
+// Same, but polls `cancel` (may be null) between formats and between the JIT / verify / throughput phases of
+// each format, and returns what has finished so far (formats not reached keep supported=false, empty note).
+std::vector<TensorResult> RunTensorLab(const std::atomic<bool>* cancel);
 // The fixed list of formats (for UI before the lab has run).
 const std::vector<TensorFormat>& TensorFormats();
 // --tensorlab: prints the table to stdout and tensorlab.txt next to the exe.
