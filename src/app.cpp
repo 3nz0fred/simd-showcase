@@ -425,6 +425,7 @@ void App::Shutdown()
     // Let in-flight work finish before the pool and backends are destroyed.
     while ((job_ == Job::Cpu || job_ == Job::Colorize) && !pool_.Done()) Sleep(1);
     if (labThread_.joinable()) labThread_.join();
+    precCancel_ = true;   // the lab stops between formats instead of running to the end
     if (precThread_.joinable()) precThread_.join();
     if (selfTestThread_.joinable()) {   // don't wait minutes for a self-test the user no longer cares about
         selfTestCancel_ = true;
@@ -939,7 +940,7 @@ void App::PrecLabStart()
     }
     precRunning_ = true;
     precThread_ = std::thread([this] {
-        std::vector<TensorResult> r = RunTensorLab();
+        std::vector<TensorResult> r = RunTensorLab(&precCancel_);
         std::lock_guard<std::mutex> lock(precMutex_);
         precResults_ = std::move(r);
         precRunning_ = false;

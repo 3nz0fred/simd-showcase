@@ -26,6 +26,21 @@ self-tests the exe, and publishes the release with this section as its notes.
   - `--updatetest` checks both channels from the command line.
 - **MIT licence.** The release zip now carries `LICENSE` and Dear ImGui's licence.
 
+### Fixed
+- **Display freeze when a GPU API fails.** A backend that errored or hung mid-frame (driver reset, device error) left the screen frozen for good. A watchdog now switches that API off after an error or 10 s, says so in the Throughput panel, and carries on in another mode.
+- **Block-scaled FP4 verification.** The MXFP4 and NVFP4 checks now give every block its own scale, which proves the scale layout; the old uniform-scale check could not.
+- **CUDA fault handling.** A CUDA fault now ends the frame with an error instead of waiting forever.
+- **Low-Precision Lab cancel.** Closing the app mid-run stops the lab between formats instead of hanging.
+- **Precision ladder units.** Every tier's epsilon is now one unit in the last place. FP64, FP8, FP6 and FP4 had used half that, which overstated their deepest zoom by 2x.
+- **Start-up:**
+  - No crash on exit when Direct3D 11 is unavailable.
+  - No hang when closing while shaders compile.
+  - DPI awareness is set before any window exists, so text is no longer blurry on high-DPI screens.
+  - `--bench` now includes every GPU API.
+- **Frame-rate cap:** accurate without the 1 ms timer option.
+- **Self-test from Settings:** quitting mid-test no longer leaves a hidden process running.
+- **Self-test coverage:** it now covers odd image widths for the two-pixel FP16/BF16 kernels, and runs the tensor-core lab.
+
 ## [0.7.0] - 2026-11-28
 
 ### Added

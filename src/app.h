@@ -239,6 +239,7 @@ private:
     std::mutex precMutex_;
     std::vector<TensorResult> precResults_;
     std::atomic<bool> precRunning_{false};
+    std::atomic<bool> precCancel_{false};
     bool precPending_ = false;
 
     float time_ = 0;
