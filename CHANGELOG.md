@@ -10,6 +10,8 @@ self-tests the exe, and publishes the release with this section as its notes.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-11-29
+
 ### Added
 - **Settings window.** Open it with the gear beside the version, the `S` key, or by clicking the version capsule (which opens About).
   - **General:** tooltips, GPU card style, which panels are shown, and a keyboard-shortcut list. A reset button restores the defaults.
@@ -188,7 +190,8 @@ self-tests the exe, and publishes the release with this section as its notes.
 - Benchmark over all modes, with CSV export and cross-machine comparison.
 - `--selftest` correctness checks and `--capture` screenshots.
 
-[Unreleased]: https://github.com/3nz0fred/simd-showcase/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/3nz0fred/simd-showcase/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/3nz0fred/simd-showcase/releases/tag/v0.8.0
 [0.7.0]: https://github.com/3nz0fred/simd-showcase/releases/tag/v0.7.0
 [0.6.0]: https://github.com/3nz0fred/simd-showcase/releases/tag/v0.6.0
 [0.5.0]: https://github.com/3nz0fred/simd-showcase/releases/tag/v0.5.0

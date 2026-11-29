@@ -4,7 +4,7 @@ A floating list of ideas for upcoming versions. Nothing here is committed to a
 release until it moves into [CHANGELOG.md](CHANGELOG.md). Add ideas freely; tick
 them off or move them to "Done" when they ship.
 
-## Next version (0.8.0) - open ideas and loose ends
+## Next version (0.9.0) - open ideas and loose ends
 
 ### Shader compilation
 - [ ] Show the splash during a *cold* first launch too. The D3D11, visualizer and glass-blur shaders still compile on the main thread before the first frame, so the window stays blank for about 3.5 s until they are cached. Compiling them off-thread (D3DCompile needs no device context) would fix it.
