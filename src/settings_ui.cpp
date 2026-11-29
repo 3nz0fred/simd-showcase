@@ -316,7 +316,7 @@ void App::UiSettings()
         case Updater::State::Installing:  Glass::Capsule("Installing...", Glass::kYellow); break;
         case Updater::State::Error:       Glass::Capsule("Update failed", Glass::kRed, true); break;
         }
-        if (!us.message.empty()) { ImGui::PushTextWrapPos(0); Glass::Secondary("%s", us.message.c_str()); ImGui::PopTextWrapPos(); }
+        if (!us.message.empty() && us.state != Updater::State::UpToDate) { ImGui::PushTextWrapPos(0); Glass::Secondary("%s", us.message.c_str()); ImGui::PopTextWrapPos(); }
         if (!us.lastChecked.empty()) Glass::Secondary("Last checked %s via %s", us.lastChecked.c_str(), Updater::AuthSource().c_str());
 
         if (us.state == Updater::State::Downloading) {

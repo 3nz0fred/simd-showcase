@@ -300,6 +300,7 @@ void App::ApplyArgs(const wchar_t* cmd)
     if (s.find(L"--lab") != std::wstring::npos) { showLab_ = true; labPending_ = true; }
     if (s.find(L"--lowp") != std::wstring::npos) { showPrec_ = true; precPending_ = true; }
     if (s.find(L"--capture") != std::wstring::npos || s.find(L"--modeflip") != std::wstring::npos) offline_ = true;
+    if (s.find(L"--checkupdates") != std::wstring::npos) { offline_ = false; checkUpdates_ = true; }
     if (s.find(L"--settings") != std::wstring::npos) showSettings_ = true;
     if (const size_t st = s.find(L"--settingstab="); st != std::wstring::npos) { showSettings_ = true; settingsTab_ = std::clamp(_wtoi(s.c_str() + st + 14), 0, 3); }
     if (s.find(L"--modeflip") != std::wstring::npos) {

@@ -10,6 +10,22 @@ self-tests the exe, and publishes the release with this section as its notes.
 
 ## [Unreleased]
 
+### Added
+- **Settings window.** Open it with the gear beside the version, the `S` key, or by clicking the version capsule (which opens About).
+  - **General:** tooltips, GPU card style, which panels are shown, and a keyboard-shortcut list. A reset button restores the defaults.
+  - **Performance:** VSync, a frame-rate cap (30/60/120/144), process priority and 1 ms timer resolution. The shader cache shows its size, with buttons to open its folder or clear it. "Run self-test" runs the full CPU/GPU self-test in the background and shows the result.
+  - **Updates:** see the self-updater below.
+  - **About:** version, commit and build date, this machine's CPU, GPU and supported modes ("Copy system info" for bug reports), credits and licences.
+  - Settings are remembered in `simd_showcase_v2.ini`.
+- **Self-updater.**
+  - Checks GitHub Releases at start-up (optional), for stable releases or the nightly build of `main`.
+  - Downloads the release zip, checks its size and SHA-256 digest, and unpacks it.
+  - On "Restart and update", it swaps the files in place and relaunches. The old files are kept as `.old` until the next start.
+  - An "Update available" chip appears next to the FPS counter.
+  - Works anonymously for public releases. It falls back to a signed-in GitHub CLI, or a pasted token stored encrypted with Windows DPAPI.
+  - `--updatetest` checks both channels from the command line.
+- **MIT licence.** The release zip now carries `LICENSE` and Dear ImGui's licence.
+
 ## [0.7.0] - 2026-11-28
 
 ### Added
