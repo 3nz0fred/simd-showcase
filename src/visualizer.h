@@ -5,6 +5,7 @@
 // rotating Nebulabrot (millions of orbits per frame), an Electric-Sheep style
 // fractal flame, and a MilkDrop-style feedback tunnel.
 #include <d3d11.h>
+#include <atomic>
 #include <cstdint>
 
 enum class VisScene : int { Julia, Mandelbulb, Nebulabrot, Flame, Tunnel, Coaster, Count };
@@ -26,18 +27,22 @@ struct VisInputs {
 
 class Visualizer {
 public:
+    // Creates the cheap objects now; the nine shaders compile on a startup worker thread (Startup::Async).
+    // Ok() stays false until Finished(); until then the UI shows a "compiling" state.
     bool Init(ID3D11Device* dev, ID3D11DeviceContext* ctx);
+    bool Finished() const { return finished_.load(std::memory_order_acquire); }
     void Shutdown();
     // Renders one frame at width x height. quality 0..1 scales supersampling,
     // iteration counts and sample budgets. Returns the frame to display.
     ID3D11ShaderResourceView* Render(VisScene scene, const VisInputs& in, int width, int height, float dt, float quality, float intensity);
     double GpuMs() const { return gpuMs_; }          // last measured GPU time
     double WorkPerFrame() const { return work_; }    // samples/iterations launched last frame
-    bool Ok() const { return ok_; }
-    const char* Error() const { return error_; }
+    bool Ok() const { return ok_.load(std::memory_order_acquire); }
+    const char* Error() const { return Finished() ? error_ : "compiling shaders..."; }
 
 private:
     struct Tex { ID3D11Texture2D* t = nullptr; ID3D11ShaderResourceView* srv = nullptr; ID3D11UnorderedAccessView* uav = nullptr; };
+    void CompileShaders();
     bool Resize(int w, int h);
     void ReleaseTargets();
     void Dispatch(ID3D11ComputeShader* cs, int gx, int gy, bool usePrev);
@@ -71,6 +76,6 @@ private:
     Timer timers_[4];
     int timerIdx_ = 0;
     double gpuMs_ = 0, work_ = 0;
-    bool ok_ = false;
+    std::atomic<bool> ok_{ false }, finished_{ false };
     const char* error_ = "";
 };

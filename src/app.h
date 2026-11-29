@@ -94,6 +94,7 @@ private:
     ID3D11DeviceContext* ctx_ = nullptr;
     CpuFeatures cpu_;
     GpuFractal gpu_;
+    bool gpuAdopted_ = false;                                   // gpu_ finished compiling and caps_ has been updated
     std::unique_ptr<ComputeBackend> backends_[kGpuApiCount];   // all but D3D11 (gpu_)
     GpuCaps caps_;
     double extKernelMs_ = 0;

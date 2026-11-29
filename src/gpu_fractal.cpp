@@ -1,5 +1,6 @@
 #include "gpu_fractal.h"
 #include "shader_cache.h"
+#include "startup.h"
 #include <d3dcompiler.h>
 #include <cstring>
 
@@ -101,9 +102,14 @@ bool GpuFractal::Init(ID3D11Device* dev, ID3D11DeviceContext* ctx)
     if (SUCCEEDED(dev->CheckFeatureSupport(D3D11_FEATURE_DOUBLES, &d, sizeof(d))))
         doubles_ = d.DoublePrecisionFloatShaderOps != FALSE;
 
-    csF_ = Compile(dev, "CSMainF");
-    if (doubles_) csD_ = Compile(dev, "CSMainD");
-    doubles_ = doubles_ && csD_;
+    // D3DCompile is thread-safe and CreateComputeShader is free-threaded: build both shaders off the main thread.
+    // (They are only touched from the main thread again once done_ is set.)
+    Startup::Async("D3D11", [this, dev] {
+        csF_ = Compile(dev, "CSMainF");
+        if (doubles_) csD_ = Compile(dev, "CSMainD");
+        doubles_ = doubles_ && csD_;
+        done_.store(true, std::memory_order_release);
+    });
 
     D3D11_BUFFER_DESC bd = {};
     bd.ByteWidth = sizeof(GpuParams);
@@ -117,7 +123,7 @@ bool GpuFractal::Init(ID3D11Device* dev, ID3D11DeviceContext* ctx)
     qd.Query = D3D11_QUERY_TIMESTAMP;
     dev->CreateQuery(&qd, &tsBegin_);
     dev->CreateQuery(&qd, &tsEnd_);
-    return csF_ != nullptr;
+    return true;
 }
 
 void GpuFractal::Shutdown()
@@ -176,7 +182,7 @@ bool GpuFractal::Resize(int w, int h)
 
 bool GpuFractal::Begin(double cx, double cy, double scale, int width, int height, int maxIter, bool fp64)
 {
-    if (busy_ || !csF_ || (fp64 && !csD_)) return false;
+    if (busy_ || !Ok() || (fp64 && !csD_)) return false;
     if (!Resize(width, height)) return false;
 
     GpuParams p = {};

@@ -70,12 +70,14 @@ bool App::Init(ID3D11Device* dev, ID3D11DeviceContext* ctx, const BadgeFonts& fo
     cpu_ = DetectCpu();
     // The other GPU backends compile on worker threads (started in WinMain); PollStartup() adopts them
     // as they finish and, until then, caps_ says they are unsupported.
-    { Startup::Phase p("D3D11"); gpu_.Init(dev, ctx); }
-    caps_.ok[(int)GpuApi::D3D11] = gpu_.Ok();
-    caps_.fp64[(int)GpuApi::D3D11] = gpu_.Ok() && gpu_.SupportsDoubles();
+    // The D3D11 fractal and the visualizer compile on worker threads too; the D3D11 tier counts as unsupported
+    // until PollStartup() sees gpu_.Finished().
+    gpu_.Init(dev, ctx);
+    caps_.ok[(int)GpuApi::D3D11] = false;
+    caps_.fp64[(int)GpuApi::D3D11] = false;
     labResults_.resize(LabTests().size());
     InitHardwareCards();
-    { Startup::Phase p("Visualizer"); vis_.Init(dev, ctx); }
+    vis_.Init(dev, ctx);
     audio_.Start();
     for (int i = 0; i < kTierCount; ++i) enabled_[i] = !IsGpuTier((Tier)i);
     threads_ = (int)cpu_.logical.size();
@@ -86,7 +88,13 @@ bool App::Init(ID3D11Device* dev, ID3D11DeviceContext* ctx, const BadgeFonts& fo
 // Adopts backends whose startup compile just finished: they become selectable immediately.
 void App::PollStartup()
 {
-    if (!Startup::Collect(backends_)) return;
+    bool changed = Startup::Collect(backends_);
+    if (!gpuAdopted_ && gpu_.Finished()) {
+        gpuAdopted_ = true; changed = true;
+        caps_.ok[(int)GpuApi::D3D11] = gpu_.Ok();
+        caps_.fp64[(int)GpuApi::D3D11] = gpu_.Ok() && gpu_.SupportsDoubles();
+    }
+    if (!changed) return;
     for (int i = 0; i < kGpuApiCount; ++i) {
         if (!backends_[i]) continue;
         caps_.ok[i] = backends_[i]->Ok();
@@ -239,6 +247,11 @@ void App::DrawVisualizerOverlay()
 {
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
     const ImU32 acc = Glass::kPink;
+    if (!vis_.Finished()) {
+        const char* msg = "Compiling visualizer shaders...";
+        const ImVec2 ts = ImGui::CalcTextSize(msg);
+        dl->AddText(ImVec2((winW_ - ts.x) * 0.5f, winH_ * 0.5f - ts.y * 0.5f), Glass::Alpha(IM_COL32_WHITE, 0.6f), msg);
+    }
     if (visSpectrum_) {
         // Winamp-style spectrum: mirrored bars with peak glow along the bottom edge.
         const int n = 64;

@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdio>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -39,6 +40,8 @@ std::chrono::steady_clock::time_point g_t0;
 bool g_began = false;
 float g_doneTimer = 0;             // seconds since everything finished
 constexpr float kHold = 2.2f, kFade = 0.6f;
+
+double g_firstFrameMs = -1;
 
 double NowMs() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - g_t0).count(); }
 
@@ -82,6 +85,18 @@ void Worker(int idx, ComputeBackend* (*make)())
     it.backend.reset(be);
     it.endMs = NowMs();
     it.state = Classify(*be);   // last: the UI only looks at the backend once the state says it is done
+}
+
+void AsyncWorker(int idx, std::function<void()> job)
+{
+    ShaderCache::ThreadCounters() = {};
+    try { job(); } catch (...) {}
+    const ShaderCache::Counters c = ShaderCache::ThreadCounters();
+    std::lock_guard<std::mutex> lk(g_mu);
+    Item& it = g_items[idx];
+    it.hits = c.hits; it.misses = c.misses;
+    it.endMs = NowMs();
+    it.state = State::Ready;
 }
 
 const char* StateText(const Item& it)
@@ -156,6 +171,26 @@ HWND AcquireHiddenWindow(const wchar_t* cls, const wchar_t* title, DWORD style, 
             if (!p.taken && p.hwnd && p.cls == cls) { p.taken = true; return p.hwnd; }
     }
     return CreateWindowExW(0, cls, title, style, 0, 0, w, h, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+}
+
+void Async(const char* name, std::function<void()> job)
+{
+    if (!g_began) { job(); return; }   // no splash (e.g. --selftest): just run it inline
+    int idx;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_items.emplace_back();
+        idx = (int)g_items.size() - 1;
+        Item& it = g_items.back();
+        it.name = name; it.state = State::Compiling; it.startMs = NowMs();
+    }
+    g_items[idx].th = std::thread(AsyncWorker, idx, std::move(job));
+}
+
+void MarkFirstFrame()
+{
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (g_firstFrameMs < 0) g_firstFrameMs = NowMs();
 }
 
 Phase::Phase(const char* name)
@@ -279,9 +314,10 @@ void WriteTimings(const wchar_t* path)
     std::fprintf(f, "cache=%s\n", ShaderCache::Enabled() ? "on" : "off");
     for (const Item& it : g_items) {
         const char* st = it.state == State::Ready ? "ready" : it.state == State::Failed ? "failed" : it.state == State::Unavailable ? "unavailable" : "pending";
-        std::fprintf(f, "%-12s %-11s %8.1f ms  cache %d/%d hit%s%s%s\n", it.name.c_str(), st, it.endMs - it.startMs, it.hits, it.hits + it.misses,
+        std::fprintf(f, "%-12s %-11s %8.1f ms  cache %d/%d hit%s%s%s\n", it.name.c_str(), st, it.endMs > 0 ? it.endMs - it.startMs : 0.0, it.hits, it.hits + it.misses,
                      (it.hits > 0 && it.misses == 0) ? "  (fully cached)" : "", it.error.empty() ? "" : "  - ", it.error.c_str());
     }
+    std::fprintf(f, "first frame at %.0f ms\n", g_firstFrameMs);
     std::fprintf(f, "TOTAL        %8.1f ms  (%d of %d ready, %d fully cached)\n", total, ready, (int)g_items.size(), cached);
     std::fclose(f);
 }

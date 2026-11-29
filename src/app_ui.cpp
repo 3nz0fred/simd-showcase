@@ -283,7 +283,8 @@ void App::UiVisualizerControls()
     Glass::SliderFloat("Audio intensity", &visIntensity_, 0.0f, 2.0f, "%.2f");
     Glass::Tip("Overall gain on how hard the audio pushes the visuals, on top of the per-band weights.");
     Glass::ToggleRow("Spectrum bars", &visSpectrum_, true, "Overlays a frequency spectrum along the bottom of the scene.");
-    if (!vis_.Ok()) Glass::Capsule(vis_.Error(), Glass::kRed);
+    if (!vis_.Finished()) Glass::Capsule("Compiling shaders...", Glass::kBlue);
+    else if (!vis_.Ok()) Glass::Capsule(vis_.Error(), Glass::kRed);
 }
 
 // ---------------------------------------------------------------------------

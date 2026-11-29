@@ -1,5 +1,7 @@
 #include "glass_ui.h"
 #include "shader_cache.h"
+#include "startup.h"
+#include <atomic>
 
 #include <d3dcompiler.h>
 #include <windows.h>
@@ -72,6 +74,7 @@ struct Backdrop {
     Tex a, b, c;
     int w = 0, h = 0;
 } g_bd;
+std::atomic<bool> g_blurReady{ false };   // set (release) by the compile worker once down / blur exist
 
 ID3D11ComputeShader* CompileCs(const char* entry)
 {
@@ -220,8 +223,12 @@ bool Init(ID3D11Device* dev, ID3D11DeviceContext* ctx)
         ImGui::AddSettingsHandler(&h);
     }
     g_bd.dev = dev; g_bd.ctx = ctx;
-    g_bd.down = CompileCs("CSDown");
-    g_bd.blur = CompileCs("CSBlur");
+    // The blur shaders compile on a startup worker; until g_blurReady the panels draw a plain translucent fill.
+    Startup::Async("Glass blur", [] {
+        g_bd.down = CompileCs("CSDown");
+        g_bd.blur = CompileCs("CSBlur");
+        g_blurReady.store(g_bd.down && g_bd.blur, std::memory_order_release);
+    });
     D3D11_BUFFER_DESC bd = {};
     bd.ByteWidth = sizeof(Cb); bd.Usage = D3D11_USAGE_DYNAMIC;
     bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER; bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -231,7 +238,7 @@ bool Init(ID3D11Device* dev, ID3D11DeviceContext* ctx)
     sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
     sd.MaxLOD = D3D11_FLOAT32_MAX;
     dev->CreateSamplerState(&sd, &g_bd.samp);
-    return g_bd.down && g_bd.blur && g_bd.cb && g_bd.samp;
+    return g_bd.cb && g_bd.samp;
 }
 
 void Shutdown()
@@ -242,11 +249,12 @@ void Shutdown()
     if (g_bd.cb) g_bd.cb->Release();
     if (g_bd.samp) g_bd.samp->Release();
     g_bd = {};
+    g_blurReady = false;
 }
 
 void UpdateBackdrop(ID3D11ShaderResourceView* src)
 {
-    if (!src || !g_bd.down) return;
+    if (!src || !g_blurReady.load(std::memory_order_acquire)) return;
     const ImVec2 ds = ImGui::GetIO().DisplaySize;
     const int w = std::max(1, (int)ds.x / 4), h = std::max(1, (int)ds.y / 4);
     if (w != g_bd.w || h != g_bd.h) {
@@ -351,6 +359,7 @@ bool Begin(const char* title, bool* open, ImGuiWindowFlags flags, const char* su
         dl->AddImageRounded((ImTextureID)(intptr_t)g_bd.c.srv, a, b, ImVec2(a.x / ds.x, a.y / ds.y), ImVec2(b.x / ds.x, b.y / ds.y),
                             IM_COL32_WHITE, r);
     }
+    else dl->AddRectFilled(a, b, IM_COL32(16, 16, 22, 90), r);   // blur not ready yet: plain translucent fill
     // Tint, top sheen and a specular rim that fades towards the bottom.
     dl->AddRectFilled(a, b, IM_COL32(16, 16, 22, 110), r);
     int v0 = dl->VtxBuffer.Size;

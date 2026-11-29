@@ -190,7 +190,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
     io.IniFilename = "simd_showcase_v2.ini";   // new layout for the glass UI
     Glass::ApplyStyle(dpi);
     Glass::LoadFonts(dpi);
-    { Startup::Phase p("Glass blur"); Glass::Init(g_device, g_ctx); }
+    Glass::Init(g_device, g_ctx);   // the blur shaders compile on a startup worker
 
     BadgeFonts fonts;
     fonts.ui = Glass::GetFonts().semibold;
@@ -245,6 +245,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
             done = true;
         }
         g_occluded = g_swap->Present(app.VSync() ? 1 : 0, 0) == DXGI_STATUS_OCCLUDED;
+        Startup::MarkFirstFrame();
 
         // Optional frame-rate cap (Settings > Performance): sleep the rest of the frame's budget,
         // spinning only for the last fraction of a millisecond.

@@ -4,6 +4,7 @@
 // treats an API as unsupported until its backend is ready, and a glass splash
 // lists each API with its status and compile time until everything is done.
 #include <windows.h>
+#include <functional>
 #include <memory>
 
 #include "gpu_backend.h"
@@ -27,6 +28,14 @@ struct Phase {
     int index;
     int hits0, misses0;
 };
+
+// Runs `job` on its own worker thread as a splash entry (state Compiling until it returns). Used for the D3D11 fractal,
+// visualizer and glass-blur shader compiles so the first frame is not held up by them. The job may create D3D11
+// objects on the (free-threaded) device but must never touch the immediate context. Joined by Shutdown().
+void Async(const char* name, std::function<void()> job);
+
+// Main thread: records when the first frame was presented (reported by WriteTimings).
+void MarkFirstFrame();
 
 // Main thread, once per frame: moves every finished backend into `out` (indexed by GpuApi).
 // Returns true when at least one new backend arrived.
