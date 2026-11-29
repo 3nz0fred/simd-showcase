@@ -11,6 +11,9 @@ them off or move them to "Done" when they ship.
 - [ ] Cache D3D12 pipeline state (ID3D12PipelineLibrary).
 - [ ] Cache CUDA modules ourselves (cuLink to a cubin) instead of relying on the driver's JIT cache.
 
+### Updater
+- [ ] Sign releases with a key that never touches CI (e.g. minisign/Ed25519, or Authenticode) and have the updater check the signature against a public key built into the app. Today it verifies the zip against GitHub's published SHA-256, which catches corruption and tampering in transit but trusts whoever can publish releases on the repository.
+
 ### Bug watch: turquoise screen
 - [ ] The *blank* frame on mode switches is fixed, but a solid **turquoise** frame was never reproduced. If it shows up again, note what you switched from and to, and run `--modeflip` to check the log in `modeflip.txt`.
 
