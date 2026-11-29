@@ -7,6 +7,7 @@
 //   C reg i (0..3): row g + 8*(i>>1), col 2*t + (i&1)
 // The verification GEMM has the host pre-pack fragments in that order.
 #include "tensor_lab.h"
+#include "cuda_cache.h"
 
 #include <windows.h>
 #include <algorithm>
@@ -198,6 +199,7 @@ std::string MakePtx(const Spec& sp, const Attempt& at)
 struct Lab {
     HMODULE lib = nullptr;
     Api api = {};
+    CudaModuleCache cache;
     CUdevice dev = 0;
     CUcontext ctx = nullptr;
     int smCount = 0;
@@ -232,6 +234,9 @@ struct Lab {
         api.cuDeviceGetAttribute(&smCount, 16, dev);
         if (api.cuDevicePrimaryCtxRetain(&ctx, dev) != CUDA_SUCCESS) { error = "No CUDA context"; ctx = nullptr; return false; }
         api.cuCtxSetCurrent(ctx);
+        char devName[128] = {};
+        api.cuDeviceGetName(devName, sizeof(devName) - 1, dev);
+        cache.Init(lib, dev, devName);
         return true;
     }
 
@@ -243,10 +248,8 @@ struct Lab {
         for (const Attempt& at : sp.attempts) {
             const std::string ptx = MakePtx(sp, at);
             char log[4096] = {};
-            int opts[] = { CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES };
-            void* vals[] = { log, (void*)(uintptr_t)sizeof(log) };
             mod = nullptr;
-            const CUresult r = api.cuModuleLoadDataEx(&mod, ptx.c_str(), 2, opts, vals);
+            const CUresult r = cache.Load(ptx, (void**)&mod, log, sizeof(log));
             if (r == CUDA_SUCCESS) { used = std::string("PTX ") + at.ver + " " + at.target; return true; }
             std::string l = log;
             while (!l.empty() && (l.back() == '\n' || l.back() == '\r')) l.pop_back();

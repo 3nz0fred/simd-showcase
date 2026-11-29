@@ -7,7 +7,9 @@
 #include <d3d12.h>
 #include <d3dcompiler.h>
 #include <dxgi1_6.h>
+#include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace {
@@ -70,7 +72,7 @@ public:
     {
         if (busy_) WaitIdle();
         Rel(out_); Rel(readback_); Rel(tsReadback_); Rel(queryHeap_);
-        Rel(psoF_); Rel(psoD_); Rel(rootSig_);
+        Rel(psoF_); Rel(psoD_); Rel(rootSig_); Rel(lib_); Rel(device1_);
         Rel(list_); Rel(alloc_); Rel(fence_); Rel(queue_); Rel(device_);
         if (event_) CloseHandle(event_);
     }
@@ -155,6 +157,12 @@ private:
                 char buf[128] = {};
                 WideCharToMultiByte(CP_UTF8, 0, d.Description, -1, buf, sizeof(buf) - 1, nullptr, nullptr);
                 name_ = buf;
+                LARGE_INTEGER umd = {};
+                adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &umd);   // user-mode driver version
+                char id[160];
+                std::snprintf(id, sizeof(id), "%04x:%04x:%04x:%02x:%llx", d.VendorId, d.DeviceId, d.SubSysId, d.Revision,
+                              (unsigned long long)umd.QuadPart);   // no LUID: it changes every boot
+                adapterId_ = id;
                 adapter->Release();
                 break;
             }
@@ -191,12 +199,20 @@ private:
             return Fail("Root signature");
         }
         device_->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&rootSig_));
+        rootSigHash_ = ShaderCache::Hash64(sig->GetBufferPointer(), sig->GetBufferSize());
         sig->Release();
 
         D3D12_FEATURE_DATA_D3D12_OPTIONS opts = {};
         device_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &opts, sizeof(opts));
-        psoF_ = MakePso("CSMainF");
-        if (opts.DoublePrecisionFloatShaderOps) psoD_ = MakePso("CSMainD");
+        ID3DBlob* csF = CompileEntry("CSMainF");
+        ID3DBlob* csD = opts.DoublePrecisionFloatShaderOps ? CompileEntry("CSMainD") : nullptr;
+        if (csF) {
+            OpenLibrary(csF, csD);
+            psoF_ = MakePso(csF, L"CSMainF");
+            if (csD) psoD_ = MakePso(csD, L"CSMainD");
+            SaveLibrary();
+        }
+        Rel(csF); Rel(csD);
         if (!psoF_) return Fail("Shader compile");
 
         D3D12_QUERY_HEAP_DESC qh = {};
@@ -207,7 +223,7 @@ private:
         return queryHeap_ && tsReadback_;
     }
 
-    ID3D12PipelineState* MakePso(const char* entry)
+    ID3DBlob* CompileEntry(const char* entry)
     {
         ID3DBlob* cs = nullptr; ID3DBlob* err = nullptr;
         if (FAILED(ShaderCache::CompileHlsl(kShader12, std::strlen(kShader12), "mandel12.hlsl", entry, "cs_5_0",
@@ -218,12 +234,66 @@ private:
             if (err) { OutputDebugStringA((const char*)err->GetBufferPointer()); err->Release(); }
             return nullptr;
         }
+        return cs;
+    }
+
+    // Persistent pipeline library (ID3D12Device1), keyed by adapter + driver + the shader blobs + root signature.
+    // Every failure path degrades to plain CreateComputePipelineState.
+    void OpenLibrary(ID3DBlob* csF, ID3DBlob* csD)
+    {
+        if (!ShaderCache::Enabled() || FAILED(device_->QueryInterface(IID_PPV_ARGS(&device1_)))) return;
+        uint64_t h = ShaderCache::Hash64(csF->GetBufferPointer(), csF->GetBufferSize());
+        if (csD) h = ShaderCache::Hash64(csD->GetBufferPointer(), csD->GetBufferSize(), h);
+        char hs[40];
+        std::snprintf(hs, sizeof(hs), "%016llx:%016llx", (unsigned long long)h, (unsigned long long)rootSigHash_);
+        libKey_ = ShaderCache::MakeKey({ "d3d12lib", adapterId_, hs });
+        if (ShaderCache::Load("d3d12lib", libKey_, libBlob_) && !libBlob_.empty()) {
+            const HRESULT hr = device1_->CreatePipelineLibrary(libBlob_.data(), libBlob_.size(), IID_PPV_ARGS(&lib_));
+            if (FAILED(hr)) {   // E_INVALIDARG, DRIVER_VERSION_MISMATCH, ADAPTER_NOT_FOUND ...: discard and rebuild
+                Rel(lib_);
+                DiscardLibrary();
+            }
+        }
+        if (!lib_) {
+            libBlob_.clear();
+            if (FAILED(device1_->CreatePipelineLibrary(nullptr, 0, IID_PPV_ARGS(&lib_)))) Rel(lib_);
+        }
+    }
+
+    void DiscardLibrary()
+    {
+        ShaderCache::Remove("d3d12lib", libKey_);
+        libBlob_.clear();
+    }
+
+    void SaveLibrary()
+    {
+        if (!lib_ || !libDirty_) return;
+        const SIZE_T n = lib_->GetSerializedSize();
+        if (!n) return;
+        std::vector<uint8_t> buf(n);
+        if (SUCCEEDED(lib_->Serialize(buf.data(), n))) ShaderCache::Store("d3d12lib", libKey_, buf.data(), n);
+    }
+
+    ID3D12PipelineState* MakePso(ID3DBlob* cs, const wchar_t* name)
+    {
         D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {};
         pd.pRootSignature = rootSig_;
         pd.CS = { cs->GetBufferPointer(), cs->GetBufferSize() };
         ID3D12PipelineState* pso = nullptr;
+        if (lib_) {
+            const HRESULT hr = lib_->LoadComputePipeline(name, &pd, IID_PPV_ARGS(&pso));
+            if (SUCCEEDED(hr) && pso) return pso;
+            pso = nullptr;
+            if (hr != E_INVALIDARG) {   // not "name not found": the library itself is unusable (driver/adapter mismatch)
+                Rel(lib_);
+                DiscardLibrary();
+                if (FAILED(device1_->CreatePipelineLibrary(nullptr, 0, IID_PPV_ARGS(&lib_)))) Rel(lib_);
+                libDirty_ = true;
+            }
+        }
         device_->CreateComputePipelineState(&pd, IID_PPV_ARGS(&pso));
-        cs->Release();
+        if (pso && lib_ && SUCCEEDED(lib_->StorePipeline(name, pso))) libDirty_ = true;
         return pso;
     }
 
@@ -271,6 +341,12 @@ private:
     HANDLE event_ = nullptr;
     UINT64 fenceValue_ = 0, tsFreq_ = 0;
     ID3D12RootSignature* rootSig_ = nullptr;
+    ID3D12Device1* device1_ = nullptr;
+    ID3D12PipelineLibrary* lib_ = nullptr;
+    std::vector<uint8_t> libBlob_;   // must outlive lib_
+    std::string adapterId_, libKey_;
+    uint64_t rootSigHash_ = 0;
+    bool libDirty_ = false;
     ID3D12PipelineState* psoF_ = nullptr;
     ID3D12PipelineState* psoD_ = nullptr;
     ID3D12QueryHeap* queryHeap_ = nullptr;

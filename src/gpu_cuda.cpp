@@ -3,6 +3,7 @@
 // virtual GPU assembly) and let the driver JIT-compile it for whatever GPU is
 // installed. If there's no NVIDIA driver the tier simply reports unsupported.
 #include "gpu_backend.h"
+#include "cuda_cache.h"
 
 #include <windows.h>
 #include <cstdio>
@@ -628,9 +629,8 @@ private:
         api_.cuCtxSetCurrent(ctx_);
 
         char log[4096] = {};
-        int opts[] = { CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES };
-        void* vals[] = { log, (void*)(uintptr_t)sizeof(log) };
-        if (api_.cuModuleLoadDataEx(&module_, kPtx, 2, opts, vals) != CUDA_SUCCESS) {
+        cache_.Init(lib_, dev_, name_.c_str());
+        if (cache_.Load(kPtx, (void**)&module_, log, sizeof(log)) != CUDA_SUCCESS) {
             error_ = std::string("PTX JIT failed: ") + log;
             OutputDebugStringA(error_.c_str());
             return false;
@@ -655,11 +655,9 @@ private:
             for (const PtxTarget& t : TargetsFor(p)) {
                 const std::string ptx = BuildLowPrecisionPtx(p, t);
                 char log[4096] = {};
-                int opts[] = { CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES };
-                void* vals[] = { log, (void*)(uintptr_t)sizeof(log) };
                 CUmodule m = nullptr;
                 CUfunction f = nullptr;
-                if (api_.cuModuleLoadDataEx(&m, ptx.c_str(), 2, opts, vals) == CUDA_SUCCESS &&
+                if (cache_.Load(ptx, (void**)&m, log, sizeof(log)) == CUDA_SUCCESS &&
                     api_.cuModuleGetFunction(&f, m, "mandel_lp") == CUDA_SUCCESS) {
                     lpMod_[i] = m; lpFn_[i] = f;
                     all = std::string("OK ") + t.target + " ptx " + t.version;
@@ -677,6 +675,7 @@ private:
 
     HMODULE lib_ = nullptr;
     CudaApi api_ = {};
+    CudaModuleCache cache_;
     bool ok_ = false, busy_ = false;
     std::string name_, error_;
     CUdevice dev_ = 0;
