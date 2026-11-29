@@ -61,7 +61,8 @@ jobs:
         run: |
           $zip = "simd-showcase-${{ steps.version.outputs.version }}-win64.zip"
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item build\simd_showcase.exe, build\selftest.txt, README.md, CHANGELOG.md dist\
+          Copy-Item build\simd_showcase.exe, build\selftest.txt, README.md, CHANGELOG.md, LICENSE dist\
+          Copy-Item third_party\imgui\LICENSE.txt dist\LICENSE-dear-imgui.txt
           Compress-Archive -Path dist\* -DestinationPath $zip -Force
           "zip=$zip" >> $env:GITHUB_OUTPUT
 

@@ -116,3 +116,9 @@ Replace `-<cpu>` with the flag for a CPU that has the feature (see `sde64 -help`
 `--tier=AVX2|MMX|...|D3D11|D3D12|CUDA|CUDA-64  --tiles  --gallery  --bench  --lab  --nowall  --capture=out.png --at=<seconds>`
 
 The badges are original procedural artwork in era-inspired styles. No vendor logos are reproduced.
+
+## Licence
+
+SIMD Showcase is released under the [MIT licence](LICENSE). It bundles [Dear ImGui](https://github.com/ocornut/imgui) (MIT, Copyright (c) 2014-2026 Omar Cornut).
+
+CPU, GPU and API names (Intel, AMD, NVIDIA, Microsoft, Khronos and their products) are trademarks of their owners and are used only to describe what the app runs on. The licence doesn't cover them.

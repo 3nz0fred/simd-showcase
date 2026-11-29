@@ -355,8 +355,8 @@ void App::UiSettings()
 
         Glass::Section("GITHUB ACCESS");
         ImGui::PushTextWrapPos(0);
-        Glass::Secondary("The repository is private, so checking needs a GitHub login: the app uses the GitHub CLI (gh) if it's signed in, "
-                         "or a personal access token with read access to the repository. The token is stored encrypted for your Windows account only.");
+        Glass::Secondary("Public releases need no login. A token only helps if GitHub rate-limits your connection, or for a private fork: "
+                         "the app falls back to the GitHub CLI (gh) if it's signed in, then to a token pasted here, stored encrypted for your Windows account only.");
         ImGui::PopTextWrapPos();
         ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - em * 8.8f - ImGui::GetStyle().ItemSpacing.x * 2);
         ImGui::InputTextWithHint("##token", Updater::HasToken() ? "token saved (paste to replace)" : "paste a token (optional)",
@@ -392,7 +392,7 @@ void App::UiSettings()
         }
 
         Glass::Section("CREDITS");
-        Credit("Made by", "3nz0fred, with Claude (Anthropic) as pair programmer");
+        Credit("Made by", "3nz0fred, with Claude (Anthropic) as pair programmer. Open source under the MIT licence.");
         Credit("Dear ImGui", "Omar Cornut and contributors - the immediate-mode UI under the glass (MIT licence)");
         Credit("Microsoft", "Direct3D 9-12, DXGI, the HLSL compiler, WIC, WASAPI, WinHTTP; Segoe UI, Arial Black and Impact fonts");
         Credit("Khronos Group", "Vulkan, OpenGL and OpenCL (the Vulkan path runs hand-assembled SPIR-V)");
