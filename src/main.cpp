@@ -154,6 +154,15 @@ static ImFont* TryFont(const char* path, float size)
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
 {
+    // After a self-update the old process may still be shutting down (and writing its ini): wait for it first.
+    if (cmdLine) {
+        if (const wchar_t* wp = std::wcsstr(cmdLine, L"--waitpid=")) {
+            const DWORD pid = (DWORD)_wtol(wp + 10);
+            if (pid) {
+                if (HANDLE hp = OpenProcess(SYNCHRONIZE, FALSE, pid)) { WaitForSingleObject(hp, 10000); CloseHandle(hp); }
+            }
+        }
+    }
     const bool useCache = !(cmdLine && std::wcsstr(cmdLine, L"--nocache"));
     ShaderCache::SetEnabled(useCache);
     if (cmdLine && std::wcsstr(cmdLine, L"--selftest")) return RunSelfTest();

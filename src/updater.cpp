@@ -49,6 +49,8 @@ static std::thread g_worker;
 static std::thread g_cleaner;
 static std::atomic<bool> g_busy{false};
 static std::atomic<bool> g_cancel{false};
+static std::atomic<HINTERNET> g_httpSes{nullptr};   // active WinHTTP session; Shutdown closes it to unblock the worker
+static std::atomic<bool> g_anonStableOk{false};     // anonymous access to the stable endpoint worked this session
 
 // ---------------------------------------------------------------- helpers
 static std::wstring Widen(const std::string& s)
@@ -150,25 +152,41 @@ static std::string Trim(const std::string& s)
 }
 
 // ---------------------------------------------------------------- versions
-static bool ParseVersion(const std::string& in, int v[3])
+// "[v]X.Y.Z" optionally followed by a pre-release suffix "-xxx" ([A-Za-z0-9.-]+). Anything else is invalid.
+static bool ParseVersion(const std::string& in, int v[3], std::string& pre)
 {
     const char* p = in.c_str();
+    pre.clear();
     if (*p == 'v' || *p == 'V') p++;
     for (int i = 0; i < 3; i++) {
-        if (!isdigit((unsigned char)*p)) return false;
-        char* e; long x = strtol(p, &e, 10);
-        v[i] = (int)x; p = e;
+        const char* s = p;
+        while (isdigit((unsigned char)*p)) p++;
+        if (p == s || p - s > 9) return false;
+        v[i] = atoi(std::string(s, p).c_str());
         if (i < 2) { if (*p != '.') return false; p++; }
     }
+    if (*p == '\0') return true;
+    if (*p != '-' || !p[1]) return false;
+    for (const char* q = p + 1; *q; q++)
+        if (!(isalnum((unsigned char)*q) || *q == '.' || *q == '-')) return false;
+    pre = p + 1;
     return true;
 }
-// -1: a older than b, 0 same, 1 a newer; 2 if unparsable
+// -1: a older than b, 0 same, 1 a newer; 2 if unparsable. "1.2.3-rc1" < "1.2.3".
 static int CompareVersions(const std::string& a, const std::string& b)
 {
-    int x[3], y[3];
-    if (!ParseVersion(a, x) || !ParseVersion(b, y)) return 2;
+    int x[3], y[3]; std::string pa, pb;
+    if (!ParseVersion(a, x, pa) || !ParseVersion(b, y, pb)) return 2;
     for (int i = 0; i < 3; i++) if (x[i] != y[i]) return x[i] < y[i] ? -1 : 1;
-    return 0;
+    if (pa.empty() != pb.empty()) return pa.empty() ? 1 : -1;
+    if (pa == pb) return 0;
+    return pa < pb ? -1 : 1;
+}
+static bool IsHexStr(const std::string& s, size_t minLen, size_t maxLen)
+{
+    if (s.size() < minLen || s.size() > maxLen) return false;
+    for (char c : s) if (!isxdigit((unsigned char)c)) return false;
+    return true;
 }
 
 // ---------------------------------------------------------------- JSON
@@ -281,8 +299,18 @@ static bool ParseJson(const std::string& text, J& out)
 
 // ---------------------------------------------------------------- processes
 // Runs a command hidden. If out != null, captures stdout. Returns exit code, -1 on failure/timeout.
-static int RunHidden(const std::wstring& cmd, std::string* out, DWORD timeoutMs)
+// env: optional extra "NAME=value" pairs added to a copy of the current environment.
+static int RunHidden(const std::wstring& cmd, std::string* out, DWORD timeoutMs, const std::vector<std::wstring>* env = nullptr)
 {
+    std::wstring envBlock;
+    if (env) {
+        if (LPWCH cur = GetEnvironmentStringsW()) {
+            for (const wchar_t* e = cur; *e; e += wcslen(e) + 1) envBlock.append(e, wcslen(e) + 1);
+            FreeEnvironmentStringsW(cur);
+        }
+        for (const auto& kv : *env) envBlock.append(kv).push_back(L'\0');
+        envBlock.push_back(L'\0');
+    }
     SECURITY_ATTRIBUTES sa{ sizeof sa, nullptr, TRUE };
     HANDLE rd = nullptr, wr = nullptr;
     HANDLE nulIn = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
@@ -297,7 +325,8 @@ static int RunHidden(const std::wstring& cmd, std::string* out, DWORD timeoutMs)
     si.hStdInput = nulIn; si.hStdError = nulErr; si.hStdOutput = out ? wr : nulOut;
     PROCESS_INFORMATION pi{};
     std::wstring mut = cmd; mut.push_back(L'\0');
-    BOOL ok = CreateProcessW(nullptr, &mut[0], nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    BOOL ok = CreateProcessW(nullptr, &mut[0], nullptr, nullptr, TRUE, CREATE_NO_WINDOW | (env ? CREATE_UNICODE_ENVIRONMENT : 0),
+                             env ? (LPVOID)envBlock.data() : nullptr, nullptr, &si, &pi);
     CloseHandle(nulIn); CloseHandle(nulErr);
     if (nulOut) CloseHandle(nulOut);
     if (wr) CloseHandle(wr);
@@ -337,7 +366,14 @@ static int RunHidden(const std::wstring& cmd, std::string* out, DWORD timeoutMs)
 static std::string GhToken()
 {
     std::string out;
-    if (RunHidden(L"gh.exe auth token", &out, 5000) != 0) return "";
+    // Resolve gh.exe over PATH only (never the exe directory or the current directory).
+    wchar_t pathEnv[32768];
+    DWORD pn = GetEnvironmentVariableW(L"PATH", pathEnv, (DWORD)(sizeof(pathEnv) / sizeof(pathEnv[0])));
+    if (pn == 0 || pn >= sizeof(pathEnv) / sizeof(pathEnv[0])) return "";
+    wchar_t ghFull[MAX_PATH * 2];
+    DWORD gn = SearchPathW(pathEnv, L"gh.exe", nullptr, (DWORD)(sizeof(ghFull) / sizeof(ghFull[0])), ghFull, nullptr);
+    if (gn == 0 || gn >= sizeof(ghFull) / sizeof(ghFull[0])) return "";
+    if (RunHidden(L"\"" + std::wstring(ghFull, gn) + L"\" auth token", &out, 5000) != 0) return "";
     out = Trim(out);
     if (out.empty() || out.size() > 255) return "";
     for (char c : out) if (!(isalnum((unsigned char)c) || c == '_' || c == '-')) return "";
@@ -366,23 +402,38 @@ static void LoadSavedLocked()
 
 void SetToken(const std::string& tokenIn)
 {
-    const std::string token = Trim(tokenIn);
+    std::string token = Trim(tokenIn);
     std::lock_guard<std::mutex> l(g_mu);
     g_savedLoaded = true;
+    auto wipe = [&]() { if (!token.empty()) SecureZeroMemory(&token[0], token.size()); };
     if (token.empty()) {
         g_savedToken.clear();
         DeleteFileW(TokenFile().c_str());
         return;
     }
     DATA_BLOB in{ (DWORD)token.size(), (BYTE*)token.data() }, outb{};
-    if (!CryptProtectData(&in, L"SimdShowcase update token", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &outb)) return;
+    if (!CryptProtectData(&in, L"SimdShowcase update token", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &outb)) {
+        wipe(); g_status.message = "Could not encrypt the access token; it was not saved"; return;
+    }
+    wipe();
     MakeDirs(DataDir());
-    HANDLE h = CreateFileW(TokenFile().c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    const std::wstring dst = TokenFile(), tmp = dst + L".tmp";
+    bool saved = false;
+    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h != INVALID_HANDLE_VALUE) {
-        DWORD w = 0; WriteFile(h, outb.pbData, outb.cbData, &w, nullptr); CloseHandle(h);
-        g_savedToken = token;
+        DWORD w = 0;
+        const bool wrote = WriteFile(h, outb.pbData, outb.cbData, &w, nullptr) && w == outb.cbData && FlushFileBuffers(h);
+        CloseHandle(h);
+        saved = wrote && MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+        if (!saved) DeleteFileW(tmp.c_str());
     }
     LocalFree(outb.pbData);
+    if (saved) {
+        // Re-read through the normal path so g_savedToken mirrors what is on disk.
+        g_savedLoaded = false; LoadSavedLocked();
+    } else {
+        g_status.message = "Could not save the access token (error " + std::to_string(GetLastError()) + ")";
+    }
 }
 
 bool HasToken()
@@ -399,7 +450,7 @@ std::string AuthSource()
 }
 
 // ---------------------------------------------------------------- HTTP
-struct HttpResult { int status = 0; std::string error; };
+struct HttpResult { int status = 0; std::string error; bool authTried = false; };
 // Called per chunk for 2xx responses; contentLength is 0 when unknown. Return false to abort.
 using Sink = std::function<bool(const char*, size_t, uint64_t)>;
 
@@ -426,6 +477,8 @@ static HttpResult Http(const std::string& url, const char* accept, const std::st
     HINTERNET ses = WinHttpOpen(Widen(std::string("SimdShowcase-Updater/") + g_curVersion).c_str(),
                                 WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!ses) { res.error = "WinHTTP unavailable"; return res; }
+    g_httpSes = ses;   // Shutdown() closes this to abort a blocked Send/Receive immediately
+    if (g_cancel.load()) { if (g_httpSes.exchange(nullptr) == ses) WinHttpCloseHandle(ses); res.error = "Cancelled"; return res; }
     WinHttpSetTimeouts(ses, 10000, 10000, 20000, 30000);
     DWORD protos = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | 0x2000 /*TLS1.3*/;
     WinHttpSetOption(ses, WINHTTP_OPTION_SECURE_PROTOCOLS, &protos, sizeof protos);
@@ -476,7 +529,8 @@ static HttpResult Http(const std::string& url, const char* accept, const std::st
         if (!redirected) break;
         if (hop == 5) res.error = "Too many redirects";
     }
-    WinHttpCloseHandle(ses);
+    if (g_httpSes.exchange(nullptr) == ses) WinHttpCloseHandle(ses);   // else Shutdown already closed it
+    if (g_cancel.load() && !res.error.empty()) res.error = "Cancelled";
     return res;
 }
 
@@ -484,35 +538,45 @@ static bool Ok(const HttpResult& r) { return r.error.empty() && r.status >= 200 
 
 // Anonymous first; on 401/403/404 retry with the saved token, then the GitHub CLI token.
 // useKnown: reuse whichever credential the last check settled on (for downloads).
-static HttpResult AuthedGet(const std::string& url, const char* accept, const Sink& sink, bool useKnown)
+static HttpResult AuthedGet(const std::string& url, const char* accept, const Sink& sink, bool useKnown, bool isNightly = false)
 {
     if (useKnown) {
         std::string tok; { std::lock_guard<std::mutex> l(g_mu); tok = g_activeToken; }
         return Http(url, accept, tok, sink);
     }
     HttpResult r = Http(url, accept, "", sink);
-    if (Ok(r)) { std::lock_guard<std::mutex> l(g_mu); g_activeToken.clear(); g_authSource = "anonymous"; return r; }
+    if (Ok(r)) {
+        if (!isNightly) g_anonStableOk = true;
+        std::lock_guard<std::mutex> l(g_mu); g_activeToken.clear(); g_authSource = "anonymous"; return r;
+    }
     if (!r.error.empty() || (r.status != 401 && r.status != 403 && r.status != 404)) return r;
+    // The nightly release is deleted and recreated by CI, so a 404 there is normal; if anonymous access
+    // already works for this repo, don't go hunting for tokens.
+    if (isNightly && r.status == 404 && g_anonStableOk.load()) { r.authTried = true; return r; }
 
     std::string saved; { std::lock_guard<std::mutex> l(g_mu); LoadSavedLocked(); saved = g_savedToken; }
     if (!saved.empty()) {
         HttpResult r2 = Http(url, accept, saved, sink);
+        r2.authTried = true;
         if (Ok(r2)) { std::lock_guard<std::mutex> l(g_mu); g_activeToken = saved; g_authSource = "saved token"; return r2; }
         if (!r2.error.empty()) return r2;
+        r = r2;
     }
     if (g_cancel.load()) return r;
     std::string gh = GhToken();
     if (!gh.empty()) {
         HttpResult r3 = Http(url, accept, gh, sink);
+        r3.authTried = true;
         if (Ok(r3)) { std::lock_guard<std::mutex> l(g_mu); g_activeToken = gh; g_authSource = "GitHub CLI"; return r3; }
         return r3;
     }
     return r;
 }
 
-static std::string HttpMessage(const HttpResult& r)
+static std::string HttpMessage(const HttpResult& r, bool isNightly = false)
 {
     if (!r.error.empty()) return r.error;
+    if (isNightly && r.status == 404 && r.authTried) return "No nightly build is published right now - try again in a minute";
     if (r.status == 404 || r.status == 401) return "GitHub returned HTTP " + std::to_string(r.status) + " (repository is private: sign in with the GitHub CLI or save an access token)";
     if (r.status == 403) return "GitHub returned HTTP 403 (rate limited or access denied: sign in with the GitHub CLI or save an access token)";
     return "GitHub returned HTTP " + std::to_string(r.status);
@@ -558,8 +622,10 @@ static bool ParseRelease(const J& root, Channel ch, Release& rel, std::string& a
     rel.assetSize = (uint64_t)pick->num("size");
     assetUrl = pick->str("url");
     std::string dg = pick->str("digest");
-    if (dg.compare(0, 7, "sha256:") == 0) rel.sha256 = dg.substr(7);
-    for (char& c : rel.sha256) c = (char)tolower((unsigned char)c);
+    if (dg.compare(0, 7, "sha256:") == 0 && IsHexStr(dg.substr(7), 64, 64)) {
+        rel.sha256 = dg.substr(7);
+        for (char& c : rel.sha256) c = (char)tolower((unsigned char)c);
+    }
 
     if (ch == Channel::Stable) {
         rel.version = rel.tag[0] == 'v' ? rel.tag.substr(1) : rel.tag;
@@ -570,7 +636,10 @@ static bool ParseRelease(const J& root, Channel ch, Release& rel, std::string& a
         if (at != std::string::npos) {
             size_t s = at + 4, e = s;
             while (e < n.size() && isxdigit((unsigned char)n[e])) e++;
-            if (e - s >= 7) rel.commit = n.substr(s, 7);
+            if (e - s >= 7) {
+                rel.commit = n.substr(s, 7);
+                for (char& c : rel.commit) c = (char)tolower((unsigned char)c);
+            }
         }
         size_t v = n.find("(version ");
         if (v != std::string::npos) {
@@ -590,21 +659,31 @@ static void CheckWork(Channel ch)
     std::string body;
     HttpResult r = AuthedGet(url, "application/vnd.github+json", [&](const char* d, size_t n, uint64_t) {
         if (body.size() + n > (8u << 20)) return false;
-        body.append(d, n); return true; }, false);
-    if (!Ok(r)) { SetError(HttpMessage(r)); return; }
+        body.append(d, n); return true; }, false, ch == Channel::Nightly);
+    if (!Ok(r)) { SetError(HttpMessage(r, ch == Channel::Nightly)); return; }
     J root; Release rel; std::string assetUrl, err;
     if (!ParseJson(body, root)) { SetError("Could not parse GitHub's response"); return; }
     if (!ParseRelease(root, ch, rel, assetUrl, err)) { SetError(err); return; }
 
     std::string curV, curH;
     { std::lock_guard<std::mutex> l(g_mu); curV = g_curVersion; curH = g_curHash; }
-    bool available;
+    bool available = false;
+    std::string forcedMsg;   // overrides the default message when set
     if (ch == Channel::Stable) {
         int c = CompareVersions(curV, rel.version);
         if (c == 2) { SetError("Could not compare versions (" + curV + " vs " + rel.tag + ")"); return; }
         available = c < 0;
     } else {
-        available = rel.commit.empty() || curH.compare(0, 7, rel.commit) != 0;
+        // Only offer a nightly when we can positively tell it is a different, not-older build.
+        std::string h7 = curH.substr(0, 7);
+        for (char& c : h7) c = (char)tolower((unsigned char)c);
+        if (!IsHexStr(curH, 7, 64)) forcedMsg = "Local build: can't compare with nightly";
+        else if (!IsHexStr(rel.commit, 7, 7)) forcedMsg = "The nightly build doesn't say which commit it is, so it can't be compared";
+        else {
+            const int c = CompareVersions(rel.version, curV);
+            if (c == 2) forcedMsg = "Can't compare the nightly version (" + rel.version + ") with " + curV;
+            else available = h7 != rel.commit && c >= 0;
+        }
     }
     std::lock_guard<std::mutex> l(g_mu);
     g_status.latest = rel;
@@ -613,12 +692,50 @@ static void CheckWork(Channel ch)
     g_status.lastChecked = NowLocal();
     g_status.progress = 0;
     g_status.state = available ? State::Available : State::UpToDate;
-    g_status.message = available
-        ? (ch == Channel::Stable ? "Version " + rel.version + " is available" : "A newer main build (" + rel.commit + ") is available")
+    g_status.message = !forcedMsg.empty() ? forcedMsg : available
+        ?(ch == Channel::Stable ? "Version " + rel.version + " is available" : "A newer main build (" + rel.commit + ") is available")
         : (ch == Channel::Stable ? "You are up to date (v" + curV + ")" : "You are on the latest main build");
 }
 
 // ---------------------------------------------------------------- download
+static std::wstring FinalPath(const std::wstring& p)
+{
+    HANDLE h = CreateFileW(p.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return L"";
+    wchar_t buf[2048];
+    DWORD n = GetFinalPathNameByHandleW(h, buf, 2048, FILE_NAME_NORMALIZED);
+    CloseHandle(h);
+    return (n && n < 2048) ? std::wstring(buf, n) : L"";
+}
+
+// Every entry under dir must be a plain file/dir (no reparse points) whose real path stays inside root.
+static bool VerifyTree(const std::wstring& dir, const std::wstring& rootPrefix)
+{
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return true;
+    bool ok = true;
+    do {
+        const std::wstring n = fd.cFileName;
+        if (n == L"." || n == L"..") continue;
+        const std::wstring full = dir + L"\\" + n;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) { ok = false; break; }
+        const std::wstring fp = FinalPath(full);
+        if (fp.size() <= rootPrefix.size() || _wcsnicmp(fp.c_str(), rootPrefix.c_str(), rootPrefix.size()) != 0) { ok = false; break; }
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !VerifyTree(full, rootPrefix)) { ok = false; break; }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return ok;
+}
+static bool VerifyStaging(const std::wstring& staging)
+{
+    std::wstring root = FinalPath(staging);
+    if (root.empty()) return false;
+    if (root.back() != L'\\') root.push_back(L'\\');
+    return VerifyTree(staging, root);
+}
+
 static bool Extract(const std::wstring& zip, const std::wstring& staging)
 {
     RemoveTree(staging);
@@ -631,10 +748,13 @@ static bool Extract(const std::wstring& zip, const std::wstring& staging)
         rc = RunHidden(L"\"" + tar + L"\" -xf \"" + zip + L"\" -C \"" + staging + L"\"", nullptr, 180000);
     if (rc != 0 && !g_cancel.load()) {   // fallback: PowerShell's Expand-Archive
         RemoveTree(staging); MakeDirs(staging);
-        rc = RunHidden(L"\"" + root + L"\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -NonInteractive -Command \"Expand-Archive -LiteralPath '" +
-                       zip + L"' -DestinationPath '" + staging + L"' -Force\"", nullptr, 180000);
+        // Paths travel in the child's environment, never inside the command string.
+        const std::vector<std::wstring> env = { L"SU_ZIP=" + zip, L"SU_DEST=" + staging };
+        rc = RunHidden(L"\"" + root + L"\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -NonInteractive -Command "
+                       L"\"Expand-Archive -LiteralPath $env:SU_ZIP -DestinationPath $env:SU_DEST -Force\"", nullptr, 180000, &env);
     }
     if (rc != 0) return false;
+    if (!VerifyStaging(staging)) return false;
     return GetFileAttributesW((staging + L"\\simd_showcase.exe").c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
@@ -642,9 +762,15 @@ static void DownloadWork()
 {
     Release rel; std::string url;
     { std::lock_guard<std::mutex> l(g_mu); rel = g_status.latest; url = g_assetUrl; g_status.progress = 0; }
-    // Only a plain file name is allowed (the name comes from the network).
-    if (rel.assetName.empty() || rel.assetName.find_first_of("\\/:*?\"<>|") != std::string::npos || rel.assetName.find("..") != std::string::npos) {
-        SetError("Invalid asset name"); return;
+    // The name comes from the network: whitelist [A-Za-z0-9._-] only.
+    bool nameOk = !rel.assetName.empty() && rel.assetName.size() <= 128 && rel.assetName[0] != '.';
+    for (char c : rel.assetName) if (!(isalnum((unsigned char)c) && (unsigned char)c < 128) && c != '.' && c != '_' && c != '-') nameOk = false;
+    if (!nameOk) { SetError("Invalid asset name"); return; }
+    if (!IsHexStr(rel.sha256, 64, 64)) {
+        SetError("This release has no SHA-256 digest, so it can't be verified; download it manually from the Releases page."); return;
+    }
+    if (rel.assetSize == 0 || rel.assetSize > (500ull << 20)) {
+        SetError("The release asset has an unexpected size (" + std::to_string(rel.assetSize) + " bytes); refusing to download"); return;
     }
     const std::wstring dir = UpdatesDir();
     MakeDirs(dir);
@@ -652,8 +778,9 @@ static void DownloadWork()
     DeleteFileW(zip.c_str());
     RemoveTree(StagingDir());
 
-    HANDLE f = INVALID_HANDLE_VALUE; uint64_t written = 0; Sha256 sha; bool writeFail = false;
+    HANDLE f = INVALID_HANDLE_VALUE; uint64_t written = 0; Sha256 sha; bool writeFail = false, tooBig = false;
     HttpResult r = AuthedGet(url, "application/octet-stream", [&](const char* d, size_t n, uint64_t clen) {
+        if (written + n > rel.assetSize) { tooBig = true; return false; }
         if (f == INVALID_HANDLE_VALUE) {
             f = CreateFileW(zip.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
             if (f == INVALID_HANDLE_VALUE) { writeFail = true; return false; }
@@ -667,10 +794,11 @@ static void DownloadWork()
     if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
     auto fail = [&](const std::string& m) { DeleteFileW(zip.c_str()); SetError(m); };
     if (writeFail) { fail("Could not write the update file"); return; }
+    if (tooBig) { fail("Download is larger than the size GitHub reported; aborted"); return; }
     if (!Ok(r)) { fail(HttpMessage(r)); return; }
-    if (rel.assetSize && written != rel.assetSize) { fail("Download size mismatch (" + std::to_string(written) + " of " + std::to_string(rel.assetSize) + " bytes)"); return; }
+    if (written != rel.assetSize) { fail("Download size mismatch (" + std::to_string(written) + " of " + std::to_string(rel.assetSize) + " bytes)"); return; }
     const std::string got = sha.finish();
-    if (!rel.sha256.empty() && got != rel.sha256) { fail("Checksum mismatch: the download is corrupt or was tampered with"); return; }
+    if (got != rel.sha256) { fail("Checksum mismatch: the download is corrupt or was tampered with"); return; }
 
     SetStatus(State::Downloading, "Unpacking...");
     if (!Extract(zip, StagingDir())) {
@@ -680,8 +808,9 @@ static void DownloadWork()
     }
     std::lock_guard<std::mutex> l(g_mu);
     g_status.progress = 1;
+    g_status.latest.verified = true;
     g_status.state = State::Ready;
-    g_status.message = rel.sha256.empty() ? "Downloaded (size verified; GitHub gave no checksum)" : "Downloaded and verified (SHA-256)";
+    g_status.message = "Downloaded and verified (SHA-256)";
 }
 
 // ---------------------------------------------------------------- worker control
@@ -703,7 +832,7 @@ void CheckAsync(Channel ch)
         if (g_status.state == State::Downloading || g_status.state == State::Installing) return;
         g_status.state = State::Checking; g_status.message = "Checking for updates...";
     }
-    if (!StartWorker([ch]() { CheckWork(ch); })) return;
+    if (!StartWorker([ch]() { CheckWork(ch); })) SetError("Could not start the update check (another operation is running)");
 }
 
 void DownloadAsync()
@@ -715,26 +844,77 @@ void DownloadAsync()
         if (g_assetUrl.empty()) return;
         g_status.state = State::Downloading; g_status.progress = 0; g_status.message = "Downloading...";
     }
-    StartWorker([]() { DownloadWork(); });
+    if (!StartWorker([]() { DownloadWork(); })) SetError("Could not start the download (another operation is running)");
 }
 
 // ---------------------------------------------------------------- install
+// %LOCALAPPDATA%\SimdShowcase\updates\old_files.txt: full paths (UTF-8, one per line) of the ".old" files an
+// install left behind. Only these are ever deleted.
+static std::wstring ManifestFile() { return UpdatesDir() + L"\\old_files.txt"; }
+
+static std::vector<std::wstring> ReadManifest()
+{
+    std::vector<std::wstring> v;
+    HANDLE h = CreateFileW(ManifestFile().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return v;
+    std::string txt(1 << 20, '\0'); DWORD got = 0;
+    ReadFile(h, &txt[0], (DWORD)txt.size(), &got, nullptr);
+    CloseHandle(h);
+    txt.resize(got);
+    size_t i = 0;
+    while (i < txt.size()) {
+        size_t e = txt.find('\n', i); if (e == std::string::npos) e = txt.size();
+        std::string line = Trim(txt.substr(i, e - i));
+        if (!line.empty()) v.push_back(Widen(line));
+        i = e + 1;
+    }
+    return v;
+}
+static bool WriteManifest(const std::vector<std::wstring>& v)
+{
+    if (v.empty()) { DeleteFileW(ManifestFile().c_str()); return true; }
+    std::string txt;
+    for (auto& p : v) txt += Narrow(p) + "\n";
+    MakeDirs(UpdatesDir());
+    const std::wstring tmp = ManifestFile() + L".tmp";
+    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD w = 0;
+    bool ok = WriteFile(h, txt.data(), (DWORD)txt.size(), &w, nullptr) && w == txt.size();
+    CloseHandle(h);
+    ok = ok && MoveFileExW(tmp.c_str(), ManifestFile().c_str(), MOVEFILE_REPLACE_EXISTING);
+    if (!ok) DeleteFileW(tmp.c_str());
+    return ok;
+}
+// True when p is "<dir>\...\name.old" with no ".." component.
+static bool IsOldFileUnder(const std::wstring& p, const std::wstring& dir)
+{
+    if (p.size() <= dir.size() + 5 || _wcsnicmp(p.c_str(), dir.c_str(), dir.size()) != 0 || p[dir.size()] != L'\\') return false;
+    if (_wcsicmp(p.c_str() + p.size() - 4, L".old") != 0) return false;
+    size_t i = dir.size() + 1;
+    while (i <= p.size()) {
+        size_t e = p.find(L'\\', i); if (e == std::wstring::npos) e = p.size();
+        if (p.compare(i, e - i, L"..") == 0 || e == i) return false;
+        i = e + 1;
+    }
+    return true;
+}
+
 static void CleanupOldFiles()
 {
     const std::wstring dir = DirOf(ExePath());
     for (int attempt = 0; attempt < 8 && !g_cancel.load(); attempt++) {
-        std::vector<std::wstring> left;
-        WIN32_FIND_DATAW fd;
-        HANDLE h = FindFirstFileW((dir + L"\\*.old").c_str(), &fd);
-        if (h != INVALID_HANDLE_VALUE) {
-            do {
-                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-                const std::wstring p = dir + L"\\" + fd.cFileName;
-                SetFileAttributesW(p.c_str(), FILE_ATTRIBUTE_NORMAL);
-                if (!DeleteFileW(p.c_str())) left.push_back(p);
-            } while (FindNextFileW(h, &fd));
-            FindClose(h);
+        std::vector<std::wstring> listed = ReadManifest(), left;
+        if (listed.empty()) return;
+        for (auto& p : listed) {
+            if (!IsOldFileUnder(p, dir)) continue;   // not ours: drop from the list without touching it
+            const DWORD a = GetFileAttributesW(p.c_str());
+            if (a == INVALID_FILE_ATTRIBUTES) continue;                       // already gone
+            if (a & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+            SetFileAttributesW(p.c_str(), FILE_ATTRIBUTE_NORMAL);
+            if (!DeleteFileW(p.c_str())) left.push_back(p);
         }
+        WriteManifest(left);   // removes the manifest when nothing is left
         if (left.empty()) return;
         for (int i = 0; i < 20 && !g_cancel.load(); i++) Sleep(100);
     }
@@ -760,7 +940,16 @@ bool InstallAndRestart()
     std::vector<Done> done;
     std::string failMsg;
     for (auto& rel : files) {
-        if (rel.find(L"..") != std::wstring::npos) { failMsg = "Unsafe path in update"; break; }
+        {   // reject ".." (or an absolute/drive path) as a whole path component
+            bool bad = rel.find(L':') != std::wstring::npos || rel[0] == L'\\';
+            size_t i = 0;
+            while (!bad && i <= rel.size()) {
+                size_t e = rel.find(L'\\', i); if (e == std::wstring::npos) e = rel.size();
+                if (rel.compare(i, e - i, L"..") == 0 || e == i) bad = true;
+                i = e + 1;
+            }
+            if (bad) { failMsg = "Unsafe path in update"; break; }
+        }
         const std::wstring src = staging + L"\\" + rel, dest = dir + L"\\" + rel, old = dest + L".old";
         const size_t sl = dest.find_last_of(L'\\');
         MakeDirs(dest.substr(0, sl));
@@ -783,11 +972,27 @@ bool InstallAndRestart()
         return false;
     }
 
+    // Record the renamed files so the next start deletes exactly these (and nothing else).
+    const std::vector<std::wstring> priorManifest = ReadManifest();
+    {
+        std::vector<std::wstring> all = priorManifest;
+        for (auto& d : done) if (d.hadOld) all.push_back(d.dest + L".old");
+        WriteManifest(all);
+    }
+
     std::wstring cmd = g_relaunchOverride.empty() ? std::wstring(GetCommandLineW()) : g_relaunchOverride;
+    for (;;) {   // drop any earlier --waitpid=N so the argument never accumulates across updates
+        size_t k = cmd.find(L" --waitpid=");
+        if (k == std::wstring::npos) break;
+        size_t e = cmd.find_first_of(L" \t", k + 1);
+        cmd.erase(k, e == std::wstring::npos ? std::wstring::npos : e - k);
+    }
+    cmd += L" --waitpid=" + std::to_wstring(GetCurrentProcessId());
     STARTUPINFOW si{}; si.cb = sizeof si; PROCESS_INFORMATION pi{};
     cmd.push_back(L'\0');
     if (!CreateProcessW(exe.c_str(), &cmd[0], nullptr, nullptr, FALSE, 0, nullptr, dir.c_str(), &si, &pi)) {
         const DWORD ec = GetLastError();
+        WriteManifest(priorManifest);
         for (auto it = done.rbegin(); it != done.rend(); ++it) {
             DeleteFileW(it->dest.c_str());
             if (it->hadOld) MoveFileExW((it->dest + L".old").c_str(), it->dest.c_str(), MOVEFILE_REPLACE_EXISTING);
@@ -824,6 +1029,7 @@ void Init(const char* currentVersion, const char* gitHash)
 void Shutdown()
 {
     g_cancel = true;
+    if (HINTERNET s = g_httpSes.exchange(nullptr)) WinHttpCloseHandle(s);   // unblocks a hung Send/Receive at once
     std::thread w, c;
     { std::lock_guard<std::mutex> l(g_mu); w = std::move(g_worker); c = std::move(g_cleaner); }
     if (w.joinable()) w.join();
@@ -857,7 +1063,7 @@ static void PrintStatus(const char* label)
     const Status s = GetStatus();
     Out("[%s] state=%s msg=%s\n", label, StateName(s.state), s.message.c_str());
     Out("  tag=%s version=%s commit=%s\n", s.latest.tag.c_str(), s.latest.version.c_str(), s.latest.commit.c_str());
-    Out("  asset=%s size=%llu sha256=%s published=%s\n", s.latest.assetName.c_str(), (unsigned long long)s.latest.assetSize, s.latest.sha256.c_str(), s.latest.publishedAt.c_str());
+    Out("  asset=%s size=%llu sha256=%s verified=%d published=%s\n", s.latest.assetName.c_str(), (unsigned long long)s.latest.assetSize, s.latest.sha256.c_str(), (int)s.latest.verified, s.latest.publishedAt.c_str());
     Out("  auth=%s lastChecked=%s\n", AuthSource().c_str(), s.lastChecked.c_str());
 }
 
@@ -884,7 +1090,9 @@ int RunUpdaterSelfTest()
 
     int failures = 0;
     struct Case { const char* a; const char* b; int expect; };
-    const Case cases[] = { {"0.6.0", "v0.7.0", -1}, {"0.7.0", "v0.7.0", 0}, {"0.10.0", "v0.9.9", 1}, {"0.9.9", "v0.10.0", -1}, {"1.0.0", "v0.99.99", 1}, {"0.7.1", "v0.7.0", 1}, {"abc", "v0.7.0", 2} };
+    const Case cases[] = { {"0.6.0", "v0.7.0", -1}, {"0.7.0", "v0.7.0", 0}, {"0.10.0", "v0.9.9", 1}, {"0.9.9", "v0.10.0", -1}, {"1.0.0", "v0.99.99", 1}, {"0.7.1", "v0.7.0", 1}, {"abc", "v0.7.0", 2},
+                          {"1.2.3-rc1", "v1.2.3", -1}, {"1.2.3", "v1.2.3-rc1", 1}, {"1.2.3-rc1", "v1.2.3-rc1", 0}, {"1.2.3-rc1", "v1.2.4", -1},
+                          {"1.2.3-rc1", "v1.2.3-rc2", -1}, {"1.2.3.4", "v1.2.3", 2}, {"1.2.3x", "v1.2.3", 2}, {"1.2.3-", "v1.2.3", 2}, {"1.2", "v1.2.3", 2} };
     for (const Case& c : cases) {
         const int r = CompareVersions(c.a, c.b);
         Out("compare %-7s vs %-8s = %2d (%s)  %s\n", c.a, c.b, r, r == -1 ? "older" : r == 0 ? "same" : r == 1 ? "newer" : "invalid", r == c.expect ? "ok" : "WRONG");
