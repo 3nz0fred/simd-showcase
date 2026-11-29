@@ -14,6 +14,7 @@
 #include "cpu_features.h"
 #include "ext_lab.h"
 #include "gpu_backend.h"
+#include "tensor_lab.h"
 #include "tiers.h"
 #include "version.h"
 
@@ -115,6 +116,7 @@ int RunSelfTest()
 
     // GPU backends (D3D12 / CUDA) produce raw counts we can compare directly.
     Out("\n");
+    bool cudaOk = false;
     struct { const char* name; ComputeBackend* (*make)(); } backends[] = {
         { "D3D9", CreateD3D9Backend }, { "D3D10", CreateD3D10Backend }, { "D3D12", CreateD3D12Backend },
         { "OpenGL", CreateOpenGLBackend }, { "OpenCL", CreateOpenCLBackend }, { "Vulkan", CreateVulkanBackend },
@@ -123,6 +125,7 @@ int RunSelfTest()
         if (!wanted(b.name)) continue;
         std::unique_ptr<ComputeBackend> be(b.make());
         if (!be->Ok()) { Out("%-11s  skipped (%s)\n", b.name, be->Error().c_str()); continue; }
+        if (std::string(b.name) == "CUDA") cudaOk = true;
         for (bool fp64 : { false, true }) {
             if (fp64 && !be->SupportsFp64()) { Out("%s FP64    skipped (no FP64)\n", b.name); continue; }
             if (!be->Begin(p.cx, p.cy, p.scale, p.width, p.height, p.maxIter, fp64)) { Out("%s Begin failed: %s\n", b.name, be->Error().c_str()); ++failures; continue; }
@@ -150,30 +153,65 @@ int RunSelfTest()
         // Low-precision formats: images are expected to differ from FP32 (that's the
         // point), so check they run, produce structure, and stay roughly recognisable.
         static const char* kPrecNames[] = { "FP64", "FP32", "FP16", "BF16", "FP8", "FP6", "FP4" };
-        for (int pi = 2; pi < kGpuPrecisionCount; ++pi) {
-            if (!be->SupportsPrecision((GpuPrecision)pi)) continue;
-            if (!be->BeginPrecision(p.cx, p.cy, p.scale, p.width, p.height, p.maxIter, (GpuPrecision)pi)) {
-                Out("%s %s Begin failed: %s\n", b.name, kPrecNames[pi], be->Error().c_str()); ++failures; continue;
+        // Runs every supported low-precision format at the given size and checks it against `fp32ref`.
+        // Backends fill their output with 0xFFFFFFFF before each job, so any pixel left at that value
+        // (e.g. the odd-width tail of the 2-pixel-per-thread FP16/BF16 kernels) was never written.
+        auto lowPrecision = [&](const FractalParams& q, const std::vector<uint16_t>& fp32ref, const char* tag) {
+            const size_t nq = (size_t)q.width * q.height;
+            for (int pi = 2; pi < kGpuPrecisionCount; ++pi) {
+                if (!be->SupportsPrecision((GpuPrecision)pi)) continue;
+                if (!be->BeginPrecision(q.cx, q.cy, q.scale, q.width, q.height, q.maxIter, (GpuPrecision)pi)) {
+                    Out("%s %s%s Begin failed: %s\n", b.name, kPrecNames[pi], tag, be->Error().c_str()); ++failures; continue;
+                }
+                double ms = 0; const uint32_t* counts = nullptr;
+                bool done = false;
+                const auto t0 = std::chrono::steady_clock::now();
+                while (!(done = be->Poll(ms, counts))) {
+                    if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(10)) break;
+                    Sleep(1);
+                }
+                if (!counts) { Out("%s %s%s  %s\n", b.name, kPrecNames[pi], tag, done ? ("failed: " + be->Error()).c_str() : "timed out"); ++failures; continue; }
+                size_t diff = 0, inside = 0, refInside = 0, unwritten = 0, lastDiff = 0;
+                for (size_t k = 0; k < nq; ++k) {
+                    if (counts[k] == 0xFFFFFFFFu) { ++unwritten; continue; }
+                    if (counts[k] != fp32ref[k]) ++diff;
+                    if (counts[k] >= (uint32_t)q.maxIter) ++inside;
+                    if (fp32ref[k] >= (uint16_t)q.maxIter) ++refInside;
+                }
+                for (int y = 0; y < q.height; ++y) {
+                    const size_t k = (size_t)y * q.width + (q.width - 1);
+                    if (counts[k] != 0xFFFFFFFFu && counts[k] != fp32ref[k]) ++lastDiff;
+                }
+                const double pct = 100.0 * diff / nq, lastPct = 100.0 * lastDiff / q.height;
+                // Recognisable = the "inside the set" area is within a factor of two of FP32's (three for FP8/6/4).
+                const double ratio = refInside ? (double)inside / refInside : 0.0;
+                bool ok;
+                if (pi <= 3) ok = unwritten == 0 && pct <= 70.0 && ratio > 0.5 && ratio < 2.0 && lastPct <= 90.0;
+                else         ok = unwritten == 0 && inside > 0 && inside < nq && pct < 90.0 && ratio > 0.5 && ratio < 3.0;
+                if (!ok) ++failures;
+                Out("%-6s %-5s%s %8.3f ms   %6.2f%% differ from FP32 (last column %.0f%%), set area x%.2f, %zu unwritten   %s\n",
+                    b.name, kPrecNames[pi], tag, ms, pct, lastPct, ratio, unwritten, ok ? "OK" : "FAIL");
             }
-            double ms = 0; const uint32_t* counts = nullptr;
-            const auto t0 = std::chrono::steady_clock::now();
-            while (!be->Poll(ms, counts)) {
-                if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(10)) break;
-                Sleep(1);
-            }
-            if (!counts) { Out("%s %s  timed out\n", b.name, kPrecNames[pi]); ++failures; continue; }
-            size_t diff = 0, inside = 0, refInside = 0;
-            for (size_t k = 0; k < n; ++k) {
-                if (counts[k] != refF[k]) ++diff;
-                if (counts[k] >= (uint32_t)p.maxIter) ++inside;
-                if (refF[k] >= (uint16_t)p.maxIter) ++refInside;
-            }
-            const double pct = 100.0 * diff / n;
-            // Recognisable = the "inside the set" area is within a factor of two of FP32's.
-            const double ratio = refInside ? (double)inside / refInside : 0.0;
-            const bool ok = pi <= 3 ? (pct <= 70.0 && ratio > 0.5 && ratio < 2.0) : (inside > 0 && inside < n);
-            if (!ok) ++failures;
-            Out("%-6s %-5s %8.3f ms   %6.2f%% differ from FP32, set area x%.2f   %s\n", b.name, kPrecNames[pi], ms, pct, ratio, ok ? "OK" : "FAIL");
+        };
+        lowPrecision(p, refF, "");
+        // Odd size: the 2-pixel FP16/BF16 kernels must write the final column.
+        if (std::string(b.name) == "CUDA") {
+            FractalParams q = p;
+            q.width = 641; q.height = 363;
+            std::vector<uint16_t> refQ((size_t)q.width * q.height);
+            kernel_sse(q, 0, 0, q.width, q.height, refQ.data());
+            lowPrecision(q, refQ, " 641x363");
+        }
+    }
+
+    // Low-Precision Lab (tensor cores): every format the GPU supports must match its CPU reference,
+    // including the per-block scales of MXFP4/NVFP4. Unsupported formats are skipped, not failed.
+    if (only.empty() && cudaOk) {
+        Out("\nLow-Precision Lab (tensor cores)\n");
+        for (const TensorResult& r : RunTensorLab()) {
+            if (!r.supported) { Out("  %-9s skipped (%s)\n", r.format.name, r.note.c_str()); continue; }
+            if (!r.verified) ++failures;
+            Out("  %-9s %8.1f TFLOPS  maxRelErr %.2e  %s\n", r.format.name, r.tflops, r.maxRelErr, r.verified ? "OK" : "FAIL");
         }
     }
 

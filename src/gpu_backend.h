@@ -9,6 +9,11 @@
 // half-precision maths; FP8 (E4M3), FP6 (E3M2) and FP4 (E2M1) have no
 // scalar arithmetic on NVIDIA GPUs, so those kernels compute in FP32 and round
 // every intermediate through the hardware format converters (emulation).
+// All low-precision kernels test escape with setp.gtu, so a NaN magnitude counts
+// as escaped (the pixel stops iterating) rather than running to maxIter.
+// Poll() contract: returns false while the job is running; returns true with a
+// valid `counts` on success, or true with counts == nullptr if the job failed
+// (Error() then describes why and Busy() is false) - callers must check for null.
 enum class GpuPrecision { FP64, FP32, FP16, BF16, FP8, FP6, FP4, Count };
 constexpr int kGpuPrecisionCount = (int)GpuPrecision::Count;
 
