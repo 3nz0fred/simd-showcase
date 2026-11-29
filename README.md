@@ -1,3 +1,5 @@
+<p align="center"><img src="resources/logo-256.png" width="128" alt="SIMD Showcase logo"></p>
+
 # SIMD Showcase
 
 A live Mandelbrot renderer that runs the same workload on every x86 SIMD generation, from MMX (1997) to AVX10.2, and on nine GPU APIs from Direct3D 9 to CUDA, down to 4-bit floats on the tensor cores. You can switch modes on and off as it runs, scale the thread count, and watch each mode's badge animate in as it engages. It also has an audio-reactive visualizer, an Extensions Lab for the oddball instructions, and a Low-Precision Lab for the tensor cores.
