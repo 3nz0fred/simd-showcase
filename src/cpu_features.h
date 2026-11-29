@@ -28,8 +28,13 @@ struct CpuFeatures {
     bool lzcnt = false, movbe = false, rdrand = false, rdseed = false, adx = false, tbm = false;
 
     // Topology
-    struct Logical { int index; int core; int efficiencyClass; int l3Group; };
-    std::vector<Logical> logical;   // one per logical processor (group 0)
+    // index = global logical processor number (group 0 first, then group 1, ...), the same order as the
+    // load sampler. group / number = the Windows processor group and the CPU number inside it.
+    struct Logical { int index; int core; int efficiencyClass; int l3Group; int group; int number; int smt; };
+    std::vector<Logical> logical;   // one per logical processor, all processor groups, ascending index
+    int groupCount = 1;
+    std::vector<int> groupSize;     // logical processors per processor group
+    bool fakeTopology = false;      // SIMD_FAKE_TOPOLOGY test hook is active
     int physicalCores = 0;
     int l3Groups = 0;
     bool hybrid = false;            // more than one efficiency class (Intel P/E cores)

@@ -4,12 +4,98 @@
 #include <intrin.h>
 #include <immintrin.h>
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace {
 struct Regs { int a, b, c, d; };
 Regs cpuid(int leaf, int sub = 0) { Regs r; __cpuidex(&r.a, leaf, sub); return r; }
 bool bit(int v, int n) { return (v >> n) & 1; }
+}
+
+namespace {
+// SIMD_FAKE_TOPOLOGY=<cores>x<smt>[,groups=<n>][,ecores=<k>]: a synthetic topology for testing
+// the card, the thread pool and the core selector without the hardware.
+bool FakeTopology(CpuFeatures& f)
+{
+    char buf[128];
+    if (!GetEnvironmentVariableA("SIMD_FAKE_TOPOLOGY", buf, sizeof(buf)) || !buf[0]) return false;
+    int cores = 0, smt = 1, groups = 0, ecores = 0;
+    if (std::sscanf(buf, "%dx%d", &cores, &smt) < 1 || cores < 1) return false;
+    cores = std::min(cores, 512); smt = std::clamp(smt, 1, 2);
+    if (const char* g = std::strstr(buf, "groups=")) groups = std::atoi(g + 7);
+    if (const char* e = std::strstr(buf, "ecores=")) ecores = std::clamp(std::atoi(e + 7), 0, 512);
+    const int total = cores + ecores, logicalTotal = cores * smt + ecores;
+    if (groups < 1) groups = (logicalTotal + 63) / 64;
+    f.fakeTopology = true;
+    f.groupCount = groups;
+    f.groupSize.assign(groups, 0);
+    int idx = 0;
+    for (int c = 0; c < total; ++c) {
+        const bool e = c >= cores;
+        const int grp = std::min(groups - 1, (int)((long long)c * groups / total));
+        const int n = e ? 1 : smt;
+        for (int t = 0; t < n; ++t) {
+            f.logical.push_back({ idx++, c, e ? 0 : 1, ecores ? 0 : c / 8, grp, f.groupSize[grp]++, t });
+        }
+    }
+    f.physicalCores = total;
+    f.l3Groups = ecores ? 1 : (cores + 7) / 8;
+    return true;
+}
+
+void RealTopology(CpuFeatures& f)
+{
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationAll, nullptr, &len);
+    std::vector<char> buf(len);
+    auto* base = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data());
+    f.groupCount = std::max<int>(1, GetActiveProcessorGroupCount());
+    f.groupSize.assign(f.groupCount, 0);
+    for (int g = 0; g < f.groupCount; ++g) f.groupSize[g] = (int)GetActiveProcessorCount((WORD)g);
+    std::vector<int> groupBase(f.groupCount + 1, 0);
+    for (int g = 0; g < f.groupCount; ++g) groupBase[g + 1] = groupBase[g] + f.groupSize[g];
+    const int total = groupBase[f.groupCount];
+    std::vector<int> coreOf(total, -1), effOf(total, 0), l3Of(total, 0), smtOf(total, 0);
+    if (len && GetLogicalProcessorInformationEx(RelationAll, base, &len)) {
+        int core = 0, l3 = 0;
+        auto forMask = [&](const GROUP_AFFINITY& ga, auto&& fn) {
+            if (ga.Group >= f.groupCount) return;
+            for (int i = 0; i < 64; ++i)
+                if (ga.Mask & (KAFFINITY(1) << i)) {
+                    const int g = groupBase[ga.Group] + i;
+                    if (i < f.groupSize[ga.Group]) fn(g);
+                }
+        };
+        for (DWORD off = 0; off < len;) {
+            auto* e = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data() + off);
+            if (e->Relationship == RelationProcessorCore) {
+                int sib = 0;
+                for (WORD k = 0; k < std::max<WORD>(1, e->Processor.GroupCount); ++k)
+                    forMask(e->Processor.GroupMask[k], [&](int g) { coreOf[g] = core; effOf[g] = e->Processor.EfficiencyClass; smtOf[g] = sib++; });
+                ++core;
+            } else if (e->Relationship == RelationCache && e->Cache.Level == 3) {
+                if (e->Cache.GroupCount > 1)
+                    for (WORD k = 0; k < e->Cache.GroupCount; ++k) forMask(e->Cache.GroupMasks[k], [&](int g) { l3Of[g] = l3; });
+                else
+                    forMask(e->Cache.GroupMask, [&](int g) { l3Of[g] = l3; });
+                ++l3;
+            }
+            off += e->Size;
+        }
+        f.physicalCores = core;
+        f.l3Groups = l3;
+    }
+    for (int g = 0, idx = 0; g < f.groupCount; ++g)
+        for (int i = 0; i < f.groupSize[g]; ++i, ++idx)
+            if (coreOf[idx] >= 0) f.logical.push_back({ idx, coreOf[idx], effOf[idx], l3Of[idx], g, i, smtOf[idx] });
+    if (f.logical.empty()) {   // API failed: one core per logical processor
+        for (int g = 0, idx = 0; g < f.groupCount; ++g)
+            for (int i = 0; i < f.groupSize[g]; ++i, ++idx) f.logical.push_back({ idx, idx, 0, 0, g, i, 0 });
+        f.physicalCores = (int)f.logical.size();
+    }
+}
 }
 
 CpuFeatures DetectCpu()
@@ -125,51 +211,19 @@ CpuFeatures DetectCpu()
     }
     if (!f.osAmx) { f.amxTile = f.amxBf16 = f.amxInt8 = false; }
 
-    // ---- Topology ---------------------------------------------------------
-    DWORD len = 0;
-    GetLogicalProcessorInformationEx(RelationAll, nullptr, &len);
-    std::vector<char> buf(len);
-    auto* base = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data());
-    int logicalCount = 0;
-    std::vector<int> coreOf(64, -1), effOf(64, 0), l3Of(64, 0);
-    if (len && GetLogicalProcessorInformationEx(RelationAll, base, &len)) {
-        int core = 0, l3 = 0;
-        for (DWORD off = 0; off < len;) {
-            auto* e = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data() + off);
-            if (e->Relationship == RelationProcessorCore) {
-                const KAFFINITY m = e->Processor.GroupMask[0].Mask;
-                if (e->Processor.GroupMask[0].Group == 0)
-                    for (int i = 0; i < 64; ++i)
-                        if (m & (KAFFINITY(1) << i)) { coreOf[i] = core; effOf[i] = e->Processor.EfficiencyClass; }
-                ++core;
-            } else if (e->Relationship == RelationCache && e->Cache.Level == 3) {
-                const KAFFINITY m = e->Cache.GroupMask.Mask;
-                if (e->Cache.GroupMask.Group == 0)
-                    for (int i = 0; i < 64; ++i)
-                        if (m & (KAFFINITY(1) << i)) l3Of[i] = l3;
-                ++l3;
-            }
-            off += e->Size;
-        }
-        f.physicalCores = core;
-        f.l3Groups = l3;
-    }
-    for (int i = 0; i < 64; ++i)
-        if (coreOf[i] >= 0) { f.logical.push_back({ i, coreOf[i], effOf[i], l3Of[i] }); ++logicalCount; }
-    if (f.logical.empty()) {
-        SYSTEM_INFO si; GetSystemInfo(&si);
-        for (DWORD i = 0; i < si.dwNumberOfProcessors && i < 64; ++i) f.logical.push_back({ (int)i, (int)i, 0, 0 });
-        f.physicalCores = (int)f.logical.size();
-    }
+    // ---- Topology (all processor groups) -----------------------------------
+    if (!FakeTopology(f)) RealTopology(f);
     int minEff = 255, maxEff = 0;
     for (auto& l : f.logical) { minEff = std::min(minEff, l.efficiencyClass); maxEff = std::max(maxEff, l.efficiencyClass); }
     f.hybrid = maxEff != minEff;
 
     // Spread order: first logical of each core (high efficiency class = P-core
-    // first), then remaining SMT siblings.
+    // first), then remaining SMT siblings. Indices are global (group 0 first).
     std::vector<CpuFeatures::Logical> sorted = f.logical;
     std::stable_sort(sorted.begin(), sorted.end(), [](auto& a, auto& b) { return a.efficiencyClass > b.efficiencyClass; });
-    std::vector<bool> coreSeen(256, false), used(64, false);
+    int maxIdx = 0;
+    for (auto& l : f.logical) maxIdx = std::max(maxIdx, std::max(l.index, l.core));
+    std::vector<bool> coreSeen(maxIdx + 1, false), used(maxIdx + 1, false);
     for (auto& l : sorted)
         if (!coreSeen[l.core]) { coreSeen[l.core] = true; used[l.index] = true; f.spreadOrder.push_back(l.index); }
     for (auto& l : sorted)

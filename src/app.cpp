@@ -125,11 +125,15 @@ void App::InitHardwareCards()
     cpuCard_.cores = cpu_.physicalCores;
     cpuCard_.threads = (int)cpu_.logical.size();
     cpuCard_.groups = std::max(1, cpu_.l3Groups);
+    cpuCard_.procGroups = std::max(1, cpu_.groupCount);
+    cpuCard_.dieProcGroup.assign(cpuCard_.groups, 0);
     cpuCard_.hybrid = cpu_.hybrid;
     cpuCard_.coreGroup.assign(std::max(1, cpu_.physicalCores), 0);
     cpuCard_.coreEff.assign(std::max(1, cpu_.physicalCores), 1);
     for (auto& l : cpu_.logical)
         if (l.core < (int)cpuCard_.coreGroup.size()) { cpuCard_.coreGroup[l.core] = l.l3Group; cpuCard_.coreEff[l.core] = l.efficiencyClass; }
+    for (auto& l : cpu_.logical)
+        if (l.l3Group < (int)cpuCard_.dieProcGroup.size()) cpuCard_.dieProcGroup[l.l3Group] = l.group;
     cpuCard_.load.assign(cpuCard_.coreGroup.size(), 0.0f);
     cpuCard_.threadLoad.assign(cpuCard_.coreGroup.size() * 2, 0.0f);
     cpuCard_.coreSmt.assign(cpuCard_.coreGroup.size(), 1);
@@ -195,7 +199,9 @@ void App::UpdateHardwareCards(float dt)
         float mx = 0;
         for (int th = 0; th < 2; ++th) {
             const int idx = cardLogical_[th][core];
-            const float t = (idx >= 0 && idx < (int)sysBusy_.size()) ? sysBusy_[idx] : 0.0f;
+            // (a fake topology has more CPUs than the sampler: wrap so the card still shows activity)
+            const int si = cpu_.fakeTopology && !sysBusy_.empty() && idx >= 0 ? idx % (int)sysBusy_.size() : idx;
+            const float t = (si >= 0 && si < (int)sysBusy_.size()) ? sysBusy_[si] : 0.0f;
             float& v = cpuCard_.threadLoad[core * 2 + th];
             v += (t - v) * k;
             mx = std::max(mx, v);
@@ -305,6 +311,8 @@ void App::ApplyArgs(const wchar_t* cmd)
         for (auto& a : aliases) if (v == a.alias) { manualTier_ = a.t; autoTier_ = false; }
     }
     if (s.find(L"--gpudie") != std::wstring::npos) { gpuCard_.dieView = true; dieArg_ = true; }
+    if (const size_t tp = s.find(L"--threads="); tp != std::wstring::npos)
+        threads_ = std::clamp(_wtoi(s.c_str() + tp + 10), 1, std::max(1, (int)cpu_.logical.size()));
     if (s.find(L"--nosmt") != std::wstring::npos) smt_ = false;
     if (s.find(L"--tiles") != std::wstring::npos) showTiles_ = true;
     if (s.find(L"--gallery") != std::wstring::npos) showGallery_ = true;
@@ -482,10 +490,9 @@ void App::ApplyThreadSettings()
     else if (pinMode_ == 2) order = allowed;
     // "OS" scheduling still has to respect a core/SMT restriction: confine the
     // threads to the allowed set and let Windows place them within it.
-    uint64_t mask = 0;
-    if (pinMode_ == 0 && (int)allowed.size() < (int)cpu_.logical.size())
-        for (int c : allowed) mask |= 1ull << c;
-    pool_.Resize(want, order, mask);
+    std::vector<int> confine;
+    if (pinMode_ == 0 && (int)allowed.size() < (int)cpu_.logical.size()) confine = allowed;
+    pool_.Resize(want, order, confine);
     appliedThreads_ = want;
     appliedPin_ = pinMode_;
     appliedCoreSel_ = coreSel_;
@@ -499,13 +506,13 @@ std::vector<int> App::AllowedCpus() const
     int maxEff = 0, minEff = 255;
     for (auto& l : cpu_.logical) { maxEff = std::max(maxEff, l.efficiencyClass); minEff = std::min(minEff, l.efficiencyClass); }
     std::vector<int> out;
-    std::vector<bool> coreUsed(1024, false);
+    std::vector<bool> coreUsed(std::max(1, cpu_.physicalCores) + 1, false);
     for (auto& l : cpu_.logical) {
         if (cpu_.hybrid && coreSel_ == 1 && l.efficiencyClass != maxEff) continue;   // big (P) cores only
         if (cpu_.hybrid && coreSel_ == 2 && l.efficiencyClass != minEff) continue;   // small (E) cores only
         if (!smt_) {
-            if (l.core < 1024 && coreUsed[l.core]) continue;
-            if (l.core < 1024) coreUsed[l.core] = true;
+            if (coreUsed[l.core]) continue;
+            coreUsed[l.core] = true;
         }
         out.push_back(l.index);
     }

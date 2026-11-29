@@ -38,6 +38,8 @@ struct CpuCardData {
     std::string vendor, model, extra;   // extra: e.g. "Zen 2  ·  hybrid off"
     int cores = 0, threads = 0, groups = 1;
     bool hybrid = false;
+    int procGroups = 1;                 // Windows processor groups (more than one on >64-thread CPUs)
+    std::vector<int> dieProcGroup;      // processor group of each L3 domain
     std::vector<int> coreGroup;         // L3 domain of each physical core
     std::vector<int> coreEff;           // efficiency class of each core (hybrid CPUs)
     std::vector<float> load;            // 0..1 activity per core (busiest thread)

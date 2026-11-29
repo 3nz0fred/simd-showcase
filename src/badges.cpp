@@ -826,27 +826,34 @@ void DrawCpuBody(ImDrawList* dl, const CpuCardData& d, ImVec2 c, float s, float 
     const int groups = std::max(1, d.groups);
     const int cols = (int)std::ceil(std::sqrt((double)groups));
     const int rows = (groups + cols - 1) / cols;
-    const float inner = P - 22 * s, gap = 5 * s;
+    // Many cores (e.g. 3 processor groups of 64 threads): tighter dies and cells so every core stays visible.
+    const bool dense = d.cores > 40;
+    const float inner = P - (dense ? 14.0f : 22.0f) * s, gap = (dense ? 2.0f : 5.0f) * s;
+    const float pad = (dense ? 0.8f : 2.0f) * s, cellGap = (dense ? 0.35f : 1.0f) * s, edge = (dense ? 7.0f : 11.0f) * s;
     const float dw = (inner - gap * (cols - 1)) / cols, dh = (inner - gap * (rows - 1)) / rows;
     for (int g = 0; g < groups; ++g) {
         const int gx = g % cols, gy = g / cols;
-        const ImVec2 da(pa.x + 11 * s + gx * (dw + gap), pa.y + 11 * s + gy * (dh + gap)), db(da.x + dw, da.y + dh);
+        const ImVec2 da(pa.x + edge + gx * (dw + gap), pa.y + edge + gy * (dh + gap)), db(da.x + dw, da.y + dh);
         const int v0 = dl->VtxBuffer.Size;                           // iridescent silicon
         dl->AddRectFilled(da, db, Col(255, 255, 255, A), 2.5f * s);
         ImGui::ShadeVertsLinearColorGradientKeepAlpha(dl, v0, dl->VtxBuffer.Size, da, db,
             Hsv(0.62f + 0.04f * std::sin(time + g), 0.45f, 0.30f, 1), Hsv(0.80f + 0.05f * std::sin(time * 0.7f + g), 0.40f, 0.20f, 1));
-        dl->AddRect(da, db, Col(255, 255, 255, 0.18f * A), 2.5f * s);
+        {   // with several processor groups, tint each die's frame by the group it belongs to
+            const int pg = g < (int)d.dieProcGroup.size() ? d.dieProcGroup[g] : 0;
+            const ImU32 frame = d.procGroups > 1 ? WithAlpha(Hsv(0.08f + 0.31f * pg, 0.65f, 1.0f, 1), 0.75f * A) : Col(255, 255, 255, 0.18f * A);
+            dl->AddRect(da, db, frame, 2.5f * s, 0, d.procGroups > 1 ? 1.2f * s : 1.0f);
+        }
         // cores of this die
         std::vector<int> cores;
         for (int k = 0; k < (int)d.coreGroup.size(); ++k) if (d.coreGroup[k] == g) cores.push_back(k);
         const int n = std::max(1, (int)cores.size());
         const int cc = (int)std::ceil(std::sqrt(n * dw / std::max(dh, 1.0f)));
         const int cr = (n + cc - 1) / cc;
-        const float cw = (dw - 4 * s) / cc, ch = (dh - 4 * s) / cr;
+        const float cw = (dw - 2 * pad) / cc, ch = (dh - 2 * pad) / cr;
         for (int k = 0; k < (int)cores.size(); ++k) {
             const int core = cores[k];
-            ImVec2 ca(da.x + 2 * s + (k % cc) * cw + 1 * s, da.y + 2 * s + (k / cc) * ch + 1 * s);
-            ImVec2 cb(ca.x + cw - 2 * s, ca.y + ch - 2 * s);
+            ImVec2 ca(da.x + pad + (k % cc) * cw + cellGap, da.y + pad + (k / cc) * ch + cellGap);
+            ImVec2 cb(ca.x + cw - 2 * cellGap, ca.y + ch - 2 * cellGap);
             const bool eCore = core < (int)d.coreEff.size() && d.hybrid && d.coreEff[core] == 0;
             if (eCore) {                                                // efficiency cores: smaller, cooler tint
                 const float ix = (cb.x - ca.x) * 0.13f, iy = (cb.y - ca.y) * 0.13f;
@@ -856,7 +863,7 @@ void DrawCpuBody(ImDrawList* dl, const CpuCardData& d, ImVec2 c, float s, float 
             const int smt = core < (int)d.coreSmt.size() ? d.coreSmt[core] : 1;
             const unsigned on = core < (int)d.threadOn.size() ? d.threadOn[core] : 3u;
             const bool side = (cb.x - ca.x) >= (cb.y - ca.y);           // split along the longer side
-            const float hg = 0.5f * s;
+            const float hg = (dense ? 0.2f : 0.5f) * s;
             for (int th = 0; th < smt; ++th) {
                 ImVec2 ha = ca, hb = cb;
                 if (smt == 2) {
@@ -883,7 +890,8 @@ void DrawCpuBody(ImDrawList* dl, const CpuCardData& d, ImVec2 c, float s, float 
     dl->AddRect(pa, pb, Col(255, 255, 255, 0.12f * A), 8 * s);
 
     char l1[96], l2[96];
-    std::snprintf(l1, sizeof(l1), "%d CORES  \xC2\xB7  %d THREADS  \xC2\xB7  %d L3", d.cores, d.threads, d.groups);
+    if (d.procGroups > 1) std::snprintf(l1, sizeof(l1), "%d CORES  \xC2\xB7  %d THREADS  \xC2\xB7  %d L3  \xC2\xB7  %d GRP", d.cores, d.threads, d.groups, d.procGroups);
+    else std::snprintf(l1, sizeof(l1), "%d CORES  \xC2\xB7  %d THREADS  \xC2\xB7  %d L3", d.cores, d.threads, d.groups);
     std::snprintf(l2, sizeof(l2), "%s", d.extra.c_str());
     HardwareText(dl, ImVec2(pb.x + 18 * s, a.y + 16 * s), b.x - pb.x - 32 * s, s, A, acc, d.vendor, d.model, l1, l2);
     // supported mode dots
