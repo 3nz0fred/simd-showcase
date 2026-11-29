@@ -87,16 +87,16 @@ void Worker(int idx, ComputeBackend* (*make)())
     it.state = Classify(*be);   // last: the UI only looks at the backend once the state says it is done
 }
 
-void AsyncWorker(int idx, std::function<void()> job)
+void AsyncWorker(int idx, std::function<bool()> job)
 {
     ShaderCache::ThreadCounters() = {};
-    try { job(); } catch (...) {}
+    bool ok = false;
     const ShaderCache::Counters c = ShaderCache::ThreadCounters();
     std::lock_guard<std::mutex> lk(g_mu);
     Item& it = g_items[idx];
     it.hits = c.hits; it.misses = c.misses;
     it.endMs = NowMs();
-    it.state = State::Ready;
+    it.state = ok ? State::Ready : State::Failed;
 }
 
 const char* StateText(const Item& it)
@@ -173,7 +173,7 @@ HWND AcquireHiddenWindow(const wchar_t* cls, const wchar_t* title, DWORD style, 
     return CreateWindowExW(0, cls, title, style, 0, 0, w, h, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
 }
 
-void Async(const char* name, std::function<void()> job)
+void Async(const char* name, std::function<bool()> job)
 {
     if (!g_began) { job(); return; }   // no splash (e.g. --selftest): just run it inline
     int idx;

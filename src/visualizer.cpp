@@ -590,7 +590,10 @@ bool Visualizer::Init(ID3D11Device* dev, ID3D11DeviceContext* ctx)
         dev_->CreateQuery(&qd, &t.t1);
     }
     // The shaders compile (and are created from the blobs; device creation calls are free-threaded) on a worker.
-    Startup::Async("Visualizer", [this] { CompileShaders(); });
+    Startup::Async("Visualizer", [this] {
+        CompileShaders();
+        return csJulia_ && csBulb_ && csDecay_ && csBuddha_ && csBuddhaResolve_ && csFlame_ && csFlameResolve_ && csTunnel_ && csCoaster_;
+    });
     return true;
 }
 

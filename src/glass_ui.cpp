@@ -228,6 +228,7 @@ bool Init(ID3D11Device* dev, ID3D11DeviceContext* ctx)
         g_bd.down = CompileCs("CSDown");
         g_bd.blur = CompileCs("CSBlur");
         g_blurReady.store(g_bd.down && g_bd.blur, std::memory_order_release);
+        return g_bd.down && g_bd.blur;
     });
     D3D11_BUFFER_DESC bd = {};
     bd.ByteWidth = sizeof(Cb); bd.Usage = D3D11_USAGE_DYNAMIC;

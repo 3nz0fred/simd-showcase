@@ -32,7 +32,7 @@ struct Phase {
 // Runs `job` on its own worker thread as a splash entry (state Compiling until it returns). Used for the D3D11 fractal,
 // visualizer and glass-blur shader compiles so the first frame is not held up by them. The job may create D3D11
 // objects on the (free-threaded) device but must never touch the immediate context. Joined by Shutdown().
-void Async(const char* name, std::function<void()> job);
+void Async(const char* name, std::function<bool()> job);   // job returns false if it failed (shown as "Failed")
 
 // Main thread: records when the first frame was presented (reported by WriteTimings).
 void MarkFirstFrame();

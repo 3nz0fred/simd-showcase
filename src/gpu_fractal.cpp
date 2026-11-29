@@ -109,6 +109,7 @@ bool GpuFractal::Init(ID3D11Device* dev, ID3D11DeviceContext* ctx)
         if (doubles_) csD_ = Compile(dev, "CSMainD");
         doubles_ = doubles_ && csD_;
         done_.store(true, std::memory_order_release);
+        return csF_ != nullptr;
     });
 
     D3D11_BUFFER_DESC bd = {};
