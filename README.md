@@ -119,7 +119,12 @@ The **checkboxes** are the on/off switches for each accelerator. Auto mode falls
 1. Tag and push (`git tag vX.Y.Z; git push origin vX.Y.Z`), then wait for the release workflow to publish the zip.
 2. On your own machine run `.\scripts\Sign-Release.ps1 -Tag vX.Y.Z`. It downloads the zip, checks it against GitHub's digest, signs it with your private key and uploads `<zip>.sig`. `-VerifyOnly` re-checks a published release.
 
-One-time setup: `.\scripts\New-ReleaseKey.ps1` creates the keypair. The private key is saved outside the repo (default `%USERPROFILE%\.simd-showcase\release-signing.key`), DPAPI-encrypted for your Windows user, and never printed or sent to CI. Paste the generated public-key snippet into `src/release_key.h` and release a build with it. **Back the private key file up offline** (and note it only decrypts for this Windows user on this PC, so also keep a way to recreate it): if it is lost, existing installs can never verify a new release signed with a different key, and users must reinstall manually. Key rotation: add the new key to `kReleaseKeys` while keeping the old one.
+One-time setup (done for this repository; key id `7a2a44041b25ded2`):
+- `.\scripts\New-ReleaseKey.ps1` creates the keypair. The private key is saved outside the repo (default `%USERPROFILE%\.simd-showcase\release-signing.key`), DPAPI-encrypted for your Windows user, and never printed or sent to CI. Paste the generated public-key snippet into `src/release_key.h`.
+- **Make an offline backup:** `.\scripts\Backup-ReleaseKey.ps1` asks for a passphrase and writes `release-signing.key.backup`, encrypted with AES-256-GCM (PBKDF2-SHA256, 600,000 rounds). Keep it offline, with the passphrase stored separately. The DPAPI file alone won't decrypt after a Windows reinstall or on another PC.
+- **Restore after a reinstall or on a new PC:** `.\scripts\Restore-ReleaseKey.ps1 -Backup <file>`. Add `-CheckOnly` to just test a backup.
+- If the key is lost for good, existing installs can't verify releases signed with a new key, and users must update once by hand.
+- **Key rotation:** add the new key to `kReleaseKeys` while keeping the old one.
 
 ## Cross-machine comparison
 

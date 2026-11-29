@@ -5,8 +5,8 @@
   The PRIVATE key is saved outside the repository, encrypted with DPAPI (CurrentUser), and is never printed.
   The PUBLIC key is written as a C++ snippet to paste into src/release_key.h.
   BACK UP the private key file offline (USB stick in a drawer, etc). DPAPI ties it to this Windows user on this
-  machine, so a copy of the file alone will not decrypt after a reinstall: use -ExportBackup to also write a
-  copy protected by a passphrase of your choice (AES-256, PBKDF2) that can be restored anywhere.
+  machine, so a copy of the file alone will not decrypt after a reinstall: run scripts\Backup-ReleaseKey.ps1 to write a
+  copy protected by a passphrase of your choice (AES-256-GCM, PBKDF2) that Restore-ReleaseKey.ps1 restores anywhere.
 .PARAMETER KeyPath
   Where to store the DPAPI-protected private key. Default: $env:USERPROFILE\.simd-showcase\release-signing.key
 .PARAMETER SnippetPath
@@ -58,3 +58,4 @@ Write-Host "Key id:               $kid"
 Write-Host "Private key (DPAPI):  $KeyPath   <- BACK THIS UP OFFLINE, never commit it"
 Write-Host "Public key snippet:   $SnippetPath"
 Write-Host "Next: paste the snippet into src/release_key.h (replace the PLACEHOLDER entry) and rebuild."
+Write-Host "Then make an offline backup: .\scripts\Backup-ReleaseKey.ps1"

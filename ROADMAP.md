@@ -23,7 +23,7 @@ them off or move them to "Done" when they ship.
 
 ### Updater
 - [x] Sign releases with a key that never touches CI and have the updater check the signature against a public key built into the app (ECDSA P-256 through Windows CNG; `scripts/New-ReleaseKey.ps1` and `scripts/Sign-Release.ps1`).
-- [ ] Generate the maintainer's real signing key and replace the placeholder in `src/release_key.h` before releasing 0.9.0.
+- [x] Generate the maintainer's real signing key and replace the placeholder in `src/release_key.h` (key id `7a2a44041b25ded2`), with passphrase backup and restore scripts.
 
 ### Bug watch: turquoise screen
 - [ ] The *blank* frame on mode switches is fixed, but a solid **turquoise** frame was never reproduced. If it shows up again, note what you switched from and to, and run `--modeflip` to check the log in `modeflip.txt`.
