@@ -327,7 +327,7 @@ void App::UiSettings()
             break;
         }
         case Updater::State::Downloading: Glass::Capsule("Downloading...", Glass::kYellow); break;
-        case Updater::State::Ready:       Glass::Capsule(us.latest.sha256.empty() ? "Downloaded (not verified)" : "Downloaded and SHA-256 verified", us.latest.sha256.empty() ? Glass::kOrange : Glass::kGreen, true); break;
+        case Updater::State::Ready:       Glass::Capsule(us.latest.verified ? "Downloaded and SHA-256 verified" : "Downloaded (not verified)", us.latest.verified ? Glass::kGreen : Glass::kOrange, true); break;
         case Updater::State::Installing:  Glass::Capsule("Installing...", Glass::kYellow); break;
         case Updater::State::Error:       Glass::Capsule("Update failed", Glass::kRed, true); break;
         }
