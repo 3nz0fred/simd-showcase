@@ -11,6 +11,13 @@ enum class Channel { Stable, Nightly };   // Stable = newest vX.Y.Z release, Nig
 
 enum class State { Idle, Checking, UpToDate, Available, Downloading, Ready, Installing, Error };
 
+// Result of the maintainer-signature check (ECDSA P-256 over SHA-256 of the zip, see release_key.h).
+//   Verified    a ".sig" asset matched an embedded public key
+//   Unsigned    nothing to verify (nightly builds are CI-built and unsigned by design) or not checked yet
+//   Invalid     a signature was present/required but did not verify: the install is refused
+//   NotRequired legacy Stable release (older than 0.9.0): SHA-256 digest only
+enum class SignatureStatus { Unsigned, Verified, Invalid, NotRequired };
+
 struct Release {
     std::string tag;          // "v0.7.1" or "latest"
     std::string version;      // "0.7.1"
@@ -21,6 +28,8 @@ struct Release {
     uint64_t assetSize = 0;
     std::string sha256;       // from the asset's "digest" field when GitHub provides it (64 hex chars)
     bool verified = false;    // true once the downloaded zip matched sha256
+    SignatureStatus signatureStatus = SignatureStatus::Unsigned;
+    bool hasSignature = false;   // the release carries "<zip>.sig"
 };
 
 struct Status {
@@ -51,6 +60,7 @@ bool HasToken();
 std::string AuthSource();                  // "anonymous", "GitHub CLI", "saved token" - whichever last worked
 
 // Self-test for CI/dev: --updatetest checks both channels and prints the result.
+// --updatetest --sigfile=<.sig> --zipfile=<zip> only verifies that local pair (exit 0 = Verified).
 int RunUpdaterSelfTest();
 
 } // namespace Updater

@@ -20,6 +20,7 @@
 #include <thread>
 #include <vector>
 
+#include "release_key.h"
 #include "version.h"
 
 #pragma comment(lib, "winhttp.lib")
@@ -38,6 +39,11 @@ static Status g_status;
 static std::string g_curVersion = "0.0.0";
 static std::string g_curHash;
 static std::string g_assetUrl;          // API url of the asset found by the last check
+static std::string g_sigUrl;            // API url of "<zip>.sig" for that release ("" = none)
+static uint64_t g_sigSize = 0;
+static const char* kSigAssetPrefix = "https://api.github.com/repos/3nz0fred/simd-showcase/releases/assets/";
+static const size_t kMaxSigBytes = 4096;               // a real .sig is ~150 bytes
+static const char* kSignatureRequiredFrom = "0.9.0";   // Stable releases from this version on must be signed
 static std::string g_activeToken;       // token that worked for the last check ("" = anonymous)
 static std::string g_authSource = "anonymous";
 static std::string g_savedToken;        // decrypted saved token (loaded lazily)
@@ -599,9 +605,74 @@ struct Sha256 {
     }
 };
 
-// ---------------------------------------------------------------- check
-static bool ParseRelease(const J& root, Channel ch, Release& rel, std::string& assetUrl, std::string& err)
+// ---------------------------------------------------------------- signatures
+// Signature file: line 1 "simd-showcase-signature v1 key=<16 hex>", line 2 base64(r||s) (64 bytes, IEEE P1363).
+// It signs the SHA-256 digest of the zip with ECDSA P-256; the public keys are compiled in (release_key.h).
+static bool HexToBytes(const std::string& hex, unsigned char* out, size_t n)
 {
+    if (hex.size() != n * 2 || !IsHexStr(hex, n * 2, n * 2)) return false;
+    for (size_t i = 0; i < n; i++) out[i] = (unsigned char)strtoul(hex.substr(i * 2, 2).c_str(), nullptr, 16);
+    return true;
+}
+
+// True when a Stable release with this version must carry a valid signature.
+static bool SignatureRequired(const std::string& version)
+{
+    int v[3], m[3]; std::string pa, pb;
+    if (!ParseVersion(version, v, pa) || !ParseVersion(kSignatureRequiredFrom, m, pb)) return true;   // unparsable: be strict
+    for (int i = 0; i < 3; i++) if (v[i] != m[i]) return v[i] > m[i];
+    return true;
+}
+
+static bool VerifyWithKey(const unsigned char* blob, ULONG blobLen, const unsigned char* hash, const unsigned char* sig)
+{
+    BCRYPT_ALG_HANDLE alg = nullptr; BCRYPT_KEY_HANDLE key = nullptr; bool ok = false;
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_ECDSA_P256_ALGORITHM, nullptr, 0) == 0) {
+        if (BCryptImportKeyPair(alg, nullptr, BCRYPT_ECCPUBLIC_BLOB, &key, (PUCHAR)blob, blobLen, 0) == 0) {
+            ok = BCryptVerifySignature(key, nullptr, (PUCHAR)hash, 32, (PUCHAR)sig, 64, 0) == 0;
+            BCryptDestroyKey(key);
+        }
+        BCryptCloseAlgorithmProvider(alg, 0);
+    }
+    return ok;
+}
+
+// Returns Verified or Invalid; detail explains an Invalid result.
+static SignatureStatus VerifySignatureText(const std::string& sigText, const std::string& zipSha256Hex, std::string& detail)
+{
+    unsigned char hash[32];
+    if (!HexToBytes(zipSha256Hex, hash, 32)) { detail = "internal error: bad zip hash"; return SignatureStatus::Invalid; }
+    std::string t = sigText;
+    if (t.size() >= 3 && (unsigned char)t[0] == 0xEF && (unsigned char)t[1] == 0xBB && (unsigned char)t[2] == 0xBF) t.erase(0, 3);   // BOM
+    std::vector<std::string> lines;
+    for (size_t i = 0; i < t.size();) {
+        size_t e = t.find('\n', i); if (e == std::string::npos) e = t.size();
+        std::string l = Trim(t.substr(i, e - i));
+        if (!l.empty()) lines.push_back(l);
+        i = e + 1;
+    }
+    static const char kHdr[] = "simd-showcase-signature v1 key=";
+    if (lines.size() != 2 || lines[0].compare(0, sizeof(kHdr) - 1, kHdr) != 0) { detail = "malformed signature file"; return SignatureStatus::Invalid; }
+    const std::string keyId = lines[0].substr(sizeof(kHdr) - 1);
+    if (!IsHexStr(keyId, 16, 16)) { detail = "malformed key id"; return SignatureStatus::Invalid; }
+    unsigned char sig[64]; DWORD sl = sizeof sig;
+    if (lines[1].size() > 200 || !CryptStringToBinaryA(lines[1].c_str(), (DWORD)lines[1].size(), CRYPT_STRING_BASE64, sig, &sl, nullptr, nullptr) || sl != 64) {
+        detail = "malformed signature data"; return SignatureStatus::Invalid;
+    }
+    bool known = false;
+    for (const ReleaseKey& k : kReleaseKeys) {
+        if (_stricmp(k.id, keyId.c_str()) != 0) continue;
+        known = true;
+        if (VerifyWithKey(k.blob, (ULONG)sizeof k.blob, hash, sig)) return SignatureStatus::Verified;
+    }
+    detail = known ? "the signature does not match the download" : "signed with an unknown key (" + keyId + ")";
+    return SignatureStatus::Invalid;
+}
+
+// ---------------------------------------------------------------- check
+static bool ParseRelease(const J& root, Channel ch, Release& rel, std::string& assetUrl, std::string& sigUrl, uint64_t& sigSize, std::string& err)
+{
+    sigUrl.clear(); sigSize = 0;
     if (root.t != J::Obj) { err = "Unexpected response from GitHub"; return false; }
     rel.tag = root.str("tag_name");
     rel.notes = root.str("body");
@@ -627,8 +698,18 @@ static bool ParseRelease(const J& root, Channel ch, Release& rel, std::string& a
         for (char& c : rel.sha256) c = (char)tolower((unsigned char)c);
     }
 
+    for (const J& a : assets->a) {   // "<zip>.sig" next to the zip (assets is an array here: pick was found in it)
+        if (a.str("name") == rel.assetName + ".sig") {
+            sigUrl = a.str("url"); sigSize = (uint64_t)a.num("size");
+            rel.hasSignature = !sigUrl.empty();
+            break;
+        }
+    }
+
     if (ch == Channel::Stable) {
         rel.version = rel.tag[0] == 'v' ? rel.tag.substr(1) : rel.tag;
+        // Legacy releases (before signing existed) are accepted on their SHA-256 digest alone.
+        if (!rel.hasSignature && !SignatureRequired(rel.version)) rel.signatureStatus = SignatureStatus::NotRequired;
     } else {
         // "Automatic build of main at <sha> (version X.Y.Z, unreleased)."
         const std::string& n = rel.notes;
@@ -661,9 +742,9 @@ static void CheckWork(Channel ch)
         if (body.size() + n > (8u << 20)) return false;
         body.append(d, n); return true; }, false, ch == Channel::Nightly);
     if (!Ok(r)) { SetError(HttpMessage(r, ch == Channel::Nightly)); return; }
-    J root; Release rel; std::string assetUrl, err;
+    J root; Release rel; std::string assetUrl, sigUrl, err; uint64_t sigSize = 0;
     if (!ParseJson(body, root)) { SetError("Could not parse GitHub's response"); return; }
-    if (!ParseRelease(root, ch, rel, assetUrl, err)) { SetError(err); return; }
+    if (!ParseRelease(root, ch, rel, assetUrl, sigUrl, sigSize, err)) { SetError(err); return; }
 
     std::string curV, curH;
     { std::lock_guard<std::mutex> l(g_mu); curV = g_curVersion; curH = g_curHash; }
@@ -688,6 +769,7 @@ static void CheckWork(Channel ch)
     std::lock_guard<std::mutex> l(g_mu);
     g_status.latest = rel;
     g_assetUrl = assetUrl;
+    g_sigUrl = sigUrl; g_sigSize = sigSize;
     g_channel = ch;
     g_status.lastChecked = NowLocal();
     g_status.progress = 0;
@@ -760,8 +842,9 @@ static bool Extract(const std::wstring& zip, const std::wstring& staging)
 
 static void DownloadWork()
 {
-    Release rel; std::string url;
-    { std::lock_guard<std::mutex> l(g_mu); rel = g_status.latest; url = g_assetUrl; g_status.progress = 0; }
+    Release rel; std::string url, sigUrl; Channel channel; uint64_t sigSize;
+    { std::lock_guard<std::mutex> l(g_mu); rel = g_status.latest; url = g_assetUrl; sigUrl = g_sigUrl; sigSize = g_sigSize; channel = g_channel; g_status.progress = 0; }
+    auto setSig = [](SignatureStatus s) { std::lock_guard<std::mutex> l(g_mu); g_status.latest.signatureStatus = s; };
     // The name comes from the network: whitelist [A-Za-z0-9._-] only.
     bool nameOk = !rel.assetName.empty() && rel.assetName.size() <= 128 && rel.assetName[0] != '.';
     for (char c : rel.assetName) if (!(isalnum((unsigned char)c) && (unsigned char)c < 128) && c != '.' && c != '_' && c != '-') nameOk = false;
@@ -772,6 +855,36 @@ static void DownloadWork()
     if (rel.assetSize == 0 || rel.assetSize > (500ull << 20)) {
         SetError("The release asset has an unexpected size (" + std::to_string(rel.assetSize) + " bytes); refusing to download"); return;
     }
+    // Signature policy. Nightly is CI-built and unsigned by design (SHA-256 only). Stable: a present .sig must verify;
+    // from kSignatureRequiredFrom on a missing one is refused; older releases fall back to the digest.
+    std::string sigText;
+    if (channel == Channel::Stable) {
+        if (!rel.hasSignature || sigUrl.empty()) {
+            if (SignatureRequired(rel.version)) {
+                setSig(SignatureStatus::Unsigned);
+                SetError("Unsigned release: " + rel.tag + " has no signature file, so it can't be trusted. Refusing to install."); return;
+            }
+            setSig(SignatureStatus::NotRequired);
+        } else {
+            // Same download path as the zip (HTTPS only, credentials never leave api.github.com), plus: it must be one of this
+            // repository's release assets, and it is capped at kMaxSigBytes.
+            bool sigBad = sigUrl.compare(0, strlen(kSigAssetPrefix), kSigAssetPrefix) != 0 || sigSize == 0 || sigSize > kMaxSigBytes;
+            if (!sigBad) {
+                bool tooBigSig = false;
+                HttpResult sr = AuthedGet(sigUrl, "application/octet-stream", [&](const char* d, size_t n, uint64_t) {
+                    if (sigText.size() + n > kMaxSigBytes) { tooBigSig = true; return false; }
+                    sigText.append(d, n); return true; }, true);
+                if (!Ok(sr) || tooBigSig || sigText.empty()) {
+                    if (g_cancel.load()) { SetError("Cancelled"); return; }
+                    sigBad = true;
+                }
+            }
+            if (sigBad) { setSig(SignatureStatus::Invalid); SetError("Could not fetch a valid signature file for this release. Refusing to install."); return; }
+        }
+    } else {
+        setSig(SignatureStatus::Unsigned);
+    }
+
     const std::wstring dir = UpdatesDir();
     MakeDirs(dir);
     const std::wstring zip = dir + L"\\" + Widen(rel.assetName);
@@ -799,6 +912,14 @@ static void DownloadWork()
     if (written != rel.assetSize) { fail("Download size mismatch (" + std::to_string(written) + " of " + std::to_string(rel.assetSize) + " bytes)"); return; }
     const std::string got = sha.finish();
     if (got != rel.sha256) { fail("Checksum mismatch: the download is corrupt or was tampered with"); return; }
+    SignatureStatus sigResult = channel == Channel::Stable && !sigText.empty() ? SignatureStatus::Invalid
+                              : channel == Channel::Stable ? SignatureStatus::NotRequired : SignatureStatus::Unsigned;
+    if (!sigText.empty()) {
+        std::string why;
+        sigResult = VerifySignatureText(sigText, got, why);
+        setSig(sigResult);
+        if (sigResult != SignatureStatus::Verified) { fail("Signature check FAILED (" + why + "). The download was deleted; refusing to install."); return; }
+    }
 
     SetStatus(State::Downloading, "Unpacking...");
     if (!Extract(zip, StagingDir())) {
@@ -810,7 +931,10 @@ static void DownloadWork()
     g_status.progress = 1;
     g_status.latest.verified = true;
     g_status.state = State::Ready;
-    g_status.message = "Downloaded and verified (SHA-256)";
+    g_status.latest.signatureStatus = sigResult;
+    g_status.message = sigResult == SignatureStatus::Verified ? "Downloaded and verified (SHA-256 + maintainer signature)"
+                     : channel == Channel::Nightly ? "Downloaded and verified (SHA-256). Nightly builds are not signed."
+                     : "Downloaded and verified (SHA-256 only: this older release predates signing)";
 }
 
 // ---------------------------------------------------------------- worker control
@@ -1064,6 +1188,8 @@ static void PrintStatus(const char* label)
     Out("[%s] state=%s msg=%s\n", label, StateName(s.state), s.message.c_str());
     Out("  tag=%s version=%s commit=%s\n", s.latest.tag.c_str(), s.latest.version.c_str(), s.latest.commit.c_str());
     Out("  asset=%s size=%llu sha256=%s verified=%d published=%s\n", s.latest.assetName.c_str(), (unsigned long long)s.latest.assetSize, s.latest.sha256.c_str(), (int)s.latest.verified, s.latest.publishedAt.c_str());
+    static const char* sn[] = { "Unsigned", "Verified", "Invalid", "NotRequired" };
+    Out("  signature=%s sigAsset=%d\n", sn[(int)s.latest.signatureStatus], (int)s.latest.hasSignature);
     Out("  auth=%s lastChecked=%s\n", AuthSource().c_str(), s.lastChecked.c_str());
 }
 
@@ -1075,6 +1201,31 @@ int RunUpdaterSelfTest()
         FILE* f; freopen_s(&f, "CONOUT$", "w", stdout);
     }
     const std::wstring cl = GetCommandLineW();
+    auto argValue = [&](const wchar_t* name) -> std::wstring {   // --name=value or --name="value with spaces"
+        const size_t k = cl.find(name);
+        if (k == std::wstring::npos) return L"";
+        size_t s = k + wcslen(name);
+        if (s < cl.size() && cl[s] == L'"') { size_t e = cl.find(L'"', s + 1); return cl.substr(s + 1, e == std::wstring::npos ? std::wstring::npos : e - s - 1); }
+        size_t e = cl.find_first_of(L" \t", s);
+        return cl.substr(s, e == std::wstring::npos ? std::wstring::npos : e - s);
+    };
+    const std::wstring sigFile = argValue(L"--sigfile="), zipFile = argValue(L"--zipfile=");
+    if (!sigFile.empty() || !zipFile.empty()) {   // offline: verify a local zip + .sig against the embedded keys
+        auto slurp = [](const std::wstring& p, std::string& out, size_t cap) {
+            HANDLE h = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+            if (h == INVALID_HANDLE_VALUE) return false;
+            char buf[65536]; DWORD got; bool ok = true;
+            while (ReadFile(h, buf, sizeof buf, &got, nullptr) && got) { if (out.size() + got > cap) { ok = false; break; } out.append(buf, got); }
+            CloseHandle(h); return ok;
+        };
+        if (AttachConsole(ATTACH_PARENT_PROCESS) || AllocConsole()) { FILE* f; freopen_s(&f, "CONOUT$", "w", stdout); }
+        std::string zipBytes, sigText, why;
+        if (!slurp(zipFile, zipBytes, 600u << 20) || !slurp(sigFile, sigText, kMaxSigBytes)) { Out("SIGTEST ERROR: cannot read the files (or .sig over %u bytes)\n", (unsigned)kMaxSigBytes); return 2; }
+        Sha256 sha; sha.update(zipBytes.data(), zipBytes.size());
+        const SignatureStatus st = VerifySignatureText(sigText, sha.finish(), why);
+        Out("SIGTEST %s%s%s\n", st == SignatureStatus::Verified ? "Verified" : "Invalid", why.empty() ? "" : " - ", why.c_str());
+        return st == SignatureStatus::Verified ? 0 : 1;
+    }
     const bool doDownload = cl.find(L"--download") != std::wstring::npos;
     const bool doInstall = cl.find(L"--install") != std::wstring::npos;
     std::string ver = SIMD_SHOWCASE_VERSION, hash = SIMD_SHOWCASE_GIT_HASH;
