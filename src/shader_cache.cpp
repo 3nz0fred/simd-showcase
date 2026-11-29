@@ -108,6 +108,12 @@ void Store(const char* kind, const std::string& key, const void* data, size_t by
     if (!ok || !MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) DeleteFileW(tmp.c_str());
 }
 
+void Remove(const char* kind, const std::string& key)
+{
+    if (Dir().empty()) return;
+    DeleteFileW(PathFor(kind, key).c_str());
+}
+
 HRESULT CompileHlsl(const char* src, size_t len, const char* name, const char* entry, const char* profile,
                     UINT flags, ID3DBlob** code, ID3DBlob** err)
 {

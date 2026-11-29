@@ -27,6 +27,8 @@ std::string MakeKey(std::initializer_list<std::string_view> parts);
 bool Load(const char* kind, const std::string& key, std::vector<uint8_t>& out);
 void Store(const char* kind, const std::string& key, const void* data, size_t bytes);
 
+void Remove(const char* kind, const std::string& key);   // drop an entry the consumer found unusable
+
 // Per-thread counters: how many cache lookups hit / missed on the calling thread.
 // The startup workers read these after a backend finishes creating itself.
 struct Counters { int hits = 0; int misses = 0; };
