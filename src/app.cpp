@@ -9,11 +9,13 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <timeapi.h>
 
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "glass_ui.h"
 #include "startup.h"
+#include "updater.h"
 #include "version.h"
 
 namespace fs = std::filesystem;
@@ -64,6 +66,7 @@ bool App::Init(ID3D11Device* dev, ID3D11DeviceContext* ctx, const BadgeFonts& fo
 {
     dev_ = dev; ctx_ = ctx;
     Badges_SetFonts(fonts);
+    Updater::Init(SIMD_SHOWCASE_VERSION, SIMD_SHOWCASE_GIT_HASH);   // also tidies *.old files from a previous update
     cpu_ = DetectCpu();
     // The other GPU backends compile on worker threads (started in WinMain); PollStartup() adopts them
     // as they finish and, until then, caps_ says they are unsupported.
@@ -296,6 +299,9 @@ void App::ApplyArgs(const wchar_t* cmd)
     if (s.find(L"--bench") != std::wstring::npos) { showBench_ = true; BenchStart(); }
     if (s.find(L"--lab") != std::wstring::npos) { showLab_ = true; labPending_ = true; }
     if (s.find(L"--lowp") != std::wstring::npos) { showPrec_ = true; precPending_ = true; }
+    if (s.find(L"--capture") != std::wstring::npos || s.find(L"--modeflip") != std::wstring::npos) offline_ = true;
+    if (s.find(L"--settings") != std::wstring::npos) showSettings_ = true;
+    if (const size_t st = s.find(L"--settingstab="); st != std::wstring::npos) { showSettings_ = true; settingsTab_ = std::clamp(_wtoi(s.c_str() + st + 14), 0, 3); }
     if (s.find(L"--modeflip") != std::wstring::npos) {
         modeFlip_ = true; showWall_ = false; autoZoom_ = false; g_poisonNewTextures = true;
         wchar_t buf[MAX_PATH];
@@ -419,6 +425,9 @@ void App::Shutdown()
     while ((job_ == Job::Cpu || job_ == Job::Colorize) && !pool_.Done()) Sleep(1);
     if (labThread_.joinable()) labThread_.join();
     if (precThread_.joinable()) precThread_.join();
+    if (selfTestThread_.joinable()) selfTestThread_.join();
+    Updater::Shutdown();
+    if (appliedTimer_) timeEndPeriod(1);
     Startup::Shutdown();
     audio_.Stop();
     vis_.Shutdown();
@@ -757,6 +766,15 @@ void App::Frame()
 
     PollStartup();
     if (modeFlip_) ModeFlipStep();
+    // Settings come from the ini, which ImGui reads during the first NewFrame: apply them once that's done.
+    if (ImGui::GetFrameCount() == 2) {
+        ApplyPerfSettings();
+        if (checkUpdates_ && !offline_) Updater::CheckAsync(updateChannel_ ? Updater::Channel::Nightly : Updater::Channel::Stable);
+    }
+    if (restartForUpdate_) {
+        restartForUpdate_ = false;
+        if (Updater::InstallAndRestart()) PostQuitMessage(0);   // the new exe is already starting
+    }
     HandleInput(dt);
     UpdateHardwareCards(dt);
     UpdateVisualizer(dt);
@@ -775,6 +793,7 @@ void App::Frame()
     if (showGallery_) UiGallery();
     if (showLab_) UiLab();
     if (showPrec_) UiPrecisionLab();
+    if (showSettings_) UiSettings();
     UiHud();
     Startup::DrawSplash(dt);
 
@@ -800,6 +819,7 @@ void App::HandleInput(float dt)
         if (ImGui::IsKeyPressed(ImGuiKey_B, false)) showBench_ = !showBench_;
         if (ImGui::IsKeyPressed(ImGuiKey_L, false)) showLab_ = !showLab_;
         if (ImGui::IsKeyPressed(ImGuiKey_Q, false)) showPrec_ = !showPrec_;
+        if (ImGui::IsKeyPressed(ImGuiKey_S, false)) showSettings_ = !showSettings_;
         if (ImGui::IsKeyPressed(ImGuiKey_V, false)) visMode_ = !visMode_;
         if (ImGui::IsKeyPressed(ImGuiKey_P, false) || ImGui::IsKeyPressed(ImGuiKey_Pause, false)) paused_ = !paused_;
         if (ImGui::IsKeyPressed(ImGuiKey_N, false) && visMode_) { scene_ = (VisScene)(((int)scene_ + 1) % kVisSceneCount); sceneTitleT_ = 0; visCycleT_ = 0; }

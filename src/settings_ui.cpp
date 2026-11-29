@@ -1,0 +1,416 @@
+// Settings window: general and performance options, the self-updater, and
+// About / credits / diagnostics. Settings persist in the ImGui ini under
+// [SimdShowcase][Settings] (see CardSettingsAccess in app_ui.cpp).
+#include "app.h"
+
+#include <windows.h>
+#include <shellapi.h>
+#include <timeapi.h>
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+
+#include "glass_ui.h"
+#include "imgui.h"
+#include "imgui_internal.h"
+#include "shader_cache.h"
+#include "updater.h"
+#include "version.h"
+
+namespace fs = std::filesystem;
+
+namespace {
+
+constexpr const char* kRepoUrl = "https://github.com/3nz0fred/simd-showcase";
+
+std::wstring LocalAppDir()
+{
+    wchar_t buf[MAX_PATH];
+    const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
+    return (n && n < MAX_PATH) ? std::wstring(buf) + L"\\SimdShowcase" : std::wstring();
+}
+
+std::wstring ExeDir()
+{
+    wchar_t buf[MAX_PATH];
+    GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    std::wstring s(buf);
+    return s.substr(0, s.find_last_of(L'\\'));
+}
+
+void OpenPath(const std::wstring& p) { ShellExecuteW(nullptr, L"open", p.c_str(), nullptr, nullptr, SW_SHOWNORMAL); }
+
+std::string Bytes(uint64_t b)
+{
+    char t[32];
+    if (b >= (1ull << 30)) std::snprintf(t, sizeof(t), "%.2f GB", b / double(1ull << 30));
+    else if (b >= (1ull << 20)) std::snprintf(t, sizeof(t), "%.1f MB", b / double(1ull << 20));
+    else std::snprintf(t, sizeof(t), "%.0f KB", b / 1024.0);
+    return t;
+}
+
+std::string OsVersion()
+{
+    using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOW*);
+    OSVERSIONINFOW v{ sizeof(v) };
+    if (auto f = (RtlGetVersionFn)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion")) f(&v);
+    char t[64];
+    std::snprintf(t, sizeof(t), "Windows %s build %lu", v.dwBuildNumber >= 22000 ? "11" : "10", v.dwBuildNumber);
+    return t;
+}
+
+// A label on the left, the control on the right (like an iOS settings row).
+void RowLabel(const char* label, const char* hint = nullptr)
+{
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(label);
+    if (hint) Glass::Tip(hint);
+}
+
+void Credit(const char* who, const char* what)
+{
+    ImGui::PushFont(Glass::GetFonts().semibold, 0.0f);
+    ImGui::TextUnformatted(who);
+    ImGui::PopFont();
+    ImGui::SameLine(Glass::Em() * 8.5f);
+    ImGui::PushTextWrapPos(0);
+    Glass::Secondary("%s", what);
+    ImGui::PopTextWrapPos();
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+
+void App::ApplyPerfSettings()
+{
+    if (priority_ != appliedPriority_) {
+        static const DWORD cls[] = { NORMAL_PRIORITY_CLASS, ABOVE_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS };
+        SetPriorityClass(GetCurrentProcess(), cls[std::clamp(priority_, 0, 2)]);
+        appliedPriority_ = priority_;
+    }
+    if (hiResTimer_ != appliedTimer_) {
+        if (hiResTimer_) timeBeginPeriod(1); else timeEndPeriod(1);
+        appliedTimer_ = hiResTimer_;
+    }
+}
+
+std::string App::SystemInfoText() const
+{
+    std::string s;
+    char t[512];
+    std::snprintf(t, sizeof(t), "SIMD Showcase %s (%s), built %s %s, MSVC %d, Dear ImGui %s\n", SIMD_SHOWCASE_VERSION,
+                  SIMD_SHOWCASE_GIT_HASH, __DATE__, __TIME__, _MSC_FULL_VER, IMGUI_VERSION);
+    s += t;
+    s += OsVersion() + "\n";
+    std::snprintf(t, sizeof(t), "CPU: %s (%s), %d cores / %d threads%s", cpu_.brand.c_str(), cpu_.vendor.c_str(),
+                  cpu_.physicalCores, (int)cpu_.logical.size(), cpu_.hybrid ? ", hybrid" : "");
+    s += t;
+    if (cpu_.avx10Version) { std::snprintf(t, sizeof(t), ", AVX10.%d", cpu_.avx10Version); s += t; }
+    s += "\n";
+    std::snprintf(t, sizeof(t), "GPU: %s %s, %llu MB, %d %s\n", gpuCard_.vendor.c_str(), gpuCard_.model.c_str(),
+                  (unsigned long long)gpuCard_.vramMB, gpuCard_.units, gpuCard_.unitName.c_str());
+    s += t;
+    s += "GPU APIs:";
+    for (int i = 1; i < kGpuApiCount; ++i)
+        if (caps_.ok[i]) { s += " "; s += GpuApiName((GpuApi)i); if (caps_.fp64[i]) s += "(fp64)"; }
+    s += "\nCPU tiers:";
+    for (int i = 0; i < kTierCount; ++i)
+        if (!IsGpuTier((Tier)i) && TierSupported((Tier)i, cpu_, caps_)) { s += " "; s += GetTier((Tier)i).name; }
+    s += "\n";
+    return s;
+}
+
+void App::SelfTestStart()
+{
+    if (selfTestState_ == 1) return;
+    if (selfTestThread_.joinable()) selfTestThread_.join();
+    selfTestState_ = 1;
+    selfTestThread_ = std::thread([this] {
+        wchar_t exe[MAX_PATH];
+        GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        std::wstring cmd = L"\"" + std::wstring(exe) + L"\" --selftest";
+        STARTUPINFOW si{ sizeof(si) };
+        PROCESS_INFORMATION pi{};
+        DWORD code = 1;
+        if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+            WaitForSingleObject(pi.hProcess, 120000);
+            GetExitCodeProcess(pi.hProcess, &code);
+            CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+        }
+        int lines = 0, fails = 0;
+        std::ifstream f(ExeDir() + L"\\selftest.txt");
+        for (std::string l; std::getline(f, l);) { ++lines; if (l.find("FAIL") != std::string::npos && l.find("SELFTEST") == std::string::npos) ++fails; }
+        char t[96];
+        std::snprintf(t, sizeof(t), code == 0 ? "Passed (%d checks)" : "%d failed - see selftest.txt", code == 0 ? lines : fails);
+        { std::lock_guard<std::mutex> lock(selfTestMutex_); selfTestSummary_ = t; }
+        selfTestState_ = code == 0 ? 2 : 3;
+    });
+}
+
+void App::ScanShaderCache()
+{
+    cacheBytes_ = 0; cacheFiles_ = 0;
+    std::error_code ec;
+    const fs::path dir = LocalAppDir() + L"\\shadercache";
+    for (auto it = fs::directory_iterator(dir, ec); !ec && it != fs::directory_iterator(); it.increment(ec))
+        if (it->is_regular_file(ec)) { cacheBytes_ += it->file_size(ec); ++cacheFiles_; }
+}
+
+void App::UiSettings()
+{
+    const float em = Glass::Em();
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(ImVec2(vp->Size.x * 0.5f, vp->Size.y * 0.5f), ImGuiCond_FirstUseEver, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(em * 36, std::min(em * 40, vp->Size.y - 40)), ImGuiCond_FirstUseEver);
+    Glass::Begin("Settings", &showSettings_, 0, nullptr, Glass::kBlue);
+
+    static const char* tabs[] = { "General", "Performance", "Updates", "About" };
+    Glass::Segmented("settingsTabs", &settingsTab_, tabs, 4);
+    ImGui::Dummy(ImVec2(0, em * 0.3f));
+    const float right = ImGui::GetContentRegionAvail().x;
+    auto rightAlign = [&](float w) { ImGui::SameLine(std::max(em * 10.0f, right - w)); };
+    bool dirty = false;
+
+    // ---------------------------------------------------------------- General
+    if (settingsTab_ == 0) {
+        Glass::Section("INTERFACE");
+        dirty |= Glass::ToggleRow("Tooltips", &Glass::tooltipsEnabled, true, "Explain each control when you hover over it.");
+        RowLabel("GPU card style", "Spinning fans, or the chip's compute units drawn as a die lit by GPU load.");
+        rightAlign(em * 10);
+        {
+            static const char* styles[] = { "Fans", "Die" };
+            int s = gpuCard_.dieView ? 1 : 0;
+            if (Glass::Segmented("cardStyle", &s, styles, 2, em * 10)) { gpuCard_.dieView = s == 1; dirty = true; }
+        }
+        Glass::Section("PANELS ON SCREEN");
+        Glass::ToggleRow("Feature wall", &showWall_);
+        Glass::ToggleRow("Benchmark", &showBench_);
+        Glass::ToggleRow("Badge gallery", &showGallery_);
+        Glass::ToggleRow("Extensions Lab", &showLab_);
+        Glass::ToggleRow("Low-Precision Lab", &showPrec_);
+
+        Glass::Section("KEYBOARD");
+        static const char* keys[][2] = {
+            { "1-9, 0", "Pick a mode" }, { "A", "Automatic: fastest enabled mode" }, { "Space", "Auto-zoom on / off" },
+            { "Mouse wheel / drag", "Zoom / pan the fractal" }, { "T", "Tile heatmap" }, { "B", "Benchmark" },
+            { "L", "Extensions Lab" }, { "Q", "Low-Precision Lab" }, { "V", "Visualizer" }, { "N", "Next visualizer scene" },
+            { "P / Pause", "Pause everything" }, { "S", "Settings" } };
+        if (ImGui::BeginTable("keys", 2, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg)) {
+            ImGui::TableSetupColumn("k", ImGuiTableColumnFlags_WidthFixed, em * 9);
+            ImGui::TableSetupColumn("d", ImGuiTableColumnFlags_WidthStretch);
+            for (auto& k : keys) {
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                ImGui::PushFont(Glass::GetFonts().semibold, 0.0f); ImGui::TextUnformatted(k[0]); ImGui::PopFont();
+                ImGui::TableNextColumn(); Glass::Secondary("%s", k[1]);
+            }
+            ImGui::EndTable();
+        }
+        ImGui::Dummy(ImVec2(0, em * 0.4f));
+        if (Glass::Button("Reset settings to defaults", false, ImGui::GetContentRegionAvail().x)) {
+            Glass::tooltipsEnabled = true; gpuCard_.dieView = false;
+            vsync_ = true; fpsCap_ = 0; priority_ = 0; hiResTimer_ = false;
+            checkUpdates_ = true; updateChannel_ = 0;
+            dirty = true;
+        }
+        Glass::Tip("Restores the options in this window. Panel positions are kept.");
+    }
+
+    // ------------------------------------------------------------ Performance
+    if (settingsTab_ == 1) {
+        Glass::Section("DISPLAY");
+        dirty |= Glass::ToggleRow("VSync", &vsync_, true,
+                                  "Wait for the monitor's refresh before showing each frame. Off lets the UI run as fast as it can, which "
+                                  "uses more power and can tear. Compute timings are measured on the GPU and CPU either way.");
+        RowLabel("Frame-rate cap", "Sleep between frames to cap the UI frame rate (handy with VSync off, or to keep a laptop cool).");
+        rightAlign(em * 17);
+        {
+            static const char* caps[] = { "Off", "30", "60", "120", "144" };
+            static const int vals[] = { 0, 30, 60, 120, 144 };
+            int idx = 0;
+            for (int i = 0; i < 5; ++i) if (vals[i] == fpsCap_) idx = i;
+            if (Glass::Segmented("fpscap", &idx, caps, 5, em * 17)) { fpsCap_ = vals[idx]; dirty = true; }
+        }
+
+        Glass::Section("SCHEDULING");
+        RowLabel("Process priority", "How Windows schedules this app against everything else. Higher can steady benchmark runs, "
+                                     "at the expense of other programs while it's busy.");
+        rightAlign(em * 17);
+        {
+            static const char* pr[] = { "Normal", "Above", "High" };
+            dirty |= Glass::Segmented("prio", &priority_, pr, 3, em * 17);
+        }
+        dirty |= Glass::ToggleRow("1 ms timer resolution", &hiResTimer_, true,
+                                  "Asks Windows for 1 ms timer ticks (timeBeginPeriod) so sleeps and the frame-rate cap are more precise. "
+                                  "Costs a little battery life on laptops.");
+
+        Glass::Section("SHADER CACHE");
+        if (cacheScanT_ <= 0) { ScanShaderCache(); cacheScanT_ = 2.0f; }
+        cacheScanT_ -= ImGui::GetIO().DeltaTime;
+        Glass::Secondary("%d compiled shaders, %s, in %%LOCALAPPDATA%%\\SimdShowcase\\shadercache. %s",
+                         cacheFiles_, Bytes(cacheBytes_).c_str(), ShaderCache::Enabled() ? "Cache is on." : "Cache is off (--nocache).");
+        const float bw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+        if (Glass::Button("Open folder", false, bw)) OpenPath(LocalAppDir() + L"\\shadercache");
+        Glass::Tip("Show the cached shaders in Explorer.");
+        ImGui::SameLine();
+        if (Glass::Button("Clear cache", false, bw)) {
+            std::error_code ec;
+            const fs::path dir = LocalAppDir() + L"\\shadercache";
+            for (auto it = fs::directory_iterator(dir, ec); !ec && it != fs::directory_iterator(); it.increment(ec))
+                if (it->is_regular_file(ec)) fs::remove(it->path(), ec);
+            cacheScanT_ = 0;
+        }
+        Glass::Tip("Delete the cached shaders. The next launch compiles everything again (a few seconds), then caches it.");
+
+        Glass::Section("DIAGNOSTICS");
+        {
+            const int st = selfTestState_;
+            if (st == 1) Glass::Capsule("Self-test running...", Glass::kYellow);
+            else if (Glass::Button("Run self-test", true, em * 10)) SelfTestStart();
+            Glass::Tip("Runs every CPU and GPU kernel on a test scene in a background process and checks the results against "
+                       "reference images (the same check CI runs on every build).");
+            if (st >= 2) {
+                ImGui::SameLine();
+                std::lock_guard<std::mutex> lock(selfTestMutex_);
+                Glass::Capsule(selfTestSummary_.c_str(), st == 2 ? Glass::kGreen : Glass::kRed);
+                ImGui::SameLine();
+                if (Glass::Button("Log", false, em * 4)) OpenPath(ExeDir() + L"\\selftest.txt");
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- Updates
+    if (settingsTab_ == 2) {
+        const Updater::Status us = Updater::GetStatus();
+        Glass::Section("THIS BUILD");
+        ImGui::Text("Version %s", SIMD_SHOWCASE_VERSION);
+        ImGui::SameLine();
+        Glass::Secondary("commit %s", SIMD_SHOWCASE_GIT_HASH);
+
+        Glass::Section("CHANNEL");
+        {
+            static const char* ch[] = { "Stable releases", "Nightly (main)" };
+            if (Glass::Segmented("channel", &updateChannel_, ch, 2)) dirty = true;
+            Glass::Tip("Stable follows tagged releases. Nightly follows the automatic build of every change on main: newest features, least tested.");
+        }
+        dirty |= Glass::ToggleRow("Check for updates at start-up", &checkUpdates_, true,
+                                  "One request to GitHub when the app starts. Nothing is downloaded until you choose to install.");
+
+        Glass::Section("STATUS");
+        const bool busy = us.state == Updater::State::Checking || us.state == Updater::State::Downloading || us.state == Updater::State::Installing;
+        switch (us.state) {
+        case Updater::State::Idle:        Glass::Secondary("Not checked yet."); break;
+        case Updater::State::Checking:    Glass::Capsule("Checking GitHub...", Glass::kYellow); break;
+        case Updater::State::UpToDate:    Glass::Capsule("You're up to date", Glass::kGreen); break;
+        case Updater::State::Available: {
+            char t[96]; std::snprintf(t, sizeof(t), "Update available: %s", us.latest.tag == "latest" ? ("nightly " + us.latest.commit).c_str() : us.latest.tag.c_str());
+            Glass::Capsule(t, Glass::kBlue, true);
+            break;
+        }
+        case Updater::State::Downloading: Glass::Capsule("Downloading...", Glass::kYellow); break;
+        case Updater::State::Ready:       Glass::Capsule("Downloaded and verified", Glass::kGreen, true); break;
+        case Updater::State::Installing:  Glass::Capsule("Installing...", Glass::kYellow); break;
+        case Updater::State::Error:       Glass::Capsule("Update failed", Glass::kRed, true); break;
+        }
+        if (!us.message.empty()) { ImGui::PushTextWrapPos(0); Glass::Secondary("%s", us.message.c_str()); ImGui::PopTextWrapPos(); }
+        if (!us.lastChecked.empty()) Glass::Secondary("Last checked %s via %s", us.lastChecked.c_str(), Updater::AuthSource().c_str());
+
+        if (us.state == Updater::State::Downloading) {
+            const ImVec2 p = ImGui::GetCursorScreenPos();
+            const float w = ImGui::GetContentRegionAvail().x, h = em * 0.45f;
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), IM_COL32(255, 255, 255, 25), h);
+            dl->AddRectFilled(p, ImVec2(p.x + std::max(h, w * us.progress), p.y + h), Glass::kBlue, h);
+            ImGui::Dummy(ImVec2(w, h + em * 0.3f));
+        }
+        if (us.state == Updater::State::Available || us.state == Updater::State::Ready) {
+            if (us.latest.assetSize) Glass::Secondary("%s  \xC2\xB7  %s  \xC2\xB7  published %s", us.latest.assetName.c_str(),
+                                                      Bytes(us.latest.assetSize).c_str(), us.latest.publishedAt.substr(0, 10).c_str());
+            if (!us.latest.notes.empty()) {
+                ImGui::BeginChild("notes", ImVec2(0, em * 9), ImGuiChildFlags_Borders);
+                ImGui::PushTextWrapPos(0);
+                ImGui::TextUnformatted(us.latest.notes.c_str());
+                ImGui::PopTextWrapPos();
+                ImGui::EndChild();
+            }
+        }
+        ImGui::Dummy(ImVec2(0, em * 0.2f));
+        const float bw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+        if (!busy && Glass::Button("Check now", us.state != Updater::State::Available && us.state != Updater::State::Ready, bw))
+            Updater::CheckAsync(updateChannel_ ? Updater::Channel::Nightly : Updater::Channel::Stable);
+        if (us.state == Updater::State::Available) {
+            ImGui::SameLine();
+            if (Glass::Button("Download update", true, bw)) Updater::DownloadAsync();
+            Glass::Tip("Downloads the release zip, checks its size and SHA-256 digest, and unpacks it next to the app. Nothing is replaced until you restart.");
+        }
+        if (us.state == Updater::State::Ready) {
+            ImGui::SameLine();
+            if (Glass::Button("Restart and update", true, bw, Glass::kGreen)) restartForUpdate_ = true;
+            Glass::Tip("Swaps the new files in (the old ones are kept as .old until the next launch) and restarts the app.");
+        }
+
+        Glass::Section("GITHUB ACCESS");
+        ImGui::PushTextWrapPos(0);
+        Glass::Secondary("The repository is private, so checking needs a GitHub login: the app uses the GitHub CLI (gh) if it's signed in, "
+                         "or a personal access token with read access to the repository. The token is stored encrypted for your Windows account only.");
+        ImGui::PopTextWrapPos();
+        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - em * 8.8f - ImGui::GetStyle().ItemSpacing.x * 2);
+        ImGui::InputTextWithHint("##token", Updater::HasToken() ? "token saved (paste to replace)" : "paste a token (optional)",
+                                 tokenBuf_, sizeof(tokenBuf_), ImGuiInputTextFlags_Password);
+        ImGui::SameLine();
+        if (Glass::Button("Save", false, em * 4.4f) && tokenBuf_[0]) { Updater::SetToken(tokenBuf_); SecureZeroMemory(tokenBuf_, sizeof(tokenBuf_)); }
+        ImGui::SameLine();
+        if (Glass::Button("Clear", false, em * 4.4f)) { Updater::SetToken(""); SecureZeroMemory(tokenBuf_, sizeof(tokenBuf_)); }
+        Glass::Tip("Forget the saved token.");
+    }
+
+    // ------------------------------------------------------------------ About
+    if (settingsTab_ == 3) {
+        ImGui::PushFont(Glass::GetFonts().black, ImGui::GetStyle().FontSizeBase * 1.9f);
+        ImGui::TextUnformatted("SIMD Showcase");
+        ImGui::PopFont();
+        Glass::Secondary("MMX to AVX10, eight GPU APIs, tensor cores down to FP4, and a music visualizer, all in one exe.");
+        Glass::Capsule("v" SIMD_SHOWCASE_VERSION, Glass::kBlue, true); ImGui::SameLine();
+        Glass::Capsule(SIMD_SHOWCASE_GIT_HASH, IM_COL32(200, 200, 210, 255)); ImGui::SameLine();
+        Glass::Capsule("Built " __DATE__, IM_COL32(200, 200, 210, 255));
+
+        Glass::Section("THIS MACHINE");
+        {
+            const std::string info = SystemInfoText();
+            ImGui::PushTextWrapPos(0);
+            Glass::Secondary("%s", info.c_str());
+            ImGui::PopTextWrapPos();
+            const float bw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+            if (Glass::Button("Copy system info", false, bw)) ImGui::SetClipboardText(info.c_str());
+            Glass::Tip("Copies the build, OS, CPU, GPU and supported modes, for bug reports.");
+            ImGui::SameLine();
+            if (Glass::Button("Project on GitHub", false, bw)) ShellExecuteA(nullptr, "open", kRepoUrl, nullptr, nullptr, SW_SHOWNORMAL);
+        }
+
+        Glass::Section("CREDITS");
+        Credit("Made by", "3nz0fred, with Claude (Anthropic) as pair programmer");
+        Credit("Dear ImGui", "Omar Cornut and contributors - the immediate-mode UI under the glass (MIT licence)");
+        Credit("Microsoft", "Direct3D 9-12, DXGI, the HLSL compiler, WIC, WASAPI, WinHTTP; Segoe UI, Arial Black and Impact fonts");
+        Credit("Khronos Group", "Vulkan, OpenGL and OpenCL (the Vulkan path runs hand-assembled SPIR-V)");
+        Credit("NVIDIA", "CUDA driver API and PTX; the driver's JIT compiles our hand-written kernels, no toolkit needed");
+        Credit("AMD", "HIP runtime and hipRTC; 3DNow!, SSE4a, XOP and FMA4, remembered fondly");
+        Credit("Intel", "MMX through AVX10 and AMX; the Software Development Emulator for testing what this CPU lacks");
+        Credit("Fractal maths", "Benoit Mandelbrot and Gaston Julia; the Mandelbulb (Daniel White, Paul Nylander); "
+                                "the Buddhabrot / Nebulabrot (Melinda Green); fractal flames (Scott Draves)");
+        Credit("Inspiration", "Winamp's visualizer plug-ins, and every CPU box-art badge of the 1990s");
+
+        Glass::Section("LICENCES");
+        ImGui::PushTextWrapPos(0);
+        Glass::Secondary("Dear ImGui is MIT-licensed: Copyright (c) 2014-2026 Omar Cornut. Windows, DirectX and Segoe are trademarks of "
+                         "Microsoft; CUDA and GeForce of NVIDIA; Ryzen, Radeon and 3DNow! of AMD; Intel, Core and AVX-512 of Intel; "
+                         "Vulkan, OpenGL and OpenCL of the Khronos Group and Apple. Logos are drawn as tributes, not official artwork.");
+        ImGui::PopTextWrapPos();
+    }
+
+    if (dirty) { ImGui::MarkIniSettingsDirty(); ApplyPerfSettings(); }
+    Glass::End();
+}

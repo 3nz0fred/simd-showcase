@@ -33,6 +33,9 @@ public:
     void Frame();   // between ImGui::NewFrame() and ImGui::Render()
     // Demo/capture switches from the command line: --tier=AVX2 --tiles --gallery --bench --nowall
     void ApplyArgs(const wchar_t* cmdLine);
+    // Display settings the main loop reads (Settings > Performance).
+    bool VSync() const { return vsync_; }
+    int FpsCap() const { return fpsCap_; }
 
 private:
     enum class Job { Idle, Cpu, Gpu11, GpuExt, Colorize };
@@ -67,6 +70,11 @@ private:
     void LabStart();
     void UiPrecisionLab();
     void PrecLabStart();
+    void UiSettings();
+    void ApplyPerfSettings();
+    void SelfTestStart();
+    void ScanShaderCache();
+    std::string SystemInfoText() const;
     void UiVisualizerControls();
     void UpdateVisualizer(float dt);
     void DrawVisualizerOverlay();
@@ -195,6 +203,29 @@ private:
 
     // low-precision lab (tensor-core mma; runs on its own thread, GPU fractal jobs pause meanwhile)
     bool showPrec_ = false;
+
+    // settings window (persisted in the ini as [SimdShowcase][Settings])
+    bool showSettings_ = false;
+    int settingsTab_ = 0;          // General, Performance, Updates, About
+    bool vsync_ = true;
+    int fpsCap_ = 0;               // 0 = no cap
+    int priority_ = 0;             // Normal, Above normal, High
+    bool hiResTimer_ = false;
+    int appliedPriority_ = 0;
+    bool appliedTimer_ = false;
+    bool checkUpdates_ = true;
+    int updateChannel_ = 0;        // Updater::Channel
+    bool updateCheckDone_ = false;
+    bool restartForUpdate_ = false;
+    bool offline_ = false;         // --capture / --modeflip runs never touch the network
+    char tokenBuf_[256] = {};
+    std::thread selfTestThread_;
+    std::mutex selfTestMutex_;
+    std::string selfTestSummary_;
+    std::atomic<int> selfTestState_{0};   // 0 idle, 1 running, 2 passed, 3 failed
+    uint64_t cacheBytes_ = 0;
+    int cacheFiles_ = 0;
+    float cacheScanT_ = 0;
     std::thread precThread_;
     std::mutex precMutex_;
     std::vector<TensorResult> precResults_;

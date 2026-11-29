@@ -235,7 +235,25 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
               std::wstring p(exe); p = p.substr(0, p.find_last_of(L'\\') + 1) + L"startup.txt"; Startup::WriteTimings(p.c_str()); }
             done = true;
         }
-        g_occluded = g_swap->Present(1, 0) == DXGI_STATUS_OCCLUDED;
+        g_occluded = g_swap->Present(app.VSync() ? 1 : 0, 0) == DXGI_STATUS_OCCLUDED;
+
+        // Optional frame-rate cap (Settings > Performance): sleep the rest of the frame's budget,
+        // spinning only for the last fraction of a millisecond.
+        if (const int cap = app.FpsCap(); cap > 0) {
+            static LARGE_INTEGER freq{}, next{};
+            if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+            LARGE_INTEGER now; QueryPerformanceCounter(&now);
+            const LONGLONG step = freq.QuadPart / cap;
+            if (next.QuadPart == 0 || now.QuadPart - next.QuadPart > step) next.QuadPart = now.QuadPart;   // fell behind: resync
+            next.QuadPart += step;
+            for (;;) {
+                QueryPerformanceCounter(&now);
+                const LONGLONG left = next.QuadPart - now.QuadPart;
+                if (left <= 0) break;
+                const double ms = 1000.0 * left / freq.QuadPart;
+                if (ms > 1.5) Sleep((DWORD)(ms - 1.0)); else YieldProcessor();
+            }
+        }
     }
 
     app.Shutdown();

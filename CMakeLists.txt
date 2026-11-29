@@ -54,6 +54,7 @@ add_executable(simd_showcase WIN32
   src/visualizer.cpp
   src/tensor_lab.cpp
   src/updater.cpp
+  src/settings_ui.cpp
   src/gpu_cuda.cpp
   src/ext_lab.cpp
   src/badges.cpp
@@ -77,7 +78,7 @@ add_executable(simd_showcase WIN32
 target_include_directories(simd_showcase PRIVATE src ${CMAKE_BINARY_DIR}/generated ${IMGUI_DIR} ${IMGUI_DIR}/backends)
 target_compile_definitions(simd_showcase PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(simd_showcase PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W3 /utf-8 /permissive- /EHsc>)
-target_link_libraries(simd_showcase PRIVATE d3d11 d3d12 dxgi d3dcompiler windowscodecs ole32 pdh)
+target_link_libraries(simd_showcase PRIVATE d3d11 d3d12 dxgi d3dcompiler windowscodecs ole32 pdh winmm shell32)
 
 # Each ISA tier lives in its own translation unit with its own /arch flag, so the
 # compiler can never leak wider instructions into the narrower tiers. Kernel TUs

@@ -8,6 +8,7 @@
 #include <cstring>
 
 #include "glass_ui.h"
+#include "updater.h"
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "version.h"
@@ -139,17 +140,29 @@ void App::DrawHardwareCards(float width, bool reflection)
 
 // The GPU card style lives in the ImGui ini:  [SimdShowcase][Cards]  GpuDie=0/1
 struct CardSettingsAccess {
-    static void* Open(ImGuiContext*, ImGuiSettingsHandler* h, const char* name) { return std::strcmp(name, "Cards") == 0 ? h->UserData : nullptr; }
+    // Both sections ([Cards] and [Settings]) share one handler; keys are unique across them.
+    static void* Open(ImGuiContext*, ImGuiSettingsHandler* h, const char* name)
+    {
+        return (std::strcmp(name, "Cards") == 0 || std::strcmp(name, "Settings") == 0) ? h->UserData : nullptr;
+    }
     static void Line(ImGuiContext*, ImGuiSettingsHandler*, void* entry, const char* line)
     {
         App* app = static_cast<App*>(entry);
         int v;
-        if (line[0]=='G' && sscanf_s(line, "GpuDie=%d", &v) == 1 && !app->dieArg_) app->gpuCard_.dieView = v != 0;
+        if (sscanf_s(line, "GpuDie=%d", &v) == 1) { if (!app->dieArg_) app->gpuCard_.dieView = v != 0; }
+        else if (sscanf_s(line, "VSync=%d", &v) == 1) app->vsync_ = v != 0;
+        else if (sscanf_s(line, "FpsCap=%d", &v) == 1) app->fpsCap_ = std::clamp(v, 0, 1000);
+        else if (sscanf_s(line, "Priority=%d", &v) == 1) app->priority_ = std::clamp(v, 0, 2);
+        else if (sscanf_s(line, "HiResTimer=%d", &v) == 1) app->hiResTimer_ = v != 0;
+        else if (sscanf_s(line, "CheckUpdates=%d", &v) == 1) app->checkUpdates_ = v != 0;
+        else if (sscanf_s(line, "UpdateChannel=%d", &v) == 1) app->updateChannel_ = std::clamp(v, 0, 1);
     }
     static void Write(ImGuiContext*, ImGuiSettingsHandler* h, ImGuiTextBuffer* out)
     {
         const App* app = static_cast<const App*>(h->UserData);
         out->appendf("[%s][Cards]\nGpuDie=%d\n\n", h->TypeName, app->gpuCard_.dieView ? 1 : 0);
+        out->appendf("[%s][Settings]\nVSync=%d\nFpsCap=%d\nPriority=%d\nHiResTimer=%d\nCheckUpdates=%d\nUpdateChannel=%d\n\n", h->TypeName,
+                     app->vsync_ ? 1 : 0, app->fpsCap_, app->priority_, app->hiResTimer_ ? 1 : 0, app->checkUpdates_ ? 1 : 0, app->updateChannel_);
     }
 };
 
@@ -287,6 +300,22 @@ void App::UiHud()
                                    ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav);
     ImDrawList* dl = ImGui::GetWindowDrawList();
 
+    // "Update available" chip: opens Settings > Updates.
+    {
+        const Updater::Status us = Updater::GetStatus();
+        if (us.state == Updater::State::Available || us.state == Updater::State::Ready) {
+            char t[64];
+            std::snprintf(t, sizeof(t), us.state == Updater::State::Ready ? "Restart to update" : "Update %s",
+                          us.latest.tag == "latest" ? "available" : us.latest.tag.c_str());
+            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (d - ImGui::GetFrameHeight()) * 0.5f);
+            Glass::Capsule(t, Glass::kBlue, true);
+            if (ImGui::IsItemClicked()) { showSettings_ = true; settingsTab_ = 2; }
+            Glass::Tip("A newer build is on GitHub. Click to see what's new and install it.");
+            ImGui::SameLine(0, em * 0.6f);
+            ImGui::SetCursorPosY(ImGui::GetCursorPosY() - (d - ImGui::GetFrameHeight()) * 0.5f);
+        }
+    }
+
     // FPS capsule: app frame rate (UI + display), colour-coded.
     char fps[64];
     std::snprintf(fps, sizeof(fps), "%.0f FPS  \xC2\xB7  %.1f ms", io.Framerate, 1000.0f / std::max(io.Framerate, 1.0f));
@@ -344,10 +373,31 @@ void App::UiControls()
     Glass::Begin("SIMD Showcase", nullptr, ImGuiWindowFlags_AlwaysAutoResize, nullptr, TierAccent(active));
     ImDrawList* dl = ImGui::GetWindowDrawList();
     {
-        const ImVec2 back = ImGui::GetCursorPos();   // version capsule up beside the title
-        ImGui::SetCursorPos(ImVec2(ImGui::GetWindowContentRegionMax().x - ImGui::CalcTextSize("v" SIMD_SHOWCASE_VERSION).x - em * 3.0f,
-                                   ImGui::GetStyle().WindowPadding.y + em * 0.35f));
+        const ImVec2 back = ImGui::GetCursorPos();   // version capsule + settings gear up beside the title
+        const float gd = em * 1.55f;
+        const float vx = ImGui::GetWindowContentRegionMax().x - gd - em * 0.5f;
+        ImGui::SetCursorPos(ImVec2(vx - ImGui::CalcTextSize("v" SIMD_SHOWCASE_VERSION).x - em * 1.6f, ImGui::GetStyle().WindowPadding.y + em * 0.35f));
         Glass::Capsule("v" SIMD_SHOWCASE_VERSION, Glass::kBlue);
+        if (ImGui::IsItemClicked()) { showSettings_ = true; settingsTab_ = 3; }
+        Glass::Tip("Version and build. Click for About, credits and system info.");
+        ImGui::SetCursorPos(ImVec2(vx, ImGui::GetStyle().WindowPadding.y + em * 0.32f));
+        const ImVec2 gp = ImGui::GetCursorScreenPos();
+        if (ImGui::InvisibleButton("gear", ImVec2(gd, gd))) showSettings_ = !showSettings_;
+        const bool gh = ImGui::IsItemHovered();
+        Glass::Tip("Settings (S): display, performance, updates, credits.");
+        {   // gear: a toothed ring
+            const ImVec2 c(gp.x + gd * 0.5f, gp.y + gd * 0.5f);
+            const ImU32 col = gh || showSettings_ ? IM_COL32_WHITE : IM_COL32(220, 220, 230, 200);
+            const float r = gd * 0.30f;
+            for (int k = 0; k < 8; ++k) {
+                const float a = k * IM_PI / 4 + time_ * (gh ? 1.5f : 0.0f);
+                const ImVec2 d(std::cos(a), std::sin(a)), n(-d.y, d.x);
+                const float t0 = r * 0.85f, t1 = r * 1.45f, w = r * 0.28f;
+                dl->AddQuadFilled(ImVec2(c.x + d.x * t0 - n.x * w, c.y + d.y * t0 - n.y * w), ImVec2(c.x + d.x * t1 - n.x * w, c.y + d.y * t1 - n.y * w),
+                                  ImVec2(c.x + d.x * t1 + n.x * w, c.y + d.y * t1 + n.y * w), ImVec2(c.x + d.x * t0 + n.x * w, c.y + d.y * t0 + n.y * w), col);
+            }
+            dl->AddCircle(c, r * 0.78f, col, 24, r * 0.55f);
+        }
         ImGui::SetCursorPos(back);
     }
     DrawHardwareCards(ImGui::GetContentRegionAvail().x, false);
@@ -457,7 +507,7 @@ void App::UiControls()
     if (Glass::ToggleRow("Tooltips", &Glass::tooltipsEnabled, true, "Show these explanations when you hover a control.")) ImGui::MarkIniSettingsDirty();
     ImGui::Dummy(ImVec2(0, em * 0.2f));
     ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 0.78f);
-    Glass::Secondary("1-9, 0 modes  \xC2\xB7  A auto  \xC2\xB7  Space zoom  \xC2\xB7  T tiles  \xC2\xB7  B bench  \xC2\xB7  L lab  \xC2\xB7  Q low-prec");
+    Glass::Secondary("1-9, 0 modes  \xC2\xB7  A auto  \xC2\xB7  Space zoom  \xC2\xB7  T tiles  \xC2\xB7  B bench  \xC2\xB7  L lab  \xC2\xB7  Q low-prec  \xC2\xB7  S settings");
     ImGui::PopFont();
     (void)dl;
     Glass::End();
