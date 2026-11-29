@@ -1,3 +1,15 @@
 build/
 *.ini
 .claude/
+*.png
+selftest.txt
+updatetest.txt
+tensorlab.txt
+modeflip.txt
+startup.txt
+dist/
+release_notes.md
+*.old
+.vs/
+out/
+CMakeUserPresets.json

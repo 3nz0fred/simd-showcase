@@ -32,7 +32,7 @@ static bool SaveBackbufferPng(IDXGISwapChain* swap, ID3D11Device* dev, ID3D11Dev
     D3D11_TEXTURE2D_DESC td; bb->GetDesc(&td);
     td.Usage = D3D11_USAGE_STAGING; td.BindFlags = 0; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ; td.MiscFlags = 0;
     ID3D11Texture2D* st = nullptr;
-    dev->CreateTexture2D(&td, nullptr, &st);
+    if (FAILED(dev->CreateTexture2D(&td, nullptr, &st)) || !st) { bb->Release(); return false; }
     ctx->CopyResource(st, bb);
     bb->Release();
     D3D11_MAPPED_SUBRESOURCE m;
@@ -161,8 +161,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
     if (cmdLine && std::wcsstr(cmdLine, L"--tensorlab")) return RunTensorLabSelfTest();
     if (cmdLine && std::wcsstr(cmdLine, L"--updatetest")) return Updater::RunUpdaterSelfTest();
 
+    ImGui_ImplWin32_EnableDpiAwareness();   // before any window exists (Startup::Begin creates hidden ones)
     Startup::Begin(useCache);   // GPU backends compile their shaders on worker threads from here on
-    ImGui_ImplWin32_EnableDpiAwareness();
     const float dpi = ImGui_ImplWin32_GetDpiScaleForMonitor(MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY));
 
     WNDCLASSEXW wc = { sizeof(wc), CS_CLASSDC, WndProc, 0, 0, inst, nullptr, LoadCursor(nullptr, IDC_ARROW), nullptr, nullptr, L"SimdShowcase", nullptr };
@@ -171,7 +171,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
     const std::wstring title = L"SIMD Showcase v" + std::wstring(ver.begin(), ver.end()) + L" - MMX to AVX10 + GPU";
     HWND hwnd = CreateWindowW(wc.lpszClassName, title.c_str(), WS_OVERLAPPEDWINDOW,
                               80, 60, (int)(1600 * dpi), (int)(940 * dpi), nullptr, nullptr, inst, nullptr);
-    if (!CreateDevice(hwnd)) { CleanupDevice(); return 1; }
+    if (!CreateDevice(hwnd)) { CleanupDevice(); Startup::Shutdown(); return 1; }
     ShowWindow(hwnd, SW_SHOWDEFAULT);
     UpdateWindow(hwnd);
 
@@ -241,6 +241,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
         // spinning only for the last fraction of a millisecond.
         if (const int cap = app.FpsCap(); cap > 0) {
             static LARGE_INTEGER freq{}, next{};
+            // A high-resolution waitable timer (Windows 10 1803+) sleeps to ~0.5 ms without timeBeginPeriod;
+            // Sleep() alone would round up to the 15.6 ms scheduler tick.
+            static HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
             if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
             LARGE_INTEGER now; QueryPerformanceCounter(&now);
             const LONGLONG step = freq.QuadPart / cap;
@@ -251,7 +254,15 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
                 const LONGLONG left = next.QuadPart - now.QuadPart;
                 if (left <= 0) break;
                 const double ms = 1000.0 * left / freq.QuadPart;
-                if (ms > 1.5) Sleep((DWORD)(ms - 1.0)); else YieldProcessor();
+                if (ms > 1.0 && timer) {
+                    LARGE_INTEGER due; due.QuadPart = -(LONGLONG)((ms - 0.5) * 10000.0);   // relative, 100 ns units
+                    if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(timer, INFINITE);
+                    else Sleep(1);
+                } else if (ms > 2.0) {
+                    Sleep(1);
+                } else {
+                    YieldProcessor();
+                }
             }
         }
     }

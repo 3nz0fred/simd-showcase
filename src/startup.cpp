@@ -288,7 +288,17 @@ void WriteTimings(const wchar_t* path)
 
 void Shutdown()
 {
-    for (Item& it : g_items) if (it.th.joinable()) it.th.join();
+    // The D3D9 / OpenGL hidden windows belong to this thread, and a worker still creating its device can
+    // SendMessage to them; keep pumping messages while waiting so that can't deadlock.
+    for (Item& it : g_items) {
+        if (!it.th.joinable()) continue;
+        HANDLE h = (HANDLE)it.th.native_handle();
+        while (MsgWaitForMultipleObjects(1, &h, FALSE, INFINITE, QS_ALLINPUT) == WAIT_OBJECT_0 + 1) {
+            MSG m;
+            while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); }
+        }
+        it.th.join();
+    }
     std::lock_guard<std::mutex> lk(g_mu);
     for (Item& it : g_items) it.backend.reset();   // finished but never collected
     for (PreWindow& p : g_windows) if (p.hwnd && !p.taken) DestroyWindow(p.hwnd);

@@ -296,7 +296,7 @@ void App::ApplyArgs(const wchar_t* cmd)
     if (s.find(L"--tiles") != std::wstring::npos) showTiles_ = true;
     if (s.find(L"--gallery") != std::wstring::npos) showGallery_ = true;
     if (s.find(L"--nowall") != std::wstring::npos) showWall_ = false;
-    if (s.find(L"--bench") != std::wstring::npos) { showBench_ = true; BenchStart(); }
+    if (s.find(L"--bench") != std::wstring::npos) { showBench_ = true; benchPending_ = true; }   // started once the GPU backends are in
     if (s.find(L"--lab") != std::wstring::npos) { showLab_ = true; labPending_ = true; }
     if (s.find(L"--lowp") != std::wstring::npos) { showPrec_ = true; precPending_ = true; }
     if (s.find(L"--capture") != std::wstring::npos || s.find(L"--modeflip") != std::wstring::npos) offline_ = true;
@@ -426,7 +426,11 @@ void App::Shutdown()
     while ((job_ == Job::Cpu || job_ == Job::Colorize) && !pool_.Done()) Sleep(1);
     if (labThread_.joinable()) labThread_.join();
     if (precThread_.joinable()) precThread_.join();
-    if (selfTestThread_.joinable()) selfTestThread_.join();
+    if (selfTestThread_.joinable()) {   // don't wait minutes for a self-test the user no longer cares about
+        selfTestCancel_ = true;
+        if (HANDLE h = selfTestProcess_.load()) TerminateProcess(h, 1);
+        selfTestThread_.join();
+    }
     Updater::Shutdown();
     if (appliedTimer_) timeEndPeriod(1);
     Startup::Shutdown();
@@ -649,6 +653,9 @@ void App::UploadCpuImage()
 
 void App::PollJob()
 {
+    // Watchdog: note when the current job started; a GPU frame taking over 10 s is treated as hung.
+    if (job_ != watchedJob_) { watchedJob_ = job_; jobSince_ = std::chrono::steady_clock::now(); }
+    const bool jobOverdue = job_ != Job::Idle && std::chrono::steady_clock::now() - jobSince_ > std::chrono::seconds(10);
     if (job_ == Job::Cpu && pool_.Done()) {
         UploadCpuImage();
         lastWorkers_ = pool_.Stats();
@@ -657,7 +664,12 @@ void App::PollJob()
         RecordResult(pool_.LastJobMs(), iterSum_.load());
     } else if (job_ == Job::GpuExt) {
         const uint32_t* counts = nullptr;
-        if (BackendFor(jobTier_)->Poll(extKernelMs_, counts)) StartColorizeJob(counts);
+        ComputeBackend* be = BackendFor(jobTier_);
+        const bool done = be->Poll(extKernelMs_, counts);
+        if (done && counts) StartColorizeJob(counts);
+        // A backend that errored (Poll false but no longer busy, or "done" with no data) or hung would
+        // otherwise leave job_ stuck and the display frozen: drop that API and carry on with another mode.
+        else if (done || !be->Busy() || jobOverdue) GpuJobFailed(TierGpuApi(jobTier_), jobOverdue ? "timed out" : be->Error());
     } else if (job_ == Job::Colorize && pool_.Done()) {
         UploadCpuImage();
         lastWorkers_.clear();          // the pool only coloured this frame
@@ -670,8 +682,19 @@ void App::PollJob()
             showingGpu_ = true;
             job_ = Job::Idle;
             RecordResult(ms, iters);
+        } else if (jobOverdue) {
+            GpuJobFailed(GpuApi::D3D11, "timed out");
         }
     }
+}
+
+void App::GpuJobFailed(GpuApi api, const std::string& why)
+{
+    caps_.ok[(int)api] = false;
+    caps_.fp64[(int)api] = false;
+    job_ = Job::Idle;
+    gpuFault_ = std::string(GpuApiName(api)) + " stopped responding (" + (why.empty() ? "unknown error" : why) + ") and was switched off";
+    OutputDebugStringA(("SimdShowcase: " + gpuFault_ + "\n").c_str());
 }
 
 void App::RecordResult(double ms, uint64_t iterations)
@@ -772,6 +795,7 @@ void App::Frame()
         ApplyPerfSettings();
         if (checkUpdates_ && !offline_) Updater::CheckAsync(updateChannel_ ? Updater::Channel::Nightly : Updater::Channel::Stable);
     }
+    if (benchPending_ && Startup::Done()) { benchPending_ = false; BenchStart(); }   // --bench: include every GPU API
     if (restartForUpdate_) {
         restartForUpdate_ = false;
         if (Updater::InstallAndRestart()) PostQuitMessage(0);   // the new exe is already starting

@@ -133,19 +133,33 @@ void App::SelfTestStart()
         wchar_t exe[MAX_PATH];
         GetModuleFileNameW(nullptr, exe, MAX_PATH);
         std::wstring cmd = L"\"" + std::wstring(exe) + L"\" --selftest";
+        const std::wstring log = ExeDir() + L"\\selftest.txt";
+        DeleteFileW(log.c_str());   // never report a stale log
         STARTUPINFOW si{ sizeof(si) };
         PROCESS_INFORMATION pi{};
         DWORD code = 1;
-        if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-            WaitForSingleObject(pi.hProcess, 120000);
-            GetExitCodeProcess(pi.hProcess, &code);
+        const char* outcome = nullptr;
+        if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+            outcome = "Could not start the self-test";
+        } else {
+            selfTestProcess_ = pi.hProcess;   // Shutdown() terminates it if the app closes mid-test
+            const DWORD w = WaitForSingleObject(pi.hProcess, 180000);
+            if (w != WAIT_OBJECT_0) { TerminateProcess(pi.hProcess, 1); outcome = "Timed out"; }
+            else GetExitCodeProcess(pi.hProcess, &code);
+            selfTestProcess_ = nullptr;
             CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+            if (selfTestCancel_) outcome = "Cancelled";
         }
-        int lines = 0, fails = 0;
-        std::ifstream f(ExeDir() + L"\\selftest.txt");
-        for (std::string l; std::getline(f, l);) { ++lines; if (l.find("FAIL") != std::string::npos && l.find("SELFTEST") == std::string::npos) ++fails; }
         char t[96];
-        std::snprintf(t, sizeof(t), code == 0 ? "Passed (%d checks)" : "%d failed - see selftest.txt", code == 0 ? lines : fails);
+        if (outcome) {
+            std::snprintf(t, sizeof(t), "%s", outcome);
+            code = 1;
+        } else {
+            int lines = 0, fails = 0;
+            std::ifstream f(log);
+            for (std::string l; std::getline(f, l);) { ++lines; if (l.find("FAIL") != std::string::npos && l.find("SELFTEST") == std::string::npos) ++fails; }
+            std::snprintf(t, sizeof(t), code == 0 ? "Passed (%d checks)" : "%d failed - see selftest.txt", code == 0 ? lines : fails);
+        }
         { std::lock_guard<std::mutex> lock(selfTestMutex_); selfTestSummary_ = t; }
         selfTestState_ = code == 0 ? 2 : 3;
     });
@@ -154,6 +168,7 @@ void App::SelfTestStart()
 void App::ScanShaderCache()
 {
     cacheBytes_ = 0; cacheFiles_ = 0;
+    if (LocalAppDir().empty()) return;
     std::error_code ec;
     const fs::path dir = LocalAppDir() + L"\\shadercache";
     for (auto it = fs::directory_iterator(dir, ec); !ec && it != fs::directory_iterator(); it.increment(ec))
@@ -254,10 +269,10 @@ void App::UiSettings()
         Glass::Secondary("%d compiled shaders, %s, in %%LOCALAPPDATA%%\\SimdShowcase\\shadercache. %s",
                          cacheFiles_, Bytes(cacheBytes_).c_str(), ShaderCache::Enabled() ? "Cache is on." : "Cache is off (--nocache).");
         const float bw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
-        if (Glass::Button("Open folder", false, bw)) OpenPath(LocalAppDir() + L"\\shadercache");
+        if (Glass::Button("Open folder", false, bw) && !LocalAppDir().empty()) OpenPath(LocalAppDir() + L"\\shadercache");
         Glass::Tip("Show the cached shaders in Explorer.");
         ImGui::SameLine();
-        if (Glass::Button("Clear cache", false, bw)) {
+        if (Glass::Button("Clear cache", false, bw) && !LocalAppDir().empty()) {
             std::error_code ec;
             const fs::path dir = LocalAppDir() + L"\\shadercache";
             for (auto it = fs::directory_iterator(dir, ec); !ec && it != fs::directory_iterator(); it.increment(ec))
@@ -312,7 +327,7 @@ void App::UiSettings()
             break;
         }
         case Updater::State::Downloading: Glass::Capsule("Downloading...", Glass::kYellow); break;
-        case Updater::State::Ready:       Glass::Capsule("Downloaded and verified", Glass::kGreen, true); break;
+        case Updater::State::Ready:       Glass::Capsule(us.latest.sha256.empty() ? "Downloaded (not verified)" : "Downloaded and SHA-256 verified", us.latest.sha256.empty() ? Glass::kOrange : Glass::kGreen, true); break;
         case Updater::State::Installing:  Glass::Capsule("Installing...", Glass::kYellow); break;
         case Updater::State::Error:       Glass::Capsule("Update failed", Glass::kRed, true); break;
         }
@@ -340,7 +355,7 @@ void App::UiSettings()
         }
         ImGui::Dummy(ImVec2(0, em * 0.2f));
         const float bw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
-        if (!busy && Glass::Button("Check now", us.state != Updater::State::Available && us.state != Updater::State::Ready, bw))
+        if (!busy && us.state != Updater::State::Ready && Glass::Button("Check now", us.state != Updater::State::Available, bw))
             Updater::CheckAsync(updateChannel_ ? Updater::Channel::Nightly : Updater::Channel::Stable);
         if (us.state == Updater::State::Available) {
             ImGui::SameLine();
@@ -373,7 +388,7 @@ void App::UiSettings()
         ImGui::PushFont(Glass::GetFonts().black, ImGui::GetStyle().FontSizeBase * 1.9f);
         ImGui::TextUnformatted("SIMD Showcase");
         ImGui::PopFont();
-        Glass::Secondary("MMX to AVX10, eight GPU APIs, tensor cores down to FP4, and a music visualizer, all in one exe.");
+        Glass::Secondary("MMX to AVX10, nine GPU APIs, tensor cores down to FP4, and a music visualizer, all in one exe.");
         Glass::Capsule("v" SIMD_SHOWCASE_VERSION, Glass::kBlue, true); ImGui::SameLine();
         Glass::Capsule(SIMD_SHOWCASE_GIT_HASH, IM_COL32(200, 200, 210, 255)); ImGui::SameLine();
         Glass::Capsule("Built " __DATE__, IM_COL32(200, 200, 210, 255));
@@ -407,7 +422,7 @@ void App::UiSettings()
         ImGui::PushTextWrapPos(0);
         Glass::Secondary("Dear ImGui is MIT-licensed: Copyright (c) 2014-2026 Omar Cornut. Windows, DirectX and Segoe are trademarks of "
                          "Microsoft; CUDA and GeForce of NVIDIA; Ryzen, Radeon and 3DNow! of AMD; Intel, Core and AVX-512 of Intel; "
-                         "Vulkan, OpenGL and OpenCL of the Khronos Group and Apple. Logos are drawn as tributes, not official artwork.");
+                         "Vulkan, OpenGL and OpenCL of the Khronos Group and Apple. The badges are original artwork in era-inspired styles; no vendor logos are reproduced.");
         ImGui::PopTextWrapPos();
     }
 

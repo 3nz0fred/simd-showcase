@@ -1,6 +1,6 @@
 # SIMD Showcase
 
-A live Mandelbrot renderer that runs the same workload on every x86 SIMD generation, from MMX (1997) to AVX10.2, plus a D3D11 GPU path. You can switch modes on and off as it runs, scale the thread count, and watch each mode's badge animate in as it engages.
+A live Mandelbrot renderer that runs the same workload on every x86 SIMD generation, from MMX (1997) to AVX10.2, and on nine GPU APIs from Direct3D 9 to CUDA, down to 4-bit floats on the tensor cores. You can switch modes on and off as it runs, scale the thread count, and watch each mode's badge animate in as it engages. It also has an audio-reactive visualizer, an Extensions Lab for the oddball instructions, and a Low-Precision Lab for the tensor cores.
 
 ## Download
 
@@ -48,12 +48,14 @@ git clone --recurse-submodules https://github.com/3nz0fred/simd-showcase
 | HIP FP32 / FP64 | per pixel | AMD HIP + hipRTC when AMD's runtime is installed (untested on NVIDIA) |
 | D3D12 FP32 / FP64 | per pixel | Direct3D 12: root constants, root UAV, fences, timestamp queries, readback heap |
 | CUDA FP32 / FP64 | per pixel | Hand-written PTX loaded through `nvcuda.dll` and JIT-compiled by the driver, so no CUDA toolkit is needed |
+| CUDA FP16 / BF16 | 2 px per instruction | Packed `half2` / `bf16x2` maths on the CUDA cores |
+| CUDA FP8 / FP6 / FP4 | per pixel | Emulated: FP32 maths rounded through the GPU's own E4M3 / E3M2 / E2M1 converters after every operation, so you can watch the image fall apart |
 
-The D3D12 and CUDA modes return raw iteration counts, which the CPU thread pool then colours. Their timings are GPU kernel time only. The FP64 shaders are compiled with FXC's optimiser off, because `--selftest` caught FXC miscompiling the double-precision loop.
+Every GPU mode except D3D11 returns raw iteration counts, which the CPU thread pool then colours. Their timings are GPU kernel time only. Shaders compile on worker threads at start-up and are cached in `%LOCALAPPDATA%\SimdShowcase\shadercache`, so later launches are ready in about half a second. The FP64 shaders are compiled with FXC's optimiser off, because `--selftest` caught FXC miscompiling the double-precision loop.
 
 ## Visualizer
 
-Press `V`, or pick **Visualizer** at the top of the controls, for audio-reactive, compute-heavy scenes: Julia Dance, Mandelbulb, Nebulabrot, Fractal Flame, Liquid Tunnel and Rollercoaster. They react to whatever your PC is playing, captured with WASAPI loopback and run through an FFT. With no audio they follow a synthetic rhythm.
+Press `V`, or pick **Visualizer** at the top of the controls, for audio-reactive, compute-heavy scenes: Julia Dance, Mandelbulb, Nebulabrot, Fractal Flame, Liquid Tunnel and Rollercoaster. They react to whatever your PC is playing, captured live with WASAPI loopback and run through an FFT. Pick another output or a microphone from the audio dropdown, and use the reactivity sliders to weight bass, mids, treble or the beat.
 
 The **Quality** slider runs up to 2.0 ("extreme"), which allows up to 36 samples per pixel and about a million orbit threads per frame. Press `N` for the next scene.
 
@@ -73,11 +75,14 @@ The results bring out quirks of each chip. Zen 1/2 run `PDEP`/`PEXT` in microcod
 
 Each tier is compiled in its own translation unit with its own `/arch` flag (see `CMakeLists.txt`), and the app dispatches to it at runtime from CPUID and XGETBV.
 
-What runs on your machines:
-- **Threadripper 3960X (Zen 2) and Zen 3:** up to AVX2.
-- **i9-14900HX:** up to AVX2. It also has AVX-VNNI, but no AVX-512.
-- **Zen 5:** AVX-512 at full 512-bit width.
+What runs where:
+- **Zen 2 / Zen 3 and most Intel desktop chips up to 14th gen:** up to AVX2 (14th gen adds AVX-VNNI, but no AVX-512).
+- **Zen 4 / Zen 5:** AVX-512 (Zen 5 at full 512-bit width).
 - **AVX10:** needs Granite Rapids (AVX10.1), or Diamond Rapids / Nova Lake (AVX10.2).
+
+## Low-Precision Lab
+
+Press `Q` for tensor-core matrix multiplies in every format the GPU supports: TF32, FP16, BF16, FP8 (E4M3 / E5M2), FP6 (E3M2 / E2M3), FP4 (E2M1) and the block-scaled MXFP4 / NVFP4. Each result is checked against a CPU reference, each format's bit layout is drawn, and a precision ladder shows how deep each CUDA fractal precision can zoom before it goes blocky. FP6 and FP4 need a Blackwell GPU; the PTX is hand-written and JIT-compiled by the driver.
 
 ## Controls
 
@@ -89,8 +94,19 @@ What runs on your machines:
 | `T` | Tile heatmap: which thread rendered which tile |
 | `B` | Benchmark panel |
 | `L` | Extensions Lab |
+| `Q` | Low-Precision Lab |
+| `V` | Visualizer on / off |
+| `N` | Next visualizer scene |
+| `P` / `Pause` | Pause everything |
+| `S` | Settings |
 
-The mouse wheel zooms and dragging pans.
+The mouse wheel zooms and dragging pans. Hover over any control for an explanation.
+
+## Settings and updates
+
+The gear beside the version (or `S`) opens **Settings**: VSync, a frame-rate cap, process priority, the shader cache, a background self-test, and About with credits and a "Copy system info" button for bug reports.
+
+The app can update itself from this repository's releases. It checks at start-up (you can turn that off), shows an **Update available** chip, then downloads the release zip, verifies its SHA-256, swaps the files in and restarts. The old files are kept as `.old` until the next launch. Choose **Stable** for tagged releases or **Nightly** for the latest build of `main`.
 
 The **checkboxes** are the on/off switches for each accelerator. Auto mode falls back to the best mode that is still enabled. **ILP interleave** runs 1, 2 or 4 independent vector chains per loop, which shows the difference between being latency-bound and throughput-bound. **Affinity** compares letting the OS schedule threads against pinning one thread per core first, or packing SMT siblings together.
 
@@ -111,9 +127,21 @@ sde64 -<cpu> -- .\build\simd_showcase.exe --selftest
 
 Replace `-<cpu>` with the flag for a CPU that has the feature (see `sde64 -help`). The emulator's timings are meaningless, but correctness is checked.
 
-## Capture switches (for screenshots)
+## Command-line switches
 
-`--tier=AVX2|MMX|...|D3D11|D3D12|CUDA|CUDA-64  --tiles  --gallery  --bench  --lab  --nowall  --capture=out.png --at=<seconds>`
+| Switch | What it does |
+|---|---|
+| `--selftest` | Check every CPU and GPU kernel against reference images, write `selftest.txt` and exit (`--backend=NAME` tests one GPU API) |
+| `--tensorlab` | Run the Low-Precision Lab headless, write `tensorlab.txt` and exit |
+| `--audiotest` | Check audio capture and exit |
+| `--updatetest` | Check both update channels and exit (developer: `--download`, `--install`, `--pretend-version=X.Y.Z`) |
+| `--tier=NAME` | Start in a mode, e.g. `AVX2`, `MMX`, `D3D11`, `CUDA` |
+| `--vis=N` | Start in visualizer scene N |
+| `--bench`, `--lab`, `--lowp`, `--gallery`, `--settings` | Open (and run) that panel; `--settingstab=0..3` picks a Settings tab |
+| `--tiles`, `--nowall`, `--gpudie`, `--nosmt` | Tile heatmap on, feature wall off, GPU die view, SMT off |
+| `--nocache` | Compile shaders without the disk cache |
+| `--capture=out.png --at=SECONDS` | Save a screenshot after N seconds and exit (no update check; add `--checkupdates` to allow one) |
+| `--modeflip` | Stress test: flip modes, scenes and sizes quickly and log any bad frame to `modeflip.txt` |
 
 The badges are original procedural artwork in era-inspired styles. No vendor logos are reproduced.
 

@@ -572,6 +572,15 @@ void App::UiStats()
         Glass::Capsule(cap, IM_COL32(200, 200, 210, 255));
         Glass::Tip("Distance between neighbouring pixels in the complex plane. Compare to the precision's epsilon to see how close to the limit you are.");
     }
+    if (!gpuFault_.empty()) {
+        ImGui::PushTextWrapPos(0);
+        ImGui::PushStyleColor(ImGuiCol_Text, Glass::kRed);
+        ImGui::TextUnformatted(gpuFault_.c_str());
+        ImGui::PopStyleColor();
+        ImGui::PopTextWrapPos();
+        Glass::Tip("A GPU API failed mid-frame (driver reset or device error), so the app switched to another mode instead of freezing. Restart the app to try that API again. Click to dismiss.");
+        if (ImGui::IsItemClicked()) gpuFault_.clear();
+    }
 
     if (!vis && !IsGpuTier(shownTier_) && !lastWorkers_.empty()) {
         const int n = (int)lastWorkers_.size();

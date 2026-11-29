@@ -1,6 +1,7 @@
 #pragma once
 #include <d3d11.h>
 #include <atomic>
+#include <chrono>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -223,6 +224,14 @@ private:
     std::mutex selfTestMutex_;
     std::string selfTestSummary_;
     std::atomic<int> selfTestState_{0};   // 0 idle, 1 running, 2 passed, 3 failed
+    // GPU job watchdog (see PollJob)
+    void GpuJobFailed(GpuApi api, const std::string& why);
+    Job watchedJob_ = Job::Idle;
+    std::chrono::steady_clock::time_point jobSince_{};
+    std::string gpuFault_;           // last GPU failure, shown in the stats panel
+    bool benchPending_ = false;      // --bench waits until every GPU backend has finished compiling
+    std::atomic<HANDLE> selfTestProcess_{nullptr};   // the running --selftest child, so Shutdown can stop it
+    std::atomic<bool> selfTestCancel_{false};
     uint64_t cacheBytes_ = 0;
     int cacheFiles_ = 0;
     float cacheScanT_ = 0;
