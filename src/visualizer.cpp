@@ -1,5 +1,6 @@
 #include "visualizer.h"
 #include "shader_cache.h"
+#include "startup.h"
 
 #include <d3dcompiler.h>
 #include <windows.h>
@@ -572,6 +573,29 @@ const VisSceneInfo& GetVisScene(VisScene s) { return kScenes[(int)s]; }
 bool Visualizer::Init(ID3D11Device* dev, ID3D11DeviceContext* ctx)
 {
     dev_ = dev; ctx_ = ctx;
+    D3D11_BUFFER_DESC bd = {};
+    bd.ByteWidth = sizeof(Cb); bd.Usage = D3D11_USAGE_DYNAMIC;
+    bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER; bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    dev_->CreateBuffer(&bd, nullptr, &cb_);
+    D3D11_SAMPLER_DESC sd = {};
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_MIRROR;
+    sd.MaxLOD = D3D11_FLOAT32_MAX;
+    dev_->CreateSamplerState(&sd, &samp_);
+    for (auto& t : timers_) {
+        D3D11_QUERY_DESC qd = { D3D11_QUERY_TIMESTAMP_DISJOINT, 0 };
+        dev_->CreateQuery(&qd, &t.disjoint);
+        qd.Query = D3D11_QUERY_TIMESTAMP;
+        dev_->CreateQuery(&qd, &t.t0);
+        dev_->CreateQuery(&qd, &t.t1);
+    }
+    // The shaders compile (and are created from the blobs; device creation calls are free-threaded) on a worker.
+    Startup::Async("Visualizer", [this] { CompileShaders(); });
+    return true;
+}
+
+void Visualizer::CompileShaders()
+{
     static const std::string src = std::string(kShader) + kShaderCoaster;
     // The nine entry points compile in parallel (FXC is the slow part); cs() below picks up each finished blob.
     std::map<std::string, std::future<ID3DBlob*>> pending;
@@ -608,28 +632,11 @@ bool Visualizer::Init(ID3D11Device* dev, ID3D11DeviceContext* ctx)
     csTunnel_ = cs("CSTunnel");
     csCoaster_ = cs("CSCoaster");
     ShaderCache::ThreadCounters().hits += cacheHits; ShaderCache::ThreadCounters().misses += cacheMisses;
-    if (!csJulia_ || !csBulb_ || !csDecay_ || !csBuddha_ || !csBuddhaResolve_ || !csFlame_ || !csFlameResolve_ || !csTunnel_ || !csCoaster_) {
+    if (!csJulia_ || !csBulb_ || !csDecay_ || !csBuddha_ || !csBuddhaResolve_ || !csFlame_ || !csFlameResolve_ || !csTunnel_ || !csCoaster_)
         error_ = "visualizer shader compile failed";
-        return false;
-    }
-    D3D11_BUFFER_DESC bd = {};
-    bd.ByteWidth = sizeof(Cb); bd.Usage = D3D11_USAGE_DYNAMIC;
-    bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER; bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-    dev_->CreateBuffer(&bd, nullptr, &cb_);
-    D3D11_SAMPLER_DESC sd = {};
-    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
-    sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_MIRROR;
-    sd.MaxLOD = D3D11_FLOAT32_MAX;
-    dev_->CreateSamplerState(&sd, &samp_);
-    for (auto& t : timers_) {
-        D3D11_QUERY_DESC qd = { D3D11_QUERY_TIMESTAMP_DISJOINT, 0 };
-        dev_->CreateQuery(&qd, &t.disjoint);
-        qd.Query = D3D11_QUERY_TIMESTAMP;
-        dev_->CreateQuery(&qd, &t.t0);
-        dev_->CreateQuery(&qd, &t.t1);
-    }
-    ok_ = cb_ && samp_;
-    return ok_;
+    else
+        ok_.store(cb_ && samp_, std::memory_order_release);
+    finished_.store(true, std::memory_order_release);
 }
 
 void Visualizer::ReleaseTargets()

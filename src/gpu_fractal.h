@@ -2,16 +2,20 @@
 #include <d3d11.h>
 #include <vector>
 #include <cstdint>
+#include <atomic>
 
 // D3D11 compute-shader Mandelbrot. One GPU thread per pixel; asynchronous like
 // the CPU path: Begin() dispatches, Poll() returns true once timings and the
 // per-group iteration sums are back.
 class GpuFractal {
 public:
+    // Creates the cheap objects now and compiles the shaders on a startup worker thread (Startup::Async);
+    // Ok() / SupportsDoubles() are false until Finished() turns true.
     bool Init(ID3D11Device* dev, ID3D11DeviceContext* ctx);
+    bool Finished() const { return done_.load(std::memory_order_acquire); }
     void Shutdown();
-    bool SupportsDoubles() const { return doubles_; }
-    bool Ok() const { return csF_ != nullptr; }
+    bool SupportsDoubles() const { return Finished() && doubles_; }
+    bool Ok() const { return Finished() && csF_ != nullptr; }
 
     bool Begin(double cx, double cy, double scale, int width, int height, int maxIter, bool fp64);
     bool Poll(double& gpuMs, uint64_t& iterations);
@@ -44,6 +48,7 @@ private:
     ID3D11Query* tsBegin_ = nullptr;
     ID3D11Query* tsEnd_ = nullptr;
     bool doubles_ = false;
+    std::atomic<bool> done_{ false };              // the compile worker has finished (csF_ / csD_ are final)
     bool busy_ = false;
     int w_ = 0, h_ = 0, groups_ = 0;
 };
