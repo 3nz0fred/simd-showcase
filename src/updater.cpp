@@ -1189,7 +1189,9 @@ static void PrintStatus(const char* label)
     Out("  tag=%s version=%s commit=%s\n", s.latest.tag.c_str(), s.latest.version.c_str(), s.latest.commit.c_str());
     Out("  asset=%s size=%llu sha256=%s verified=%d published=%s\n", s.latest.assetName.c_str(), (unsigned long long)s.latest.assetSize, s.latest.sha256.c_str(), (int)s.latest.verified, s.latest.publishedAt.c_str());
     static const char* sn[] = { "Unsigned", "Verified", "Invalid", "NotRequired" };
-    Out("  signature=%s sigAsset=%d\n", sn[(int)s.latest.signatureStatus], (int)s.latest.hasSignature);
+    // Before a download the signature hasn't been checked yet: don't call a signed release "Unsigned".
+    const bool pending = s.latest.signatureStatus == SignatureStatus::Unsigned && s.latest.hasSignature && s.state != State::Ready;
+    Out("  signature=%s sigAsset=%d\n", pending ? "Pending (checked on download)" : sn[(int)s.latest.signatureStatus], (int)s.latest.hasSignature);
     Out("  auth=%s lastChecked=%s\n", AuthSource().c_str(), s.lastChecked.c_str());
 }
 
