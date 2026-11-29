@@ -19,7 +19,8 @@ struct Release {
     std::string publishedAt;  // ISO 8601
     std::string assetName;    // "simd-showcase-0.7.1-win64.zip"
     uint64_t assetSize = 0;
-    std::string sha256;       // from the asset's "digest" field when GitHub provides it
+    std::string sha256;       // from the asset's "digest" field when GitHub provides it (64 hex chars)
+    bool verified = false;    // true once the downloaded zip matched sha256
 };
 
 struct Status {
