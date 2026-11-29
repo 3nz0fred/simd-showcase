@@ -4,7 +4,7 @@ A floating list of ideas for upcoming versions. Nothing here is committed to a
 release until it moves into [CHANGELOG.md](CHANGELOG.md). Add ideas freely; tick
 them off or move them to "Done" when they ship.
 
-## Next version (0.9.0) - open ideas and loose ends
+## Next version (0.10.0) - open ideas and loose ends
 
 ### Shader compilation
 - [x] Show the splash during a *cold* first launch too: the D3D11, visualizer and glass-blur shaders now compile off the main thread, so the first frame appears in under a second instead of after about 3.5 s of blank window.

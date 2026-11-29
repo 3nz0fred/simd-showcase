@@ -10,6 +10,8 @@ self-tests the exe, and publishes the release with this section as its notes.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-11-29
+
 ### Added
 - **App logo and icon.**
   - The design is a glossy indigo chip with a chrome-to-neon rim. A Mandelbrot silhouette is sliced into cyan-to-pink SIMD lanes, above an 8-cell vector register.
@@ -207,7 +209,8 @@ self-tests the exe, and publishes the release with this section as its notes.
 - Benchmark over all modes, with CSV export and cross-machine comparison.
 - `--selftest` correctness checks and `--capture` screenshots.
 
-[Unreleased]: https://github.com/3nz0fred/simd-showcase/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/3nz0fred/simd-showcase/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/3nz0fred/simd-showcase/releases/tag/v0.9.0
 [0.8.0]: https://github.com/3nz0fred/simd-showcase/releases/tag/v0.8.0
 [0.7.0]: https://github.com/3nz0fred/simd-showcase/releases/tag/v0.7.0
 [0.6.0]: https://github.com/3nz0fred/simd-showcase/releases/tag/v0.6.0
