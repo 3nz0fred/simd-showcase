@@ -98,9 +98,23 @@ static ID3D11ComputeShader* Compile(ID3D11Device* dev, const char* entry)
 bool GpuFractal::Init(ID3D11Device* dev, ID3D11DeviceContext* ctx)
 {
     dev_ = dev; ctx_ = ctx;
+    if (!dev_ || !ctx_) return false;
     D3D11_FEATURE_DATA_DOUBLES d = {};
     if (SUCCEEDED(dev->CheckFeatureSupport(D3D11_FEATURE_DOUBLES, &d, sizeof(d))))
         doubles_ = d.DoublePrecisionFloatShaderOps != FALSE;
+
+    D3D11_BUFFER_DESC bd = {};
+    bd.ByteWidth = sizeof(GpuParams);
+    bd.Usage = D3D11_USAGE_DYNAMIC;
+    bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    if (FAILED(dev->CreateBuffer(&bd, nullptr, &cb_)) || !cb_) { Shutdown(); return false; }
+
+    D3D11_QUERY_DESC qd = { D3D11_QUERY_TIMESTAMP_DISJOINT, 0 };
+    if (FAILED(dev->CreateQuery(&qd, &disjoint_)) || !disjoint_) { Shutdown(); return false; }
+    qd.Query = D3D11_QUERY_TIMESTAMP;
+    if (FAILED(dev->CreateQuery(&qd, &tsBegin_)) || !tsBegin_ ||
+        FAILED(dev->CreateQuery(&qd, &tsEnd_)) || !tsEnd_) { Shutdown(); return false; }
 
     // D3DCompile is thread-safe and CreateComputeShader is free-threaded: build both shaders off the main thread.
     // (They are only touched from the main thread again once done_ is set.)
@@ -111,19 +125,6 @@ bool GpuFractal::Init(ID3D11Device* dev, ID3D11DeviceContext* ctx)
         done_.store(true, std::memory_order_release);
         return csF_ != nullptr;
     });
-
-    D3D11_BUFFER_DESC bd = {};
-    bd.ByteWidth = sizeof(GpuParams);
-    bd.Usage = D3D11_USAGE_DYNAMIC;
-    bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-    bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-    dev->CreateBuffer(&bd, nullptr, &cb_);
-
-    D3D11_QUERY_DESC qd = { D3D11_QUERY_TIMESTAMP_DISJOINT, 0 };
-    dev->CreateQuery(&qd, &disjoint_);
-    qd.Query = D3D11_QUERY_TIMESTAMP;
-    dev->CreateQuery(&qd, &tsBegin_);
-    dev->CreateQuery(&qd, &tsEnd_);
     return true;
 }
 
@@ -138,6 +139,7 @@ void GpuFractal::Shutdown()
 
 bool GpuFractal::Resize(int w, int h)
 {
+    if (w <= 0 || h <= 0) return false;
     if (w == w_ && h == h_ && tex_) return true;
     // Keep the previous complete image on screen until the new texture has had its first full
     // dispatch; a brand-new texture holds undefined memory until then.
@@ -146,7 +148,14 @@ bool GpuFractal::Resize(int w, int h)
     else { SafeRelease(srv_); SafeRelease(tex_); }
     valid_ = false;
     SafeRelease(sumsUav_); SafeRelease(sums_); SafeRelease(sumsStaging_);
-    w_ = w; h_ = h;
+    w_ = 0; h_ = 0; groups_ = 0;
+
+    auto failResize = [&] {
+        SafeRelease(uav_); SafeRelease(srv_); SafeRelease(tex_);
+        SafeRelease(sumsUav_); SafeRelease(sums_); SafeRelease(sumsStaging_);
+        w_ = 0; h_ = 0; groups_ = 0;
+        return false;
+    };
 
     D3D11_TEXTURE2D_DESC td = {};
     td.Width = w; td.Height = h; td.MipLevels = 1; td.ArraySize = 1;
@@ -157,33 +166,36 @@ bool GpuFractal::Resize(int w, int h)
     std::vector<uint32_t> poison;
     D3D11_SUBRESOURCE_DATA sd = {};
     if (g_poisonNewTextures) { poison.assign((size_t)w * h, 0xFFC8C800u); sd.pSysMem = poison.data(); sd.SysMemPitch = w * 4; }
-    if (FAILED(dev_->CreateTexture2D(&td, g_poisonNewTextures ? &sd : nullptr, &tex_))) return false;
-    dev_->CreateUnorderedAccessView(tex_, nullptr, &uav_);
-    dev_->CreateShaderResourceView(tex_, nullptr, &srv_);
-    const float black[4] = { 0, 0, 0, 1 };
-    ctx_->ClearUnorderedAccessViewFloat(uav_, black);   // defined contents from the start
+    if (FAILED(dev_->CreateTexture2D(&td, g_poisonNewTextures ? &sd : nullptr, &tex_)) || !tex_) return failResize();
+    if (FAILED(dev_->CreateUnorderedAccessView(tex_, nullptr, &uav_)) || !uav_) return failResize();
+    if (FAILED(dev_->CreateShaderResourceView(tex_, nullptr, &srv_)) || !srv_) return failResize();
+    if (!g_poisonNewTextures) {
+        const float black[4] = { 0, 0, 0, 1 };
+        ctx_->ClearUnorderedAccessViewFloat(uav_, black);   // defined contents from the start
+    }
 
     const int gx = (w + 15) / 16, gy = (h + 15) / 16;
-    groups_ = gx * gy;
+    const int groups = gx * gy;
     D3D11_BUFFER_DESC bd = {};
-    bd.ByteWidth = groups_ * 4;
+    bd.ByteWidth = groups * 4;
     bd.Usage = D3D11_USAGE_DEFAULT;
     bd.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
     bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
     bd.StructureByteStride = 4;
-    dev_->CreateBuffer(&bd, nullptr, &sums_);
-    dev_->CreateUnorderedAccessView(sums_, nullptr, &sumsUav_);
+    if (FAILED(dev_->CreateBuffer(&bd, nullptr, &sums_)) || !sums_) return failResize();
+    if (FAILED(dev_->CreateUnorderedAccessView(sums_, nullptr, &sumsUav_)) || !sumsUav_) return failResize();
     bd.Usage = D3D11_USAGE_STAGING;
     bd.BindFlags = 0;
     bd.MiscFlags = 0;
     bd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    dev_->CreateBuffer(&bd, nullptr, &sumsStaging_);
-    return sumsStaging_ != nullptr;
+    if (FAILED(dev_->CreateBuffer(&bd, nullptr, &sumsStaging_)) || !sumsStaging_) return failResize();
+    w_ = w; h_ = h; groups_ = groups;
+    return true;
 }
 
 bool GpuFractal::Begin(double cx, double cy, double scale, int width, int height, int maxIter, bool fp64)
 {
-    if (busy_ || !Ok() || (fp64 && !csD_)) return false;
+    if (busy_ || !Ok() || !cb_ || !disjoint_ || !tsBegin_ || !tsEnd_ || width <= 0 || height <= 0 || (fp64 && !csD_)) return false;
     if (!Resize(width, height)) return false;
 
     GpuParams p = {};
@@ -208,6 +220,7 @@ bool GpuFractal::Begin(double cx, double cy, double scale, int width, int height
     ctx_->End(tsEnd_);
     ctx_->End(disjoint_);
     ctx_->CopyResource(sumsStaging_, sums_);
+    ctx_->Flush();
     busy_ = true;
     return true;
 }
@@ -215,13 +228,27 @@ bool GpuFractal::Begin(double cx, double cy, double scale, int width, int height
 bool GpuFractal::Poll(double& gpuMs, uint64_t& iterations)
 {
     if (!busy_) return false;
+    auto failDevice = [&] {
+        busy_ = false;
+        gpuMs = 0.0;
+        iterations = 0;
+        return true;
+    };
     D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj;
-    if (ctx_->GetData(disjoint_, &dj, sizeof(dj), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) return false;
+    HRESULT hr = ctx_->GetData(disjoint_, &dj, sizeof(dj), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+    if (hr == S_FALSE) return false;
+    if (FAILED(hr)) return failDevice();
     UINT64 t0 = 0, t1 = 0;
-    if (ctx_->GetData(tsBegin_, &t0, sizeof(t0), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) return false;
-    if (ctx_->GetData(tsEnd_, &t1, sizeof(t1), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) return false;
+    hr = ctx_->GetData(tsBegin_, &t0, sizeof(t0), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+    if (hr == S_FALSE) return false;
+    if (FAILED(hr)) return failDevice();
+    hr = ctx_->GetData(tsEnd_, &t1, sizeof(t1), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+    if (hr == S_FALSE) return false;
+    if (FAILED(hr)) return failDevice();
     D3D11_MAPPED_SUBRESOURCE m;
-    if (ctx_->Map(sumsStaging_, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m) != S_OK) return false;
+    hr = ctx_->Map(sumsStaging_, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
+    if (hr == DXGI_ERROR_WAS_STILL_DRAWING) return false;
+    if (FAILED(hr)) return failDevice();
     uint64_t sum = 0;
     const uint32_t* s = (const uint32_t*)m.pData;
     for (int i = 0; i < groups_; ++i) sum += s[i];
@@ -230,6 +257,6 @@ bool GpuFractal::Poll(double& gpuMs, uint64_t& iterations)
     valid_ = true;                       // the dispatch has finished: this texture is now a complete image
     SafeRelease(oldSrv_); SafeRelease(oldTex_);
     iterations = sum;
-    gpuMs = dj.Disjoint || dj.Frequency == 0 ? 0.0 : double(t1 - t0) * 1000.0 / double(dj.Frequency);
+    gpuMs = dj.Disjoint || dj.Frequency == 0 || t1 < t0 ? 0.0 : double(t1 - t0) * 1000.0 / double(dj.Frequency);
     return true;
 }

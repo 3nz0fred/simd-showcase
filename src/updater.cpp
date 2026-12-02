@@ -4,12 +4,15 @@
 
 #include <windows.h>
 #include <bcrypt.h>
+#include <shellapi.h>
 #include <shlobj.h>
 #include <winhttp.h>
 #include <wincrypt.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -34,7 +37,7 @@ namespace Updater {
 static const wchar_t* kApiHost = L"api.github.com";
 static const char* kRepoApi = "https://api.github.com/repos/3nz0fred/simd-showcase/releases";
 
-static std::mutex g_mu;                 // guards everything below except atomics
+static std::mutex g_mu;                 // guards everything below except atomics and g_httpReq
 static Status g_status;
 static std::string g_curVersion = "0.0.0";
 static std::string g_curHash;
@@ -43,7 +46,6 @@ static std::string g_sigUrl;            // API url of "<zip>.sig" for that relea
 static uint64_t g_sigSize = 0;
 static const char* kSigAssetPrefix = "https://api.github.com/repos/3nz0fred/simd-showcase/releases/assets/";
 static const size_t kMaxSigBytes = 4096;               // a real .sig is ~150 bytes
-static const char* kSignatureRequiredFrom = "0.9.0";   // Stable releases from this version on must be signed
 static std::string g_activeToken;       // token that worked for the last check ("" = anonymous)
 static std::string g_authSource = "anonymous";
 static std::string g_savedToken;        // decrypted saved token (loaded lazily)
@@ -55,7 +57,9 @@ static std::thread g_worker;
 static std::thread g_cleaner;
 static std::atomic<bool> g_busy{false};
 static std::atomic<bool> g_cancel{false};
-static std::atomic<HINTERNET> g_httpSes{nullptr};   // active WinHTTP session; Shutdown closes it to unblock the worker
+static std::atomic<bool> g_stopCleaner{false};
+static std::mutex g_httpMu;
+static HINTERNET g_httpReq = nullptr;   // active leaf WinHTTP request; Shutdown closes it to unblock I/O
 static std::atomic<bool> g_anonStableOk{false};     // anonymous access to the stable endpoint worked this session
 
 // ---------------------------------------------------------------- helpers
@@ -84,6 +88,12 @@ static void SetStatus(State st, const std::string& msg)
 }
 static void SetError(const std::string& msg) { SetStatus(State::Error, msg); }
 
+static void WipeString(std::string& s)
+{
+    if (!s.empty()) SecureZeroMemory(&s[0], s.size());
+    s.clear();
+}
+
 static std::wstring ExePath()
 {
     wchar_t buf[MAX_PATH * 2];
@@ -93,14 +103,24 @@ static std::wstring ExePath()
 static std::wstring DirOf(const std::wstring& p)
 {
     size_t k = p.find_last_of(L"\\/");
-    return k == std::wstring::npos ? L"" : p.substr(0, k);
+    if (k == std::wstring::npos) return L"";
+    if (k == 2 && p[1] == L':') return p.substr(0, 3);   // preserve trailing backslash on drive roots (e.g. "C:\")
+    if (k == 0) return p.substr(0, 1);
+    return p.substr(0, k);
+}
+static std::wstring JoinPath(const std::wstring& a, const std::wstring& b)
+{
+    if (a.empty()) return b;
+    if (b.empty()) return a;
+    if (a.back() == L'\\' || a.back() == L'/') return a + b;
+    return a + L"\\" + b;
 }
 static std::wstring DataDir()
 {
     wchar_t buf[MAX_PATH];
     DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
     std::wstring base = (n > 0 && n < MAX_PATH) ? std::wstring(buf, n) : DirOf(ExePath());
-    return base + L"\\SimdShowcase";
+    return JoinPath(base, L"SimdShowcase");
 }
 static std::wstring UpdatesDir() { return DataDir() + L"\\updates"; }
 static std::wstring StagingDir() { return UpdatesDir() + L"\\staging"; }
@@ -109,6 +129,18 @@ static void MakeDirs(const std::wstring& d) { SHCreateDirectoryExW(nullptr, d.c_
 
 static void RemoveTree(const std::wstring& dir)
 {
+    const DWORD attr = GetFileAttributesW(dir.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES) return;
+    if (attr & FILE_ATTRIBUTE_REPARSE_POINT) {
+        if (attr & FILE_ATTRIBUTE_DIRECTORY) RemoveDirectoryW(dir.c_str());
+        else DeleteFileW(dir.c_str());
+        return;
+    }
+    if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        SetFileAttributesW(dir.c_str(), FILE_ATTRIBUTE_NORMAL);
+        DeleteFileW(dir.c_str());
+        return;
+    }
     WIN32_FIND_DATAW fd;
     HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
     if (h != INVALID_HANDLE_VALUE) {
@@ -209,6 +241,11 @@ struct J {
     }
     std::string str(const char* k) const { const J* j = get(k); return (j && j->t == Str) ? j->s : std::string(); }
     double num(const char* k) const { const J* j = get(k); return (j && j->t == Num) ? j->n : 0; }
+    uint64_t u64(const char* k) const {
+        const J* j = get(k);
+        if (!j || j->t != Num || !std::isfinite(j->n) || j->n < 0.0 || j->n >= 18446744073709551616.0) return 0;
+        return (uint64_t)j->n;
+    }
 };
 
 struct JParser {
@@ -237,6 +274,7 @@ struct JParser {
         if (p >= e || *p != '"') return false;
         p++;
         while (p < e && *p != '"') {
+            if ((unsigned char)*p < 0x20) return false;
             if (*p != '\\') { o += *p++; continue; }
             p++; if (p >= e) return false;
             char c = *p++;
@@ -246,8 +284,12 @@ struct JParser {
             case '"': case '\\': case '/': o += c; break;
             case 'u': {
                 unsigned u; if (!hex4(u)) return false;
-                if (u >= 0xD800 && u < 0xDC00 && e - p >= 6 && p[0] == '\\' && p[1] == 'u') {
+                if (u == 0) return false;
+                if (u >= 0xDC00 && u <= 0xDFFF) return false;
+                if (u >= 0xD800 && u < 0xDC00) {
+                    if (e - p < 6 || p[0] != '\\' || p[1] != 'u') return false;
                     p += 2; unsigned lo; if (!hex4(lo)) return false;
+                    if (lo < 0xDC00 || lo > 0xDFFF) return false;
                     u = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00);
                 }
                 Utf8(o, u); break;
@@ -300,7 +342,9 @@ struct JParser {
 static bool ParseJson(const std::string& text, J& out)
 {
     JParser jp(text);
-    return jp.value(out, 0);
+    if (!jp.value(out, 0)) return false;
+    jp.ws();
+    return jp.p == jp.e;
 }
 
 // ---------------------------------------------------------------- processes
@@ -310,22 +354,51 @@ static int RunHidden(const std::wstring& cmd, std::string* out, DWORD timeoutMs,
 {
     std::wstring envBlock;
     if (env) {
+        auto varName = [](const std::wstring& kv) -> std::wstring {
+            const size_t eq = kv.find(L'=', !kv.empty() && kv[0] == L'=' ? 1 : 0);
+            return eq == std::wstring::npos ? kv : kv.substr(0, eq);
+        };
+        std::vector<std::wstring> entries;
         if (LPWCH cur = GetEnvironmentStringsW()) {
-            for (const wchar_t* e = cur; *e; e += wcslen(e) + 1) envBlock.append(e, wcslen(e) + 1);
+            for (const wchar_t* e = cur; *e; e += wcslen(e) + 1) entries.emplace_back(e);
             FreeEnvironmentStringsW(cur);
         }
-        for (const auto& kv : *env) envBlock.append(kv).push_back(L'\0');
+        for (const auto& kv : *env) {
+            const std::wstring name = varName(kv);
+            bool replaced = false;
+            for (auto& existing : entries) {
+                if (_wcsicmp(varName(existing).c_str(), name.c_str()) == 0) {
+                    existing = kv;
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced) entries.push_back(kv);
+        }
+        std::sort(entries.begin(), entries.end(), [&](const std::wstring& a, const std::wstring& b) {
+            return _wcsicmp(varName(a).c_str(), varName(b).c_str()) < 0;
+        });
+        for (const auto& kv : entries) { envBlock.append(kv); envBlock.push_back(L'\0'); }
         envBlock.push_back(L'\0');
     }
     SECURITY_ATTRIBUTES sa{ sizeof sa, nullptr, TRUE };
     HANDLE rd = nullptr, wr = nullptr;
     HANDLE nulIn = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
     HANDLE nulErr = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
+    HANDLE nulOut = out ? nullptr : CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
+    auto closeNuls = [&]() {
+        if (nulIn != INVALID_HANDLE_VALUE) CloseHandle(nulIn);
+        if (nulErr != INVALID_HANDLE_VALUE) CloseHandle(nulErr);
+        if (nulOut && nulOut != INVALID_HANDLE_VALUE) CloseHandle(nulOut);
+    };
+    if (nulIn == INVALID_HANDLE_VALUE || nulErr == INVALID_HANDLE_VALUE || (!out && nulOut == INVALID_HANDLE_VALUE)) {
+        closeNuls();
+        return -1;
+    }
     if (out) {
-        if (!CreatePipe(&rd, &wr, &sa, 0)) { CloseHandle(nulIn); CloseHandle(nulErr); return -1; }
+        if (!CreatePipe(&rd, &wr, &sa, 0)) { closeNuls(); return -1; }
         SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
     }
-    HANDLE nulOut = out ? nullptr : CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
     STARTUPINFOW si{}; si.cb = sizeof si;
     si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
     si.hStdInput = nulIn; si.hStdError = nulErr; si.hStdOutput = out ? wr : nulOut;
@@ -333,8 +406,7 @@ static int RunHidden(const std::wstring& cmd, std::string* out, DWORD timeoutMs,
     std::wstring mut = cmd; mut.push_back(L'\0');
     BOOL ok = CreateProcessW(nullptr, &mut[0], nullptr, nullptr, TRUE, CREATE_NO_WINDOW | (env ? CREATE_UNICODE_ENVIRONMENT : 0),
                              env ? (LPVOID)envBlock.data() : nullptr, nullptr, &si, &pi);
-    CloseHandle(nulIn); CloseHandle(nulErr);
-    if (nulOut) CloseHandle(nulOut);
+    closeNuls();
     if (wr) CloseHandle(wr);
     int code = -1;
     if (ok) {
@@ -362,7 +434,10 @@ static int RunHidden(const std::wstring& cmd, std::string* out, DWORD timeoutMs,
                 }
             }
             DWORD ec = 1; GetExitCodeProcess(pi.hProcess, &ec); code = (int)ec;
-        } else TerminateProcess(pi.hProcess, 1);
+        } else {
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 5000);
+        }
         CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     }
     if (rd) CloseHandle(rd);
@@ -392,7 +467,8 @@ static std::wstring TokenFile() { return DataDir() + L"\\update_token.bin"; }
 static void LoadSavedLocked()
 {
     if (g_savedLoaded) return;
-    g_savedLoaded = true; g_savedToken.clear();
+    g_savedLoaded = true;
+    WipeString(g_savedToken);
     HANDLE h = CreateFileW(TokenFile().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
     if (h == INVALID_HANDLE_VALUE) return;
     std::vector<BYTE> buf(8192); DWORD got = 0;
@@ -411,34 +487,52 @@ void SetToken(const std::string& tokenIn)
     std::string token = Trim(tokenIn);
     std::lock_guard<std::mutex> l(g_mu);
     g_savedLoaded = true;
-    auto wipe = [&]() { if (!token.empty()) SecureZeroMemory(&token[0], token.size()); };
     if (token.empty()) {
-        g_savedToken.clear();
+        WipeString(g_savedToken);
+        WipeString(g_activeToken);
+        g_authSource = "anonymous";
         DeleteFileW(TokenFile().c_str());
+        return;
+    }
+    bool valid = token.size() <= 255;
+    for (char c : token) {
+        const unsigned char uc = (unsigned char)c;
+        if (uc < 0x21 || uc > 0x7E) { valid = false; break; }
+    }
+    if (!valid) {
+        WipeString(token);
+        g_status.message = "Invalid access token (must be 1-255 printable non-whitespace ASCII characters)";
         return;
     }
     DATA_BLOB in{ (DWORD)token.size(), (BYTE*)token.data() }, outb{};
     if (!CryptProtectData(&in, L"SimdShowcase update token", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &outb)) {
-        wipe(); g_status.message = "Could not encrypt the access token; it was not saved"; return;
+        WipeString(token); g_status.message = "Could not encrypt the access token; it was not saved"; return;
     }
-    wipe();
+    WipeString(token);
     MakeDirs(DataDir());
     const std::wstring dst = TokenFile(), tmp = dst + L".tmp";
     bool saved = false;
+    DWORD ec = 0;
     HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h != INVALID_HANDLE_VALUE) {
         DWORD w = 0;
         const bool wrote = WriteFile(h, outb.pbData, outb.cbData, &w, nullptr) && w == outb.cbData && FlushFileBuffers(h);
+        if (!wrote) ec = GetLastError();
         CloseHandle(h);
-        saved = wrote && MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+        if (wrote) {
+            saved = MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+            if (!saved) ec = GetLastError();
+        }
         if (!saved) DeleteFileW(tmp.c_str());
+    } else {
+        ec = GetLastError();
     }
     LocalFree(outb.pbData);
     if (saved) {
         // Re-read through the normal path so g_savedToken mirrors what is on disk.
         g_savedLoaded = false; LoadSavedLocked();
     } else {
-        g_status.message = "Could not save the access token (error " + std::to_string(GetLastError()) + ")";
+        g_status.message = "Could not save the access token (error " + std::to_string(ec) + ")";
     }
 }
 
@@ -463,12 +557,11 @@ using Sink = std::function<bool(const char*, size_t, uint64_t)>;
 static bool CrackHttps(const std::wstring& url, std::wstring& host, std::wstring& path, INTERNET_PORT& port)
 {
     URL_COMPONENTSW uc{}; uc.dwStructSize = sizeof uc;
-    wchar_t h[256], pth[2048], extra[2048];
-    uc.lpszHostName = h; uc.dwHostNameLength = 256;
-    uc.lpszUrlPath = pth; uc.dwUrlPathLength = 2048;
-    uc.lpszExtraInfo = extra; uc.dwExtraInfoLength = 2048;
-    if (!WinHttpCrackUrl(url.c_str(), 0, 0, &uc)) return false;
-    if (uc.nScheme != INTERNET_SCHEME_HTTPS) return false;   // HTTPS only
+    uc.dwHostNameLength = (DWORD)-1;
+    uc.dwUrlPathLength = (DWORD)-1;
+    uc.dwExtraInfoLength = (DWORD)-1;
+    if (!WinHttpCrackUrl(url.c_str(), (DWORD)url.size(), 0, &uc)) return false;
+    if (uc.nScheme != INTERNET_SCHEME_HTTPS || uc.dwHostNameLength == 0 || uc.nPort == 0) return false;   // HTTPS only
     host.assign(uc.lpszHostName, uc.dwHostNameLength);
     path.assign(uc.lpszUrlPath, uc.dwUrlPathLength);
     path.append(uc.lpszExtraInfo, uc.dwExtraInfoLength);
@@ -480,18 +573,27 @@ static bool CrackHttps(const std::wstring& url, std::wstring& host, std::wstring
 static HttpResult Http(const std::string& url, const char* accept, const std::string& token, const Sink& sink)
 {
     HttpResult res;
-    HINTERNET ses = WinHttpOpen(Widen(std::string("SimdShowcase-Updater/") + g_curVersion).c_str(),
+    std::string curVer;
+    { std::lock_guard<std::mutex> l(g_mu); curVer = g_curVersion; }
+    HINTERNET ses = WinHttpOpen(Widen(std::string("SimdShowcase-Updater/") + curVer).c_str(),
                                 WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!ses) { res.error = "WinHTTP unavailable"; return res; }
-    g_httpSes = ses;   // Shutdown() closes this to abort a blocked Send/Receive immediately
-    if (g_cancel.load()) { if (g_httpSes.exchange(nullptr) == ses) WinHttpCloseHandle(ses); res.error = "Cancelled"; return res; }
+    if (g_cancel.load()) { WinHttpCloseHandle(ses); res.error = "Cancelled"; return res; }
     WinHttpSetTimeouts(ses, 10000, 10000, 20000, 30000);
     DWORD protos = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | 0x2000 /*TLS1.3*/;
-    WinHttpSetOption(ses, WINHTTP_OPTION_SECURE_PROTOCOLS, &protos, sizeof protos);
+    if (!WinHttpSetOption(ses, WINHTTP_OPTION_SECURE_PROTOCOLS, &protos, sizeof protos)) {
+        protos = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+        if (!WinHttpSetOption(ses, WINHTTP_OPTION_SECURE_PROTOCOLS, &protos, sizeof protos)) {
+            WinHttpCloseHandle(ses);
+            res.error = "Could not enforce TLS 1.2+";
+            return res;
+        }
+    }
 
     std::wstring cur = Widen(url);
     std::wstring origHost;
     for (int hop = 0; hop < 6 && res.error.empty(); hop++) {
+        if (g_cancel.load()) { res.error = "Cancelled"; break; }
         std::wstring host, path; INTERNET_PORT port = 0;
         if (!CrackHttps(cur, host, path, port)) { res.error = "Refusing non-HTTPS or invalid URL"; break; }
         if (hop == 0) origHost = host;
@@ -500,20 +602,53 @@ static HttpResult Http(const std::string& url, const char* accept, const std::st
         if (!req) { res.error = "Could not connect"; if (con) WinHttpCloseHandle(con); break; }
         DWORD pol = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;   // follow manually so credentials never cross hosts
         WinHttpSetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, &pol, sizeof pol);
+        DWORD rev = WINHTTP_ENABLE_SSL_REVOCATION;
+        if (!WinHttpSetOption(req, WINHTTP_OPTION_ENABLE_FEATURE, &rev, sizeof rev)) {
+            WinHttpCloseHandle(req);
+            WinHttpCloseHandle(con);
+            res.error = "Could not enable TLS certificate revocation check";
+            break;
+        }
+        {
+            std::lock_guard<std::mutex> l(g_httpMu);
+            if (g_cancel.load()) {
+                WinHttpCloseHandle(req);
+                WinHttpCloseHandle(con);
+                res.error = "Cancelled";
+                break;
+            }
+            g_httpReq = req;
+        }
         std::wstring hdr = L"Accept: " + Widen(accept) + L"\r\n";
-        if (host == kApiHost) hdr += L"X-GitHub-Api-Version: 2022-11-28\r\n";
-        if (!token.empty() && host == kApiHost && host == origHost) hdr += L"Authorization: Bearer " + Widen(token) + L"\r\n";
+        if (host == kApiHost && port == INTERNET_DEFAULT_HTTPS_PORT) hdr += L"X-GitHub-Api-Version: 2022-11-28\r\n";
+        if (!token.empty() && host == kApiHost && host == origHost && port == INTERNET_DEFAULT_HTTPS_PORT)
+            hdr += L"Authorization: Bearer " + Widen(token) + L"\r\n";
         bool redirected = false;
         if (WinHttpSendRequest(req, hdr.c_str(), (DWORD)-1, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) && WinHttpReceiveResponse(req, nullptr)) {
             DWORD st = 0, sz = sizeof st;
             WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &st, &sz, WINHTTP_NO_HEADER_INDEX);
             res.status = (int)st;
             if (st >= 300 && st < 400 && st != 304) {
-                wchar_t loc[2048]; DWORD ls = sizeof loc;
-                if (WinHttpQueryHeaders(req, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX, loc, &ls, WINHTTP_NO_HEADER_INDEX)) {
-                    std::wstring l(loc);
-                    cur = (!l.empty() && l[0] == L'/') ? L"https://" + host + l : l;
-                    redirected = true;
+                DWORD ls = 0;
+                WinHttpQueryHeaders(req, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX, WINHTTP_NO_OUTPUT_BUFFER, &ls, WINHTTP_NO_HEADER_INDEX);
+                if (GetLastError() == ERROR_INSUFFICIENT_BUFFER && ls > 0 && ls <= 16384) {
+                    std::wstring l(ls / sizeof(wchar_t), L'\0');
+                    if (WinHttpQueryHeaders(req, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX, &l[0], &ls, WINHTTP_NO_HEADER_INDEX)) {
+                        l.resize(ls / sizeof(wchar_t));
+                        while (!l.empty() && l.back() == L'\0') l.pop_back();
+                        if (!l.empty()) {
+                            if (l.size() >= 2 && l[0] == L'/' && l[1] == L'/') {
+                                cur = L"https:" + l;
+                            } else if (l[0] == L'/') {
+                                std::wstring hostPart = host;
+                                if (hostPart.find(L':') != std::wstring::npos && hostPart.front() != L'[') hostPart = L"[" + hostPart + L"]";
+                                cur = L"https://" + hostPart + (port != INTERNET_DEFAULT_HTTPS_PORT ? L":" + std::to_wstring(port) : L"") + l;
+                            } else {
+                                cur = l;
+                            }
+                            redirected = true;
+                        } else res.error = "Redirect without Location";
+                    } else res.error = "Redirect Location query failed";
                 } else res.error = "Redirect without Location";
             } else if (st >= 200 && st < 300) {
                 uint64_t clen = 0; wchar_t cb[32]; DWORD cs = sizeof cb;
@@ -531,11 +666,17 @@ static HttpResult Http(const std::string& url, const char* accept, const std::st
             DWORD ec = GetLastError();
             res.error = ec == ERROR_WINHTTP_TIMEOUT ? "Network timeout" : "Network error " + std::to_string(ec);
         }
-        WinHttpCloseHandle(req); WinHttpCloseHandle(con);
+        bool closeReq = false;
+        {
+            std::lock_guard<std::mutex> l(g_httpMu);
+            if (g_httpReq == req) { g_httpReq = nullptr; closeReq = true; }
+        }
+        if (closeReq) WinHttpCloseHandle(req);
+        WinHttpCloseHandle(con);
         if (!redirected) break;
         if (hop == 5) res.error = "Too many redirects";
     }
-    if (g_httpSes.exchange(nullptr) == ses) WinHttpCloseHandle(ses);   // else Shutdown already closed it
+    WinHttpCloseHandle(ses);
     if (g_cancel.load() && !res.error.empty()) res.error = "Cancelled";
     return res;
 }
@@ -548,12 +689,14 @@ static HttpResult AuthedGet(const std::string& url, const char* accept, const Si
 {
     if (useKnown) {
         std::string tok; { std::lock_guard<std::mutex> l(g_mu); tok = g_activeToken; }
-        return Http(url, accept, tok, sink);
+        HttpResult r = Http(url, accept, tok, sink);
+        WipeString(tok);
+        return r;
     }
     HttpResult r = Http(url, accept, "", sink);
     if (Ok(r)) {
         if (!isNightly) g_anonStableOk = true;
-        std::lock_guard<std::mutex> l(g_mu); g_activeToken.clear(); g_authSource = "anonymous"; return r;
+        std::lock_guard<std::mutex> l(g_mu); WipeString(g_activeToken); g_authSource = "anonymous"; return r;
     }
     if (!r.error.empty() || (r.status != 401 && r.status != 403 && r.status != 404)) return r;
     // The nightly release is deleted and recreated by CI, so a 404 there is normal; if anonymous access
@@ -564,7 +707,8 @@ static HttpResult AuthedGet(const std::string& url, const char* accept, const Si
     if (!saved.empty()) {
         HttpResult r2 = Http(url, accept, saved, sink);
         r2.authTried = true;
-        if (Ok(r2)) { std::lock_guard<std::mutex> l(g_mu); g_activeToken = saved; g_authSource = "saved token"; return r2; }
+        if (Ok(r2)) { std::lock_guard<std::mutex> l(g_mu); g_activeToken = saved; g_authSource = "saved token"; WipeString(saved); return r2; }
+        WipeString(saved);
         if (!r2.error.empty()) return r2;
         r = r2;
     }
@@ -573,7 +717,8 @@ static HttpResult AuthedGet(const std::string& url, const char* accept, const Si
     if (!gh.empty()) {
         HttpResult r3 = Http(url, accept, gh, sink);
         r3.authTried = true;
-        if (Ok(r3)) { std::lock_guard<std::mutex> l(g_mu); g_activeToken = gh; g_authSource = "GitHub CLI"; return r3; }
+        if (Ok(r3)) { std::lock_guard<std::mutex> l(g_mu); g_activeToken = gh; g_authSource = "GitHub CLI"; WipeString(gh); return r3; }
+        WipeString(gh);
         return r3;
     }
     return r;
@@ -595,7 +740,15 @@ struct Sha256 {
         ok = BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) == 0 && BCryptCreateHash(alg, &h, nullptr, 0, nullptr, 0, 0) == 0;
     }
     ~Sha256() { if (h) BCryptDestroyHash(h); if (alg) BCryptCloseAlgorithmProvider(alg, 0); }
-    void update(const void* d, size_t n) { if (ok) BCryptHashData(h, (PUCHAR)d, (ULONG)n, 0); }
+    void update(const void* d, size_t n) {
+        const unsigned char* p = (const unsigned char*)d;
+        while (ok && n > 0) {
+            const ULONG chunk = (ULONG)(n > 0x40000000u ? 0x40000000u : n);
+            if (BCryptHashData(h, (PUCHAR)p, chunk, 0) != 0) { ok = false; break; }
+            p += chunk;
+            n -= chunk;
+        }
+    }
     std::string finish() {
         if (!ok) return "";
         UCHAR dg[32]; if (BCryptFinishHash(h, dg, 32, 0) != 0) return "";
@@ -606,8 +759,16 @@ struct Sha256 {
 };
 
 // ---------------------------------------------------------------- signatures
-// Signature file: line 1 "simd-showcase-signature v1 key=<16 hex>", line 2 base64(r||s) (64 bytes, IEEE P1363).
-// It signs the SHA-256 digest of the zip with ECDSA P-256; the public keys are compiled in (release_key.h).
+// Signature file:
+//   v2 (required for all Stable releases > 0.9.0):
+//     line 1 "simd-showcase-signature v2 key=<16 hex>"
+//     line 2 strict base64(r||s) (64 bytes, 88 chars)
+//     signs SHA-256 of canonical UTF-8 payload:
+//       "simd-showcase-release-v2\ntag=<tag>\nasset=<assetName>\nsha256=<lowerHexZipSha256>\n"
+//   v1 (accepted only offline without --tag or for exact version "0.9.0"):
+//     line 1 "simd-showcase-signature v1 key=<16 hex>"
+//     line 2 strict base64(r||s) (64 bytes, 88 chars)
+//     signs SHA-256(zip) directly.
 static bool HexToBytes(const std::string& hex, unsigned char* out, size_t n)
 {
     if (hex.size() != n * 2 || !IsHexStr(hex, n * 2, n * 2)) return false;
@@ -615,14 +776,8 @@ static bool HexToBytes(const std::string& hex, unsigned char* out, size_t n)
     return true;
 }
 
-// True when a Stable release with this version must carry a valid signature.
-static bool SignatureRequired(const std::string& version)
-{
-    int v[3], m[3]; std::string pa, pb;
-    if (!ParseVersion(version, v, pa) || !ParseVersion(kSignatureRequiredFrom, m, pb)) return true;   // unparsable: be strict
-    for (int i = 0; i < 3; i++) if (v[i] != m[i]) return v[i] > m[i];
-    return true;
-}
+// All Stable releases unconditionally require a valid maintainer signature.
+static bool SignatureRequired() { return true; }
 
 static bool VerifyWithKey(const unsigned char* blob, ULONG blobLen, const unsigned char* hash, const unsigned char* sig)
 {
@@ -637,11 +792,37 @@ static bool VerifyWithKey(const unsigned char* blob, ULONG blobLen, const unsign
     return ok;
 }
 
-// Returns Verified or Invalid; detail explains an Invalid result.
-static SignatureStatus VerifySignatureText(const std::string& sigText, const std::string& zipSha256Hex, std::string& detail)
+static bool DecodeStrictBase64Sig(const std::string& b64, unsigned char out[64])
 {
-    unsigned char hash[32];
-    if (!HexToBytes(zipSha256Hex, hash, 32)) { detail = "internal error: bad zip hash"; return SignatureStatus::Invalid; }
+    if (b64.size() != 88) return false;
+    for (size_t i = 0; i < 86; i++) {
+        const unsigned char c = (unsigned char)b64[i];
+        const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/';
+        if (!ok) return false;
+    }
+    if (b64[86] != '=' || b64[87] != '=') return false;
+    DWORD flags = CRYPT_STRING_BASE64;
+#ifdef CRYPT_STRING_STRICT
+    flags |= CRYPT_STRING_STRICT;
+#endif
+    DWORD sl = 64;
+    return CryptStringToBinaryA(b64.c_str(), 88, flags, out, &sl, nullptr, nullptr) != 0 && sl == 64;
+}
+
+static std::string BuildV2Manifest(const std::string& tag, const std::string& assetName, const std::string& lowerZipSha256)
+{
+    return "simd-showcase-release-v2\ntag=" + tag + "\nasset=" + assetName + "\nsha256=" + lowerZipSha256 + "\n";
+}
+
+// Returns Verified or Invalid; detail explains an Invalid result.
+static SignatureStatus VerifySignatureText(const std::string& sigText, const std::string& zipSha256Hex,
+                                           const std::string& tag, const std::string& assetName,
+                                           bool allowV1, std::string& detail)
+{
+    if (!IsHexStr(zipSha256Hex, 64, 64)) { detail = "internal error: bad zip hash"; return SignatureStatus::Invalid; }
+    std::string lowerZipHex = zipSha256Hex;
+    for (char& c : lowerZipHex) c = (char)tolower((unsigned char)c);
+
     std::string t = sigText;
     if (t.size() >= 3 && (unsigned char)t[0] == 0xEF && (unsigned char)t[1] == 0xBB && (unsigned char)t[2] == 0xBF) t.erase(0, 3);   // BOM
     std::vector<std::string> lines;
@@ -651,14 +832,49 @@ static SignatureStatus VerifySignatureText(const std::string& sigText, const std
         if (!l.empty()) lines.push_back(l);
         i = e + 1;
     }
-    static const char kHdr[] = "simd-showcase-signature v1 key=";
-    if (lines.size() != 2 || lines[0].compare(0, sizeof(kHdr) - 1, kHdr) != 0) { detail = "malformed signature file"; return SignatureStatus::Invalid; }
-    const std::string keyId = lines[0].substr(sizeof(kHdr) - 1);
-    if (!IsHexStr(keyId, 16, 16)) { detail = "malformed key id"; return SignatureStatus::Invalid; }
-    unsigned char sig[64]; DWORD sl = sizeof sig;
-    if (lines[1].size() > 200 || !CryptStringToBinaryA(lines[1].c_str(), (DWORD)lines[1].size(), CRYPT_STRING_BASE64, sig, &sl, nullptr, nullptr) || sl != 64) {
-        detail = "malformed signature data"; return SignatureStatus::Invalid;
+    if (lines.size() != 2) { detail = "malformed signature file"; return SignatureStatus::Invalid; }
+
+    static const char kHdrV2[] = "simd-showcase-signature v2 key=";
+    static const char kHdrV1[] = "simd-showcase-signature v1 key=";
+    int sigVer = 0;
+    std::string keyId;
+    if (lines[0].compare(0, sizeof(kHdrV2) - 1, kHdrV2) == 0) {
+        sigVer = 2;
+        keyId = lines[0].substr(sizeof(kHdrV2) - 1);
+    } else if (lines[0].compare(0, sizeof(kHdrV1) - 1, kHdrV1) == 0) {
+        sigVer = 1;
+        keyId = lines[0].substr(sizeof(kHdrV1) - 1);
+    } else {
+        detail = "malformed signature file";
+        return SignatureStatus::Invalid;
     }
+    if (!IsHexStr(keyId, 16, 16)) { detail = "malformed key id"; return SignatureStatus::Invalid; }
+    if (sigVer == 1 && !allowV1) {
+        detail = "legacy v1 signature is not accepted for this version (v2 required)";
+        return SignatureStatus::Invalid;
+    }
+    if (sigVer == 2 && (tag.empty() || assetName.empty())) {
+        detail = "v2 signature requires release tag and asset name";
+        return SignatureStatus::Invalid;
+    }
+
+    unsigned char sig[64];
+    if (!DecodeStrictBase64Sig(lines[1], sig)) {
+        detail = "malformed signature data";
+        return SignatureStatus::Invalid;
+    }
+
+    unsigned char hash[32];
+    if (sigVer == 2) {
+        const std::string manifest = BuildV2Manifest(tag, assetName, lowerZipHex);
+        Sha256 msha;
+        msha.update(manifest.data(), manifest.size());
+        const std::string mh = msha.finish();
+        if (!HexToBytes(mh, hash, 32)) { detail = "internal error: could not hash v2 manifest"; return SignatureStatus::Invalid; }
+    } else {
+        if (!HexToBytes(lowerZipHex, hash, 32)) { detail = "internal error: bad zip hash"; return SignatureStatus::Invalid; }
+    }
+
     bool known = false;
     for (const ReleaseKey& k : kReleaseKeys) {
         if (_stricmp(k.id, keyId.c_str()) != 0) continue;
@@ -690,7 +906,7 @@ static bool ParseRelease(const J& root, Channel ch, Release& rel, std::string& a
     }
     if (!pick) { err = "Release has no downloadable win64 zip"; return false; }
     rel.assetName = pick->str("name");
-    rel.assetSize = (uint64_t)pick->num("size");
+    rel.assetSize = pick->u64("size");
     assetUrl = pick->str("url");
     std::string dg = pick->str("digest");
     if (dg.compare(0, 7, "sha256:") == 0 && IsHexStr(dg.substr(7), 64, 64)) {
@@ -700,7 +916,7 @@ static bool ParseRelease(const J& root, Channel ch, Release& rel, std::string& a
 
     for (const J& a : assets->a) {   // "<zip>.sig" next to the zip (assets is an array here: pick was found in it)
         if (a.str("name") == rel.assetName + ".sig") {
-            sigUrl = a.str("url"); sigSize = (uint64_t)a.num("size");
+            sigUrl = a.str("url"); sigSize = a.u64("size");
             rel.hasSignature = !sigUrl.empty();
             break;
         }
@@ -708,8 +924,6 @@ static bool ParseRelease(const J& root, Channel ch, Release& rel, std::string& a
 
     if (ch == Channel::Stable) {
         rel.version = rel.tag[0] == 'v' ? rel.tag.substr(1) : rel.tag;
-        // Legacy releases (before signing existed) are accepted on their SHA-256 digest alone.
-        if (!rel.hasSignature && !SignatureRequired(rel.version)) rel.signatureStatus = SignatureStatus::NotRequired;
     } else {
         // "Automatic build of main at <sha> (version X.Y.Z, unreleased)."
         const std::string& n = rel.notes;
@@ -730,21 +944,32 @@ static bool ParseRelease(const J& root, Channel ch, Release& rel, std::string& a
         }
         if (rel.version.empty()) rel.version = "unknown";
     }
-    if (assetUrl.empty()) { err = "Asset has no download URL"; return false; }
+    if (assetUrl.empty() || assetUrl.compare(0, strlen(kSigAssetPrefix), kSigAssetPrefix) != 0) {
+        err = "Asset URL is missing or not from this repository";
+        return false;
+    }
     return true;
 }
 
 static void CheckWork(Channel ch)
 {
+    auto checkFail = [&](const std::string& msg) {
+        std::lock_guard<std::mutex> l(g_mu);
+        g_assetUrl.clear();
+        g_sigUrl.clear();
+        g_sigSize = 0;
+        g_status.state = State::Error;
+        g_status.message = msg;
+    };
     const std::string url = std::string(kRepoApi) + (ch == Channel::Stable ? "/latest" : "/tags/latest");
     std::string body;
     HttpResult r = AuthedGet(url, "application/vnd.github+json", [&](const char* d, size_t n, uint64_t) {
         if (body.size() + n > (8u << 20)) return false;
         body.append(d, n); return true; }, false, ch == Channel::Nightly);
-    if (!Ok(r)) { SetError(HttpMessage(r, ch == Channel::Nightly)); return; }
+    if (!Ok(r)) { checkFail(HttpMessage(r, ch == Channel::Nightly)); return; }
     J root; Release rel; std::string assetUrl, sigUrl, err; uint64_t sigSize = 0;
-    if (!ParseJson(body, root)) { SetError("Could not parse GitHub's response"); return; }
-    if (!ParseRelease(root, ch, rel, assetUrl, sigUrl, sigSize, err)) { SetError(err); return; }
+    if (!ParseJson(body, root)) { checkFail("Could not parse GitHub's response"); return; }
+    if (!ParseRelease(root, ch, rel, assetUrl, sigUrl, sigSize, err)) { checkFail(err); return; }
 
     std::string curV, curH;
     { std::lock_guard<std::mutex> l(g_mu); curV = g_curVersion; curH = g_curHash; }
@@ -752,7 +977,7 @@ static void CheckWork(Channel ch)
     std::string forcedMsg;   // overrides the default message when set
     if (ch == Channel::Stable) {
         int c = CompareVersions(curV, rel.version);
-        if (c == 2) { SetError("Could not compare versions (" + curV + " vs " + rel.tag + ")"); return; }
+        if (c == 2) { checkFail("Could not compare versions (" + curV + " vs " + rel.tag + ")"); return; }
         available = c < 0;
     } else {
         // Only offer a nightly when we can positively tell it is a different, not-older build.
@@ -775,7 +1000,7 @@ static void CheckWork(Channel ch)
     g_status.progress = 0;
     g_status.state = available ? State::Available : State::UpToDate;
     g_status.message = !forcedMsg.empty() ? forcedMsg : available
-        ?(ch == Channel::Stable ? "Version " + rel.version + " is available" : "A newer main build (" + rel.commit + ") is available")
+        ? (ch == Channel::Stable ? "Version " + rel.version + " is available" : "A newer main build (" + rel.commit + ") is available")
         : (ch == Channel::Stable ? "You are up to date (v" + curV + ")" : "You are on the latest main build");
 }
 
@@ -818,26 +1043,271 @@ static bool VerifyStaging(const std::wstring& staging)
     return VerifyTree(staging, root);
 }
 
-static bool Extract(const std::wstring& zip, const std::wstring& staging)
+static bool IsReservedWinName(const std::string& comp)
 {
+    size_t dot = comp.find('.');
+    std::string stem = (dot == std::string::npos) ? comp : comp.substr(0, dot);
+    while (!stem.empty() && stem.back() == ' ') stem.pop_back();
+    if (stem.empty() || stem.size() > 4) return false;
+    static const char* kRes[] = {
+        "CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
+    };
+    for (const char* r : kRes) if (_stricmp(stem.c_str(), r) == 0) return true;
+    return false;
+}
+
+static bool HasDisallowedExecutableExt(const std::string& comp)
+{
+    const size_t dot = comp.find_last_of('.');
+    if (dot == std::string::npos) return false;
+    const std::string ext = comp.substr(dot);
+    static const char* kBadExts[] = { ".exe", ".dll", ".bat", ".cmd", ".ps1", ".vbs", ".scr", ".com", ".msi" };
+    for (const char* b : kBadExts) if (_stricmp(ext.c_str(), b) == 0) return true;
+    return false;
+}
+
+// Validates a relative archive/staged entry path against Zip Slip, Windows reserved names,
+// control characters, and disallowed executable/script extensions.
+static bool ValidateEntryPath(const std::string& rawName, bool isDirEntry, bool& isMainExe, std::string& why)
+{
+    isMainExe = false;
+    if (rawName.empty() || rawName.size() > 240) { why = "entry path empty or too long"; return false; }
+    if (rawName[0] == '/' || rawName[0] == '\\') { why = "entry path starts with separator"; return false; }
+    for (char c : rawName) {
+        if ((unsigned char)c < 0x20) { why = "entry path contains control character or NUL"; return false; }
+        if (c == ':') { why = "entry path contains ':'"; return false; }
+    }
+    std::string name = rawName;
+    if (isDirEntry && (name.back() == '/' || name.back() == '\\')) name.pop_back();
+    if (name.empty()) { why = "empty directory entry path"; return false; }
+
+    std::string lastComp;
+    size_t compCount = 0;
+    for (size_t i = 0; i <= name.size();) {
+        size_t e = name.find_first_of("/\\", i);
+        if (e == std::string::npos) e = name.size();
+        const std::string comp = name.substr(i, e - i);
+        if (comp.empty()) { why = "empty path component"; return false; }
+        if (comp == "..") { why = "path traversal '..' component"; return false; }
+        if (comp.back() == '.' || comp.back() == ' ') { why = "component ends with '.' or space"; return false; }
+        if (IsReservedWinName(comp)) { why = "reserved Windows device name: " + comp; return false; }
+        lastComp = comp;
+        compCount++;
+        if (e == name.size()) break;
+        i = e + 1;
+    }
+
+    if (!isDirEntry && compCount == 1 && _stricmp(lastComp.c_str(), "simd_showcase.exe") == 0) {
+        isMainExe = true;
+        return true;
+    }
+    if (HasDisallowedExecutableExt(lastComp)) {
+        why = "disallowed executable or script: " + rawName;
+        return false;
+    }
+    return true;
+}
+
+// Pre-extraction ZIP validation: parses EOCD + every Central Directory entry (and matching Local File Header)
+// BEFORE invoking any extractor, preventing Zip Slip, ZIP64 smuggling, zip bombs, Unix symlinks, and unexpected binaries.
+static bool ValidateZipFile(const std::wstring& zipPath, std::string& why)
+{
+    auto rd16 = [](const uint8_t* p) -> uint16_t { return (uint16_t)(p[0] | ((uint16_t)p[1] << 8)); };
+    auto rd32 = [](const uint8_t* p) -> uint32_t {
+        return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+    };
+    auto readAt = [](HANDLE h, uint64_t off, void* dst, DWORD len) -> bool {
+        LARGE_INTEGER li{}; li.QuadPart = (LONGLONG)off;
+        if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN)) return false;
+        DWORD total = 0;
+        while (total < len) {
+            DWORD got = 0;
+            if (!ReadFile(h, (uint8_t*)dst + total, len - total, &got, nullptr) || got == 0) return false;
+            total += got;
+        }
+        return true;
+    };
+
+    HANDLE h = CreateFileW(zipPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) { why = "cannot open zip file"; return false; }
+    struct Closer { HANDLE h; ~Closer() { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); } } closer{ h };
+
+    LARGE_INTEGER fsz{};
+    if (!GetFileSizeEx(h, &fsz) || fsz.QuadPart < 22 || fsz.QuadPart > (512ll << 20)) {
+        why = "corrupt or oversized zip file";
+        return false;
+    }
+    const uint64_t fileLen = (uint64_t)fsz.QuadPart;
+    const DWORD tailLen = (DWORD)(fileLen < 65557ull ? fileLen : 65557ull);
+    std::vector<uint8_t> tail(tailLen);
+    if (!readAt(h, fileLen - tailLen, tail.data(), tailLen)) { why = "could not read zip end-of-central-directory"; return false; }
+
+    size_t eocdPos = std::string::npos;
+    for (size_t pos = tailLen - 22; ; pos--) {
+        if (rd32(tail.data() + pos) == 0x06054b50u) {
+            const uint16_t cmtLen = rd16(tail.data() + pos + 20);
+            if (pos + 22 + (size_t)cmtLen == tailLen) { eocdPos = pos; break; }
+        }
+        if (pos == 0) break;
+    }
+    if (eocdPos == std::string::npos) { why = "missing or truncated zip EOCD"; return false; }
+
+    const uint64_t eocdOff = (fileLen - tailLen) + eocdPos;
+    if (eocdOff >= 20) {
+        uint8_t z64Loc[4];
+        if (readAt(h, eocdOff - 20, z64Loc, 4) && rd32(z64Loc) == 0x07064b50u) {
+            why = "ZIP64 archives are not supported";
+            return false;
+        }
+    }
+
+    const uint8_t* eocd = tail.data() + eocdPos;
+    const uint16_t diskNum = rd16(eocd + 4);
+    const uint16_t cdDisk = rd16(eocd + 6);
+    const uint16_t entriesOnDisk = rd16(eocd + 8);
+    const uint16_t totalEntries = rd16(eocd + 10);
+    const uint32_t cdSize = rd32(eocd + 12);
+    const uint32_t cdOff = rd32(eocd + 16);
+
+    if (diskNum == 0xFFFFu || cdDisk == 0xFFFFu || entriesOnDisk == 0xFFFFu || totalEntries == 0xFFFFu ||
+        cdSize == 0xFFFFFFFFu || cdOff == 0xFFFFFFFFu) {
+        why = "ZIP64 archives are not supported";
+        return false;
+    }
+    if (diskNum != 0 || cdDisk != 0 || entriesOnDisk != totalEntries) {
+        why = "multi-disk zip archives are not supported";
+        return false;
+    }
+    if (totalEntries == 0 || totalEntries > 256) {
+        why = "unexpected zip entry count (" + std::to_string(totalEntries) + ")";
+        return false;
+    }
+    if (cdSize == 0 || cdSize > (16u << 20) || (uint64_t)cdOff + (uint64_t)cdSize > eocdOff) {
+        why = "corrupt zip central directory bounds";
+        return false;
+    }
+
+    std::vector<uint8_t> cd(cdSize);
+    if (!readAt(h, cdOff, cd.data(), cdSize)) { why = "could not read zip central directory"; return false; }
+
+    constexpr uint64_t kMaxUncomp = 256ull << 20;
+    uint64_t totalUncomp = 0;
+    bool hasMainExe = false;
+    size_t off = 0;
+    for (uint16_t idx = 0; idx < totalEntries; idx++) {
+        if (off + 46 > cd.size()) { why = "truncated central directory entry"; return false; }
+        const uint8_t* p = cd.data() + off;
+        if (rd32(p) != 0x02014b50u) { why = "invalid central directory signature"; return false; }
+        const uint16_t verMadeBy = rd16(p + 4);
+        const uint32_t compSize = rd32(p + 20);
+        const uint32_t uncompSize = rd32(p + 24);
+        const uint16_t nameLen = rd16(p + 28);
+        const uint16_t extraLen = rd16(p + 30);
+        const uint16_t cmtLen = rd16(p + 32);
+        const uint16_t diskStart = rd16(p + 34);
+        const uint32_t extAttr = rd32(p + 38);
+        const uint32_t locOff = rd32(p + 42);
+
+        if (compSize == 0xFFFFFFFFu || uncompSize == 0xFFFFFFFFu || locOff == 0xFFFFFFFFu || diskStart == 0xFFFFu) {
+            why = "ZIP64 entry is not supported";
+            return false;
+        }
+        if (diskStart != 0) { why = "multi-disk zip entry is not supported"; return false; }
+        if (off + 46 + (size_t)nameLen + (size_t)extraLen + (size_t)cmtLen > cd.size()) {
+            why = "truncated central directory variable fields";
+            return false;
+        }
+        // Reject ZIP64 extended information extra field (header id 0x0001).
+        for (size_t eo = 0; eo + 4 <= extraLen;) {
+            const uint16_t eid = rd16(p + 46 + nameLen + eo);
+            const uint16_t esz = rd16(p + 46 + nameLen + eo + 2);
+            if (eid == 0x0001u) { why = "ZIP64 extra field is not supported"; return false; }
+            if (eo + 4 + (size_t)esz > extraLen) break;
+            eo += 4 + (size_t)esz;
+        }
+        if ((uint64_t)locOff + 30 + (uint64_t)nameLen > (uint64_t)cdOff) {
+            why = "corrupt local file header offset";
+            return false;
+        }
+        if ((uint64_t)uncompSize > kMaxUncomp || totalUncomp + (uint64_t)uncompSize > kMaxUncomp) {
+            why = "uncompressed archive size exceeds 256 MiB limit";
+            return false;
+        }
+        totalUncomp += uncompSize;
+
+        bool isUnixDir = false;
+        if ((verMadeBy >> 8) == 3) {
+            const uint32_t mode = (extAttr >> 16) & 0170000u;
+            if (mode != 0 && mode != 0100000u && mode != 0040000u) {
+                why = "archive contains Unix symlink, FIFO, or device node";
+                return false;
+            }
+            if (mode == 0040000u) isUnixDir = true;
+        }
+
+        const std::string name((const char*)(p + 46), nameLen);
+        const bool endsWithSep = !name.empty() && (name.back() == '/' || name.back() == '\\');
+        const bool isDosDir = ((verMadeBy >> 8) == 0 || (verMadeBy >> 8) == 10) && ((extAttr & 0x10u) != 0);
+        const bool isDir = endsWithSep || isUnixDir || isDosDir;
+
+        bool isMainExe = false;
+        if (!ValidateEntryPath(name, isDir, isMainExe, why)) return false;
+        if (isMainExe) hasMainExe = true;
+
+        // Verify matching Local File Header to prevent CD/LFH filename differentials.
+        uint8_t lfh[30];
+        if (!readAt(h, locOff, lfh, 30) || rd32(lfh) != 0x04034b50u) {
+            why = "corrupt local file header";
+            return false;
+        }
+        const uint16_t lfhNameLen = rd16(lfh + 26);
+        if (lfhNameLen != nameLen) { why = "local/central header filename length mismatch"; return false; }
+        std::string lfhName(lfhNameLen, '\0');
+        if (lfhNameLen > 0 && !readAt(h, (uint64_t)locOff + 30, &lfhName[0], lfhNameLen)) {
+            why = "could not read local file header filename";
+            return false;
+        }
+        if (lfhName != name) { why = "local/central header filename mismatch"; return false; }
+
+        off += 46 + (size_t)nameLen + (size_t)extraLen + (size_t)cmtLen;
+    }
+    if (off != cd.size()) { why = "corrupt central directory size mismatch"; return false; }
+    if (!hasMainExe) { why = "simd_showcase.exe not found at archive root"; return false; }
+    return true;
+}
+
+static bool Extract(const std::wstring& zip, const std::wstring& staging, std::string& err)
+{
+    err.clear();
+    if (!ValidateZipFile(zip, err)) return false;
     RemoveTree(staging);
     MakeDirs(staging);
-    wchar_t sysRoot[MAX_PATH]; DWORD n = GetEnvironmentVariableW(L"SystemRoot", sysRoot, MAX_PATH);
-    std::wstring root = n ? std::wstring(sysRoot, n) : L"C:\\Windows";
-    const std::wstring tar = root + L"\\System32\\tar.exe";
+    wchar_t sysDir[MAX_PATH];
+    const UINT n = GetSystemDirectoryW(sysDir, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) { err = "Could not locate Windows system directory"; return false; }
+    const std::wstring sys(sysDir, n);
+    const std::wstring tar = sys + L"\\tar.exe";
+    const DWORD tarAttr = GetFileAttributesW(tar.c_str());
+    const bool tarExists = (tarAttr != INVALID_FILE_ATTRIBUTES && !(tarAttr & FILE_ATTRIBUTE_DIRECTORY));
     int rc = -1;
-    if (GetFileAttributesW(tar.c_str()) != INVALID_FILE_ATTRIBUTES)
+    if (tarExists) {
         rc = RunHidden(L"\"" + tar + L"\" -xf \"" + zip + L"\" -C \"" + staging + L"\"", nullptr, 180000);
-    if (rc != 0 && !g_cancel.load()) {   // fallback: PowerShell's Expand-Archive
-        RemoveTree(staging); MakeDirs(staging);
+    } else if (!g_cancel.load()) {   // fallback only when tar.exe does not exist on disk
         // Paths travel in the child's environment, never inside the command string.
         const std::vector<std::wstring> env = { L"SU_ZIP=" + zip, L"SU_DEST=" + staging };
-        rc = RunHidden(L"\"" + root + L"\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -NonInteractive -Command "
+        rc = RunHidden(L"\"" + sys + L"\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -NonInteractive -Command "
                        L"\"Expand-Archive -LiteralPath $env:SU_ZIP -DestinationPath $env:SU_DEST -Force\"", nullptr, 180000, &env);
     }
-    if (rc != 0) return false;
-    if (!VerifyStaging(staging)) return false;
-    return GetFileAttributesW((staging + L"\\simd_showcase.exe").c_str()) != INVALID_FILE_ATTRIBUTES;
+    if (rc != 0) { err = "Archive extraction failed"; return false; }
+    if (!VerifyStaging(staging)) { err = "Extracted archive failed staging verification"; return false; }
+    const DWORD exeAttr = GetFileAttributesW((staging + L"\\simd_showcase.exe").c_str());
+    if (exeAttr == INVALID_FILE_ATTRIBUTES || (exeAttr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+        err = "simd_showcase.exe not found in the zip";
+        return false;
+    }
+    return true;
 }
 
 static void DownloadWork()
@@ -849,22 +1319,24 @@ static void DownloadWork()
     bool nameOk = !rel.assetName.empty() && rel.assetName.size() <= 128 && rel.assetName[0] != '.';
     for (char c : rel.assetName) if (!(isalnum((unsigned char)c) && (unsigned char)c < 128) && c != '.' && c != '_' && c != '-') nameOk = false;
     if (!nameOk) { SetError("Invalid asset name"); return; }
+    if (url.empty() || url.compare(0, strlen(kSigAssetPrefix), kSigAssetPrefix) != 0) {
+        SetError("Invalid asset download URL"); return;
+    }
     if (!IsHexStr(rel.sha256, 64, 64)) {
         SetError("This release has no SHA-256 digest, so it can't be verified; download it manually from the Releases page."); return;
     }
     if (rel.assetSize == 0 || rel.assetSize > (500ull << 20)) {
         SetError("The release asset has an unexpected size (" + std::to_string(rel.assetSize) + " bytes); refusing to download"); return;
     }
-    // Signature policy. Nightly is CI-built and unsigned by design (SHA-256 only). Stable: a present .sig must verify;
-    // from kSignatureRequiredFrom on a missing one is refused; older releases fall back to the digest.
+    // Signature policy. Nightly is CI-built and unsigned by design (SHA-256 only).
+    // All Stable releases unconditionally require a valid maintainer signature (v2 required for > 0.9.0; v1 allowed only for exact 0.9.0).
     std::string sigText;
     if (channel == Channel::Stable) {
         if (!rel.hasSignature || sigUrl.empty()) {
-            if (SignatureRequired(rel.version)) {
+            if (SignatureRequired()) {
                 setSig(SignatureStatus::Unsigned);
                 SetError("Unsigned release: " + rel.tag + " has no signature file, so it can't be trusted. Refusing to install."); return;
             }
-            setSig(SignatureStatus::NotRequired);
         } else {
             // Same download path as the zip (HTTPS only, credentials never leave api.github.com), plus: it must be one of this
             // repository's release assets, and it is capped at kMaxSigBytes.
@@ -912,19 +1384,20 @@ static void DownloadWork()
     if (written != rel.assetSize) { fail("Download size mismatch (" + std::to_string(written) + " of " + std::to_string(rel.assetSize) + " bytes)"); return; }
     const std::string got = sha.finish();
     if (got != rel.sha256) { fail("Checksum mismatch: the download is corrupt or was tampered with"); return; }
-    SignatureStatus sigResult = channel == Channel::Stable && !sigText.empty() ? SignatureStatus::Invalid
-                              : channel == Channel::Stable ? SignatureStatus::NotRequired : SignatureStatus::Unsigned;
-    if (!sigText.empty()) {
+    SignatureStatus sigResult = channel == Channel::Stable ? SignatureStatus::Invalid : SignatureStatus::Unsigned;
+    if (channel == Channel::Stable) {
         std::string why;
-        sigResult = VerifySignatureText(sigText, got, why);
+        const bool allowV1 = (rel.version == "0.9.0");
+        sigResult = VerifySignatureText(sigText, got, rel.tag, rel.assetName, allowV1, why);
         setSig(sigResult);
         if (sigResult != SignatureStatus::Verified) { fail("Signature check FAILED (" + why + "). The download was deleted; refusing to install."); return; }
     }
 
     SetStatus(State::Downloading, "Unpacking...");
-    if (!Extract(zip, StagingDir())) {
+    std::string extractErr;
+    if (!Extract(zip, StagingDir(), extractErr)) {
         RemoveTree(StagingDir());
-        fail(g_cancel.load() ? "Cancelled" : "Could not unpack the update (simd_showcase.exe not found in the zip)");
+        fail(g_cancel.load() ? "Cancelled" : ("Could not unpack the update (" + (extractErr.empty() ? std::string("invalid archive") : extractErr) + ")"));
         return;
     }
     std::lock_guard<std::mutex> l(g_mu);
@@ -933,43 +1406,49 @@ static void DownloadWork()
     g_status.state = State::Ready;
     g_status.latest.signatureStatus = sigResult;
     g_status.message = sigResult == SignatureStatus::Verified ? "Downloaded and verified (SHA-256 + maintainer signature)"
-                     : channel == Channel::Nightly ? "Downloaded and verified (SHA-256). Nightly builds are not signed."
-                     : "Downloaded and verified (SHA-256 only: this older release predates signing)";
+                     : "Downloaded and verified (SHA-256). Nightly builds are not signed.";
 }
 
 // ---------------------------------------------------------------- worker control
-static bool StartWorker(std::function<void()> fn)
-{
-    std::lock_guard<std::mutex> l(g_mu);
-    if (g_busy.load()) return false;
-    if (g_worker.joinable()) g_worker.join();
-    g_busy = true;
-    g_worker = std::thread([fn]() { fn(); g_busy = false; });
-    return true;
-}
-
 void CheckAsync(Channel ch)
 {
-    if (g_busy.load()) return;
-    {   // state flips before the thread starts so the UI sees Checking immediately
-        std::lock_guard<std::mutex> l(g_mu);
-        if (g_status.state == State::Downloading || g_status.state == State::Installing) return;
-        g_status.state = State::Checking; g_status.message = "Checking for updates...";
-    }
-    if (!StartWorker([ch]() { CheckWork(ch); })) SetError("Could not start the update check (another operation is running)");
-}
-
-void DownloadAsync()
-{
+    std::thread prev;
     {
         std::lock_guard<std::mutex> l(g_mu);
-        if (g_busy.load()) return;
-        if (g_status.state != State::Available && g_status.state != State::UpToDate && g_status.state != State::Error) return;
-        if (g_assetUrl.empty()) return;
-        g_status.state = State::Downloading; g_status.progress = 0; g_status.message = "Downloading...";
+        if (g_busy.load() || g_cancel.load()) return;
+        if (g_status.state == State::Downloading || g_status.state == State::Installing) return;
+        prev = std::move(g_worker);
+        g_assetUrl.clear();
+        g_sigUrl.clear();
+        g_sigSize = 0;
+        g_status.state = State::Checking;
+        g_status.message = "Checking for updates...";
+        g_busy = true;
+        g_worker = std::thread([ch]() { CheckWork(ch); g_busy = false; });
     }
-    if (!StartWorker([]() { DownloadWork(); })) SetError("Could not start the download (another operation is running)");
+    if (prev.joinable()) prev.join();
 }
+
+static void DownloadAsyncImpl(bool allowSameVersion)
+{
+    std::thread prev;
+    {
+        std::lock_guard<std::mutex> l(g_mu);
+        if (g_busy.load() || g_cancel.load()) return;
+        const bool okState = g_status.state == State::Available || g_status.state == State::Error
+                          || (allowSameVersion && g_status.state == State::UpToDate);
+        if (!okState || g_assetUrl.empty()) return;
+        prev = std::move(g_worker);
+        g_status.state = State::Downloading;
+        g_status.progress = 0;
+        g_status.message = "Downloading...";
+        g_busy = true;
+        g_worker = std::thread([]() { DownloadWork(); g_busy = false; });
+    }
+    if (prev.joinable()) prev.join();
+}
+
+void DownloadAsync() { DownloadAsyncImpl(false); }
 
 // ---------------------------------------------------------------- install
 // %LOCALAPPDATA%\SimdShowcase\updates\old_files.txt: full paths (UTF-8, one per line) of the ".old" files an
@@ -1010,16 +1489,33 @@ static bool WriteManifest(const std::vector<std::wstring>& v)
     if (!ok) DeleteFileW(tmp.c_str());
     return ok;
 }
-// True when p is "<dir>\...\name.old" with no ".." component.
+// True when p is "<dir>\...\name.old" with no ".." component, no '/' or extra ':', and FinalPath stays inside dir.
 static bool IsOldFileUnder(const std::wstring& p, const std::wstring& dir)
 {
-    if (p.size() <= dir.size() + 5 || _wcsnicmp(p.c_str(), dir.c_str(), dir.size()) != 0 || p[dir.size()] != L'\\') return false;
+    if (dir.empty()) return false;
+    std::wstring dirNorm = dir;
+    while (dirNorm.size() > 3 && dirNorm.back() == L'\\') dirNorm.pop_back();
+    const bool dirHasSlash = !dirNorm.empty() && dirNorm.back() == L'\\';
+    const size_t relStart = dirHasSlash ? dirNorm.size() : dirNorm.size() + 1;
+    if (p.size() < relStart + 5) return false;
+    if (_wcsnicmp(p.c_str(), dirNorm.c_str(), dirNorm.size()) != 0) return false;
+    if (!dirHasSlash && p[dirNorm.size()] != L'\\') return false;
     if (_wcsicmp(p.c_str() + p.size() - 4, L".old") != 0) return false;
-    size_t i = dir.size() + 1;
+    if (p.find(L'/') != std::wstring::npos) return false;
+    if (p.find(L':', relStart) != std::wstring::npos) return false;
+    size_t i = relStart;
     while (i <= p.size()) {
         size_t e = p.find(L'\\', i); if (e == std::wstring::npos) e = p.size();
-        if (p.compare(i, e - i, L"..") == 0 || e == i) return false;
+        if (p.compare(i, e - i, L"..") == 0 || p.compare(i, e - i, L".") == 0 || e == i) return false;
         i = e + 1;
+    }
+    const DWORD a = GetFileAttributesW(p.c_str());
+    if (a != INVALID_FILE_ATTRIBUTES) {
+        std::wstring fpDir = FinalPath(dir);
+        std::wstring fpP = FinalPath(p);
+        if (fpDir.empty() || fpP.empty()) return false;
+        if (fpDir.back() != L'\\') fpDir.push_back(L'\\');
+        if (fpP.size() <= fpDir.size() || _wcsnicmp(fpP.c_str(), fpDir.c_str(), fpDir.size()) != 0) return false;
     }
     return true;
 }
@@ -1027,7 +1523,7 @@ static bool IsOldFileUnder(const std::wstring& p, const std::wstring& dir)
 static void CleanupOldFiles()
 {
     const std::wstring dir = DirOf(ExePath());
-    for (int attempt = 0; attempt < 8 && !g_cancel.load(); attempt++) {
+    for (int attempt = 0; attempt < 8 && !g_cancel.load() && !g_stopCleaner.load(); attempt++) {
         std::vector<std::wstring> listed = ReadManifest(), left;
         if (listed.empty()) return;
         for (auto& p : listed) {
@@ -1040,43 +1536,79 @@ static void CleanupOldFiles()
         }
         WriteManifest(left);   // removes the manifest when nothing is left
         if (left.empty()) return;
-        for (int i = 0; i < 20 && !g_cancel.load(); i++) Sleep(100);
+        for (int i = 0; i < 20 && !g_cancel.load() && !g_stopCleaner.load(); i++) Sleep(100);
     }
+}
+
+static std::wstring QuoteArg(const std::wstring& arg)
+{
+    if (!arg.empty() && arg.find_first_of(L" \t\n\v\"") == std::wstring::npos) return arg;
+    std::wstring out = L"\"";
+    size_t bs = 0;
+    for (wchar_t c : arg) {
+        if (c == L'\\') { bs++; }
+        else if (c == L'"') { out.append(bs * 2 + 1, L'\\'); out.push_back(L'"'); bs = 0; }
+        else { out.append(bs, L'\\'); bs = 0; out.push_back(c); }
+    }
+    out.append(bs * 2, L'\\');
+    out.push_back(L'"');
+    return out;
 }
 
 bool InstallAndRestart()
 {
+    std::thread cleaner;
+    std::string assetName;
     {
         std::lock_guard<std::mutex> l(g_mu);
         if (g_busy.load() || g_status.state != State::Ready) return false;
         g_status.state = State::Installing; g_status.message = "Installing...";
+        cleaner = std::move(g_cleaner);
+        assetName = g_status.latest.assetName;
     }
+    g_stopCleaner = true;
+    if (cleaner.joinable()) cleaner.join();
+
     const std::wstring exe = ExePath();
     const std::wstring dir = DirOf(exe);
     const std::wstring staging = StagingDir();
+    if (!VerifyStaging(staging)) {
+        SetError("Staged update failed integrity verification");
+        return false;
+    }
     std::vector<std::wstring> files;
     ListFiles(staging, L"", files);
     bool hasExe = false;
-    for (auto& f : files) if (_wcsicmp(f.c_str(), L"simd_showcase.exe") == 0) hasExe = true;
+    for (auto& f : files) {
+        bool isMainExe = false;
+        std::string why;
+        if (!ValidateEntryPath(Narrow(f), false, isMainExe, why)) {
+            SetError("Unsafe file in staged update (" + why + ")");
+            return false;
+        }
+        if (isMainExe) hasExe = true;
+    }
     if (!hasExe) { SetError("Staged update is missing simd_showcase.exe"); return false; }
 
     struct Done { std::wstring dest; bool hadOld; };
     std::vector<Done> done;
+    auto rollback = [&]() -> bool {
+        bool fullRollback = true;
+        for (auto it = done.rbegin(); it != done.rend(); ++it) {
+            SetFileAttributesW(it->dest.c_str(), FILE_ATTRIBUTE_NORMAL);
+            if (!DeleteFileW(it->dest.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND) fullRollback = false;
+            if (it->hadOld) {
+                if (!MoveFileExW((it->dest + L".old").c_str(), it->dest.c_str(), MOVEFILE_REPLACE_EXISTING)) fullRollback = false;
+            }
+        }
+        return fullRollback;
+    };
+
     std::string failMsg;
     for (auto& rel : files) {
-        {   // reject ".." (or an absolute/drive path) as a whole path component
-            bool bad = rel.find(L':') != std::wstring::npos || rel[0] == L'\\';
-            size_t i = 0;
-            while (!bad && i <= rel.size()) {
-                size_t e = rel.find(L'\\', i); if (e == std::wstring::npos) e = rel.size();
-                if (rel.compare(i, e - i, L"..") == 0 || e == i) bad = true;
-                i = e + 1;
-            }
-            if (bad) { failMsg = "Unsafe path in update"; break; }
-        }
-        const std::wstring src = staging + L"\\" + rel, dest = dir + L"\\" + rel, old = dest + L".old";
+        const std::wstring src = staging + L"\\" + rel, dest = JoinPath(dir, rel), old = dest + L".old";
         const size_t sl = dest.find_last_of(L'\\');
-        MakeDirs(dest.substr(0, sl));
+        if (sl != std::wstring::npos) MakeDirs(dest.substr(0, sl));
         bool hadOld = false;
         if (GetFileAttributesW(dest.c_str()) != INVALID_FILE_ATTRIBUTES) {
             SetFileAttributesW(old.c_str(), FILE_ATTRIBUTE_NORMAL);
@@ -1087,11 +1619,9 @@ bool InstallAndRestart()
         if (!CopyFileW(src.c_str(), dest.c_str(), FALSE)) { failMsg = "Could not copy " + Narrow(rel) + " (error " + std::to_string(GetLastError()) + ")"; break; }
     }
     if (!failMsg.empty()) {   // roll back
-        for (auto it = done.rbegin(); it != done.rend(); ++it) {
-            DeleteFileW(it->dest.c_str());
-            if (it->hadOld) MoveFileExW((it->dest + L".old").c_str(), it->dest.c_str(), MOVEFILE_REPLACE_EXISTING);
-        }
-        SetError("Update failed and was rolled back: " + failMsg);
+        const bool rbOk = rollback();
+        SetError(rbOk ? ("Update failed and was rolled back: " + failMsg)
+                      : ("Update failed and rollback was incomplete (some files may need manual repair): " + failMsg));
         { std::lock_guard<std::mutex> l(g_mu); g_status.progress = 0; }
         return false;
     }
@@ -1104,28 +1634,35 @@ bool InstallAndRestart()
         WriteManifest(all);
     }
 
-    std::wstring cmd = g_relaunchOverride.empty() ? std::wstring(GetCommandLineW()) : g_relaunchOverride;
-    for (;;) {   // drop any earlier --waitpid=N so the argument never accumulates across updates
-        size_t k = cmd.find(L" --waitpid=");
-        if (k == std::wstring::npos) break;
-        size_t e = cmd.find_first_of(L" \t", k + 1);
-        cmd.erase(k, e == std::wstring::npos ? std::wstring::npos : e - k);
+    const std::wstring rawCmd = g_relaunchOverride.empty() ? std::wstring(GetCommandLineW()) : g_relaunchOverride;
+    std::wstring cmd;
+    int argc = 0;
+    if (LPWSTR* argv = CommandLineToArgvW(rawCmd.c_str(), &argc)) {
+        for (int i = 0; i < argc; i++) {
+            const std::wstring arg = argv[i];
+            if (i > 0 && arg.rfind(L"--waitpid=", 0) == 0) continue;
+            if (!cmd.empty()) cmd.push_back(L' ');
+            cmd += QuoteArg(arg);
+        }
+        LocalFree(argv);
     }
+    if (cmd.empty()) cmd = QuoteArg(exe);
     cmd += L" --waitpid=" + std::to_wstring(GetCurrentProcessId());
     STARTUPINFOW si{}; si.cb = sizeof si; PROCESS_INFORMATION pi{};
     cmd.push_back(L'\0');
     if (!CreateProcessW(exe.c_str(), &cmd[0], nullptr, nullptr, FALSE, 0, nullptr, dir.c_str(), &si, &pi)) {
         const DWORD ec = GetLastError();
         WriteManifest(priorManifest);
-        for (auto it = done.rbegin(); it != done.rend(); ++it) {
-            DeleteFileW(it->dest.c_str());
-            if (it->hadOld) MoveFileExW((it->dest + L".old").c_str(), it->dest.c_str(), MOVEFILE_REPLACE_EXISTING);
-        }
-        SetError("Installed files but could not restart (error " + std::to_string(ec) + "); rolled back");
+        const bool rbOk = rollback();
+        SetError(rbOk ? ("Installed files but could not restart (error " + std::to_string(ec) + "); rolled back")
+                      : ("Installed files but could not restart (error " + std::to_string(ec) + "); rollback was incomplete"));
         return false;
     }
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     RemoveTree(staging);
+    if (!assetName.empty() && assetName.find_first_of("\\/:") == std::string::npos) {
+        DeleteFileW((UpdatesDir() + L"\\" + Widen(assetName)).c_str());
+    }
     SetStatus(State::Installing, "Restarting...");
     return true;
 }
@@ -1141,23 +1678,38 @@ void Init(const char* currentVersion, const char* gitHash)
 {
     Shutdown();
     g_cancel = false;
+    g_stopCleaner = false;
     {
         std::lock_guard<std::mutex> l(g_mu);
         g_curVersion = currentVersion ? currentVersion : "0.0.0";
         g_curHash = gitHash ? gitHash : "";
         g_status = Status();
+        g_cleaner = std::thread(CleanupOldFiles);
     }
-    g_cleaner = std::thread(CleanupOldFiles);
 }
 
 void Shutdown()
 {
     g_cancel = true;
-    if (HINTERNET s = g_httpSes.exchange(nullptr)) WinHttpCloseHandle(s);   // unblocks a hung Send/Receive at once
+    g_stopCleaner = true;
+    {
+        std::lock_guard<std::mutex> l(g_httpMu);
+        if (g_httpReq) {
+            WinHttpCloseHandle(g_httpReq);
+            g_httpReq = nullptr;
+        }
+    }
     std::thread w, c;
     { std::lock_guard<std::mutex> l(g_mu); w = std::move(g_worker); c = std::move(g_cleaner); }
     if (w.joinable()) w.join();
     if (c.joinable()) c.join();
+    {
+        std::lock_guard<std::mutex> l(g_mu);
+        WipeString(g_savedToken);
+        WipeString(g_activeToken);
+        g_savedLoaded = false;
+        g_authSource = "anonymous";
+    }
 }
 
 // ---------------------------------------------------------------- self-test
@@ -1195,10 +1747,158 @@ static void PrintStatus(const char* label)
     Out("  auth=%s lastChecked=%s\n", AuthSource().c_str(), s.lastChecked.c_str());
 }
 
+// Helper to build a minimal stored ZIP in memory for ValidateZipFile offline unit tests.
+struct TestZipEntry {
+    std::string name;
+    std::string data;
+    uint16_t verMadeBy = 20;
+    uint32_t extAttr = 0;
+};
+static bool WriteTestZip(const std::wstring& path, const std::vector<TestZipEntry>& entries)
+{
+    auto wr16 = [](std::vector<uint8_t>& b, uint16_t v) { b.push_back((uint8_t)(v & 0xFF)); b.push_back((uint8_t)(v >> 8)); };
+    auto wr32 = [](std::vector<uint8_t>& b, uint32_t v) {
+        b.push_back((uint8_t)(v & 0xFF)); b.push_back((uint8_t)((v >> 8) & 0xFF));
+        b.push_back((uint8_t)((v >> 16) & 0xFF)); b.push_back((uint8_t)((v >> 24) & 0xFF));
+    };
+    std::vector<uint8_t> buf, cd;
+    for (const auto& e : entries) {
+        const uint32_t lfhOff = (uint32_t)buf.size();
+        // Local File Header
+        wr32(buf, 0x04034b50u); wr16(buf, 20); wr16(buf, 0); wr16(buf, 0);
+        wr16(buf, 0); wr16(buf, 0); wr32(buf, 0);
+        wr32(buf, (uint32_t)e.data.size()); wr32(buf, (uint32_t)e.data.size());
+        wr16(buf, (uint16_t)e.name.size()); wr16(buf, 0);
+        buf.insert(buf.end(), e.name.begin(), e.name.end());
+        buf.insert(buf.end(), e.data.begin(), e.data.end());
+        // Central Directory Header
+        wr32(cd, 0x02014b50u); wr16(cd, e.verMadeBy); wr16(cd, 20); wr16(cd, 0); wr16(cd, 0);
+        wr16(cd, 0); wr16(cd, 0); wr32(cd, 0);
+        wr32(cd, (uint32_t)e.data.size()); wr32(cd, (uint32_t)e.data.size());
+        wr16(cd, (uint16_t)e.name.size()); wr16(cd, 0); wr16(cd, 0);
+        wr16(cd, 0); wr16(cd, 0); wr32(cd, e.extAttr); wr32(cd, lfhOff);
+        cd.insert(cd.end(), e.name.begin(), e.name.end());
+    }
+    const uint32_t cdOff = (uint32_t)buf.size();
+    const uint32_t cdSize = (uint32_t)cd.size();
+    buf.insert(buf.end(), cd.begin(), cd.end());
+    // End of Central Directory
+    wr32(buf, 0x06054b50u); wr16(buf, 0); wr16(buf, 0);
+    wr16(buf, (uint16_t)entries.size()); wr16(buf, (uint16_t)entries.size());
+    wr32(buf, cdSize); wr32(buf, cdOff); wr16(buf, 0);
+
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD w = 0;
+    const BOOL ok = WriteFile(h, buf.data(), (DWORD)buf.size(), &w, nullptr) && w == buf.size();
+    CloseHandle(h);
+    return ok != 0;
+}
+
+static int RunOfflineUnitTests()
+{
+    int failures = 0;
+    auto check = [&](const char* name, bool cond) {
+        Out("unit %-44s %s\n", name, cond ? "ok" : "WRONG");
+        if (!cond) failures++;
+    };
+
+    // Signature policy & parser tests
+    check("SignatureRequired always true", SignatureRequired());
+    const std::string fakeHash(64, 'a');
+    const std::string validB64(86, 'A');
+    const std::string sig64B64 = validB64 + "==";
+    {
+        std::string why;
+        const std::string v1 = "simd-showcase-signature v1 key=7a2a44041b25ded2\n" + sig64B64 + "\n";
+        check("v1 rejected when allowV1=false", VerifySignatureText(v1, fakeHash, "v0.9.1", "a.zip", false, why) == SignatureStatus::Invalid && why.find("v2 required") != std::string::npos);
+        why.clear();
+        const std::string v2 = "simd-showcase-signature v2 key=7a2a44041b25ded2\n" + sig64B64 + "\n";
+        check("v2 rejected without tag/asset", VerifySignatureText(v2, fakeHash, "", "", true, why) == SignatureStatus::Invalid && why.find("tag and asset") != std::string::npos);
+        why.clear();
+        const std::string badB64 = "simd-showcase-signature v2 key=7a2a44041b25ded2\n" + std::string(80, 'A') + "==\n";
+        check("v2 rejects non-88-char base64", VerifySignatureText(badB64, fakeHash, "v1.0.0", "a.zip", false, why) == SignatureStatus::Invalid && why.find("malformed signature data") != std::string::npos);
+        why.clear();
+        const std::string badKey = "simd-showcase-signature v2 key=0000000000000000\n" + sig64B64 + "\n";
+        check("v2 rejects unknown key id", VerifySignatureText(badKey, fakeHash, "v1.0.0", "a.zip", false, why) == SignatureStatus::Invalid && why.find("unknown key") != std::string::npos);
+    }
+    // Live ephemeral P-256 v2 canonical manifest round-trip (proves tag/asset binding)
+    {
+        BCRYPT_ALG_HANDLE alg = nullptr; BCRYPT_KEY_HANDLE key = nullptr;
+        bool signOk = false, verifyGood = false, verifyWrongTag = false, verifyWrongAsset = false;
+        if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_ECDSA_P256_ALGORITHM, nullptr, 0) == 0) {
+            if (BCryptGenerateKeyPair(alg, &key, 256, 0) == 0 && BCryptFinalizeKeyPair(key, 0) == 0) {
+                unsigned char pub[72]; ULONG pubLen = 0;
+                if (BCryptExportKey(key, nullptr, BCRYPT_ECCPUBLIC_BLOB, pub, sizeof pub, &pubLen, 0) == 0 && pubLen == 72) {
+                    const std::string mGood = BuildV2Manifest("v1.0.0", "simd-showcase-1.0.0-win64.zip", fakeHash);
+                    const std::string mTag  = BuildV2Manifest("v1.0.1", "simd-showcase-1.0.0-win64.zip", fakeHash);
+                    const std::string mAst  = BuildV2Manifest("v1.0.0", "other.zip", fakeHash);
+                    auto sha32 = [](const std::string& s, unsigned char out[32]) {
+                        Sha256 sh; sh.update(s.data(), s.size()); return HexToBytes(sh.finish(), out, 32);
+                    };
+                    unsigned char hGood[32], hTag[32], hAst[32], sig[64]; ULONG sigLen = 0;
+                    if (sha32(mGood, hGood) && sha32(mTag, hTag) && sha32(mAst, hAst) &&
+                        BCryptSignHash(key, nullptr, hGood, 32, sig, sizeof sig, &sigLen, 0) == 0 && sigLen == 64) {
+                        signOk = true;
+                        verifyGood = VerifyWithKey(pub, 72, hGood, sig);
+                        verifyWrongTag = VerifyWithKey(pub, 72, hTag, sig);
+                        verifyWrongAsset = VerifyWithKey(pub, 72, hAst, sig);
+                    }
+                }
+                BCryptDestroyKey(key);
+            }
+            BCryptCloseAlgorithmProvider(alg, 0);
+        }
+        check("v2 P-256 manifest verify + tag/asset bind", signOk && verifyGood && !verifyWrongTag && !verifyWrongAsset);
+    }
+
+    // JSON parser hardening tests
+    {
+        J j;
+        check("JSON rejects \\u0000", !ParseJson("{\"a\":\"\\u0000\"}", j));
+        check("JSON rejects lone high surrogate", !ParseJson("{\"a\":\"\\uD800\"}", j));
+        check("JSON rejects bad low surrogate", !ParseJson("{\"a\":\"\\uD800\\u0041\"}", j));
+        check("JSON rejects unescaped control char", !ParseJson(std::string("{\"a\":\"\x01\"}"), j));
+        check("JSON rejects trailing garbage", !ParseJson("{} trailing", j));
+        check("JSON accepts valid surrogate pair", ParseJson("{\"a\":\"\\uD83D\\uDE00\"}  ", j) && j.str("a").size() == 4);
+    }
+
+    // Pre-extraction ZIP validation tests
+    {
+        wchar_t tmpDir[MAX_PATH];
+        const DWORD tn = GetTempPathW(MAX_PATH, tmpDir);
+        const std::wstring base = (tn > 0 && tn < MAX_PATH) ? JoinPath(std::wstring(tmpDir, tn), L"simd_zip_test_") : JoinPath(UpdatesDir(), L"simd_zip_test_");
+        auto testZip = [&](const char* label, const std::vector<TestZipEntry>& entries, bool expectValid) {
+            const std::wstring p = base + std::to_wstring(GetCurrentProcessId()) + L".zip";
+            std::string why;
+            const bool wrote = WriteTestZip(p, entries);
+            const bool ok = wrote && ValidateZipFile(p, why);
+            DeleteFileW(p.c_str());
+            check(label, wrote && (ok == expectValid));
+        };
+        testZip("ZIP valid root simd_showcase.exe + readme", { {"simd_showcase.exe", "MZ"}, {"README.txt", "hi"} }, true);
+        testZip("ZIP rejects Zip Slip ../evil.txt", { {"simd_showcase.exe", "MZ"}, {"../evil.txt", "x"} }, false);
+        testZip("ZIP rejects nested ..\\..\\evil.txt", { {"simd_showcase.exe", "MZ"}, {"a\\..\\..\\evil.txt", "x"} }, false);
+        testZip("ZIP rejects leading slash /evil.txt", { {"simd_showcase.exe", "MZ"}, {"/evil.txt", "x"} }, false);
+        testZip("ZIP rejects colon C:evil.txt", { {"simd_showcase.exe", "MZ"}, {"C:evil.txt", "x"} }, false);
+        testZip("ZIP rejects trailing dot", { {"simd_showcase.exe", "MZ"}, {"foo.", "x"} }, false);
+        testZip("ZIP rejects reserved CON.txt", { {"simd_showcase.exe", "MZ"}, {"sub/CON.txt", "x"} }, false);
+        testZip("ZIP rejects extra .dll", { {"simd_showcase.exe", "MZ"}, {"evil.dll", "x"} }, false);
+        testZip("ZIP rejects extra .ps1", { {"simd_showcase.exe", "MZ"}, {"run.ps1", "x"} }, false);
+        testZip("ZIP rejects Unix symlink", { {"simd_showcase.exe", "MZ"}, {"link", "target", (uint16_t)(3u << 8), (uint32_t)(0120777u << 16)} }, false);
+        testZip("ZIP rejects missing simd_showcase.exe", { {"README.txt", "hi"} }, false);
+    }
+
+    // DirOf drive root test
+    check("DirOf preserves drive root C:\\", DirOf(L"C:\\simd_showcase.exe") == L"C:\\");
+    return failures;
+}
+
 int RunUpdaterSelfTest()
 {
-    std::wstring logPath = DirOf(ExePath()) + L"\\updatetest.txt";
+    std::wstring logPath = JoinPath(DirOf(ExePath()), L"updatetest.txt");
     _wfopen_s(&g_log, logPath.c_str(), L"w");
+    auto closeLog = [&]() { if (g_log) { fclose(g_log); g_log = nullptr; } };
     if (AttachConsole(ATTACH_PARENT_PROCESS) || AllocConsole()) {
         FILE* f; freopen_s(&f, "CONOUT$", "w", stdout);
     }
@@ -1220,14 +1920,26 @@ int RunUpdaterSelfTest()
             while (ReadFile(h, buf, sizeof buf, &got, nullptr) && got) { if (out.size() + got > cap) { ok = false; break; } out.append(buf, got); }
             CloseHandle(h); return ok;
         };
-        if (AttachConsole(ATTACH_PARENT_PROCESS) || AllocConsole()) { FILE* f; freopen_s(&f, "CONOUT$", "w", stdout); }
         std::string zipBytes, sigText, why;
-        if (!slurp(zipFile, zipBytes, 600u << 20) || !slurp(sigFile, sigText, kMaxSigBytes)) { Out("SIGTEST ERROR: cannot read the files (or .sig over %u bytes)\n", (unsigned)kMaxSigBytes); return 2; }
+        if (!slurp(zipFile, zipBytes, 600u << 20) || !slurp(sigFile, sigText, kMaxSigBytes)) {
+            Out("SIGTEST ERROR: cannot read the files (or .sig over %u bytes)\n", (unsigned)kMaxSigBytes);
+            closeLog();
+            return 2;
+        }
+        const std::string tag = Narrow(argValue(L"--tag="));
+        std::string asset = Narrow(argValue(L"--asset="));
+        if (asset.empty() && !zipFile.empty()) {
+            const size_t sl = zipFile.find_last_of(L"\\/");
+            asset = Narrow(sl == std::wstring::npos ? zipFile : zipFile.substr(sl + 1));
+        }
+        const bool allowV1 = tag.empty() || tag == "v0.9.0" || tag == "0.9.0";
         Sha256 sha; sha.update(zipBytes.data(), zipBytes.size());
-        const SignatureStatus st = VerifySignatureText(sigText, sha.finish(), why);
+        const SignatureStatus st = VerifySignatureText(sigText, sha.finish(), tag, asset, allowV1, why);
         Out("SIGTEST %s%s%s\n", st == SignatureStatus::Verified ? "Verified" : "Invalid", why.empty() ? "" : " - ", why.c_str());
+        closeLog();
         return st == SignatureStatus::Verified ? 0 : 1;
     }
+    const bool offlineOnly = cl.find(L"--offline") != std::wstring::npos;
     const bool doDownload = cl.find(L"--download") != std::wstring::npos;
     const bool doInstall = cl.find(L"--install") != std::wstring::npos;
     std::string ver = SIMD_SHOWCASE_VERSION, hash = SIMD_SHOWCASE_GIT_HASH;
@@ -1252,41 +1964,45 @@ int RunUpdaterSelfTest()
         if (r != c.expect) failures++;
     }
     Out("\n");
+    failures += RunOfflineUnitTests();
+    Out("\n");
 
-    const Channel chans[] = { Channel::Stable, Channel::Nightly };
-    for (Channel ch : chans) {
-        CheckAsync(ch);
-        WaitWhile(State::Checking);
-        PrintStatus(ch == Channel::Stable ? "Stable" : "Nightly");
-        if (GetStatus().state == State::Error) failures++;
-        Out("\n");
-    }
+    if (!offlineOnly) {
+        const Channel chans[] = { Channel::Stable, Channel::Nightly };
+        for (Channel ch : chans) {
+            CheckAsync(ch);
+            WaitWhile(State::Checking);
+            PrintStatus(ch == Channel::Stable ? "Stable" : "Nightly");
+            if (GetStatus().state == State::Error) failures++;
+            Out("\n");
+        }
 
-    if (doDownload || doInstall) {
-        CheckAsync(Channel::Stable);
-        WaitWhile(State::Checking);
-        if (GetStatus().state == State::Error) { PrintStatus("Stable (for download)"); failures++; }
-        else {
-            DownloadAsync();
-            WaitWhile(State::Downloading);
-            PrintStatus("Download");
-            if (GetStatus().state != State::Ready) failures++;
+        if (doDownload || doInstall) {
+            CheckAsync(Channel::Stable);
+            WaitWhile(State::Checking);
+            if (GetStatus().state == State::Error) { PrintStatus("Stable (for download)"); failures++; }
             else {
-                std::vector<std::wstring> files; ListFiles(StagingDir(), L"", files);
-                Out("staging contains:\n");
-                for (auto& f : files) Out("  %s\n", Narrow(f).c_str());
-                if (doInstall) {
-                    g_relaunchOverride = L"\"" + ExePath() + L"\"";   // do not repeat the test args after relaunch
-                    const bool ok = InstallAndRestart();
-                    Out("InstallAndRestart -> %s (%s)\n", ok ? "true" : "false", GetStatus().message.c_str());
-                    if (!ok) failures++;
+                DownloadAsyncImpl(true);
+                WaitWhile(State::Downloading);
+                PrintStatus("Download");
+                if (GetStatus().state != State::Ready) failures++;
+                else {
+                    std::vector<std::wstring> files; ListFiles(StagingDir(), L"", files);
+                    Out("staging contains:\n");
+                    for (auto& f : files) Out("  %s\n", Narrow(f).c_str());
+                    if (doInstall) {
+                        g_relaunchOverride = L"\"" + ExePath() + L"\"";   // do not repeat the test args after relaunch
+                        const bool ok = InstallAndRestart();
+                        Out("InstallAndRestart -> %s (%s)\n", ok ? "true" : "false", GetStatus().message.c_str());
+                        if (!ok) failures++;
+                    }
                 }
             }
         }
     }
     Out("\n%s\n", failures ? "UPDATETEST FAILED" : "UPDATETEST PASSED");
     Shutdown();
-    if (g_log) fclose(g_log);
+    closeLog();
     return failures ? 1 : 0;
 }
 

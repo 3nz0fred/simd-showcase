@@ -11,11 +11,12 @@ void Badges_SetFonts(const BadgeFonts& f) { g_fonts = f; }
 
 namespace {
 
-ImU32 Col(int r, int g, int b, float a = 1.0f) { return IM_COL32(r, g, b, (int)(a * 255.0f + 0.5f)); }
+float Clamp01(float v) { return v < 0 ? 0 : (v > 1 ? 1 : v); }
+ImU32 Col(int r, int g, int b, float a = 1.0f) { return IM_COL32(r, g, b, (int)(Clamp01(a) * 255.0f + 0.5f)); }
 ImU32 WithAlpha(ImU32 c, float a)
 {
     const int ca = (c >> IM_COL32_A_SHIFT) & 0xFF;
-    return (c & ~IM_COL32_A_MASK) | ((ImU32)(ca * a + 0.5f) << IM_COL32_A_SHIFT);
+    return (c & ~IM_COL32_A_MASK) | ((ImU32)(ca * Clamp01(a) + 0.5f) << IM_COL32_A_SHIFT);
 }
 ImU32 Mix32(ImU32 x, ImU32 y, float t)
 {
@@ -26,9 +27,8 @@ ImU32 Hsv(float h, float s, float v, float a)
 {
     float r, g, b;
     ImGui::ColorConvertHSVtoRGB(h - std::floor(h), s, v, r, g, b);
-    return ImGui::ColorConvertFloat4ToU32(ImVec4(r, g, b, a));
+    return ImGui::ColorConvertFloat4ToU32(ImVec4(r, g, b, Clamp01(a)));
 }
-float Clamp01(float v) { return v < 0 ? 0 : (v > 1 ? 1 : v); }
 float EaseOutBack(float x) { const float c1 = 1.70158f, c3 = c1 + 1; return 1 + c3 * std::pow(x - 1, 3.0f) + c1 * std::pow(x - 1, 2.0f); }
 float EaseInOut(float x) { return x < 0.5f ? 4 * x * x * x : 1 - std::pow(-2 * x + 2, 3.0f) / 2; }
 ImVec2 Lerp(ImVec2 a, ImVec2 b, float t) { return ImVec2(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t); }
@@ -151,6 +151,7 @@ void Shine(ImDrawList* dl, ImVec2 a, ImVec2 b, float s, float shine, float alpha
 
 void DrawBadge(ImDrawList* dl, Tier t, ImVec2 c, float s, float A, float shine, float time)
 {
+    if (s <= 1e-4f || A <= 1e-4f) return;
     const ImVec2 a(c.x - kBadgeW * s * 0.5f, c.y - kBadgeH * s * 0.5f);
     const ImVec2 b(c.x + kBadgeW * s * 0.5f, c.y + kBadgeH * s * 0.5f);
     const float W = b.x - a.x, H = b.y - a.y;
@@ -433,12 +434,12 @@ void DrawBadge(ImDrawList* dl, Tier t, ImVec2 c, float s, float A, float shine, 
     case Tier::CudaFP16:  case Tier::CudaBF16: case Tier::CudaFP8: case Tier::CudaFP6: case Tier::CudaFP4:
     case Tier::CudaFP32:  case Tier::CudaFP64: {
         const GpuApi api = TierGpuApi(t);
-        const bool dbl = TierIsFp64Gpu(t);
         ImU32 accent, bg0, bg1, txtTop, txtBot;
         const char* label; const char* caption;
         float cellSize = 7, gap = 2;
         static const char* kPrecTags[] = { "FP64", "FP32", "FP16", "BF16", "FP8", "FP6", "FP4" };
-        const char* tag = kPrecTags[TierGpuPrecision(t)];
+        const int precIdx = TierGpuPrecision(t);
+        const char* tag = (precIdx >= 0 && precIdx < (int)(sizeof(kPrecTags) / sizeof(kPrecTags[0]))) ? kPrecTags[precIdx] : "GPU";
         if (api == GpuApi::D3D9) {
             accent = Col(255, 120, 200); bg0 = Col(34, 8, 30); bg1 = Col(12, 2, 10);
             txtTop = Col(255, 235, 250); txtBot = Col(255, 120, 200);
@@ -491,8 +492,9 @@ void DrawBadge(ImDrawList* dl, Tier t, ImVec2 c, float s, float A, float shine, 
                 const unsigned hsh = Hash(gx * 92837111u ^ gy * 689287499u ^ (unsigned)api * 7919u);
                 const float k = 0.5f + 0.5f * std::sin(time * (3.0f + (hsh & 7)) + (hsh >> 8 & 255) * 0.05f);
                 const ImVec2 p0(a.x + gx * cell + gap * 0.5f * s, a.y + gy * cell + gap * 0.5f * s);
-                dl->AddRectFilled(p0, ImVec2(p0.x + cell - gap * s, p0.y + cell - gap * s), WithAlpha(accent, (0.03f + 0.10f * k * k) * A),
-                                  api == GpuApi::Cuda ? 2 * s : 0);
+                const ImVec2 p1(p0.x + cell - gap * s, p0.y + cell - gap * s);
+                dl->PrimReserve(6, 4);
+                dl->PrimRect(p0, p1, WithAlpha(accent, (0.03f + 0.10f * k * k) * A));
             }
         dl->PopClipRect();
         dl->AddRect(a, b, WithAlpha(accent, A), 10 * s, 0, 2 * s);
@@ -574,25 +576,34 @@ struct Tilt {
 };
 
 // Transform every vertex added since v0, and the badge-local clip rects of every
-// command added since c0 (those clip rects are subsets of the badge rect).
-void TransformRange(ImDrawList* dl, int v0, int c0, ImVec2 a, ImVec2 b, const Tilt* tilt, float mirrorY, bool mirror)
+// command added since c0 (skipping commands whose clip rect matches the outer clip rect).
+void TransformRange(ImDrawList* dl, int v0, int c0, ImVec2 a, ImVec2 b, const ImVec4& outerClip, const Tilt* tilt, float mirrorY, bool mirror)
 {
     auto xf = [&](ImVec2 p) {
         if (mirror) p.y = 2 * mirrorY - p.y;
         return tilt ? tilt->Apply(p) : p;
     };
+    auto sameRect = [](const ImVec4& u, const ImVec4& v) {
+        return std::fabs(u.x - v.x) < 1e-3f && std::fabs(u.y - v.y) < 1e-3f &&
+               std::fabs(u.z - v.z) < 1e-3f && std::fabs(u.w - v.w) < 1e-3f;
+    };
     for (int i = v0; i < dl->VtxBuffer.Size; ++i) dl->VtxBuffer[i].pos = xf(dl->VtxBuffer[i].pos);
     for (int i = c0; i < dl->CmdBuffer.Size; ++i) {
         ImVec4& r = dl->CmdBuffer[i].ClipRect;
+        if (sameRect(r, outerClip)) continue;
         if (r.x >= a.x - 1 && r.y >= a.y - 1 && r.z <= b.x + 1 && r.w <= b.y + 1) {
             const ImVec2 p[4] = { xf(ImVec2(r.x, r.y)), xf(ImVec2(r.z, r.y)), xf(ImVec2(r.x, r.w)), xf(ImVec2(r.z, r.w)) };
             ImVec4 o(FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX);
             for (const ImVec2& q : p) { o.x = std::min(o.x, q.x); o.y = std::min(o.y, q.y); o.z = std::max(o.z, q.x); o.w = std::max(o.w, q.y); }
+            o.x = std::max(o.x, outerClip.x);
+            o.y = std::max(o.y, outerClip.y);
+            o.z = std::min(o.z, outerClip.z);
+            o.w = std::min(o.w, outerClip.w);
+            if (o.z < o.x) o.z = o.x;
+            if (o.w < o.y) o.w = o.y;
             r = o;
         }
     }
-    // Keep the draw list's notion of the current clip in sync with its last command.
-    if (dl->CmdBuffer.Size) dl->_CmdHeader.ClipRect = dl->CmdBuffer.back().ClipRect;
 }
 
 void Star(ImDrawList* dl, ImVec2 c, float r, ImU32 col)
@@ -657,17 +668,19 @@ namespace {
 template <class Body>
 void DrawCardFx(ImDrawList* dl, ImVec2 c, float s, float A, float shine, float time, const BadgeFx& fx, ImU32 acc, Body body)
 {
+    if (s <= 1e-4f || A <= 1e-4f) return;
     const ImVec2 a(c.x - kBadgeW * s * 0.5f, c.y - kBadgeH * s * 0.5f);
     const ImVec2 b(c.x + kBadgeW * s * 0.5f, c.y + kBadgeH * s * 0.5f);
     const bool tilted = std::fabs(fx.yaw) > 1e-4f || std::fabs(fx.pitch) > 1e-4f;
     const Tilt tilt(c, fx.yaw, fx.pitch, kBadgeW * s * 2.2f);
+    const ImVec4 outerClip = !dl->_ClipRectStack.empty() ? dl->_ClipRectStack.back() : dl->_CmdHeader.ClipRect;
 
     // Reflection first (it sits behind): the badge mirrored about a floor line, fading out.
     if (fx.reflection) {
         const float floorY = b.y + 10 * s;
         const int v0 = dl->VtxBuffer.Size, c0 = dl->CmdBuffer.Size;
         body(A * 0.30f, -1.0f);
-        TransformRange(dl, v0, c0, a, b, nullptr, floorY, true);
+        TransformRange(dl, v0, c0, a, b, outerClip, nullptr, floorY, true);
         for (int i = v0; i < dl->VtxBuffer.Size; ++i) {
             ImDrawVert& v = dl->VtxBuffer[i];
             const float d = Clamp01((v.pos.y - floorY) / (kBadgeH * s * 0.42f));
@@ -676,7 +689,7 @@ void DrawCardFx(ImDrawList* dl, ImVec2 c, float s, float A, float shine, float t
         if (tilted) {
             const Tilt rt(ImVec2(c.x, 2 * floorY - c.y), fx.yaw, -fx.pitch, kBadgeW * s * 2.2f);
             const ImVec2 ra(a.x, 2 * floorY - b.y), rb(b.x, 2 * floorY - a.y);
-            TransformRange(dl, v0, c0, ra, rb, &rt, 0, false);
+            TransformRange(dl, v0, c0, ra, rb, outerClip, &rt, 0, false);
         }
     }
 
@@ -690,7 +703,7 @@ void DrawCardFx(ImDrawList* dl, ImVec2 c, float s, float A, float shine, float t
     }
     body(A, shine);
     HoloAndSparkles(dl, a, b, s, A, time, fx, acc);
-    if (tilted) TransformRange(dl, v0, c0, a, b, &tilt, 0, false);
+    if (tilted) TransformRange(dl, v0, c0, a, b, outerClip, &tilt, 0, false);
 }
 } // namespace
 
@@ -791,9 +804,8 @@ void HardwareText(ImDrawList* dl, ImVec2 topLeft, float maxW, float s, float A, 
         std::string t = text ? text : "";
         if (uif->CalcTextSizeA(size, FLT_MAX, 0, t.c_str()).x <= maxW) return t;
         while (!t.empty() && uif->CalcTextSizeA(size, FLT_MAX, 0, (t + "\xE2\x80\xA6").c_str()).x > maxW) {
-            t.pop_back();
             while (!t.empty() && ((unsigned char)t.back() & 0xC0) == 0x80) t.pop_back();   // whole UTF-8 characters
-            if (!t.empty() && ((unsigned char)t.back() & 0xC0) == 0xC0) t.pop_back();
+            if (!t.empty()) t.pop_back();
         }
         return t + "\xE2\x80\xA6";
     };
@@ -803,6 +815,7 @@ void HardwareText(ImDrawList* dl, ImVec2 topLeft, float maxW, float s, float A, 
 
 void DrawCpuBody(ImDrawList* dl, const CpuCardData& d, ImVec2 c, float s, float A, float shine, float time)
 {
+    if (s <= 1e-4f || A <= 1e-4f) return;
     const ImVec2 a(c.x - kBadgeW * s * 0.5f, c.y - kBadgeH * s * 0.5f), b(c.x + kBadgeW * s * 0.5f, c.y + kBadgeH * s * 0.5f);
     const ImU32 acc = VendorAccent(d.vendor);
     dl->AddRectFilled(ImVec2(a.x + 6 * s, a.y + 8 * s), ImVec2(b.x + 6 * s, b.y + 8 * s), Col(0, 0, 0, 0.35f * A), 14 * s);
@@ -847,7 +860,7 @@ void DrawCpuBody(ImDrawList* dl, const CpuCardData& d, ImVec2 c, float s, float 
         std::vector<int> cores;
         for (int k = 0; k < (int)d.coreGroup.size(); ++k) if (d.coreGroup[k] == g) cores.push_back(k);
         const int n = std::max(1, (int)cores.size());
-        const int cc = (int)std::ceil(std::sqrt(n * dw / std::max(dh, 1.0f)));
+        const int cc = std::max(1, (int)std::ceil(std::sqrt(n * dw / std::max(dh, 1.0f))));
         const int cr = (n + cc - 1) / cc;
         const float cw = (dw - 2 * pad) / cc, ch = (dh - 2 * pad) / cr;
         for (int k = 0; k < (int)cores.size(); ++k) {
@@ -918,6 +931,7 @@ void Fan(ImDrawList* dl, ImVec2 c, float r, float angle, ImU32 acc, float A, flo
 
 void DrawGpuBody(ImDrawList* dl, const GpuCardData& d, ImVec2 c, float s, float A, float shine, float time)
 {
+    if (s <= 1e-4f || A <= 1e-4f) return;
     const ImVec2 a(c.x - kBadgeW * s * 0.5f, c.y - kBadgeH * s * 0.5f), b(c.x + kBadgeW * s * 0.5f, c.y + kBadgeH * s * 0.5f);
     const ImU32 acc = VendorAccent(d.vendor);
     dl->AddRectFilled(ImVec2(a.x + 6 * s, a.y + 8 * s), ImVec2(b.x + 6 * s, b.y + 8 * s), Col(0, 0, 0, 0.35f * A), 14 * s);
@@ -934,7 +948,13 @@ void DrawGpuBody(ImDrawList* dl, const GpuCardData& d, ImVec2 c, float s, float 
     }
     dl->PopClipRect();
     dl->AddRect(ca, cb, Col(255, 255, 255, 0.18f * A), 10 * s, 0, 1.2f * s);
-    const float spin = time * (1.5f + 10.0f * d.activity);
+    if (d.lastFanTime < 0.0f) d.lastFanTime = time;
+    if (time != d.lastFanTime) {
+        const float dt = std::clamp(time - d.lastFanTime, 0.0f, 0.1f);
+        d.fanAngle = std::fmod(d.fanAngle + dt * (1.5f + 10.0f * d.activity), 6.2831853f);
+        d.lastFanTime = time;
+    }
+    const float spin = d.fanAngle;
     const float fr = (cb.y - ca.y) * 0.40f;
     for (int i = 0; i < 3; ++i)
         Fan(dl, ImVec2(ca.x + (cb.x - ca.x) * (0.2f + 0.3f * i), (ca.y + cb.y) * 0.5f), fr, spin + i * 0.7f, acc, A, s);
@@ -974,6 +994,7 @@ void DrawGpuBody(ImDrawList* dl, const GpuCardData& d, ImVec2 c, float s, float 
 // The GPU as a die: compute units (SMs / CUs / Xe-cores) grouped into GPCs, lit by real utilisation.
 void DrawGpuDieBody(ImDrawList* dl, const GpuCardData& d, ImVec2 c, float s, float A, float shine, float time)
 {
+    if (s <= 1e-4f || A <= 1e-4f) return;
     const ImVec2 a(c.x - kBadgeW * s * 0.5f, c.y - kBadgeH * s * 0.5f), b(c.x + kBadgeW * s * 0.5f, c.y + kBadgeH * s * 0.5f);
     const ImU32 acc = VendorAccent(d.vendor);
     dl->AddRectFilled(ImVec2(a.x + 6 * s, a.y + 8 * s), ImVec2(b.x + 6 * s, b.y + 8 * s), Col(0, 0, 0, 0.35f * A), 14 * s);
@@ -1005,7 +1026,7 @@ void DrawGpuDieBody(ImDrawList* dl, const GpuCardData& d, ImVec2 c, float s, flo
     const float lvl = Clamp01(std::max(d.util, d.activity * 0.9f));
     const float pad = 3 * s, gap = 2.5f * s;
     const float iw = (sb.x - sa.x) - 2 * pad, ih = (sb.y - sa.y) - 2 * pad;
-    const int gcols = (int)std::ceil(std::sqrt((double)groups * iw / ih));
+    const int gcols = std::max(1, (int)std::ceil(std::sqrt((double)groups * iw / std::max(ih, 1.0f))));
     const int grows = (groups + gcols - 1) / gcols;
     const float gw = (iw - gap * (gcols - 1)) / gcols, gh = (ih - gap * (grows - 1)) / grows;
     int unit = 0;

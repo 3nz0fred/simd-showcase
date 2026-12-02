@@ -85,7 +85,7 @@ public:
 
     bool Begin(double cx, double cy, double scale, int w, int h, int maxIter, bool fp64) override
     {
-        if (!ok_ || busy_ || (fp64 && !psoD_)) return false;
+        if (!ok_ || busy_ || w <= 0 || h <= 0 || (fp64 && !psoD_)) return false;
         if (!EnsureBuffers(w, h)) return false;
 
         RootConsts rc = {};
@@ -93,8 +93,8 @@ public:
         rc.width = w; rc.height = h; rc.maxIter = maxIter;
         rc.cxF = (float)cx; rc.cyF = (float)cy; rc.scF = (float)scale;
 
-        alloc_->Reset();
-        list_->Reset(alloc_, fp64 ? psoD_ : psoF_);
+        if (FAILED(alloc_->Reset())) { error_ = "CommandAllocator Reset failed"; return false; }
+        if (FAILED(list_->Reset(alloc_, fp64 ? psoD_ : psoF_))) { error_ = "CommandList Reset failed"; return false; }
         list_->SetComputeRootSignature(rootSig_);
         list_->SetComputeRoot32BitConstants(0, kNumConsts, &rc, 0);
         list_->SetComputeRootUnorderedAccessView(1, out_->GetGPUVirtualAddress());
@@ -117,7 +117,9 @@ public:
 
         ID3D12CommandList* lists[] = { list_ };
         queue_->ExecuteCommandLists(1, lists);
-        queue_->Signal(fence_, ++fenceValue_);
+        const UINT64 nextFence = fenceValue_ + 1;
+        if (FAILED(queue_->Signal(fence_, nextFence))) { error_ = "Signal failed"; return false; }
+        fenceValue_ = nextFence;
         busy_ = true;
         pixels_ = (size_t)w * h;
         return true;
@@ -125,11 +127,23 @@ public:
 
     bool Poll(double& kernelMs, const uint32_t*& counts) override
     {
-        if (!busy_ || fence_->GetCompletedValue() < fenceValue_) return false;
+        if (!busy_) return false;
+        const UINT64 done = fence_->GetCompletedValue();
+        if (done == UINT64_MAX) {
+            busy_ = false;
+            error_ = "D3D12 device removed";
+            counts = nullptr;
+            return true;
+        }
+        if (done < fenceValue_) return false;
         busy_ = false;
         const D3D12_RANGE readRange = { 0, pixels_ * 4 };
         void* p = nullptr;
-        if (FAILED(readback_->Map(0, &readRange, &p))) return false;
+        if (FAILED(readback_->Map(0, &readRange, &p))) {
+            error_ = "D3D12 readback Map failed";
+            counts = nullptr;
+            return true;
+        }
         host_.resize(pixels_);
         std::memcpy(host_.data(), p, pixels_ * 4);
         const D3D12_RANGE none = { 0, 0 };
@@ -138,7 +152,7 @@ public:
         uint64_t ts[2] = {};
         const D3D12_RANGE tsRange = { 0, 16 };
         if (SUCCEEDED(tsReadback_->Map(0, &tsRange, &p))) { std::memcpy(ts, p, 16); tsReadback_->Unmap(0, &none); }
-        kernelMs = tsFreq_ ? double(ts[1] - ts[0]) * 1000.0 / double(tsFreq_) : 0.0;
+        kernelMs = (tsFreq_ && ts[1] >= ts[0]) ? double(ts[1] - ts[0]) * 1000.0 / double(tsFreq_) : 0.0;
         counts = host_.data();
         return true;
     }
@@ -174,14 +188,16 @@ private:
 
         D3D12_COMMAND_QUEUE_DESC qd = {};
         qd.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
-        if (FAILED(device_->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue_)))) return Fail("CreateCommandQueue");
+        if (FAILED(device_->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue_))) || !queue_) return Fail("CreateCommandQueue");
         queue_->GetTimestampFrequency(&tsFreq_);
-        device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE, IID_PPV_ARGS(&alloc_));
-        device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, alloc_, nullptr, IID_PPV_ARGS(&list_));
-        if (!list_) return Fail("CreateCommandList");
-        list_->Close();
-        device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_));
+        if (FAILED(device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE, IID_PPV_ARGS(&alloc_))) || !alloc_)
+            return Fail("CreateCommandAllocator");
+        if (FAILED(device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, alloc_, nullptr, IID_PPV_ARGS(&list_))) || !list_)
+            return Fail("CreateCommandList");
+        if (FAILED(list_->Close())) return Fail("CommandList Close");
+        if (FAILED(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_))) || !fence_) return Fail("CreateFence");
         event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!event_) return Fail("CreateEventW");
 
         // Root signature: b0 = root constants, u0 = root UAV
         D3D12_ROOT_PARAMETER params[2] = {};
@@ -194,13 +210,13 @@ private:
         rsd.NumParameters = 2;
         rsd.pParameters = params;
         ID3DBlob* sig = nullptr; ID3DBlob* err = nullptr;
-        if (FAILED(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err))) {
-            if (err) err->Release();
-            return Fail("Root signature");
-        }
-        device_->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&rootSig_));
+        const HRESULT hrs = D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err);
+        if (err) { err->Release(); err = nullptr; }
+        if (FAILED(hrs) || !sig) { Rel(sig); return Fail("Root signature"); }
+        const HRESULT hrr = device_->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&rootSig_));
         rootSigHash_ = ShaderCache::Hash64(sig->GetBufferPointer(), sig->GetBufferSize());
         sig->Release();
+        if (FAILED(hrr) || !rootSig_) return Fail("CreateRootSignature");
 
         D3D12_FEATURE_DATA_D3D12_OPTIONS opts = {};
         device_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &opts, sizeof(opts));
@@ -211,6 +227,10 @@ private:
             psoF_ = MakePso(csF, L"CSMainF");
             if (csD) psoD_ = MakePso(csD, L"CSMainD");
             SaveLibrary();
+            Rel(lib_);
+            Rel(device1_);
+            libBlob_.clear();
+            libBlob_.shrink_to_fit();
         }
         Rel(csF); Rel(csD);
         if (!psoF_) return Fail("Shader compile");
@@ -218,22 +238,22 @@ private:
         D3D12_QUERY_HEAP_DESC qh = {};
         qh.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
         qh.Count = 2;
-        device_->CreateQueryHeap(&qh, IID_PPV_ARGS(&queryHeap_));
+        if (FAILED(device_->CreateQueryHeap(&qh, IID_PPV_ARGS(&queryHeap_))) || !queryHeap_) return Fail("CreateQueryHeap");
         tsReadback_ = MakeBuffer(16, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_NONE);
-        return queryHeap_ && tsReadback_;
+        if (!tsReadback_) return Fail("tsReadback allocation");
+        return true;
     }
 
     ID3DBlob* CompileEntry(const char* entry)
     {
         ID3DBlob* cs = nullptr; ID3DBlob* err = nullptr;
-        if (FAILED(ShaderCache::CompileHlsl(kShader12, std::strlen(kShader12), "mandel12.hlsl", entry, "cs_5_0",
+        const HRESULT hr = ShaderCache::CompileHlsl(kShader12, std::strlen(kShader12), "mandel12.hlsl", entry, "cs_5_0",
                               // FXC's optimiser miscompiles the FP64 loop (verified by --selftest:
                               // ~55% of pixels wrong), so the double entry point is built unoptimised.
                               std::strcmp(entry, "CSMainD") == 0 ? (D3DCOMPILE_IEEE_STRICTNESS | D3DCOMPILE_SKIP_OPTIMIZATION)
-                                                                 : D3DCOMPILE_OPTIMIZATION_LEVEL3, &cs, &err))) {
-            if (err) { OutputDebugStringA((const char*)err->GetBufferPointer()); err->Release(); }
-            return nullptr;
-        }
+                                                                 : D3DCOMPILE_OPTIMIZATION_LEVEL3, &cs, &err);
+        if (err) { OutputDebugStringA((const char*)err->GetBufferPointer()); err->Release(); }
+        if (FAILED(hr)) { Rel(cs); return nullptr; }
         return cs;
     }
 
@@ -315,19 +335,26 @@ private:
     bool EnsureBuffers(int w, int h)
     {
         const UINT64 bytes = (UINT64)w * h * 4;
-        if (bytes <= capacity_ && out_) return true;
+        if (bytes <= capacity_ && out_ && readback_) return true;
         Rel(out_); Rel(readback_);
+        capacity_ = 0;
         out_ = MakeBuffer(bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         readback_ = MakeBuffer(bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_NONE);
-        capacity_ = (out_ && readback_) ? bytes : 0;
-        return capacity_ != 0;
+        if (!out_ || !readback_) {
+            Rel(out_); Rel(readback_);
+            return Fail("D3D12 buffer allocation failed");
+        }
+        capacity_ = bytes;
+        return true;
     }
 
     void WaitIdle()
     {
-        if (fence_->GetCompletedValue() < fenceValue_) {
-            fence_->SetEventOnCompletion(fenceValue_, event_);
-            WaitForSingleObject(event_, 5000);
+        if (!fence_ || !event_) return;
+        const UINT64 done = fence_->GetCompletedValue();
+        if (done != UINT64_MAX && done < fenceValue_) {
+            if (SUCCEEDED(fence_->SetEventOnCompletion(fenceValue_, event_)))
+                WaitForSingleObject(event_, 5000);
         }
     }
 

@@ -29,20 +29,29 @@ $dir = Split-Path -Parent $KeyPath
 if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir | Out-Null }
 if (-not $SnippetPath) { $SnippetPath = Join-Path $dir 'release_key_snippet.h' }
 
-$cp = New-Object System.Security.Cryptography.CngKeyCreationParameters
-$cp.ExportPolicy = [System.Security.Cryptography.CngExportPolicies]::AllowPlaintextExport
-$key = [System.Security.Cryptography.CngKey]::Create([System.Security.Cryptography.CngAlgorithm]::ECDsaP256, [NullString]::Value, $cp)   # null name = ephemeral key, never stored in the CNG key store
+$priv = $null
+$pub  = $null
 try {
-    $priv = $key.Export([System.Security.Cryptography.CngKeyBlobFormat]::EccPrivateBlob)   # BCRYPT_ECCPRIVATE_BLOB
-    $pub  = $key.Export([System.Security.Cryptography.CngKeyBlobFormat]::EccPublicBlob)    # BCRYPT_ECCPUBLIC_BLOB (72 bytes)
-} finally { $key.Dispose() }
+    $cp = New-Object System.Security.Cryptography.CngKeyCreationParameters
+    $cp.ExportPolicy = [System.Security.Cryptography.CngExportPolicies]::AllowPlaintextExport
+    $key = [System.Security.Cryptography.CngKey]::Create([System.Security.Cryptography.CngAlgorithm]::ECDsaP256, [NullString]::Value, $cp)   # null name = ephemeral key, never stored in the CNG key store
+    try {
+        $priv = $key.Export([System.Security.Cryptography.CngKeyBlobFormat]::EccPrivateBlob)   # BCRYPT_ECCPRIVATE_BLOB
+        $pub  = $key.Export([System.Security.Cryptography.CngKeyBlobFormat]::EccPublicBlob)    # BCRYPT_ECCPUBLIC_BLOB (72 bytes)
+    } finally { $key.Dispose() }
 
-$prot = [System.Security.Cryptography.ProtectedData]::Protect($priv, [Text.Encoding]::UTF8.GetBytes('simd-showcase-release-key'), 'CurrentUser')
-[IO.File]::WriteAllBytes($KeyPath, $prot)
-[Array]::Clear($priv, 0, $priv.Length)
+    $prot = [System.Security.Cryptography.ProtectedData]::Protect($priv, [Text.Encoding]::UTF8.GetBytes('simd-showcase-release-key'), 'CurrentUser')
+    [IO.File]::WriteAllBytes($KeyPath, $prot)
+} finally {
+    if ($priv) { [Array]::Clear($priv, 0, $priv.Length) }
+}
 
 $sha = [System.Security.Cryptography.SHA256]::Create()
-$h = $sha.ComputeHash($pub)
+try {
+    $h = $sha.ComputeHash($pub)
+} finally {
+    $sha.Dispose()
+}
 $kid = (($h[0..7] | ForEach-Object { $_.ToString('x2') }) -join '')
 
 $rows = @()

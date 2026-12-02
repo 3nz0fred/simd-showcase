@@ -27,9 +27,10 @@ bool WritePng(const std::wstring& path, int w, int h, const std::vector<uint8_t>
             SUCCEEDED(enc->Initialize(s, WICBitmapEncoderNoCache)) &&
             SUCCEEDED(enc->CreateNewFrame(&fr, nullptr)) && SUCCEEDED(fr->Initialize(nullptr))) {
             WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGRA;   // straight (non-premultiplied) alpha
-            fr->SetSize((UINT)w, (UINT)h);
-            fr->SetPixelFormat(&fmt);
-            ok = SUCCEEDED(fr->WritePixels((UINT)h, (UINT)w * 4, (UINT)bgra.size(), const_cast<BYTE*>(bgra.data()))) &&
+            ok = SUCCEEDED(fr->SetSize((UINT)w, (UINT)h)) &&
+                 SUCCEEDED(fr->SetPixelFormat(&fmt)) &&
+                 IsEqualGUID(fmt, GUID_WICPixelFormat32bppBGRA) &&
+                 SUCCEEDED(fr->WritePixels((UINT)h, (UINT)w * 4, (UINT)bgra.size(), const_cast<BYTE*>(bgra.data()))) &&
                  SUCCEEDED(fr->Commit()) && SUCCEEDED(enc->Commit());
         }
         if (fr) fr->Release();
@@ -44,9 +45,13 @@ std::vector<uint8_t> ReadFile(const std::wstring& path)
 {
     std::vector<uint8_t> d;
     if (FILE* fp = _wfopen(path.c_str(), L"rb")) {
-        fseek(fp, 0, SEEK_END); const long n = ftell(fp); fseek(fp, 0, SEEK_SET);
-        d.resize((size_t)n);
-        if (n > 0 && fread(d.data(), 1, (size_t)n, fp) != (size_t)n) d.clear();
+        if (fseek(fp, 0, SEEK_END) == 0) {
+            const long n = ftell(fp);
+            if (n > 0 && fseek(fp, 0, SEEK_SET) == 0) {
+                d.resize((size_t)n);
+                if (fread(d.data(), 1, (size_t)n, fp) != (size_t)n) d.clear();
+            }
+        }
         fclose(fp);
     }
     return d;
@@ -62,10 +67,15 @@ struct IconEntry { uint8_t w, h, colors, reserved; uint16_t planes, bpp; uint32_
 int RenderLogoIcons(const wchar_t* dirArg)
 {
     std::wstring dir = dirArg ? dirArg : L".";
-    if (dir.size() >= 2 && dir.front() == L'"') dir = dir.substr(1, dir.size() - 2);
+    if (dir.size() >= 2 && dir.front() == L'"' && dir.back() == L'"') dir = dir.substr(1, dir.size() - 2);
     while (!dir.empty() && (dir.back() == L'\\' || dir.back() == L'/' || dir.back() == L'"')) dir.pop_back();
+    if (dir.empty()) dir = L".";
     CreateDirectoryW(dir.c_str(), nullptr);
-    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    struct CoInitGuard {
+        HRESULT hr;
+        ~CoInitGuard() { if (SUCCEEDED(hr)) CoUninitialize(); }
+    } coGuard{ hrCo };
 
     ID3D11Device* dev = nullptr; ID3D11DeviceContext* ctx = nullptr;
     const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_0 };
@@ -93,6 +103,12 @@ int RenderLogoIcons(const wchar_t* dirArg)
         td.Format = DXGI_FORMAT_R8G8B8A8_UNORM; td.SampleDesc.Count = 1;
         td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_RENDER_TARGET;
         ID3D11Texture2D *rt = nullptr, *st = nullptr; ID3D11RenderTargetView* rtv = nullptr;
+        struct TargetGuard {
+            ID3D11RenderTargetView*& rtv;
+            ID3D11Texture2D*& rt;
+            ID3D11Texture2D*& st;
+            ~TargetGuard() { if (rtv) rtv->Release(); if (rt) rt->Release(); if (st) st->Release(); }
+        } tg{ rtv, rt, st };
         dev->CreateTexture2D(&td, nullptr, &rt);
         td.Usage = D3D11_USAGE_STAGING; td.BindFlags = 0; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
         dev->CreateTexture2D(&td, nullptr, &st);
@@ -127,13 +143,12 @@ int RenderLogoIcons(const wchar_t* dirArg)
                 const int a = (sum[3] + cnt / 2) / cnt;
                 uint8_t* o = &out[((size_t)y * N + x) * 4];
                 for (int k = 0; k < 3; ++k) {
-                    const float v = a ? (float)sum[k] / (float)cnt * 255.0f / (float)a : 0.0f;
-                    o[k == 0 ? 2 : (k == 2 ? 0 : 1)] = (uint8_t)(v > 255.0f ? 255.0f : v + 0.5f);   // RGBA -> BGRA
+                    const float v = sum[3] ? (float)sum[k] * 255.0f / (float)sum[3] : 0.0f;
+                    o[k == 0 ? 2 : (k == 2 ? 0 : 1)] = (uint8_t)(v > 255.0f ? 255.0f : (v < 0.0f ? 0.0f : v + 0.5f));   // RGBA -> BGRA
                 }
                 o[3] = (uint8_t)a;
             }
         ctx->Unmap(st, 0);
-        rtv->Release(); rt->Release(); st->Release();
 
         const std::wstring file = dir + L"\\logo-" + std::to_wstring(N) + L".png";
         if (!WritePng(file, N, N, out)) { rc = 4; break; }
@@ -147,7 +162,10 @@ int RenderLogoIcons(const wchar_t* dirArg)
 
     // Pack the PNGs into app.ico.
     std::vector<std::vector<uint8_t>> blobs;
-    for (const Img& im : icoImgs) blobs.push_back(ReadFile(im.file));
+    for (const Img& im : icoImgs) {
+        blobs.push_back(ReadFile(im.file));
+        if (blobs.back().empty()) return 5;
+    }
     std::vector<uint8_t> ico(sizeof(IconDir) + sizeof(IconEntry) * icoImgs.size());
     IconDir hdr = { 0, 1, (uint16_t)icoImgs.size() };
     std::memcpy(ico.data(), &hdr, sizeof(hdr));
@@ -161,7 +179,8 @@ int RenderLogoIcons(const wchar_t* dirArg)
     for (const auto& b : blobs) ico.insert(ico.end(), b.begin(), b.end());
     FILE* fp = _wfopen((dir + L"\\app.ico").c_str(), L"wb");
     if (!fp) return 5;
-    fwrite(ico.data(), 1, ico.size(), fp);
+    const size_t written = fwrite(ico.data(), 1, ico.size(), fp);
     fclose(fp);
+    if (written != ico.size()) return 5;
     return 0;
 }

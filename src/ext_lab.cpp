@@ -4,10 +4,18 @@
 // end with VZEROUPPER to avoid SSE/AVX transition penalties.
 #include "ext_lab.h"
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #include <intrin.h>
 #include <immintrin.h>
 #include <ammintrin.h>
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -45,18 +53,27 @@ std::vector<uint8_t> RandomBytes(size_t n, uint64_t seed)
 template <class F>
 double TimeMs(F&& f)
 {
-    using clk = std::chrono::high_resolution_clock;
+    using clk = std::chrono::steady_clock;
+    int batch = 1;
+    for (;;) {
+        uint64_t sink = 0;
+        const auto t0 = clk::now();
+        for (int i = 0; i < batch; ++i) sink ^= f();
+        const auto t1 = clk::now();
+        g_sink = sink;
+        const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        if (ms >= 15.0 || batch >= 100000) break;
+        batch = std::min(100000, batch * 2);
+    }
     double best = 1e30;
     for (int rep = 0; rep < 3; ++rep) {
+        uint64_t sink = 0;
         const auto t0 = clk::now();
-        int n = 0;
-        double ms = 0;
-        do {
-            g_sink = g_sink + f();
-            ++n;
-            ms = std::chrono::duration<double, std::milli>(clk::now() - t0).count();
-        } while (ms < 15.0 && n < 100000);
-        best = std::min(best, ms / n);
+        for (int i = 0; i < batch; ++i) sink ^= f();
+        const auto t1 = clk::now();
+        g_sink = sink;
+        const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        best = std::min(best, ms / batch);
     }
     return best;
 }
@@ -82,7 +99,12 @@ uint64_t PopSwar(uint64_t x)
 LabResult TestPopcnt()
 {
     const auto v = RandomU64(1 << 18, 1);
-    auto ref = [&] { uint64_t s = 0; for (uint64_t x : v) s += PopSwar(x); return s; };
+    auto ref = [&] {
+        uint64_t s = 0;
+#pragma loop(no_vector)
+        for (size_t i = 0; i < v.size(); ++i) s += PopSwar(v[i]);
+        return s;
+    };
     auto ext = [&] { uint64_t s = 0; for (uint64_t x : v) s += _mm_popcnt_u64(x); return s; };
     return Result(ref() == ext(), TimeMs(ref), TimeMs(ext), "Population count of 2 MB");
 }
@@ -108,7 +130,12 @@ LabResult TestLzcnt()
     auto v = RandomU64(1 << 18, 2);
     for (size_t i = 0; i < v.size(); ++i) v[i] >>= (v[i] % 65 == 64 ? 63 : v[i] % 64);   // spread of leading zeros
     v[7] = 0;
-    auto ref = [&] { uint64_t s = 0; for (uint64_t x : v) s += ClzPortable(x); return s; };
+    auto ref = [&] {
+        uint64_t s = 0;
+#pragma loop(no_vector)
+        for (size_t i = 0; i < v.size(); ++i) s += ClzPortable(v[i]);
+        return s;
+    };
     auto ext = [&] { uint64_t s = 0; for (uint64_t x : v) s += _lzcnt_u64(x); return s; };
     return Result(ref() == ext(), TimeMs(ref), TimeMs(ext), "Leading-zero count, including zero inputs");
 }
@@ -122,7 +149,12 @@ LabResult TestBmi1()
     for (size_t i = 0; i < v.size(); i += 2) v[i] &= v[i + 1] & (v[i] >> 3);   // sparse-ish bitsets
     auto ref = [&] {
         uint64_t s = 0;
-        for (uint64_t x : v) for (uint64_t b = 0; b < 64; ++b) if ((x >> b) & 1) s += b;
+#pragma loop(no_vector)
+        for (size_t i = 0; i < v.size(); ++i) {
+            const uint64_t x = v[i];
+#pragma loop(no_vector)
+            for (uint64_t b = 0; b < 64; ++b) if ((x >> b) & 1) s += b;
+        }
         return s;
     };
     auto ext = [&] {
@@ -163,7 +195,9 @@ LabResult TestBmi2()
     constexpr uint64_t EVEN = 0x5555555555555555ull, ODD = 0xAAAAAAAAAAAAAAAAull;
     auto ref = [&] {
         uint64_t s = 0;
-        for (uint64_t xy : v) {
+#pragma loop(no_vector)
+        for (size_t i = 0; i < v.size(); ++i) {
+            const uint64_t xy = v[i];
             const uint64_t m = Part1By1(xy) | (Part1By1(xy >> 32) << 1);
             s += m ^ (Compact1By1(m) + (Compact1By1(m >> 1) << 7));
         }
@@ -380,6 +414,7 @@ bool AesFips197(bool& keysMatch)
 {
     InitSbox();
     uint8_t key[16], pt[16], ct[16], rk[176];
+#pragma loop(no_vector)
     for (int i = 0; i < 16; ++i) { key[i] = (uint8_t)i; pt[i] = (uint8_t)(i * 0x11); }
     static const uint8_t expect[16] = { 0x69, 0xc4, 0xe0, 0xd8, 0x6a, 0x7b, 0x04, 0x30, 0xd8, 0xcd, 0xb7, 0x80, 0x70, 0xb4, 0xc5, 0x5a };
     AesExpandKey(key, rk);
@@ -394,7 +429,9 @@ LabResult TestAesNi()
 {
     bool keysMatch = false;
     const bool fips = AesFips197(keysMatch);
-    uint8_t key[16]; for (int i = 0; i < 16; ++i) key[i] = (uint8_t)(i * 7 + 1);
+    uint8_t key[16];
+#pragma loop(no_vector)
+    for (int i = 0; i < 16; ++i) key[i] = (uint8_t)(i * 7 + 1);
     uint8_t rk[176]; AesExpandKey(key, rk);
     __m128i rkni[11]; AesNiExpandKey(key, rkni);
     const size_t blocks = 1 << 13;   // 128 KB
@@ -411,7 +448,9 @@ LabResult TestAesNi()
 
 LabResult TestVaes()
 {
-    uint8_t key[16]; for (int i = 0; i < 16; ++i) key[i] = (uint8_t)(i * 7 + 1);
+    uint8_t key[16];
+#pragma loop(no_vector)
+    for (int i = 0; i < 16; ++i) key[i] = (uint8_t)(i * 7 + 1);
     __m128i rkni[11]; AesNiExpandKey(key, rkni);
     const size_t blocks = 1 << 14;
     const auto in = RandomBytes(blocks * 16, 9);
@@ -521,9 +560,12 @@ LabResult TestShaNi()
     Sha256((const uint8_t*)"abc", 3, h2, Sha256BlocksNi);
     const bool vecOk = std::memcmp(h1, abc, 32) == 0 && std::memcmp(h2, abc, 32) == 0;
     const auto buf = RandomBytes((1 << 18) + 13, 10);
+    Sha256(buf.data(), buf.size(), h1, Sha256BlocksRef);
+    Sha256(buf.data(), buf.size(), h2, Sha256BlocksNi);
+    const bool bufOk = std::memcmp(h1, h2, 32) == 0;
     auto ref = [&] { uint32_t h[8]; Sha256(buf.data(), buf.size(), h, Sha256BlocksRef); return (uint64_t)h[0]; };
     auto ext = [&] { uint32_t h[8]; Sha256(buf.data(), buf.size(), h, Sha256BlocksNi); return (uint64_t)h[0]; };
-    return Result(vecOk && ref() == ext(), TimeMs(ref), TimeMs(ext),
+    return Result(vecOk && bufOk, TimeMs(ref), TimeMs(ext),
                   std::string("SHA-256 of 256 KB; \"abc\" test vector ") + (vecOk ? "OK" : "FAILED"));
 }
 
@@ -600,7 +642,12 @@ LabResult TestF16c()
 LabResult TestSse4a()
 {
     const auto v = RandomU64(1 << 17, 12);
-    auto ref = [&] { uint64_t s = 0; for (uint64_t x : v) s += (x >> 13) & ((1ull << 21) - 1); return s; };
+    auto ref = [&] {
+        uint64_t s = 0;
+#pragma loop(no_vector)
+        for (size_t i = 0; i < v.size(); ++i) s += (v[i] >> 13) & ((1ull << 21) - 1);
+        return s;
+    };
     auto ext = [&] {
         uint64_t s = 0;
         for (uint64_t x : v) s += (uint64_t)_mm_cvtsi128_si64(_mm_extracti_si64(_mm_cvtsi64_si128((long long)x), 21, 13));
@@ -624,19 +671,24 @@ LabResult TestHwRandom()
         for (size_t i = 0; i < n; ++i) {
             unsigned long long v = 0;
             int tries = 0;
-            while (!(Seed ? _rdseed64_step(&v) : _rdrand64_step(&v))) { _mm_pause(); if (++tries > 1000) { allOk = false; break; } }
+            const int maxTries = Seed ? 4096 : 1000;
+            while (!(Seed ? _rdseed64_step(&v) : _rdrand64_step(&v))) {
+                _mm_pause();
+                if (++tries >= maxTries) { allOk = false; break; }
+                if (Seed && (tries & 63) == 0) SwitchToThread();
+            }
             s += (buf[i] = v);
         }
         return s;
     };
     const double e = TimeMs(ext);
     uint64_t ones = 0, same = 0;
-    for (size_t i = 0; i < n; ++i) { ones += _mm_popcnt_u64(buf[i]); if (i && buf[i] == buf[i - 1]) ++same; }
+    for (size_t i = 0; i < n; ++i) { ones += PopSwar(buf[i]); if (i && buf[i] == buf[i - 1]) ++same; }
     const double ratio = (double)ones / (n * 64.0);
     const bool ok = allOk && ratio > 0.49 && ratio < 0.51 && same == 0;
     char note[160];
     std::snprintf(note, sizeof(note), "%.0f MB/s of %s; %.2f%% ones. Baseline is a software PRNG - this is about entropy, not speed",
-                  n * 8 / (e * 1000.0), Seed ? "seed-grade entropy" : "DRBG output", ratio * 100.0);
+                  n * 8 / (std::max(e, 1e-9) * 1000.0), Seed ? "seed-grade entropy" : "DRBG output", ratio * 100.0);
     return Result(ok, TimeMs(ref), e, note);
 }
 
@@ -800,14 +852,19 @@ LabResult TestBf16()
         abh[i / 32] = _mm512_cvtne2ps_pbh(_mm512_loadu_ps(&a[i + 16]), _mm512_loadu_ps(&a[i]));
         bbh[i / 32] = _mm512_cvtne2ps_pbh(_mm512_loadu_ps(&b[i + 16]), _mm512_loadu_ps(&b[i]));
     }
+    _mm256_zeroupper();
     double refVal = 0, extVal = 0;
-    auto ref = [&] { double s = 0; for (size_t i = 0; i < n; ++i) s += ar[i] * br[i]; refVal = s; return (uint64_t)s; };
+    auto ref = [&] { double s = 0; for (size_t i = 0; i < n; ++i) s += ar[i] * br[i]; refVal = s; return std::bit_cast<uint64_t>(s); };
     auto ext = [&] {
         __m512 acc = _mm512_setzero_ps();
         for (size_t k = 0; k < n / 32; ++k) acc = _mm512_dpbf16_ps(acc, abh[k], bbh[k]);
-        extVal = _mm512_reduce_add_ps(acc);
+        alignas(64) float lanes[16];
+        _mm512_store_ps(lanes, acc);
+        double s = 0;
+        for (float lane : lanes) s += lane;
+        extVal = s;
         _mm256_zeroupper();
-        return (uint64_t)extVal;
+        return std::bit_cast<uint64_t>(extVal);
     };
     ref(); ext();
     const double err = std::fabs(refVal - extVal) / std::max(1.0, std::fabs(refVal));
@@ -836,15 +893,18 @@ LabResult TestFp16()
         for (size_t i = 0; i < n; i += 128)
             for (int k = 0; k < 4; ++k)
                 acc[k] = _mm512_fmadd_ph(_mm512_loadu_ph(&ah[i + 32 * k]), _mm512_loadu_ph(&bh[i + 32 * k]), acc[k]);
+        const __m512h sumh = _mm512_add_ph(_mm512_add_ph(acc[0], acc[1]), _mm512_add_ph(acc[2], acc[3]));
+        const __m512i sumi = _mm512_castph_si512(sumh);
+        const __m512 fsum = _mm512_add_ps(
+            _mm512_cvtph_ps(_mm512_extracti64x4_epi64(sumi, 0)),
+            _mm512_cvtph_ps(_mm512_extracti64x4_epi64(sumi, 1)));
+        alignas(64) float lanes[16];
+        _mm512_store_ps(lanes, fsum);
         float s = 0;
-        for (int k = 0; k < 4; ++k) {   // MSVC has no _mm512_reduce_add_ph: spill the 32 halves and sum
-            alignas(64) uint16_t lanes[32];
-            _mm512_store_si512(lanes, _mm512_castph_si512(acc[k]));
-            for (uint16_t hv : lanes) s += HalfToFloat(hv);
-        }
+        for (float lane : lanes) s += lane;
         extVal = s;
         _mm256_zeroupper();
-        return (uint64_t)s;
+        return (uint64_t)std::bit_cast<uint32_t>(s);
     };
     ref(); ext();
     const double err = std::fabs(refVal - extVal) / std::max(1.0, std::fabs(refVal));
@@ -863,7 +923,10 @@ LabResult TestVpopcnt()
     auto ext = [&] {
         __m512i acc = _mm512_setzero_si512();
         for (size_t i = 0; i < v.size(); i += 8) acc = _mm512_add_epi64(acc, _mm512_popcnt_epi64(_mm512_loadu_si512(&v[i])));
-        const uint64_t s = (uint64_t)_mm512_reduce_add_epi64(acc);
+        alignas(64) uint64_t lanes[8];
+        _mm512_store_si512(lanes, acc);
+        uint64_t s = 0;
+        for (uint64_t lane : lanes) s += lane;
         _mm256_zeroupper();
         return s;
     };
@@ -1006,14 +1069,27 @@ LabResult TestVbmi()
 // ---------------------------------------------------------------------------
 LabResult TestXop()
 {
-    const auto v = RandomU64(1 << 17, 30);
-    const uint32_t* w = (const uint32_t*)v.data();
-    const size_t n = v.size() * 2;
-    auto ref = [&] { uint64_t s = 0; for (size_t i = 0; i < n; ++i) s += _rotl(w[i], 7); return s; };
+    const size_t n = 1 << 18;
+    std::vector<uint32_t> w(n);
+    Rng rng(30);
+    for (size_t i = 0; i < n; i += 2) {
+        const uint64_t q = rng.next();
+        w[i] = (uint32_t)q;
+        w[i + 1] = (uint32_t)(q >> 32);
+    }
+    auto ref = [&] {
+        uint64_t s = 0;
+#pragma loop(no_vector)
+        for (size_t i = 0; i < n; ++i) s += _rotl(w[i], 7);
+        return s;
+    };
     auto ext = [&] {
         __m128i acc = _mm_setzero_si128();
-        for (size_t i = 0; i < n; i += 4) acc = _mm_add_epi64(acc, _mm_cvtepu32_epi64(_mm_roti_epi32(_mm_loadu_si128((const __m128i*)&w[i]), 7)))
-            , acc = _mm_add_epi64(acc, _mm_cvtepu32_epi64(_mm_srli_si128(_mm_roti_epi32(_mm_loadu_si128((const __m128i*)&w[i]), 7), 8)));
+        for (size_t i = 0; i < n; i += 4) {
+            const __m128i r = _mm_roti_epi32(_mm_loadu_si128((const __m128i*)&w[i]), 7);
+            acc = _mm_add_epi64(acc, _mm_cvtepu32_epi64(r));
+            acc = _mm_add_epi64(acc, _mm_cvtepu32_epi64(_mm_srli_si128(r, 8)));
+        }
         return (uint64_t)_mm_cvtsi128_si64(acc) + (uint64_t)_mm_extract_epi64(acc, 1);
     };
     return Result(ref() == ext(), TimeMs(ref), TimeMs(ext), "32-bit rotates with VPROTD - SSE/AVX2 never got a vector rotate");
@@ -1032,13 +1108,18 @@ struct alignas(64) TileConfig {
     uint16_t colsb[16] = {};
     uint8_t rows[16] = {};
 };
+static_assert(sizeof(TileConfig) == 64);
 
-void AmxConfigure()
-{
-    TileConfig cfg;
-    for (int t = 0; t < 3; ++t) { cfg.colsb[t] = 64; cfg.rows[t] = 16; }
-    _tile_loadconfig(&cfg);
-}
+struct TileScope {
+    TileScope() {
+        TileConfig cfg;
+        for (int t = 0; t < 3; ++t) { cfg.colsb[t] = 64; cfg.rows[t] = 16; }
+        _tile_loadconfig(&cfg);
+    }
+    ~TileScope() { _tile_release(); }
+    TileScope(const TileScope&) = delete;
+    TileScope& operator=(const TileScope&) = delete;
+};
 
 LabResult TestAmxInt8()
 {
@@ -1065,7 +1146,7 @@ LabResult TestAmxInt8()
         return (uint64_t)c1[7];
     };
     auto ext = [&] {
-        AmxConfigure();
+        TileScope tiles;
         for (int mb = 0; mb < M / 16; ++mb)
             for (int nb = 0; nb < N / 16; ++nb) {
                 _tile_zero(0);
@@ -1076,7 +1157,6 @@ LabResult TestAmxInt8()
                 }
                 _tile_stored(0, c2.data() + (size_t)mb * 16 * N + nb * 16, N * 4);
             }
-        _tile_release();
         return (uint64_t)c2[7];
     };
     ref(); ext();
@@ -1107,10 +1187,10 @@ LabResult TestAmxBf16()
                 for (int k = 0; k < K; ++k) s += af[m * K + k] * bf[k * N + n];
                 c1[m * N + n] = s;
             }
-        return (uint64_t)c1[3];
+        return (uint64_t)std::bit_cast<uint32_t>(c1[3]);
     };
     auto ext = [&] {
-        AmxConfigure();
+        TileScope tiles;
         for (int mb = 0; mb < M / 16; ++mb)
             for (int nb = 0; nb < N / 16; ++nb) {
                 _tile_zero(0);
@@ -1121,8 +1201,7 @@ LabResult TestAmxBf16()
                 }
                 _tile_stored(0, c2.data() + (size_t)mb * 16 * N + nb * 16, N * 4);
             }
-        _tile_release();
-        return (uint64_t)c2[3];
+        return (uint64_t)std::bit_cast<uint32_t>(c2[3]);
     };
     ref(); ext();
     double worst = 0;
@@ -1153,7 +1232,7 @@ const std::vector<LabTest> kTests = {
     { "Bit-field extract", "SSE4a",    "2007", "AMD-only EXTRQ/INSERTQ on XMM registers.", "Shift + mask",
       [](const CpuFeatures& f) { return f.sse4a; }, TestSse4a },
     { "Vector rotate",   "XOP",        "2011", "AMD Bulldozer's rich integer extension (rotates, shuffles, MACs).", "Scalar rotate",
-      [](const CpuFeatures& f) { return f.xop; }, TestXop },
+      [](const CpuFeatures& f) { return f.xop && f.sse41; }, TestXop },
     { "Carry-less multiply", "PCLMULQDQ", "2010", "GF(2) multiply for GCM and CRC folding.", "Shift-XOR loop",
       [](const CpuFeatures& f) { return f.pclmul && f.sse41; }, TestPclmul },
     { "AES-128",         "AES-NI",     "2010", "One AES round per instruction.", "Software AES",
@@ -1169,29 +1248,29 @@ const std::vector<LabTest> kTests = {
     { "Wide AES",        "VAES",       "2019", "AES rounds on 2 (ymm) or 4 (zmm) blocks per instruction.", "AES-NI",
       [](const CpuFeatures& f) { return f.vaes && f.aes && f.avx2; }, TestVaes },
     { "Wide CLMUL",      "VPCLMULQDQ", "2019", "Carry-less multiply on ymm/zmm.", "PCLMULQDQ",
-      [](const CpuFeatures& f) { return f.vpclmul && f.pclmul && f.avx2; }, TestVpclmul },
+      [](const CpuFeatures& f) { return f.vpclmul && f.pclmul && f.avx2 && f.sse41; }, TestVpclmul },
     { "Bit reverse",     "GFNI",       "2019", "Galois-field affine transforms: any 8x8 bit matrix per byte.", "Lookup table",
       [](const CpuFeatures& f) { return f.gfni && f.sse41; }, TestGfni },
     { "Int8 dot product", "AVX-VNNI",  "2021", "VEX-encoded VPDPBUSD for CPUs without AVX-512 (Alder/Raptor Lake, Zen 5).", "Scalar loop",
       [](const CpuFeatures& f) { return f.avxVnni && f.avx2; }, TestAvxVnni },
     { "Int8 dot product", "AVX512-VNNI", "2019", "uint8 x int8 multiply-accumulate for inference.", "Scalar loop",
-      [](const CpuFeatures& f) { return f.avx512vnni && f.avx512bw; }, TestAvx512Vnni },
+      [](const CpuFeatures& f) { return f.avx512vnni && f.avx512bw && f.avx512f; }, TestAvx512Vnni },
     { "BF16 dot product", "AVX512-BF16", "2020", "bfloat16 pair dot products into FP32.", "FP32 on rounded inputs",
       [](const CpuFeatures& f) { return f.avx512bf16 && f.avx512f; }, TestBf16 },
     { "FP16 arithmetic", "AVX512-FP16", "2023", "Native half-precision maths, 32 lanes per zmm.", "FP32/FP64 loop",
-      [](const CpuFeatures& f) { return f.avx512fp16 && f.avx512bw; }, TestFp16 },
+      [](const CpuFeatures& f) { return f.avx512fp16 && f.avx512bw && f.avx512f; }, TestFp16 },
     { "Vector popcount", "VPOPCNTDQ",  "2017", "Popcount on every 32/64-bit lane.", "Scalar POPCNT",
-      [](const CpuFeatures& f) { return f.avx512vpopcntdq; }, TestVpopcnt },
+      [](const CpuFeatures& f) { return f.avx512vpopcntdq && f.avx512f && f.popcnt; }, TestVpopcnt },
     { "Byte popcount",   "BITALG",     "2019", "Popcount on every byte/word lane.", "SWAR per byte",
-      [](const CpuFeatures& f) { return f.avx512bitalg && f.avx512bw; }, TestBitalg },
+      [](const CpuFeatures& f) { return f.avx512bitalg && f.avx512bw && f.avx512f; }, TestBitalg },
     { "Stream compaction", "AVX-512F", "2017", "VPCOMPRESSD packs selected lanes together.", "Branchless scalar",
-      [](const CpuFeatures& f) { return f.avx512f; }, TestCompress },
+      [](const CpuFeatures& f) { return f.avx512f && f.popcnt; }, TestCompress },
     { "Conflict detection", "AVX-512CD", "2017", "Finds duplicate keys within a vector.", "Nested compare loop",
-      [](const CpuFeatures& f) { return f.avx512cd; }, TestConflict },
+      [](const CpuFeatures& f) { return f.avx512cd && f.avx512f; }, TestConflict },
     { "52-bit MAC",      "AVX512-IFMA", "2018", "52-bit integer multiply-add using the FP multipliers.", "_umul128",
-      [](const CpuFeatures& f) { return f.avx512ifma; }, TestIfma },
+      [](const CpuFeatures& f) { return f.avx512ifma && f.avx512f; }, TestIfma },
     { "Byte permute",    "AVX512-VBMI", "2018", "Any-to-any byte shuffle across 64 bytes.", "Table lookup",
-      [](const CpuFeatures& f) { return f.avx512vbmi; }, TestVbmi },
+      [](const CpuFeatures& f) { return f.avx512vbmi && f.avx512bw && f.avx512f; }, TestVbmi },
     { "Int8 tile GEMM",  "AMX-INT8",   "2023", "Tile registers + a matrix-multiply unit: 16x16x64 int8 MACs per instruction.", "Triple loop",
       [](const CpuFeatures& f) { return f.amxTile && f.amxInt8; }, TestAmxInt8 },
     { "BF16 tile GEMM",  "AMX-BF16",   "2023", "Tile matrix multiply on bfloat16 pairs into FP32.", "Triple loop (FP32)",

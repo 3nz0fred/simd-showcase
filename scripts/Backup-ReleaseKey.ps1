@@ -13,36 +13,53 @@
   The DPAPI-protected key. Default: $env:USERPROFILE\.simd-showcase\release-signing.key
 .PARAMETER OutFile
   Where to write the backup. Default: release-signing.key.backup next to the key.
+.PARAMETER Force
+  Overwrite an existing backup file.
 #>
 [CmdletBinding()]
 param(
     [string]$KeyPath = (Join-Path $env:USERPROFILE '.simd-showcase\release-signing.key'),
     [string]$OutFile,
+    [switch]$Force,
     [securestring]$Passphrase   # for scripted tests; normally omitted so you're prompted
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Security
 if (-not (Test-Path -LiteralPath $KeyPath)) { throw "No key at $KeyPath (run New-ReleaseKey.ps1 first)" }
 if (-not $OutFile) { $OutFile = "$KeyPath.backup" }
+if ((Test-Path -LiteralPath $OutFile) -and -not $Force) { throw "Backup file already exists: $OutFile (use -Force to overwrite)" }
 
 function Read-Passphrase([string]$prompt) {
     $s = if ($Passphrase) { $Passphrase } else { Read-Host -Prompt $prompt -AsSecureString }
-    $b = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($s)
-    try { return [Text.Encoding]::UTF8.GetBytes([Runtime.InteropServices.Marshal]::PtrToStringBSTR($b)) }
-    finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($b) }
+    $charLen = $s.Length
+    $b = [Runtime.InteropServices.Marshal]::SecureStringToGlobalAllocUnicode($s)
+    $chars = New-Object char[] $charLen
+    try {
+        if ($charLen -gt 0) {
+            [Runtime.InteropServices.Marshal]::Copy($b, $chars, 0, $charLen)
+        }
+        $bytes = [Text.Encoding]::UTF8.GetBytes($chars)
+        return @{ Bytes = $bytes; CharLen = $charLen }
+    } finally {
+        [Array]::Clear($chars, 0, $chars.Length)
+        [Runtime.InteropServices.Marshal]::ZeroFreeGlobalAllocUnicode($b)
+    }
 }
 
-$p1 = Read-Passphrase 'Backup passphrase (12+ characters)'
-$p2 = Read-Passphrase 'Repeat passphrase'
-if ($p1.Length -lt 12) { throw 'Passphrase too short: use at least 12 characters.' }
-if (-not [Linq.Enumerable]::SequenceEqual([byte[]]$p1, [byte[]]$p2)) { throw 'Passphrases do not match.' }
-
-$priv = [Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($KeyPath),
-            [Text.Encoding]::UTF8.GetBytes('simd-showcase-release-key'), 'CurrentUser')
+$p1 = $null; $p2 = $null; $priv = $null; $aesKey = $null
 try {
+    $r1 = Read-Passphrase 'Backup passphrase (12+ characters)'
+    $p1 = [byte[]]$r1.Bytes
+    $r2 = Read-Passphrase 'Repeat passphrase'
+    $p2 = [byte[]]$r2.Bytes
+    if ($r1.CharLen -lt 12) { throw 'Passphrase too short: use at least 12 characters.' }
+    if (-not [Linq.Enumerable]::SequenceEqual($p1, $p2)) { throw 'Passphrases do not match.' }
+
+    $priv = [Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($KeyPath),
+                [Text.Encoding]::UTF8.GetBytes('simd-showcase-release-key'), 'CurrentUser')
     $salt  = [Security.Cryptography.RandomNumberGenerator]::GetBytes(16)
     $nonce = [Security.Cryptography.RandomNumberGenerator]::GetBytes(12)
-    $aesKey = [Security.Cryptography.Rfc2898DeriveBytes]::Pbkdf2([byte[]]$p1, $salt, 600000,
+    $aesKey = [Security.Cryptography.Rfc2898DeriveBytes]::Pbkdf2($p1, $salt, 600000,
                   [Security.Cryptography.HashAlgorithmName]::SHA256, 32)
     $ct  = New-Object byte[] $priv.Length
     $tag = New-Object byte[] 16
@@ -52,7 +69,9 @@ try {
     $out = [byte[]]([Text.Encoding]::ASCII.GetBytes('SSRK1') + $salt + $nonce + $tag + $ct)
     [IO.File]::WriteAllBytes($OutFile, $out)
 } finally {
-    [Array]::Clear($priv, 0, $priv.Length); [Array]::Clear($p1, 0, $p1.Length); [Array]::Clear($p2, 0, $p2.Length)
+    if ($priv)   { [Array]::Clear($priv, 0, $priv.Length) }
+    if ($p1)     { [Array]::Clear($p1, 0, $p1.Length) }
+    if ($p2)     { [Array]::Clear($p2, 0, $p2.Length) }
     if ($aesKey) { [Array]::Clear($aesKey, 0, $aesKey.Length) }
 }
 Write-Host "Backup written: $OutFile"

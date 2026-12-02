@@ -30,7 +30,7 @@ void run(const FractalParams& p, int x0, int y0, int w, int h, uint16_t* iters)
                 for (int u = 0; u < U; ++u) {
                     if (!alive[u]) continue;
                     const __m128d sq = _mm_mul_pd(z[u], z[u]);            // [zr^2, zi^2]
-                    if (_mm_cvtsd_f64(_mm_hadd_pd(sq, sq)) > 4.0) { alive[u] = false; continue; }
+                    if (!(_mm_cvtsd_f64(_mm_hadd_pd(sq, sq)) <= 4.0)) { alive[u] = false; continue; }
                     ++cnt[u];
                     any = true;
                     const __m128d re = _mm_movedup_pd(z[u]);              // [zr, zr]

@@ -144,13 +144,6 @@ Poly ClipConvex(const Poly& subj, const Poly& clip)
     return out;
 }
 
-void FillConvexGrad(ImDrawList* dl, const Poly& p, ImU32 (*colorAt)(ImVec2, const void*), const void* ctx)
-{
-    if (p.size() < 3) return;
-    const ImVec2 c = Centroid(p);
-    Fan(dl, p, c, colorAt(c, ctx), [&](ImVec2 q) { return colorAt(q, ctx); });
-}
-
 struct Fractal {
     ImVec2 origin;   // pixel position of the unit (cxu, 0)
     float cxu, sc;   // x of the unit shown at origin, pixels per unit
@@ -176,8 +169,9 @@ void DrawSilhouette(ImDrawList* dl, const Fractal& f, ImU32 lc, bool rich, float
     auto disc = [&](float ux, float uy, float ur, int n) {
         const ImVec2 c = f.P(ux, uy);
         const float r = ur * f.sc;
-        shape(Circle(c, r, n), ImVec2(c.x - r * 0.3f, c.y - r * 0.3f));
-        Ring(dl, Circle(c, r, n), 0, 0, 0, 1.0f, [&](ImVec2) { return lo; });
+        const Poly p = Circle(c, r, n);
+        shape(p, ImVec2(c.x - r * 0.3f, c.y - r * 0.3f));
+        Ring(dl, p, 0, 0, 0, 1.0f, [&](ImVec2) { return lo; });
     };
     disc(-1.0f, 0, 0.25f, std::max(24, segs / 2));
     if (rich) {
@@ -197,6 +191,7 @@ float AppLogoDetailForPixels(float px) { return Sat((px - 16.0f) / 48.0f); }
 
 void DrawAppLogo(ImDrawList* dl, ImVec2 c, float S, float time, float detail)
 {
+    if (S <= 0.0f) return;
     detail = Sat(detail);
     const bool anim = time > 0.0f;
     const bool rich = detail >= 0.6f;
@@ -308,9 +303,7 @@ void DrawAppLogo(ImDrawList* dl, ImVec2 c, float S, float time, float detail)
                 if (clipped.size() < 3) return;
                 auto ca = [&](ImVec2 q) {
                     const float u = (q.x - c.x) + slant * (q.y - c.y);
-                    const float t = Sat((u - s) / w);   // -> 0 at s-w side
                     const float a = rising ? 1.0f + (u - s) / w : 1.0f - (u - s) / w;
-                    (void)t;
                     return Rgb(235, 245, 255, (int)(255 * peak * Sat(a)));
                 };
                 Fan(dl, clipped, Centroid(clipped), ca(Centroid(clipped)), ca);
@@ -340,8 +333,10 @@ void DrawAppLogo(ImDrawList* dl, ImVec2 c, float S, float time, float detail)
         const ImVec2 p(c.x + 0.325f * S, c.y - 0.325f * S);
         const float L = 0.075f * S * tw, th = 0.011f * S;
         const ImU32 wc = Rgb(255, 255, 255, (int)(235 * a));
-        dl->AddConvexPolyFilled(std::vector<ImVec2>{ ImVec2(p.x - L, p.y), ImVec2(p.x, p.y - th), ImVec2(p.x + L, p.y), ImVec2(p.x, p.y + th) }.data(), 4, wc);
-        dl->AddConvexPolyFilled(std::vector<ImVec2>{ ImVec2(p.x, p.y - L), ImVec2(p.x + th, p.y), ImVec2(p.x, p.y + L), ImVec2(p.x - th, p.y) }.data(), 4, wc);
+        const ImVec2 qh[4] = { ImVec2(p.x - L, p.y), ImVec2(p.x, p.y - th), ImVec2(p.x + L, p.y), ImVec2(p.x, p.y + th) };
+        const ImVec2 qv[4] = { ImVec2(p.x, p.y - L), ImVec2(p.x + th, p.y), ImVec2(p.x, p.y + L), ImVec2(p.x - th, p.y) };
+        dl->AddConvexPolyFilled(qh, 4, wc);
+        dl->AddConvexPolyFilled(qv, 4, wc);
         const Poly halo = Circle(p, L * 0.8f, 20);
         Fan(dl, halo, p, Rgb(190, 235, 255, (int)(110 * a)), [&](ImVec2) { return Rgb(190, 235, 255, 0); });
     }

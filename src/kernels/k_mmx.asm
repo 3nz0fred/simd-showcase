@@ -14,7 +14,7 @@
 ; Q3.12 only resolves 1/4096, so the image turns blocky as soon as you zoom:
 ; that is the point - it shows why the industry moved to floating point SIMD.
 
-.data
+.const
 ALIGN 8
 conj_w  dw 1, -1, 1, -1
 four24  dd 04000000h, 04000000h          ; 4.0 in Q.24
@@ -30,7 +30,7 @@ mmx_mandel_pair PROC
     pcmpeqd mm3, mm3                      ; active mask = all ones
     pxor    mm4, mm4                      ; counts = 0
     test    edx, edx
-    jz      done
+    jle     done
 
 iter_loop:
     ; escape test on the current z

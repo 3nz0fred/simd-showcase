@@ -72,13 +72,17 @@ using hipModule_t = ihipModule_t*; using hipFunction_t = ihipModuleSymbol_t*;
 using hipStream_t = ihipStream_t*; using hipEvent_t = ihipEvent_t*;
 using hiprtcProgram = _hiprtcProgram*;
 constexpr hipError_t hipSuccess = 0;
+constexpr hipError_t hipErrorNotReady = 600;
 constexpr hiprtcResult HIPRTC_SUCCESS = 0;
+constexpr int kHipDeviceAttributeIntegrated = 16;          // hipDeviceAttributeIntegrated
+constexpr int kHipDeviceAttributeMultiprocessorCount = 63; // hipDeviceAttributeMultiprocessorCount
 
 struct HipApi {
     hipError_t (__cdecl* hipInit)(unsigned);
     hipError_t (__cdecl* hipGetDeviceCount)(int*);
     hipError_t (__cdecl* hipDeviceGet)(hipDevice_t*, int);
     hipError_t (__cdecl* hipDeviceGetName)(char*, int, hipDevice_t);
+    hipError_t (__cdecl* hipDeviceGetAttribute)(int*, int, int);
     hipError_t (__cdecl* hipSetDevice)(int);
     hipError_t (__cdecl* hipModuleLoadData)(hipModule_t*, const void*);
     hipError_t (__cdecl* hipModuleUnload)(hipModule_t);
@@ -167,7 +171,7 @@ public:
 
     bool Begin(double cx, double cy, double scale, int w, int h, int maxIter, bool fp64) override
     {
-        if (!ok_ || busy_) return false;
+        if (!ok_ || busy_ || w <= 0 || h <= 0) return false;
         if (fp64 && !fnD_) return false;
         api_.hipSetDevice(devIndex_);
         const size_t bytes = (size_t)w * h * 4;
@@ -175,8 +179,15 @@ public:
             if (dOut_) api_.hipFree(dOut_);
             if (hOut_) api_.hipHostFree(hOut_);
             dOut_ = nullptr; hOut_ = nullptr; capacity_ = 0;
-            if (api_.hipMalloc(&dOut_, bytes) != hipSuccess || api_.hipHostMalloc(&hOut_, bytes, 0) != hipSuccess) {
-                error_ = "HIP allocation failed";
+            if (api_.hipMalloc(&dOut_, bytes) != hipSuccess) {
+                dOut_ = nullptr;
+                error_ = "HIP device allocation failed";
+                return false;
+            }
+            if (api_.hipHostMalloc(&hOut_, bytes, 0) != hipSuccess) {
+                api_.hipFree(dOut_);
+                dOut_ = nullptr; hOut_ = nullptr;
+                error_ = "HIP host allocation failed";
                 return false;
             }
             capacity_ = bytes;
@@ -190,7 +201,12 @@ public:
                                                         stream_, fp64 ? argsD : argsF, nullptr);
         if (r != hipSuccess) { error_ = "hipModuleLaunchKernel failed (" + std::to_string(r) + ")"; return false; }
         api_.hipEventRecord(evStop_, stream_);
-        api_.hipMemcpyDtoHAsync(hOut_, dOut_, bytes, stream_);
+        const hipError_t cr = api_.hipMemcpyDtoHAsync(hOut_, dOut_, bytes, stream_);
+        if (cr != hipSuccess) {
+            api_.hipStreamSynchronize(stream_);
+            error_ = "hipMemcpyDtoHAsync failed (" + std::to_string(cr) + ")";
+            return false;
+        }
         api_.hipEventRecord(evDone_, stream_);
         busy_ = true;
         return true;
@@ -200,11 +216,16 @@ public:
     {
         if (!busy_) return false;
         api_.hipSetDevice(devIndex_);
-        if (api_.hipEventQuery(evDone_) != hipSuccess) return false;
+        const hipError_t qr = api_.hipEventQuery(evDone_);
+        if (qr == hipErrorNotReady) return false;
         busy_ = false;
+        if (qr != hipSuccess) {
+            error_ = "HIP job failed (hipEventQuery " + std::to_string(qr) + ")";
+            counts = nullptr;
+            return true;
+        }
         float ms = 0;
-        api_.hipEventElapsedTime(&ms, evStart_, evStop_);
-        kernelMs = ms;
+        kernelMs = (api_.hipEventElapsedTime(&ms, evStart_, evStop_) == hipSuccess) ? (double)ms : 0.0;
         counts = (const uint32_t*)hOut_;
         return true;
     }
@@ -337,9 +358,25 @@ private:
               Load(rtcLib_, rtc_.hiprtcDestroyProgram, "hiprtcDestroyProgram")))
             return false;
 
+        api_.hipDeviceGetAttribute = reinterpret_cast<decltype(api_.hipDeviceGetAttribute)>(GetProcAddress(lib_, "hipDeviceGetAttribute"));
+
         if (api_.hipInit(0) != hipSuccess) { error_ = "hipInit failed"; return false; }
         int count = 0;
         if (api_.hipGetDeviceCount(&count) != hipSuccess || count <= 0) { error_ = "No AMD HIP device"; return false; }
+        devIndex_ = 0;
+        if (count > 1 && api_.hipDeviceGetAttribute) {
+            bool bestDiscrete = false;
+            int bestMp = -1;
+            for (int i = 0; i < count; ++i) {
+                int integrated = 0, mp = 0;
+                api_.hipDeviceGetAttribute(&integrated, kHipDeviceAttributeIntegrated, i);
+                api_.hipDeviceGetAttribute(&mp, kHipDeviceAttributeMultiprocessorCount, i);
+                const bool discrete = (integrated == 0);
+                if (i == 0 || (discrete != bestDiscrete ? discrete : mp > bestMp)) {
+                    devIndex_ = i; bestDiscrete = discrete; bestMp = mp;
+                }
+            }
+        }
         hipDevice_t dev = 0;
         if (api_.hipDeviceGet(&dev, devIndex_) != hipSuccess) { error_ = "No AMD HIP device"; return false; }
         char name[256] = {};
@@ -365,6 +402,8 @@ private:
             error_ = "hipModuleLoadData failed";
             return false;
         }
+        code_.clear();
+        code_.shrink_to_fit();
         if (api_.hipModuleGetFunction(&fnF_, module_, "mandel_f32") != hipSuccess) { fnF_ = nullptr; error_ = "Kernel not found"; return false; }
         if (api_.hipModuleGetFunction(&fnD_, module_, "mandel_f64") != hipSuccess) fnD_ = nullptr;
         if (api_.hipStreamCreate(&stream_) != hipSuccess) stream_ = nullptr;

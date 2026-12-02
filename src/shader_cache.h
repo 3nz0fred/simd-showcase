@@ -16,6 +16,7 @@ namespace ShaderCache {
 
 void SetEnabled(bool on);   // --nocache turns the cache off entirely (no reads, no writes)
 bool Enabled();
+std::wstring Directory();
 
 uint64_t Hash64(const void* data, size_t bytes, uint64_t seed = 14695981039346656037ull);   // FNV-1a
 inline uint64_t Hash64(std::string_view s, uint64_t seed = 14695981039346656037ull) { return Hash64(s.data(), s.size(), seed); }

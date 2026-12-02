@@ -8,7 +8,7 @@
 #include <windows.h>
 #include <d3d10.h>
 #include <d3dcompiler.h>
-#include <dxgi.h>
+#include <dxgi1_6.h>
 #include <cstring>
 #include <vector>
 
@@ -57,6 +57,10 @@ public:
     D3D10Backend() { ok_ = Init(); }
     ~D3D10Backend() override
     {
+        if (ctx_) {
+            ctx_->ClearState();
+            ctx_->Flush();
+        }
         ReleaseTargets();
         Rel(qDisjoint_); Rel(qStart_); Rel(qEnd_);
         Rel(cb_); Rel(rs_); Rel(ps_); Rel(vs_);
@@ -106,13 +110,24 @@ public:
     {
         if (!busy_) return false;
         D3D10_QUERY_DATA_TIMESTAMP_DISJOINT dj = {};
-        if (qDisjoint_->GetData(&dj, sizeof(dj), D3D10_ASYNC_GETDATA_DONOTFLUSH) != S_OK) return false;
+        const HRESULT qhr = qDisjoint_->GetData(&dj, sizeof(dj), D3D10_ASYNC_GETDATA_DONOTFLUSH);
+        if (qhr == S_FALSE) return false;
+        if (FAILED(qhr)) {
+            busy_ = false;
+            error_ = "D3D10 device removed";
+            counts = nullptr;
+            return true;
+        }
 
         D3D10_MAPPED_TEXTURE2D m = {};
         const HRESULT hr = staging_->Map(0, D3D10_MAP_READ, D3D10_MAP_FLAG_DO_NOT_WAIT, &m);
         if (hr == DXGI_ERROR_WAS_STILL_DRAWING) return false;
         busy_ = false;
-        if (FAILED(hr)) { error_ = "Map staging failed"; return false; }
+        if (FAILED(hr)) {
+            error_ = "Map staging failed";
+            counts = nullptr;
+            return true;
+        }
 
         host_.resize((size_t)w_ * h_);
         for (int y = 0; y < h_; ++y)
@@ -123,7 +138,8 @@ public:
         kernelMs = 0.0;
         if (!dj.Disjoint && dj.Frequency &&
             qStart_->GetData(&t0, sizeof(t0), D3D10_ASYNC_GETDATA_DONOTFLUSH) == S_OK &&
-            qEnd_->GetData(&t1, sizeof(t1), D3D10_ASYNC_GETDATA_DONOTFLUSH) == S_OK)
+            qEnd_->GetData(&t1, sizeof(t1), D3D10_ASYNC_GETDATA_DONOTFLUSH) == S_OK &&
+            t1 >= t0)
             kernelMs = double(t1 - t0) * 1000.0 / double(dj.Frequency);
         counts = host_.data();
         return true;
@@ -134,8 +150,26 @@ private:
 
     bool Init()
     {
-        const HRESULT hr = D3D10CreateDevice(nullptr, D3D10_DRIVER_TYPE_HARDWARE, nullptr, 0, D3D10_SDK_VERSION, &ctx_);
-        if (FAILED(hr) || !ctx_) return Fail("No D3D10 hardware device");
+        IDXGIFactory6* factory = nullptr;
+        if (SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)))) {
+            IDXGIAdapter1* adapter = nullptr;
+            for (UINT i = 0; factory->EnumAdapterByGpuPreference(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter)) != DXGI_ERROR_NOT_FOUND; ++i) {
+                DXGI_ADAPTER_DESC1 d = {};
+                adapter->GetDesc1(&d);
+                if (!(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) &&
+                    SUCCEEDED(D3D10CreateDevice(adapter, D3D10_DRIVER_TYPE_HARDWARE, nullptr, 0, D3D10_SDK_VERSION, &ctx_))) {
+                    adapter->Release();
+                    break;
+                }
+                adapter->Release();
+                adapter = nullptr;
+            }
+            factory->Release();
+        }
+        if (!ctx_) {
+            const HRESULT hr = D3D10CreateDevice(nullptr, D3D10_DRIVER_TYPE_HARDWARE, nullptr, 0, D3D10_SDK_VERSION, &ctx_);
+            if (FAILED(hr) || !ctx_) return Fail("No D3D10 hardware device");
+        }
 
         IDXGIDevice* dxgi = nullptr;
         if (SUCCEEDED(ctx_->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgi))) {
@@ -183,9 +217,8 @@ private:
     ID3DBlob* Compile(const char* entry, const char* profile)
     {
         ID3DBlob* code = nullptr; ID3DBlob* err = nullptr;
-        // Skip FXC's optimiser: it has miscompiled loops in this project before.
         if (FAILED(ShaderCache::CompileHlsl(kShader10, std::strlen(kShader10), "mandel10.hlsl", entry, profile,
-                              D3DCOMPILE_SKIP_OPTIMIZATION | D3DCOMPILE_IEEE_STRICTNESS, &code, &err))) {
+                              D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_IEEE_STRICTNESS, &code, &err))) {
             if (err) { error_ = (const char*)err->GetBufferPointer(); OutputDebugStringA(error_.c_str()); err->Release(); }
             return nullptr;
         }

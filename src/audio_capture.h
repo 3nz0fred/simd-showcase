@@ -1,5 +1,6 @@
 #pragma once
 #include <atomic>
+#include <condition_variable>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -40,8 +41,8 @@ private:
     std::string name_ = "System output (default)";
     std::string error_;
     std::thread th_;
+    std::condition_variable initCv_;
     std::atomic<bool> stop_{false};
-    std::atomic<bool> running_{false};
     std::atomic<bool> initOk_{false};
     std::atomic<bool> initDone_{false};
     std::atomic<long long> lastAudioMs_{-1000000};

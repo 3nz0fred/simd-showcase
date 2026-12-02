@@ -407,7 +407,6 @@ std::string BuildLowPrecisionPtx(GpuPrecision p, const PtxTarget& t)
                 "shl.b32 %r16, %mg, 16;\n    mov.b32 %f11, %r16;\n    and.b32 %r16, %mg, 0xFFFF0000;\n    mov.b32 %f12, %r16;");
             ReplaceAll(body, "MONEBITS", "0xBF80BF80");
             ReplaceAll(body, "ONEBITS", "0x3F803F80");
-            ReplaceAll(body, "MONEBITS", "0xBF80BF80");
             ReplaceAll(body, "NZEROBITS", "0x80008000");
         } else {
             ReplaceAll(body, "PACKCOORDS",
@@ -417,7 +416,6 @@ std::string BuildLowPrecisionPtx(GpuPrecision p, const PtxTarget& t)
                 "mov.b32 {%hl,%hh}, %mg;\n    cvt.f32.f16 %f11, %hl;\n    cvt.f32.f16 %f12, %hh;");
             ReplaceAll(body, "MONEBITS", "0xBC00BC00");
             ReplaceAll(body, "ONEBITS", "0x3C003C00");
-            ReplaceAll(body, "MONEBITS", "0xBC00BC00");
             ReplaceAll(body, "NZEROBITS", "0x80008000");
         }
         return head + body;
@@ -440,7 +438,7 @@ std::vector<PtxTarget> TargetsFor(GpuPrecision p)
 {
     switch (p) {
     case GpuPrecision::FP16: return { {"7.0", "sm_53"}, {"7.0", "sm_70"}, {"8.0", "sm_80"}, {"8.7", "sm_120"} };
-    case GpuPrecision::BF16: return { {"7.8", "sm_90"}, {"7.0", "sm_80"}, {"8.7", "sm_120"} };
+    case GpuPrecision::BF16: return { {"7.0", "sm_80"}, {"7.8", "sm_90"}, {"8.7", "sm_120"} };
     case GpuPrecision::FP8:  return { {"7.8", "sm_89"}, {"8.7", "sm_120"}, {"8.7", "sm_120a"}, {"8.6", "sm_120a"} };
     default:                 return { {"8.7", "sm_120a"}, {"8.6", "sm_120a"}, {"8.8", "sm_120a"},
                                       {"8.7", "sm_100a"}, {"8.6", "sm_100a"}, {"8.8", "sm_100a"} };
@@ -501,9 +499,10 @@ public:
             if (stream_) api_.cuStreamDestroy(stream_);
             if (module_) api_.cuModuleUnload(module_);
             for (CUmodule m : lpMod_) if (m) api_.cuModuleUnload(m);
+            api_.cuCtxSetCurrent(nullptr);
             api_.cuDevicePrimaryCtxRelease(dev_);
         }
-        FreeLibrary(lib_);
+        // nvcuda.dll is loaded once per process via LoadNvCudaOnce() and deliberately kept loaded.
     }
 
     bool Ok() const override { return ok_; }
@@ -534,15 +533,22 @@ public:
 
     bool BeginImpl(double cx, double cy, double scale, int w, int h, int maxIter, bool fp64, GpuPrecision lp)
     {
-        if (!ok_ || busy_) return false;
+        if (!ok_ || busy_ || w <= 0 || h <= 0) return false;
         api_.cuCtxSetCurrent(ctx_);
         const size_t bytes = (size_t)w * h * 4;
         if (bytes > capacity_) {
             if (dOut_) api_.cuMemFree(dOut_);
             if (hOut_) api_.cuMemFreeHost(hOut_);
             dOut_ = 0; hOut_ = nullptr; capacity_ = 0;
-            if (api_.cuMemAlloc(&dOut_, bytes) != CUDA_SUCCESS || api_.cuMemAllocHost(&hOut_, bytes) != CUDA_SUCCESS) {
-                error_ = "CUDA allocation failed";
+            if (api_.cuMemAlloc(&dOut_, bytes) != CUDA_SUCCESS) {
+                dOut_ = 0;
+                error_ = "CUDA device allocation failed";
+                return false;
+            }
+            if (api_.cuMemAllocHost(&hOut_, bytes) != CUDA_SUCCESS) {
+                api_.cuMemFree(dOut_);
+                dOut_ = 0; hOut_ = nullptr;
+                error_ = "CUDA host allocation failed";
                 return false;
             }
             capacity_ = bytes;
@@ -553,19 +559,24 @@ public:
         void* argsD[] = { &dOut_, &cx, &cy, &scale, &uw, &uh, &ui };
         CUfunction fn = fp64 ? fnD_ : fnF_;
         unsigned gridX = (w + 15) / 16;
-        if (lp != GpuPrecision::FP32 && lp != GpuPrecision::FP64) {
+        const bool isLowPrec = lp >= GpuPrecision::FP16;
+        if (isLowPrec) {
             fn = lpFn_[(int)lp];
             if (lp == GpuPrecision::FP16 || lp == GpuPrecision::BF16) gridX = ((w + 1) / 2 + 15) / 16;  // 2 pixels/thread
+            // Sentinel fill for low-precision kernels: any pixel never written (e.g. an odd-width tail) reads back as 0xFFFFFFFF.
+            api_.cuMemsetD32Async(dOut_, 0xFFFFFFFFu, (size_t)w * h, stream_);
         }
-        // Sentinel fill: a pixel a kernel never writes (e.g. an odd-width tail) reads back as 0xFFFFFFFF, not stale data.
-        api_.cuMemsetD32Async(dOut_, 0xFFFFFFFFu, (size_t)w * h, stream_);
         api_.cuEventRecord(evStart_, stream_);
         const CUresult r = api_.cuLaunchKernel(fn, gridX, (h + 15) / 16, 1, 16, 16, 1, 0, stream_,
                                                fp64 ? argsD : argsF, nullptr);
         if (r != CUDA_SUCCESS) { error_ = "cuLaunchKernel failed (" + std::to_string(r) + ")"; return false; }
         api_.cuEventRecord(evStop_, stream_);
         const CUresult cr = api_.cuMemcpyDtoHAsync(hOut_, dOut_, bytes, stream_);
-        if (cr != CUDA_SUCCESS) { error_ = "cuMemcpyDtoHAsync failed (" + std::to_string(cr) + ")"; return false; }
+        if (cr != CUDA_SUCCESS) {
+            api_.cuStreamSynchronize(stream_);
+            error_ = "cuMemcpyDtoHAsync failed (" + std::to_string(cr) + ")";
+            return false;
+        }
         api_.cuEventRecord(evDone_, stream_);
         busy_ = true;
         return true;
@@ -585,8 +596,7 @@ public:
             return true;
         }
         float ms = 0;
-        api_.cuEventElapsedTime(&ms, evStart_, evStop_);
-        kernelMs = ms;
+        kernelMs = (api_.cuEventElapsedTime(&ms, evStart_, evStop_) == CUDA_SUCCESS) ? (double)ms : 0.0;
         counts = (const uint32_t*)hOut_;
         return true;
     }
@@ -601,7 +611,7 @@ private:
 
     bool Init()
     {
-        lib_ = LoadLibraryW(L"nvcuda.dll");
+        lib_ = LoadNvCudaOnce();
         if (!lib_) { error_ = "No NVIDIA driver (nvcuda.dll not found)"; return false; }
         if (!(Load(api_.cuInit, "cuInit") && Load(api_.cuDeviceGet, "cuDeviceGet") &&
               Load(api_.cuDeviceGetName, "cuDeviceGetName") &&
@@ -637,7 +647,7 @@ private:
         }
         if (api_.cuModuleGetFunction(&fnF_, module_, "mandel_f32") != CUDA_SUCCESS ||
             api_.cuModuleGetFunction(&fnD_, module_, "mandel_f64") != CUDA_SUCCESS) { error_ = "Kernel not found"; return false; }
-        api_.cuStreamCreate(&stream_, 0);
+        api_.cuStreamCreate(&stream_, 1 /*CU_STREAM_NON_BLOCKING*/);
         api_.cuEventCreate(&evStart_, 0);
         api_.cuEventCreate(&evStop_, 0);
         api_.cuEventCreate(&evDone_, 0);

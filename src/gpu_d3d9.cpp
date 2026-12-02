@@ -10,6 +10,7 @@
 #include <d3d9.h>
 #include <d3dcompiler.h>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <vector>
 
@@ -105,19 +106,19 @@ public:
         dev_->SetPixelShaderConstantF(1, p1, 1);
 
         cpuStart_ = std::chrono::steady_clock::now();
+        if (FAILED(dev_->BeginScene())) { error_ = "BeginScene failed"; return false; }
         if (useTs_) {
             qDisjoint_->Issue(D3DISSUE_BEGIN);
             qStart_->Issue(D3DISSUE_END);
         }
-        if (FAILED(dev_->BeginScene())) { error_ = "BeginScene failed"; return false; }
         const HRESULT hr = dev_->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(Vtx));
-        dev_->EndScene();
-        if (FAILED(hr)) { error_ = "DrawPrimitiveUP failed"; return false; }
         if (useTs_) {
             qEnd_->Issue(D3DISSUE_END);
             qDisjoint_->Issue(D3DISSUE_END);
             qFreq_->Issue(D3DISSUE_END);
         }
+        dev_->EndScene();
+        if (FAILED(hr)) { error_ = "DrawPrimitiveUP failed"; return false; }
         qEvent_->Issue(D3DISSUE_END);
 
         busy_ = true;
@@ -129,11 +130,17 @@ public:
     {
         if (!busy_) return false;
         BOOL evDone = FALSE;
-        if (qEvent_->GetData(&evDone, sizeof(evDone), D3DGETDATA_FLUSH) != S_OK) return false;
+        const HRESULT qhr = qEvent_->GetData(&evDone, sizeof(evDone), D3DGETDATA_FLUSH);
+        if (qhr == S_FALSE) return false;
         // Without timestamp queries this is CPU time from Begin() to the first
         // Poll() that sees completion (includes the poll interval).
         const double cpuMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cpuStart_).count();
         busy_ = false;
+        if (FAILED(qhr)) {
+            error_ = "D3D9 device lost";
+            counts = nullptr;
+            return true;
+        }
 
         kernelMs = cpuMs;
         if (useTs_) {
@@ -141,18 +148,29 @@ public:
             if (qDisjoint_->GetData(&disjoint, sizeof(disjoint), D3DGETDATA_FLUSH) == S_OK && !disjoint &&
                 qStart_->GetData(&t0, sizeof(t0), D3DGETDATA_FLUSH) == S_OK &&
                 qEnd_->GetData(&t1, sizeof(t1), D3DGETDATA_FLUSH) == S_OK &&
-                qFreq_->GetData(&freq, sizeof(freq), D3DGETDATA_FLUSH) == S_OK && freq)
+                qFreq_->GetData(&freq, sizeof(freq), D3DGETDATA_FLUSH) == S_OK && freq && t1 >= t0)
                 kernelMs = double(t1 - t0) * 1000.0 / double(freq);
         }
 
-        if (FAILED(dev_->GetRenderTargetData(rtSurf_, sysSurf_))) { error_ = "GetRenderTargetData failed"; return false; }
+        if (FAILED(dev_->GetRenderTargetData(rtSurf_, sysSurf_))) {
+            error_ = "GetRenderTargetData failed";
+            counts = nullptr;
+            return true;
+        }
         D3DLOCKED_RECT lr = {};
-        if (FAILED(sysSurf_->LockRect(&lr, nullptr, D3DLOCK_READONLY))) { error_ = "LockRect failed"; return false; }
+        if (FAILED(sysSurf_->LockRect(&lr, nullptr, D3DLOCK_READONLY))) {
+            error_ = "LockRect failed";
+            counts = nullptr;
+            return true;
+        }
         host_.resize((size_t)w_ * h_);
         for (int y = 0; y < h_; ++y) {
             const float* src = (const float*)((const uint8_t*)lr.pBits + (size_t)y * lr.Pitch);
             uint32_t* dst = host_.data() + (size_t)y * w_;
-            for (int x = 0; x < w_; ++x) dst[x] = (uint32_t)(src[x] + 0.5f);
+            for (int x = 0; x < w_; ++x) {
+                const float v = src[x];
+                dst[x] = (std::isfinite(v) && v > 0.0f) ? (uint32_t)(v + 0.5f) : 0u;
+            }
         }
         sysSurf_->UnlockRect();
         counts = host_.data();
@@ -168,6 +186,12 @@ private:
 
         D3DADAPTER_IDENTIFIER9 id = {};
         if (SUCCEEDED(d3d_->GetAdapterIdentifier(D3DADAPTER_DEFAULT, 0, &id))) name_ = id.Description;
+
+        D3DDISPLAYMODE dm = {};
+        const D3DFORMAT adapterFmt = SUCCEEDED(d3d_->GetAdapterDisplayMode(D3DADAPTER_DEFAULT, &dm)) ? dm.Format : D3DFMT_X8R8G8B8;
+        if (FAILED(d3d_->CheckDeviceFormat(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, adapterFmt,
+                                           D3DUSAGE_RENDERTARGET, D3DRTYPE_TEXTURE, D3DFMT_R32F)))
+            return Fail("R32F render target not supported");
 
         // Windows die with the thread that made them, so on the startup worker thread this is a window the main thread pre-created.
         hwnd_ = Startup::AcquireHiddenWindow(L"STATIC", L"d3d9-hidden", WS_POPUP, 1, 1);
@@ -190,9 +214,8 @@ private:
         if (caps.PixelShaderVersion < D3DPS_VERSION(3, 0)) return Fail("Pixel shader 3.0 not supported");
 
         ID3DBlob* code = nullptr; ID3DBlob* err = nullptr;
-        // Skip FXC's optimiser: it has miscompiled loops in this project before.
         if (FAILED(ShaderCache::CompileHlsl(kShader9, std::strlen(kShader9), "mandel9.hlsl", "PSMain", "ps_3_0",
-                              D3DCOMPILE_SKIP_OPTIMIZATION | D3DCOMPILE_IEEE_STRICTNESS, &code, &err))) {
+                              D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_IEEE_STRICTNESS, &code, &err))) {
             if (err) { error_ = std::string("ps_3_0 compile: ") + (const char*)err->GetBufferPointer(); err->Release(); }
             else error_ = "ps_3_0 compile failed";
             return false;

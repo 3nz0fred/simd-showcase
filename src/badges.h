@@ -57,6 +57,8 @@ struct GpuCardData {
     bool dieView = false;               // draw the compute-unit die instead of the fans
     int units = 0, groups = 1;          // SMs / CUs / Xe-cores and their GPC / shader-engine groups
     std::string unitName;               // "SMs", "CUs", "Xe-cores"
+    mutable float fanAngle = 0.0f;
+    mutable float lastFanTime = -1.0f;
 };
 void DrawCpuCard(ImDrawList* dl, const CpuCardData& d, ImVec2 center, float scale, float alpha, float shine, float time, const BadgeFx& fx);
 void DrawGpuCard(ImDrawList* dl, const GpuCardData& d, ImVec2 center, float scale, float alpha, float shine, float time, const BadgeFx& fx);

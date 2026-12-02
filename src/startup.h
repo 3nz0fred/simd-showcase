@@ -47,4 +47,8 @@ bool SplashActive();                 // true while the splash is (still) on scre
 void WriteTimings(const wchar_t* path);   // one line per API (used by --capture)
 void Shutdown();                     // joins the workers
 
+// Test helpers used by --selftest to exercise real threaded Startup::Async workers.
+void InitForTest();
+void QueryForTest(int& ready, int& failed);
+
 } // namespace Startup

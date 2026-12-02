@@ -15,6 +15,8 @@ public:
     bool Sample(std::vector<float>& busy);
 private:
     std::vector<uint64_t> prevIdle_, prevTotal_;
+    std::vector<uint64_t> curIdle_, curTotal_;
+    std::vector<uint8_t> rawBuf_;
 };
 
 class GpuUtilSampler {
@@ -26,6 +28,7 @@ public:
 private:
     void Run();
     std::thread th_;
+    void* stopEvt_ = nullptr;   // Win32 manual-reset event HANDLE
     std::atomic<bool> stop_{false};
     std::atomic<float> util_{0};
     uint32_t luidLow_ = 0; int32_t luidHigh_ = 0; bool haveLuid_ = false;

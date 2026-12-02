@@ -191,18 +191,27 @@ void App::UiVisualizerControls()
     // Device picker: system output (loopback) by default, any other output, or a mic / line-in.
     if (audioDevices_.empty()) audioDevices_ = AudioAnalyzer::ListDevices();
     {
-        const char* cur = audioDev_ < (int)audioDevices_.size() ? audioDevices_[audioDev_].name.c_str() : "System output (default)";
+        const char* cur = (audioDev_ >= 0 && audioDev_ < (int)audioDevices_.size()) ? audioDevices_[audioDev_].name.c_str() : "System output (default)";
         ImGui::SetNextItemWidth(-1);
         ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, em * 0.7f);
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(em * 0.7f, em * 0.45f));
         if (ImGui::BeginCombo("##audiodev", cur)) {
-            audioDevices_ = AudioAnalyzer::ListDevices();         // refresh when opened (devices come and go)
-            bool shownCapture = false;
+            if (ImGui::IsWindowAppearing()) {
+                audioDevices_ = AudioAnalyzer::ListDevices();     // refresh once when opened (devices come and go)
+                audioDev_ = 0;
+                for (int i = 0; i < (int)audioDevices_.size(); ++i) {
+                    if (audioDevices_[i].id == audioDevId_) { audioDev_ = i; break; }
+                }
+            }
+            bool shownOutputs = false, shownCapture = false;
             for (int i = 0; i < (int)audioDevices_.size(); ++i) {
                 const AudioDevice& d = audioDevices_[i];
+                if (i > 0 && d.loopback && !shownOutputs) { ImGui::Separator(); ImGui::TextDisabled("What a specific output is playing"); shownOutputs = true; }
                 if (!d.loopback && !shownCapture) { ImGui::Separator(); ImGui::TextDisabled("Microphones and line-in"); shownCapture = true; }
-                if (i == 1) { ImGui::Separator(); ImGui::TextDisabled("What a specific output is playing"); }
-                if (ImGui::Selectable(d.name.c_str(), i == audioDev_)) { audioDev_ = i; audio_.Start(d); }
+                ImGui::PushID(i);
+                const bool sel = audioDevId_.empty() ? (i == audioDev_) : (d.id == audioDevId_);
+                if (ImGui::Selectable(d.name.c_str(), sel)) { audioDev_ = i; audioDevId_ = d.id; audio_.Start(d); }
+                ImGui::PopID();
             }
             ImGui::EndCombo();
         }
@@ -490,7 +499,7 @@ void App::UiControls()
     Glass::Tip("Render size relative to the window. Lower is faster but softer; work scales with pixel count.");
     Glass::ToggleRow("Auto zoom", &autoZoom_, true, "Keeps zooming into the set. Eventually the precision limit of the chosen mode shows up as blocky pixels (Space).");
     Glass::SliderFloat("Zoom speed", &zoomSpeed_, 0.05f, 1.5f, "%.2f", false, autoZoom_);
-    Glass::Tip("How fast Auto zoom dives. Available when Auto zoom is off.");
+    Glass::Tip("How fast Auto zoom dives. Available when Auto zoom is on.");
     Glass::ToggleRow("Tile heatmap", &showTiles_, true, "Colours each tile by the thread that rendered it, showing how work is shared across cores (T).");
     if (Glass::Button("Reset view", false, ImGui::GetContentRegionAvail().x)) { cx_ = -0.743643887037151; cy_ = 0.131825904205330; span_ = 3.5; }
     Glass::Tip("Jump back to the starting view of the Mandelbrot set.");
@@ -590,25 +599,28 @@ void App::UiStats()
         char sec[64]; std::snprintf(sec, sizeof(sec), "%d THREADS  \xC2\xB7  %.0f%% EFFICIENT", n, busyMax > 0 ? 100.0 * busySum / (busyMax * n) : 0.0);
         Glass::Section(sec);
         const ImVec2 p = ImGui::GetCursorScreenPos();
-        const float W = ImGui::GetContentRegionAvail().x, H = em * 2.6f, bw = W / n;
-        ImDrawList* dl = ImGui::GetWindowDrawList();
-        dl->AddRectFilled(p, ImVec2(p.x + W, p.y + H), IM_COL32(255, 255, 255, 10), em * 0.5f);
-        for (int i = 0; i < n; ++i) {
-            const float h = (H - 6) * lastWorkers_[i].tiles / (float)maxTiles;
-            const ImVec2 a(p.x + i * bw + bw * 0.18f, p.y + H - 3 - h), b(p.x + (i + 1) * bw - bw * 0.18f, p.y + H - 3);
-            const int v0 = dl->VtxBuffer.Size;
-            dl->AddRectFilled(a, b, IM_COL32_WHITE, std::min(bw * 0.3f, 4.0f));
-            ImGui::ShadeVertsLinearColorGradientKeepAlpha(dl, v0, dl->VtxBuffer.Size, a, ImVec2(a.x, b.y), WorkerColor(i, n, 1.0f), WorkerColor(i, n, 0.35f));
-        }
-        ImGui::InvisibleButton("##workers", ImVec2(W, H));
-        if (Glass::TipBegin()) {
-            const int i = std::clamp((int)((ImGui::GetIO().MousePos.x - p.x) / bw), 0, n - 1);
-            const auto& w = lastWorkers_[i];
-            std::string where = w.cpu >= 0 ? "CPU " + std::to_string(w.cpu) : "unpinned";
-            if (w.cpu >= 0 && cpu_.hybrid)
-                for (auto& l : cpu_.logical) if (l.index == w.cpu) where += l.efficiencyClass > 0 ? " (P-core)" : " (E-core)";
-            ImGui::Text("Thread %d  |  %s\n%d tiles, busy %.2f ms\nEven bars mean the work was shared well; efficiency compares total busy time to the slowest thread.", i, where.c_str(), w.tiles, w.busyMs);
-            Glass::TipEnd();
+        const float W = ImGui::GetContentRegionAvail().x, H = em * 2.6f;
+        if (W > 0.0f) {
+            const float bw = W / n;
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            dl->AddRectFilled(p, ImVec2(p.x + W, p.y + H), IM_COL32(255, 255, 255, 10), em * 0.5f);
+            for (int i = 0; i < n; ++i) {
+                const float h = (H - 6) * lastWorkers_[i].tiles / (float)maxTiles;
+                const ImVec2 a(p.x + i * bw + bw * 0.18f, p.y + H - 3 - h), b(p.x + (i + 1) * bw - bw * 0.18f, p.y + H - 3);
+                const int v0 = dl->VtxBuffer.Size;
+                dl->AddRectFilled(a, b, IM_COL32_WHITE, std::min(bw * 0.3f, 4.0f));
+                ImGui::ShadeVertsLinearColorGradientKeepAlpha(dl, v0, dl->VtxBuffer.Size, a, ImVec2(a.x, b.y), WorkerColor(i, n, 1.0f), WorkerColor(i, n, 0.35f));
+            }
+            ImGui::InvisibleButton("##workers", ImVec2(W, H));
+            if (Glass::TipBegin()) {
+                const int i = std::clamp((int)((ImGui::GetIO().MousePos.x - p.x) / bw), 0, n - 1);
+                const auto& w = lastWorkers_[i];
+                std::string where = w.cpu >= 0 ? "CPU " + std::to_string(w.cpu) : "unpinned";
+                if (w.cpu >= 0 && cpu_.hybrid)
+                    for (auto& l : cpu_.logical) if (l.index == w.cpu) where += l.efficiencyClass > 0 ? " (P-core)" : " (E-core)";
+                ImGui::Text("Thread %d  |  %s\n%d tiles, busy %.2f ms\nEven bars mean the work was shared well; efficiency compares total busy time to the slowest thread.", i, where.c_str(), w.tiles, w.busyMs);
+                Glass::TipEnd();
+            }
         }
     }
     Glass::End();
@@ -722,15 +734,17 @@ void App::UiBenchmark()
         dl->AddText(Glass::GetFonts().semibold, em * 0.92f, ImVec2(p.x + em * 1.9f, p.y + em * 0.15f), IM_COL32_WHITE, GetTier(r.tier).name);
         char thr[16]; std::snprintf(thr, sizeof(thr), IsGpuTier(r.tier) ? "GPU" : "%dT", r.threads);
         dl->AddText(nullptr, em * 0.78f, ImVec2(p.x + em * 1.9f, p.y + em * 1.05f), IM_COL32(255, 255, 255, 120), thr);
-        const float bx = p.x + em * 8.2f, bw = W - em * 8.2f - em * 3.4f;
+        const float bx = p.x + em * 8.2f, bw = std::max(0.0f, W - em * 8.2f - em * 3.4f);
         const float frac = best > 0 ? (float)(std::log10(1 + r.giter * 100) / std::log10(1 + best * 100)) : 0;
-        dl->AddRectFilled(ImVec2(bx, p.y + em * 0.35f), ImVec2(bx + bw, p.y + H - em * 0.35f), IM_COL32(255, 255, 255, 14), em);
-        const ImVec2 fa(bx, p.y + em * 0.35f), fb(bx + std::max(em, bw * frac), p.y + H - em * 0.35f);
-        const int v0 = dl->VtxBuffer.Size;
-        dl->AddRectFilled(fa, fb, IM_COL32_WHITE, em);
-        ImGui::ShadeVertsLinearColorGradientKeepAlpha(dl, v0, dl->VtxBuffer.Size, fa, ImVec2(fb.x, fa.y), Glass::Mix(acc, IM_COL32_BLACK, 0.3f), acc);
-        char val[64]; std::snprintf(val, sizeof(val), "%.2f G/s  \xC2\xB7  %.1f ms", r.giter, r.ms);
-        dl->AddText(nullptr, em * 0.8f, ImVec2(bx + em * 0.6f, p.y + (H - em * 0.8f) * 0.5f - 1), IM_COL32_WHITE, val);
+        if (bw > 0.0f) {
+            dl->AddRectFilled(ImVec2(bx, p.y + em * 0.35f), ImVec2(bx + bw, p.y + H - em * 0.35f), IM_COL32(255, 255, 255, 14), em);
+            const ImVec2 fa(bx, p.y + em * 0.35f), fb(bx + std::min(bw, std::max(em, bw * frac)), p.y + H - em * 0.35f);
+            const int v0 = dl->VtxBuffer.Size;
+            dl->AddRectFilled(fa, fb, IM_COL32_WHITE, em);
+            ImGui::ShadeVertsLinearColorGradientKeepAlpha(dl, v0, dl->VtxBuffer.Size, fa, ImVec2(fb.x, fa.y), Glass::Mix(acc, IM_COL32_BLACK, 0.3f), acc);
+            char val[64]; std::snprintf(val, sizeof(val), "%.2f G/s  \xC2\xB7  %.1f ms", r.giter, r.ms);
+            dl->AddText(nullptr, em * 0.8f, ImVec2(bx + em * 0.6f, p.y + (H - em * 0.8f) * 0.5f - 1), IM_COL32_WHITE, val);
+        }
         if (scalar1 > 0) {
             char sp[32]; std::snprintf(sp, sizeof(sp), "%.0fx", r.giter / scalar1);
             if (r.giter / scalar1 < 10) std::snprintf(sp, sizeof(sp), "%.1fx", r.giter / scalar1);
@@ -742,18 +756,23 @@ void App::UiBenchmark()
     }
     if (!imported_.empty()) {
         Glass::Section("BEST G ITER/S PER MACHINE");
-        const int cols = 1 + (int)imported_.size();
+        const int cols = std::min<int>(1 + (int)imported_.size(), IMGUI_TABLE_MAX_COLUMNS);
+        const int maxMachines = cols - 1;
         if (ImGui::BeginTable("cmp", cols, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_ScrollX)) {
             ImGui::TableSetupColumn("Mode");
-            for (auto& [cpu, _] : imported_) ImGui::TableSetupColumn(cpu.c_str());
+            int mc = 0;
+            for (auto& [cpu, _] : imported_) { if (mc++ >= maxMachines) break; ImGui::TableSetupColumn(cpu.c_str()); }
             ImGui::TableHeadersRow();
             for (int i = 0; i < kTierCount; ++i) {
                 bool any = false;
-                for (auto& [cpu, m] : imported_) if (m.count(i)) any = true;
+                mc = 0;
+                for (auto& [cpu, m] : imported_) { if (mc++ >= maxMachines) break; if (m.count(i)) any = true; }
                 if (!any) continue;
                 ImGui::TableNextRow();
                 ImGui::TableNextColumn(); ImGui::TextUnformatted(GetTier((Tier)i).name);
+                mc = 0;
                 for (auto& [cpu, m] : imported_) {
+                    if (mc++ >= maxMachines) break;
                     ImGui::TableNextColumn();
                     auto it = m.find(i);
                     if (it != m.end()) ImGui::Text("%.2f", it->second); else ImGui::TextDisabled("-");
@@ -807,6 +826,7 @@ void App::UiGallery()
             Glass::TipEnd();
         }
         ImGui::PopID();
+        if (!ImGui::IsRectVisible(p, ImVec2(p.x + cell.x, p.y + cell.y))) continue;
         const ImVec2 c(p.x + colW * 0.5f, p.y + kBadgeH * s * 0.62f);
         BadgeFx fx;
         if (hov) {
@@ -856,9 +876,10 @@ void App::UiLab()
     if (!labRunning_) Glass::Tip("Runs each supported extension on the task it was designed for, single-threaded, against portable C++, and verifies the results match.");
 
     const auto& tests = LabTests();
-    std::lock_guard<std::mutex> lock(labMutex_);
+    std::vector<LabResult> results;
+    { std::lock_guard<std::mutex> lock(labMutex_); results = labResults_; }
     double maxLog = 1;
-    for (auto& r : labResults_) if (r.ran && r.extMs > 0) maxLog = std::max(maxLog, std::fabs(std::log10(r.scalarMs / r.extMs)));
+    for (auto& r : results) if (r.ran && r.extMs > 0) maxLog = std::max(maxLog, std::fabs(std::log10(std::max(r.scalarMs, 1e-9) / std::max(r.extMs, 1e-9))));
     if (ImGui::BeginTable("lab", 6, ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingFixedFit)) {
         ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableSetupColumn("Extension", ImGuiTableColumnFlags_WidthFixed, em * 8.5f);
@@ -868,9 +889,10 @@ void App::UiLab()
         ImGui::TableSetupColumn("Speed-up", ImGuiTableColumnFlags_WidthStretch);
         ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, em * 3.2f);
         ImGui::TableHeadersRow();
+        static const LabResult kEmpty{};
         for (size_t i = 0; i < tests.size(); ++i) {
             const LabTest& t = tests[i];
-            const LabResult& r = labResults_[i];
+            const LabResult& r = i < results.size() ? results[i] : kEmpty;
             const bool sup = t.supported(cpu_);
             ImGui::TableNextRow(0, em * 1.7f);
             ImGui::TableNextColumn();
@@ -902,7 +924,7 @@ void App::UiLab()
             ImGui::TableNextColumn(); ImGui::Text("%.3f ms", r.extMs);
             ImGui::TableNextColumn();
             {
-                const double sp = r.scalarMs / std::max(r.extMs, 1e-9);
+                const double sp = std::max(r.scalarMs, 1e-9) / std::max(r.extMs, 1e-9);
                 const ImVec2 p = ImGui::GetCursorScreenPos();
                 const float w = ImGui::GetContentRegionAvail().x, h = em * 1.1f;
                 ImDrawList* dl = ImGui::GetWindowDrawList();

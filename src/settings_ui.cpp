@@ -27,13 +27,6 @@ namespace {
 
 constexpr const char* kRepoUrl = "https://github.com/3nz0fred/simd-showcase";
 
-std::wstring LocalAppDir()
-{
-    wchar_t buf[MAX_PATH];
-    const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
-    return (n && n < MAX_PATH) ? std::wstring(buf) + L"\\SimdShowcase" : std::wstring();
-}
-
 std::wstring ExeDir()
 {
     wchar_t buf[MAX_PATH];
@@ -129,8 +122,16 @@ void App::SelfTestStart()
 {
     if (selfTestState_ == 1) return;
     if (selfTestThread_.joinable()) selfTestThread_.join();
+    HANDLE cancelEvt = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(selfTestProcMutex_);
+        selfTestCancel_ = false;
+        if (!selfTestCancelEvt_) selfTestCancelEvt_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        else ResetEvent(selfTestCancelEvt_);
+        cancelEvt = selfTestCancelEvt_;
+    }
     selfTestState_ = 1;
-    selfTestThread_ = std::thread([this] {
+    selfTestThread_ = std::thread([this, cancelEvt] {
         wchar_t exe[MAX_PATH];
         GetModuleFileNameW(nullptr, exe, MAX_PATH);
         std::wstring cmd = L"\"" + std::wstring(exe) + L"\" --selftest";
@@ -143,23 +144,63 @@ void App::SelfTestStart()
         if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
             outcome = "Could not start the self-test";
         } else {
-            selfTestProcess_ = pi.hProcess;   // Shutdown() terminates it if the app closes mid-test
-            const DWORD w = WaitForSingleObject(pi.hProcess, 180000);
-            if (w != WAIT_OBJECT_0) { TerminateProcess(pi.hProcess, 1); outcome = "Timed out"; }
-            else GetExitCodeProcess(pi.hProcess, &code);
-            selfTestProcess_ = nullptr;
-            CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
-            if (selfTestCancel_) outcome = "Cancelled";
+            bool alreadyCancelled = false;
+            {
+                std::lock_guard<std::mutex> lk(selfTestProcMutex_);
+                if (selfTestCancel_) alreadyCancelled = true;
+                else selfTestProcess_ = pi.hProcess;   // Shutdown() can safely terminate it while stored under mutex
+            }
+            if (alreadyCancelled) {
+                TerminateProcess(pi.hProcess, 1);
+                WaitForSingleObject(pi.hProcess, 5000);
+                outcome = "Cancelled";
+            } else {
+                DWORD w = WAIT_FAILED;
+                if (cancelEvt) {
+                    HANDLE hs[2] = { pi.hProcess, cancelEvt };
+                    w = WaitForMultipleObjects(2, hs, FALSE, 180000);
+                } else {
+                    w = WaitForSingleObject(pi.hProcess, 180000);
+                }
+                bool cancelled = false;
+                {
+                    std::lock_guard<std::mutex> lk(selfTestProcMutex_);
+                    cancelled = selfTestCancel_;
+                    selfTestProcess_ = nullptr;
+                }
+                if (w == WAIT_OBJECT_0 && !cancelled) {
+                    GetExitCodeProcess(pi.hProcess, &code);
+                } else if (cancelled || w == WAIT_OBJECT_0 + 1) {
+                    TerminateProcess(pi.hProcess, 1);
+                    WaitForSingleObject(pi.hProcess, 5000);
+                    outcome = "Cancelled";
+                } else {
+                    TerminateProcess(pi.hProcess, 1);
+                    WaitForSingleObject(pi.hProcess, 5000);
+                    outcome = "Timed out";
+                }
+            }
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
         }
         char t[96];
         if (outcome) {
             std::snprintf(t, sizeof(t), "%s", outcome);
             code = 1;
         } else {
-            int lines = 0, fails = 0;
+            int checks = 0, fails = 0;
             std::ifstream f(log);
-            for (std::string l; std::getline(f, l);) { ++lines; if (l.find("FAIL") != std::string::npos && l.find("SELFTEST") == std::string::npos) ++fails; }
-            std::snprintf(t, sizeof(t), code == 0 ? "Passed (%d checks)" : "%d failed - see selftest.txt", code == 0 ? lines : fails);
+            for (std::string l; std::getline(f, l);) {
+                if (l.find("SELFTEST") != std::string::npos) continue;
+                const bool isFail = l.find("  FAIL") != std::string::npos || l.find("Begin failed") != std::string::npos ||
+                                    l.find("timed out") != std::string::npos || l.find("  failed:") != std::string::npos;
+                const size_t okPos = l.rfind("  OK");
+                const bool isOk = !isFail && okPos != std::string::npos &&
+                                  (okPos + 4 == l.size() || l.compare(okPos + 4, 4, "   [") == 0 || l[okPos + 4] == '\r');
+                if (isOk) ++checks;
+                else if (isFail) { ++checks; ++fails; }
+            }
+            std::snprintf(t, sizeof(t), code == 0 ? "Passed (%d checks)" : "%d failed - see selftest.txt", code == 0 ? checks : std::max(1, fails));
         }
         { std::lock_guard<std::mutex> lock(selfTestMutex_); selfTestSummary_ = t; }
         selfTestState_ = code == 0 ? 2 : 3;
@@ -169,9 +210,10 @@ void App::SelfTestStart()
 void App::ScanShaderCache()
 {
     cacheBytes_ = 0; cacheFiles_ = 0;
-    if (LocalAppDir().empty()) return;
+    const std::wstring dirStr = ShaderCache::Directory();
+    if (dirStr.empty()) return;
     std::error_code ec;
-    const fs::path dir = LocalAppDir() + L"\\shadercache";
+    const fs::path dir(dirStr);
     for (auto it = fs::directory_iterator(dir, ec); !ec && it != fs::directory_iterator(); it.increment(ec))
         if (it->is_regular_file(ec)) { cacheBytes_ += it->file_size(ec); ++cacheFiles_; }
 }
@@ -270,12 +312,13 @@ void App::UiSettings()
         Glass::Secondary("%d compiled shaders, %s, in %%LOCALAPPDATA%%\\SimdShowcase\\shadercache. %s",
                          cacheFiles_, Bytes(cacheBytes_).c_str(), ShaderCache::Enabled() ? "Cache is on." : "Cache is off (--nocache).");
         const float bw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
-        if (Glass::Button("Open folder", false, bw) && !LocalAppDir().empty()) OpenPath(LocalAppDir() + L"\\shadercache");
+        const std::wstring cacheDir = ShaderCache::Directory();
+        if (Glass::Button("Open folder", false, bw) && !cacheDir.empty()) OpenPath(cacheDir);
         Glass::Tip("Show the cached shaders in Explorer.");
         ImGui::SameLine();
-        if (Glass::Button("Clear cache", false, bw) && !LocalAppDir().empty()) {
+        if (Glass::Button("Clear cache", false, bw) && !cacheDir.empty()) {
             std::error_code ec;
-            const fs::path dir = LocalAppDir() + L"\\shadercache";
+            const fs::path dir(cacheDir);
             for (auto it = fs::directory_iterator(dir, ec); !ec && it != fs::directory_iterator(); it.increment(ec))
                 if (it->is_regular_file(ec)) fs::remove(it->path(), ec);
             cacheScanT_ = 0;
@@ -328,18 +371,27 @@ void App::UiSettings()
             break;
         }
         case Updater::State::Downloading: Glass::Capsule("Downloading...", Glass::kYellow); break;
-        case Updater::State::Ready:       Glass::Capsule(us.latest.verified ? "Downloaded and SHA-256 verified" : "Downloaded (not verified)", us.latest.verified ? Glass::kGreen : Glass::kOrange, true); break;
+        case Updater::State::Ready: {
+            const bool isNightly = updateChannel_ != 0 || us.latest.tag == "latest";
+            if (!us.latest.verified)
+                Glass::Capsule("Downloaded (not verified)", Glass::kOrange, true);
+            else if (isNightly)
+                Glass::Capsule("Unsigned nightly (SHA-256 only)", Glass::kOrange, true);
+            else
+                Glass::Capsule("Downloaded and SHA-256 verified", Glass::kGreen, true);
+            break;
+        }
         case Updater::State::Installing:  Glass::Capsule("Installing...", Glass::kYellow); break;
         case Updater::State::Error:       Glass::Capsule("Update failed", Glass::kRed, true); break;
         }
         {   // Signature: known once the download has been checked (Ready), or when it failed (Error); before that, say what applies.
-            const bool nightly = updateChannel_ != 0;
+            const bool nightly = updateChannel_ != 0 || us.latest.tag == "latest";
             using SS = Updater::SignatureStatus;
             const SS ss = us.latest.signatureStatus;
             if (us.state == Updater::State::Ready || (us.state == Updater::State::Error && ss == SS::Invalid)) {
                 if (ss == SS::Verified)         Glass::Capsule("Signed by the maintainer", Glass::kGreen, true);
                 else if (ss == SS::Invalid)     Glass::Capsule("Signature invalid", Glass::kRed, true);
-                else if (nightly)               Glass::Capsule("Unsigned nightly", Glass::kOrange, true);
+                else if (nightly)               Glass::Secondary("Nightly builds are unsigned; verified by SHA-256 digest only.");
                 else                            Glass::Capsule("Unsigned (older release, SHA-256 only)", Glass::kOrange, true);
             } else if (us.state == Updater::State::Available) {
                 if (nightly) Glass::Secondary("Nightly builds are not signed; the download is checked against its SHA-256 digest only.");

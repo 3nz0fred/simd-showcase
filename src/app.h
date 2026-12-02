@@ -56,7 +56,8 @@ private:
     void RecordResult(double ms, uint64_t iterations);
     Tier ActiveTier() const;
     void ApplyThreadSettings();
-    std::vector<int> AllowedCpus() const;
+    const std::vector<int>& AllowedCpus() const;
+    bool IsCpuAllowed(int idx) const;
     void UiHud();
 
     // UI
@@ -86,7 +87,7 @@ private:
     void RegisterCardSettings();   // persists the GPU card style (fans / die) in the ImGui ini
 
     // benchmark
-    void BenchStart();
+    void BenchStart(bool includeDisabled = false);
     void BenchExport();
     void BenchImport();
 
@@ -114,6 +115,7 @@ private:
     AudioBands bands_;
     std::vector<AudioDevice> audioDevices_;
     int audioDev_ = 0;   // index into audioDevices_ (0 = default system output)
+    std::wstring audioDevId_;
     bool visMode_ = false;
     VisScene scene_ = VisScene::Julia;
     float visQuality_ = 0.6f, visRes_ = 0.75f, visIntensity_ = 1.0f;
@@ -121,7 +123,6 @@ private:
     float visCycleT_ = 0, sceneTitleT_ = 0;
     ID3D11ShaderResourceView* visSrv_ = nullptr;
     double visFrameMs_ = 0;
-    ThreadPool pool_;
     BadgeAnimator badge_;
 
     // settings
@@ -141,6 +142,11 @@ private:
     int appliedThreads_ = -1, appliedPin_ = -1;
     int coreSel_ = 0, appliedCoreSel_ = -1;   // 0 all cores, 1 big (P) only, 2 small (E) only
     bool smt_ = true, appliedSmt_ = true;      // SMT / Hyper-Threading on or off
+    mutable std::vector<int> cachedAllowed_;
+    mutable std::vector<uint8_t> cachedAllowedMask_;
+    mutable int cachedCoreSel_ = -1;
+    mutable bool cachedSmt_ = true;
+    mutable bool allowedDirty_ = true;
     bool paused_ = false;
     float visWeight_[4] = { 1, 1, 1, 1 };     // reactivity to bass, mids, treble, beat
     int visPreset_ = 0;
@@ -155,15 +161,17 @@ private:
     FractalParams jobParams_{};
     int jobThreads_ = 1;
     bool jobIsBench_ = false;
+    uint64_t benchRunId_ = 0, jobBenchRunId_ = 0;
     std::atomic<uint64_t> iterSum_{0};
 
-    // CPU image
+    // CPU image (declared before pool_ so reverse destruction stops workers before freeing buffers)
     std::vector<uint16_t> iters_;
     std::vector<uint32_t> rgba_;
-    std::vector<uint8_t> tileOwner_, shownTileOwner_;
+    std::vector<uint16_t> tileOwner_, shownTileOwner_;
     std::vector<uint32_t> lut_;
     int lutIter_ = -1;
     int tilesX_ = 0, tilesY_ = 0, shownTilesX_ = 0, shownTilesY_ = 0;
+    ThreadPool pool_;
     ID3D11Texture2D* cpuTex_ = nullptr;
     ID3D11ShaderResourceView* cpuSrv_ = nullptr;
     int cpuTexW_ = 0, cpuTexH_ = 0;
@@ -189,6 +197,7 @@ private:
     std::vector<BenchItem> benchQueue_;
     size_t benchIdx_ = 0;
     int benchRep_ = 0;
+    int benchBadSamples_ = 0;
     double benchBestMs_ = 0, benchBestGiter_ = 0;
     std::vector<BenchResult> benchResults_;
     std::string benchStatus_;
@@ -201,6 +210,7 @@ private:
     std::vector<LabResult> labResults_;
     std::atomic<int> labCurrent_{-1};
     std::atomic<bool> labRunning_{false};
+    std::atomic<bool> labCancel_{false};
     bool labPending_ = false;
 
     // low-precision lab (tensor-core mma; runs on its own thread, GPU fractal jobs pause meanwhile)
@@ -231,8 +241,10 @@ private:
     std::chrono::steady_clock::time_point jobSince_{};
     std::string gpuFault_;           // last GPU failure, shown in the stats panel
     bool benchPending_ = false;      // --bench waits until every GPU backend has finished compiling
-    std::atomic<HANDLE> selfTestProcess_{nullptr};   // the running --selftest child, so Shutdown can stop it
-    std::atomic<bool> selfTestCancel_{false};
+    std::mutex selfTestProcMutex_;
+    HANDLE selfTestProcess_ = nullptr;    // the running --selftest child (guarded by selfTestProcMutex_)
+    HANDLE selfTestCancelEvt_ = nullptr;  // manual-reset event signalled on shutdown (guarded by selfTestProcMutex_)
+    bool selfTestCancel_ = false;         // guarded by selfTestProcMutex_
     uint64_t cacheBytes_ = 0;
     int cacheFiles_ = 0;
     float cacheScanT_ = 0;

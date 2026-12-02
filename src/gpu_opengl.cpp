@@ -39,7 +39,7 @@ constexpr GLenum GL_COMPILE_STATUS = 0x8B81;
 constexpr GLenum GL_LINK_STATUS = 0x8B82;
 constexpr GLenum GL_INFO_LOG_LENGTH = 0x8B84;
 constexpr GLenum GL_SHADER_STORAGE_BUFFER = 0x90D2;
-constexpr GLenum GL_DYNAMIC_DRAW = 0x88E8;
+constexpr GLenum GL_STREAM_READ = 0x88E1;
 constexpr GLenum GL_TIME_ELAPSED = 0x88BF;
 constexpr GLenum GL_QUERY_RESULT = 0x8866;
 constexpr GLenum GL_QUERY_RESULT_AVAILABLE = 0x8867;
@@ -49,6 +49,7 @@ constexpr GLenum GL_SYNC_GPU_COMMANDS_COMPLETE = 0x9117;
 constexpr GLenum GL_SYNC_FLUSH_COMMANDS_BIT = 0x00000001;
 constexpr GLenum GL_ALREADY_SIGNALED = 0x911A;
 constexpr GLenum GL_CONDITION_SATISFIED = 0x911C;
+constexpr GLenum GL_WAIT_FAILED = 0x911D;
 constexpr GLenum GL_RENDERER = 0x1F01;
 constexpr GLenum GL_NO_ERROR = 0;
 constexpr GLenum GL_VENDOR = 0x1F00, GL_VERSION = 0x1F02;
@@ -111,6 +112,7 @@ struct GlApi {
 #undef X
     // GL 1.1 entry points exported directly by opengl32.dll.
     void (GLAPI_CALL* glFlush)() = nullptr;
+    void (GLAPI_CALL* glFinish)() = nullptr;
     GLenum (GLAPI_CALL* glGetError)() = nullptr;
     const unsigned char* (GLAPI_CALL* glGetString)(GLenum) = nullptr;
 };
@@ -195,6 +197,7 @@ public:
     ~OpenGLBackend() override
     {
         if (rc_ && dc_ && wglMakeCurrent(dc_, rc_)) {
+            if (busy_ && api_.glFinish) api_.glFinish();
             if (api_.glDeleteSync && fence_) api_.glDeleteSync(fence_);
             if (api_.glDeleteQueries && query_) api_.glDeleteQueries(1, &query_);
             if (api_.glDeleteBuffers && ssbo_) api_.glDeleteBuffers(1, &ssbo_);
@@ -224,10 +227,13 @@ public:
         if (fp64 && !fp64_) { error_ = "OpenGL FP64 unavailable"; return false; }
         if (!MakeCurrent()) return false;
 
+        // Drain any stale GL error before checked calls.
+        while (api_.glGetError() != GL_NO_ERROR) {}
+
         const size_t bytes = (size_t)w * h * 4;
         if (bytes > capacity_) {
             api_.glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo_);
-            api_.glBufferData(GL_SHADER_STORAGE_BUFFER, (GLsizeiptr)bytes, nullptr, GL_DYNAMIC_DRAW);
+            api_.glBufferData(GL_SHADER_STORAGE_BUFFER, (GLsizeiptr)bytes, nullptr, GL_STREAM_READ);
             if (api_.glGetError() != GL_NO_ERROR) {
                 error_ = "OpenGL buffer allocation failed";
                 capacity_ = 0;
@@ -254,13 +260,18 @@ public:
         api_.glUniform1ui(u.maxIter, (GLuint)maxIter);
 
         if (fence_) { api_.glDeleteSync(fence_); fence_ = nullptr; }
+        while (api_.glGetError() != GL_NO_ERROR) {}
         api_.glBeginQuery(GL_TIME_ELAPSED, query_);
         api_.glDispatchCompute((GLuint)((w + 15) / 16), (GLuint)((h + 15) / 16), 1);
         api_.glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
         api_.glEndQuery(GL_TIME_ELAPSED);
         fence_ = api_.glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
         api_.glFlush();
-        if (!fence_ || api_.glGetError() != GL_NO_ERROR) { error_ = "OpenGL dispatch failed"; return false; }
+        if (!fence_ || api_.glGetError() != GL_NO_ERROR) {
+            if (fence_) { api_.glDeleteSync(fence_); fence_ = nullptr; }
+            error_ = "OpenGL dispatch failed";
+            return false;
+        }
 
         bytes_ = bytes;
         busy_ = true;
@@ -270,8 +281,20 @@ public:
     bool Poll(double& kernelMs, const uint32_t*& counts) override
     {
         if (!busy_) return false;
-        if (!MakeCurrent()) { busy_ = false; return false; }
+        if (!MakeCurrent()) {
+            busy_ = false;
+            counts = nullptr;
+            return true;
+        }
         const GLenum r = api_.glClientWaitSync(fence_, GL_SYNC_FLUSH_COMMANDS_BIT, 0);
+        if (r == GL_WAIT_FAILED) {
+            api_.glDeleteSync(fence_);
+            fence_ = nullptr;
+            busy_ = false;
+            error_ = "OpenGL sync failed";
+            counts = nullptr;
+            return true;
+        }
         if (r != GL_ALREADY_SIGNALED && r != GL_CONDITION_SATISFIED) return false;
 
         host_.resize(bytes_ / 4);
@@ -434,7 +457,8 @@ private:
         GL_EXT_FUNCS(X)
 #undef X
         if (!all) return false;
-        if (!Load(api_.glFlush, "glFlush") || !Load(api_.glGetError, "glGetError") || !Load(api_.glGetString, "glGetString"))
+        if (!Load(api_.glFlush, "glFlush") || !Load(api_.glFinish, "glFinish") ||
+            !Load(api_.glGetError, "glGetError") || !Load(api_.glGetString, "glGetString"))
             return false;
 
         if (const unsigned char* r = api_.glGetString(GL_RENDERER)) name_ = (const char*)r;

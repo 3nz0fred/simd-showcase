@@ -7,7 +7,7 @@ struct CpuFeatures {
     std::string brand;
 
     // OS support for saving the register state (XGETBV / XCR0)
-    bool osAvx = false, osAvx512 = false, osAmx = false;
+    bool osAvx = false, osAvx512 = false, osAmx = false, osApx = false;
 
     // Classic
     bool mmx = false, mmxExt = false, amd3dnow = false, amd3dnowExt = false;

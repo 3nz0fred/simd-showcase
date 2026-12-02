@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -35,9 +36,12 @@ int RunSelfTest()
     std::wstring logPath(exe);
     logPath = logPath.substr(0, logPath.find_last_of(L'\\') + 1) + L"selftest.txt";
     _wfopen_s(&g_log, logPath.c_str(), L"w");
-    if (AttachConsole(ATTACH_PARENT_PROCESS) || AllocConsole()) {
-        FILE* f;
-        freopen_s(&f, "CONOUT$", "w", stdout);
+    HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (!hOut || hOut == INVALID_HANDLE_VALUE || GetFileType(hOut) == FILE_TYPE_UNKNOWN) {
+        if (AttachConsole(ATTACH_PARENT_PROCESS) || AllocConsole()) {
+            FILE* f = nullptr;
+            freopen_s(&f, "CONOUT$", "w", stdout);
+        }
     }
     const CpuFeatures cpu = DetectCpu();
     Out("SIMD Showcase %s (%s) self-test\n", SIMD_SHOWCASE_VERSION, SIMD_SHOWCASE_GIT_HASH);
@@ -57,13 +61,14 @@ int RunSelfTest()
         const size_t at = cl.find(L"--backend=");
         if (at != std::wstring::npos) {
             const std::wstring v = cl.substr(at + 10, cl.find(L' ', at) - (at + 10));
-            for (wchar_t ch : v) only += (char)toupper((int)ch);
+            for (wchar_t ch : v)
+                if (ch < 128) only += (char)std::toupper((unsigned char)ch);
         }
     }
     auto wanted = [&](const char* name) {
         if (only.empty()) return true;
         std::string up(name);
-        for (char& ch : up) ch = (char)toupper((unsigned char)ch);
+        for (char& ch : up) ch = (char)std::toupper((unsigned char)ch);
         return up == only;
     };
 
@@ -132,12 +137,19 @@ int RunSelfTest()
             if (fp64 && !be->SupportsFp64()) { Out("%s FP64    skipped (no FP64)\n", b.name); continue; }
             if (!be->Begin(p.cx, p.cy, p.scale, p.width, p.height, p.maxIter, fp64)) { Out("%s Begin failed: %s\n", b.name, be->Error().c_str()); ++failures; continue; }
             double ms = 0; const uint32_t* counts = nullptr;
+            bool done = false;
             const auto t0 = std::chrono::steady_clock::now();
-            while (!be->Poll(ms, counts)) {
+            while (!(done = be->Poll(ms, counts))) {
+                if (!be->Busy()) break;
                 if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(10)) break;
                 Sleep(1);
             }
-            if (!counts) { Out("%s %s  timed out\n", b.name, fp64 ? "FP64" : "FP32"); ++failures; continue; }
+            if (!counts) {
+                const bool failed = done || !be->Busy();
+                Out("%s %s  %s\n", b.name, fp64 ? "FP64" : "FP32", failed ? ("failed: " + be->Error()).c_str() : "timed out");
+                ++failures;
+                continue;
+            }
             const std::vector<uint16_t>& r = fp64 ? ref : refF;
             size_t diff = 0;
             for (size_t k = 0; k < n; ++k) if (counts[k] != r[k]) ++diff;
@@ -169,10 +181,16 @@ int RunSelfTest()
                 bool done = false;
                 const auto t0 = std::chrono::steady_clock::now();
                 while (!(done = be->Poll(ms, counts))) {
+                    if (!be->Busy()) break;
                     if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(10)) break;
                     Sleep(1);
                 }
-                if (!counts) { Out("%s %s%s  %s\n", b.name, kPrecNames[pi], tag, done ? ("failed: " + be->Error()).c_str() : "timed out"); ++failures; continue; }
+                if (!counts) {
+                    const bool failed = done || !be->Busy();
+                    Out("%s %s%s  %s\n", b.name, kPrecNames[pi], tag, failed ? ("failed: " + be->Error()).c_str() : "timed out");
+                    ++failures;
+                    continue;
+                }
                 size_t diff = 0, inside = 0, refInside = 0, unwritten = 0, lastDiff = 0;
                 for (size_t k = 0; k < nq; ++k) {
                     if (counts[k] == 0xFFFFFFFFu) { ++unwritten; continue; }
@@ -218,15 +236,18 @@ int RunSelfTest()
     }
 
     // Start-up worker jobs (the D3D11, visualizer and glass-blur shaders compile through these):
-    // check a job really runs and its success/failure result is kept.
+    // exercise real threaded Startup::Async workers and verify Ready/Failed states + Shutdown() join.
     if (only.empty()) {
+        Startup::InitForTest();
         std::atomic<int> ran{0};
         Startup::Async("selftest ok", [&ran] { ++ran; return true; });
         Startup::Async("selftest fail", [&ran] { ++ran; return false; });
         Startup::Shutdown();   // joins the jobs
-        const bool ok = ran == 2;
+        int ready = 0, failed = 0;
+        Startup::QueryForTest(ready, failed);
+        const bool ok = ran == 2 && ready == 1 && failed == 1;
         if (!ok) ++failures;
-        Out("\nStart-up jobs: %d of 2 ran   %s\n", ran.load(), ok ? "OK" : "FAIL");
+        Out("\nStart-up jobs: %d of 2 ran (%d ready, %d failed)   %s\n", ran.load(), ready, failed, ok ? "OK" : "FAIL");
     }
 
     // Extensions Lab: correctness of every supported oddball-extension test.

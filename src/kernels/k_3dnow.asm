@@ -13,7 +13,7 @@
 ; Only K6-2/K6-III/Athlon/Athlon 64/Phenom CPUs can run this; it is
 ; dispatched only when CPUID 0x80000001:EDX[31] says 3DNow! is present.
 
-.data
+.const
 ALIGN 8
 four_f  dd 40800000h, 40800000h          ; 4.0f, 4.0f
 
@@ -30,7 +30,7 @@ amd3dnow_mandel_pair PROC
     pxor    mm4, mm4                      ; counts = 0
     pcmpeqd mm5, mm5                      ; active = all ones
     test    edx, edx
-    jz      done
+    jle     done
 
 iter_loop:
     movq    mm6, mm0
@@ -75,10 +75,14 @@ amd3dnow_mandel_pair ENDP
 ; pfsub->subps, pfcmpgt->cmpnleps). Nothing modern can execute 3DNow!, so
 ; this verifies the register allocation and control flow above on any CPU.
 ; ---------------------------------------------------------------------------
-amd3dnow_logic_check_pair PROC
+amd3dnow_logic_check_pair PROC FRAME
     sub     rsp, 40                       ; xmm6/xmm7 are callee-saved on Win64
-    movdqu  xmmword ptr [rsp], xmm6
-    movdqu  xmmword ptr [rsp+16], xmm7
+    .allocstack 40
+    movdqa  xmmword ptr [rsp], xmm6
+    .savexmm128 xmm6, 0
+    movdqa  xmmword ptr [rsp+16], xmm7
+    .savexmm128 xmm7, 16
+    .endprolog
     movq    xmm2, qword ptr [rcx]
     movq    xmm3, qword ptr [rcx+8]
     mov     edx, dword ptr [rcx+16]
@@ -88,7 +92,7 @@ amd3dnow_logic_check_pair PROC
     pcmpeqd xmm5, xmm5
     psrldq  xmm5, 8                       ; only the low two lanes are "pixels"
     test    edx, edx
-    jz      chk_done
+    jle     chk_done
 chk_loop:
     movaps  xmm6, xmm0
     mulps   xmm6, xmm0
@@ -114,13 +118,13 @@ chk_loop:
     jnz     chk_loop
 chk_done:
     movq    qword ptr [rcx+24], xmm4
-    movdqu  xmm6, xmmword ptr [rsp]
-    movdqu  xmm7, xmmword ptr [rsp+16]
+    movdqa  xmm6, xmmword ptr [rsp]
+    movdqa  xmm7, xmmword ptr [rsp+16]
     add     rsp, 40
     ret
 amd3dnow_logic_check_pair ENDP
 
-.data
+.const
 ALIGN 16
 four_x  dd 40800000h, 40800000h, 40800000h, 40800000h
 

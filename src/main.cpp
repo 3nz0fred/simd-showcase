@@ -1,6 +1,7 @@
 // SIMD Showcase - Win32 + D3D11 + Dear ImGui shell.
 #include <windows.h>
 #include <d3d11.h>
+#include <dxgi1_6.h>
 #include <shellapi.h>
 #include <cstring>
 #include <cwchar>
@@ -48,27 +49,33 @@ static bool SaveBackbufferPng(IDXGISwapChain* swap, ID3D11Device* dev, ID3D11Dev
     ctx->Unmap(st, 0);
     st->Release();
 
-    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool needUninit = SUCCEEDED(hrCom);
+    if (FAILED(hrCom) && hrCom != RPC_E_CHANGED_MODE) return false;
     IWICImagingFactory* f = nullptr;
     bool ok = false;
-    if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f)))) {
+    if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f))) && f) {
         IWICStream* s = nullptr; IWICBitmapEncoder* enc = nullptr; IWICBitmapFrameEncode* fr = nullptr;
-        f->CreateStream(&s);
-        if (s && SUCCEEDED(s->InitializeFromFilename(path.c_str(), GENERIC_WRITE)) &&
-            SUCCEEDED(f->CreateEncoder(GUID_ContainerFormatPng, nullptr, &enc)) &&
+        if (SUCCEEDED(f->CreateStream(&s)) && s &&
+            SUCCEEDED(s->InitializeFromFilename(path.c_str(), GENERIC_WRITE)) &&
+            SUCCEEDED(f->CreateEncoder(GUID_ContainerFormatPng, nullptr, &enc)) && enc &&
             SUCCEEDED(enc->Initialize(s, WICBitmapEncoderNoCache)) &&
-            SUCCEEDED(enc->CreateNewFrame(&fr, nullptr)) && SUCCEEDED(fr->Initialize(nullptr))) {
+            SUCCEEDED(enc->CreateNewFrame(&fr, nullptr)) && fr &&
+            SUCCEEDED(fr->Initialize(nullptr))) {
             WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGRA;
-            fr->SetSize(td.Width, td.Height);
-            fr->SetPixelFormat(&fmt);
-            ok = SUCCEEDED(fr->WritePixels(td.Height, td.Width * 4, (UINT)px.size(), px.data())) &&
-                 SUCCEEDED(fr->Commit()) && SUCCEEDED(enc->Commit());
+            if (SUCCEEDED(fr->SetSize(td.Width, td.Height)) &&
+                SUCCEEDED(fr->SetPixelFormat(&fmt)) &&
+                IsEqualGUID(fmt, GUID_WICPixelFormat32bppBGRA)) {
+                ok = SUCCEEDED(fr->WritePixels(td.Height, td.Width * 4, (UINT)px.size(), px.data())) &&
+                     SUCCEEDED(fr->Commit()) && SUCCEEDED(enc->Commit());
+            }
         }
         if (fr) fr->Release();
         if (enc) enc->Release();
         if (s) s->Release();
         f->Release();
     }
+    if (needUninit) CoUninitialize();
     return ok;
 }
 
@@ -89,12 +96,13 @@ static ID3D11RenderTargetView* g_rtv = nullptr;
 static UINT g_resizeW = 0, g_resizeH = 0;
 static bool g_occluded = false;
 
-static void CreateRenderTarget()
+static bool CreateRenderTarget()
 {
     ID3D11Texture2D* bb = nullptr;
-    g_swap->GetBuffer(0, IID_PPV_ARGS(&bb));
-    g_device->CreateRenderTargetView(bb, nullptr, &g_rtv);
+    if (FAILED(g_swap->GetBuffer(0, IID_PPV_ARGS(&bb))) || !bb) return false;
+    const HRESULT hr = g_device->CreateRenderTargetView(bb, nullptr, &g_rtv);
     bb->Release();
+    return SUCCEEDED(hr) && g_rtv != nullptr;
 }
 static void CleanupRenderTarget() { if (g_rtv) { g_rtv->Release(); g_rtv = nullptr; } }
 
@@ -109,23 +117,38 @@ static bool CreateDevice(HWND hwnd)
     sd.Windowed = TRUE;
     sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
-    D3D_FEATURE_LEVEL got;
-    HRESULT hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, levels, 2, D3D11_SDK_VERSION,
-                                               &sd, &g_swap, &g_device, &got, &g_ctx);
+    D3D_FEATURE_LEVEL got{};
+    HRESULT hr = E_FAIL;
+    // Prefer the high-performance adapter so D3D11 matches InitHardwareCards() on hybrid laptops.
+    IDXGIFactory6* factory = nullptr;
+    if (SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory))) && factory) {
+        IDXGIAdapter1* adapter = nullptr;
+        if (SUCCEEDED(factory->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter))) && adapter) {
+            DXGI_ADAPTER_DESC1 desc = {};
+            if (SUCCEEDED(adapter->GetDesc1(&desc)) && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
+                hr = D3D11CreateDeviceAndSwapChain(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, levels, 2, D3D11_SDK_VERSION,
+                                                   &sd, &g_swap, &g_device, &got, &g_ctx);
+            }
+            adapter->Release();
+        }
+        factory->Release();
+    }
+    if (FAILED(hr))
+        hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, levels, 2, D3D11_SDK_VERSION,
+                                           &sd, &g_swap, &g_device, &got, &g_ctx);
     if (FAILED(hr))
         hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, levels, 2, D3D11_SDK_VERSION,
                                            &sd, &g_swap, &g_device, &got, &g_ctx);
     if (FAILED(hr)) return false;
-    CreateRenderTarget();
-    return true;
+    return CreateRenderTarget();
 }
 
 static void CleanupDevice()
 {
     CleanupRenderTarget();
-    if (g_swap) g_swap->Release();
-    if (g_ctx) g_ctx->Release();
-    if (g_device) g_device->Release();
+    if (g_swap) { g_swap->Release(); g_swap = nullptr; }
+    if (g_ctx) { g_ctx->Release(); g_ctx = nullptr; }
+    if (g_device) { g_device->Release(); g_device = nullptr; }
 }
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
@@ -186,7 +209,15 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
     const std::wstring title = L"SIMD Showcase v" + std::wstring(ver.begin(), ver.end()) + L" - MMX to AVX10 + GPU";
     HWND hwnd = CreateWindowW(wc.lpszClassName, title.c_str(), WS_OVERLAPPEDWINDOW,
                               80, 60, (int)(1600 * dpi), (int)(940 * dpi), nullptr, nullptr, inst, nullptr);
-    if (!CreateDevice(hwnd)) { CleanupDevice(); Startup::Shutdown(); return 1; }
+    if (!CreateDevice(hwnd)) {
+        CleanupDevice();
+        Startup::Shutdown();
+        if (hwnd) DestroyWindow(hwnd);
+        UnregisterClassW(wc.lpszClassName, wc.hInstance);
+        if (bigIcon) DestroyIcon(bigIcon);
+        if (smallIcon) DestroyIcon(smallIcon);
+        return 1;
+    }
     ShowWindow(hwnd, SW_SHOWDEFAULT);
     UpdateWindow(hwnd);
 
@@ -200,90 +231,98 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
 
     BadgeFonts fonts;
     fonts.ui = Glass::GetFonts().semibold;
-    fonts.heavy = TryFont("C:\\Windows\\Fonts\\ariblk.ttf", 32.0f);
-    fonts.impact = TryFont("C:\\Windows\\Fonts\\impact.ttf", 32.0f);
+    char winDir[MAX_PATH] = {};
+    const UINT wn = GetWindowsDirectoryA(winDir, MAX_PATH);
+    const std::string fontDir = (wn > 0 && wn < MAX_PATH) ? std::string(winDir) + "\\Fonts\\" : "C:\\Windows\\Fonts\\";
+    fonts.heavy = TryFont((fontDir + "ariblk.ttf").c_str(), 32.0f);
+    fonts.impact = TryFont((fontDir + "impact.ttf").c_str(), 32.0f);
     if (!fonts.heavy) fonts.heavy = fonts.impact;
 
     ImGui_ImplWin32_Init(hwnd);
     ImGui_ImplDX11_Init(g_device, g_ctx);
 
-    App app;
-    app.Init(g_device, g_ctx, fonts);
-    app.ApplyArgs(cmdLine);
+    HANDLE frameTimer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    {
+        App app;
+        app.Init(g_device, g_ctx, fonts);
+        app.ApplyArgs(cmdLine);
 
-    const std::wstring capturePath = ArgValue(cmdLine, L"--capture=");
-    const std::wstring captureAt = ArgValue(cmdLine, L"--at=");
-    const double captureSeconds = captureAt.empty() ? 3.0 : _wtof(captureAt.c_str());
-    const ULONGLONG startTick = GetTickCount64();
+        const std::wstring capturePath = ArgValue(cmdLine, L"--capture=");
+        const std::wstring captureAt = ArgValue(cmdLine, L"--at=");
+        const double captureSeconds = captureAt.empty() ? 3.0 : _wtof(captureAt.c_str());
+        const ULONGLONG startTick = GetTickCount64();
 
-    bool done = false;
-    while (!done) {
-        MSG msg;
-        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-            if (msg.message == WM_QUIT) done = true;
-        }
-        if (done) break;
-        if (g_occluded && g_swap->Present(0, DXGI_PRESENT_TEST) == DXGI_STATUS_OCCLUDED) { Sleep(10); continue; }
-        g_occluded = false;
-        if (g_resizeW && g_resizeH) {
-            CleanupRenderTarget();
-            g_swap->ResizeBuffers(0, g_resizeW, g_resizeH, DXGI_FORMAT_UNKNOWN, 0);
-            g_resizeW = g_resizeH = 0;
-            CreateRenderTarget();
-        }
+        LARGE_INTEGER freq{}, next{};
+        QueryPerformanceFrequency(&freq);
 
-        ImGui_ImplDX11_NewFrame();
-        ImGui_ImplWin32_NewFrame();
-        ImGui::NewFrame();
-        app.Frame();
-        ImGui::Render();
+        bool done = false;
+        while (!done) {
+            MSG msg;
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+                if (msg.message == WM_QUIT) done = true;
+            }
+            if (done) break;
+            if (IsIconic(hwnd)) { Sleep(16); continue; }
+            if (g_occluded && g_swap->Present(0, DXGI_PRESENT_TEST) == DXGI_STATUS_OCCLUDED) { Sleep(10); continue; }
+            g_occluded = false;
+            if (g_resizeW && g_resizeH) {
+                CleanupRenderTarget();
+                const HRESULT rhr = g_swap->ResizeBuffers(0, g_resizeW, g_resizeH, DXGI_FORMAT_UNKNOWN, 0);
+                g_resizeW = g_resizeH = 0;
+                if (SUCCEEDED(rhr)) CreateRenderTarget();
+            }
 
-        const float clear[4] = { 0, 0, 0, 1 };
-        g_ctx->OMSetRenderTargets(1, &g_rtv, nullptr);
-        g_ctx->ClearRenderTargetView(g_rtv, clear);
-        ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-        if (!capturePath.empty() && (GetTickCount64() - startTick) / 1000.0 >= captureSeconds) {
-            SaveBackbufferPng(g_swap, g_device, g_ctx, capturePath);
-            { wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);   // build\startup.txt next to the exe
-              std::wstring p(exe); p = p.substr(0, p.find_last_of(L'\\') + 1) + L"startup.txt"; Startup::WriteTimings(p.c_str()); }
-            done = true;
-        }
-        g_occluded = g_swap->Present(app.VSync() ? 1 : 0, 0) == DXGI_STATUS_OCCLUDED;
-        Startup::MarkFirstFrame();
+            ImGui_ImplDX11_NewFrame();
+            ImGui_ImplWin32_NewFrame();
+            ImGui::NewFrame();
+            app.Frame();
+            ImGui::Render();
 
-        // Optional frame-rate cap (Settings > Performance): sleep the rest of the frame's budget,
-        // spinning only for the last fraction of a millisecond.
-        if (const int cap = app.FpsCap(); cap > 0) {
-            static LARGE_INTEGER freq{}, next{};
-            // A high-resolution waitable timer (Windows 10 1803+) sleeps to ~0.5 ms without timeBeginPeriod;
-            // Sleep() alone would round up to the 15.6 ms scheduler tick.
-            static HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-            if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
-            LARGE_INTEGER now; QueryPerformanceCounter(&now);
-            const LONGLONG step = freq.QuadPart / cap;
-            if (next.QuadPart == 0 || now.QuadPart - next.QuadPart > step) next.QuadPart = now.QuadPart;   // fell behind: resync
-            next.QuadPart += step;
-            for (;;) {
-                QueryPerformanceCounter(&now);
-                const LONGLONG left = next.QuadPart - now.QuadPart;
-                if (left <= 0) break;
-                const double ms = 1000.0 * left / freq.QuadPart;
-                if (ms > 1.0 && timer) {
-                    LARGE_INTEGER due; due.QuadPart = -(LONGLONG)((ms - 0.5) * 10000.0);   // relative, 100 ns units
-                    if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(timer, INFINITE);
-                    else Sleep(1);
-                } else if (ms > 2.0) {
-                    Sleep(1);
-                } else {
-                    YieldProcessor();
+            if (g_rtv) {
+                const float clear[4] = { 0, 0, 0, 1 };
+                g_ctx->OMSetRenderTargets(1, &g_rtv, nullptr);
+                g_ctx->ClearRenderTargetView(g_rtv, clear);
+                ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+            }
+            if (!capturePath.empty() && (GetTickCount64() - startTick) / 1000.0 >= captureSeconds) {
+                SaveBackbufferPng(g_swap, g_device, g_ctx, capturePath);
+                { wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);   // build\startup.txt next to the exe
+                  std::wstring p(exe); p = p.substr(0, p.find_last_of(L'\\') + 1) + L"startup.txt"; Startup::WriteTimings(p.c_str()); }
+                done = true;
+            }
+            g_occluded = g_swap->Present(app.VSync() ? 1 : 0, 0) == DXGI_STATUS_OCCLUDED;
+            Startup::MarkFirstFrame();
+
+            // Optional frame-rate cap (Settings > Performance): sleep the rest of the frame's budget,
+            // spinning only for the last fraction of a millisecond.
+            if (const int cap = app.FpsCap(); cap > 0) {
+                LARGE_INTEGER now; QueryPerformanceCounter(&now);
+                const LONGLONG step = freq.QuadPart / cap;
+                if (next.QuadPart == 0 || now.QuadPart - next.QuadPart > step) next.QuadPart = now.QuadPart;   // fell behind: resync
+                next.QuadPart += step;
+                for (;;) {
+                    QueryPerformanceCounter(&now);
+                    const LONGLONG left = next.QuadPart - now.QuadPart;
+                    if (left <= 0) break;
+                    const double ms = 1000.0 * left / freq.QuadPart;
+                    if (ms > 1.0 && frameTimer) {
+                        LARGE_INTEGER due; due.QuadPart = -(LONGLONG)((ms - 0.5) * 10000.0);   // relative, 100 ns units
+                        if (SetWaitableTimer(frameTimer, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(frameTimer, INFINITE);
+                        else Sleep(1);
+                    } else if (ms > 2.0) {
+                        Sleep(1);
+                    } else {
+                        YieldProcessor();
+                    }
                 }
             }
         }
-    }
 
-    app.Shutdown();
+        app.Shutdown();
+    }
+    if (frameTimer) CloseHandle(frameTimer);
     Glass::Shutdown();
     ImGui_ImplDX11_Shutdown();
     ImGui_ImplWin32_Shutdown();
@@ -291,5 +330,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
     CleanupDevice();
     DestroyWindow(hwnd);
     UnregisterClassW(wc.lpszClassName, wc.hInstance);
+    if (bigIcon) DestroyIcon(bigIcon);
+    if (smallIcon) DestroyIcon(smallIcon);
     return 0;
 }

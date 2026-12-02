@@ -26,8 +26,9 @@ namespace {
 using CUresult = int;
 using CUdevice = int;
 using CUdeviceptr = unsigned long long;
-struct CUctx_st; struct CUmod_st; struct CUfunc_st; struct CUevent_st;
-using CUcontext = CUctx_st*; using CUmodule = CUmod_st*; using CUfunction = CUfunc_st*; using CUevent = CUevent_st*;
+struct CUctx_st; struct CUmod_st; struct CUfunc_st; struct CUstream_st; struct CUevent_st;
+using CUcontext = CUctx_st*; using CUmodule = CUmod_st*; using CUfunction = CUfunc_st*;
+using CUstream = CUstream_st*; using CUevent = CUevent_st*;
 constexpr CUresult CUDA_SUCCESS = 0;
 constexpr int CU_JIT_ERROR_LOG_BUFFER = 5, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES = 6;
 
@@ -39,7 +40,6 @@ struct Api {
     CUresult (__stdcall* cuDevicePrimaryCtxRetain)(CUcontext*, CUdevice);
     CUresult (__stdcall* cuDevicePrimaryCtxRelease)(CUdevice);
     CUresult (__stdcall* cuCtxSetCurrent)(CUcontext);
-    CUresult (__stdcall* cuCtxSynchronize)();
     CUresult (__stdcall* cuModuleLoadDataEx)(CUmodule*, const void*, unsigned, int*, void**);
     CUresult (__stdcall* cuModuleUnload)(CUmodule);
     CUresult (__stdcall* cuModuleGetFunction)(CUfunction*, CUmodule, const char*);
@@ -47,13 +47,16 @@ struct Api {
     CUresult (__stdcall* cuMemFree)(CUdeviceptr);
     CUresult (__stdcall* cuMemcpyHtoD)(CUdeviceptr, const void*, size_t);
     CUresult (__stdcall* cuMemcpyDtoH)(void*, CUdeviceptr, size_t);
+    CUresult (__stdcall* cuStreamCreate)(CUstream*, unsigned);
+    CUresult (__stdcall* cuStreamDestroy)(CUstream);
+    CUresult (__stdcall* cuStreamSynchronize)(CUstream);
     CUresult (__stdcall* cuEventCreate)(CUevent*, unsigned);
     CUresult (__stdcall* cuEventDestroy)(CUevent);
-    CUresult (__stdcall* cuEventRecord)(CUevent, void*);
+    CUresult (__stdcall* cuEventRecord)(CUevent, CUstream);
     CUresult (__stdcall* cuEventSynchronize)(CUevent);
     CUresult (__stdcall* cuEventElapsedTime)(float*, CUevent, CUevent);
     CUresult (__stdcall* cuLaunchKernel)(CUfunction, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned,
-                                         unsigned, void*, void**, void**);
+                                         unsigned, CUstream, void**, void**);
 };
 
 const std::vector<TensorFormat> kFormats = {
@@ -190,7 +193,7 @@ std::string MakePtx(const Spec& sp, const Attempt& at)
     p += buf;
     p += "    add.s64 %rd0, %rd0, 512;\n    add.s64 %rd1, %rd1, 256;\n    add.s64 %rd4, %rd4, 128;\n    add.s64 %rd5, %rd5, 128;\n"
          "    sub.u32 %r3, %r3, 1;\n    setp.ne.u32 %p0, %r3, 0;\n    @%p0 bra $G;\n"
-         "    mad.lo.u32 %r4, %r2, 8, %r1;\n    mul.wide.u32 %rd3, %r4, 512;\n    add.s64 %rd2, %rd2, %rd3;\n"
+         "    mov.u32 %r5, %nctaid.x;\n    mad.lo.u32 %r4, %r2, %r5, %r1;\n    mul.wide.u32 %rd3, %r4, 512;\n    add.s64 %rd2, %rd2, %rd3;\n"
          "    mul.wide.u32 %rd3, %r0, 16;\n    add.s64 %rd2, %rd2, %rd3;\n"
          "    st.global.v4.f32 [%rd2], {%c0,%c1,%c2,%c3};\n    ret;\n}\n";
     return p;
@@ -202,6 +205,7 @@ struct Lab {
     CudaModuleCache cache;
     CUdevice dev = 0;
     CUcontext ctx = nullptr;
+    CUstream stream = nullptr;
     int smCount = 0;
     std::string error;
 
@@ -214,17 +218,19 @@ struct Lab {
 
     bool Init()
     {
-        lib = LoadLibraryW(L"nvcuda.dll");
+        lib = LoadNvCudaOnce();
         if (!lib) { error = "No NVIDIA driver (nvcuda.dll not found)"; return false; }
         if (!(Load(api.cuInit, "cuInit") && Load(api.cuDeviceGet, "cuDeviceGet") &&
               Load(api.cuDeviceGetName, "cuDeviceGetName") && Load(api.cuDeviceGetAttribute, "cuDeviceGetAttribute") &&
               Load(api.cuDevicePrimaryCtxRetain, "cuDevicePrimaryCtxRetain") &&
               Load(api.cuDevicePrimaryCtxRelease, "cuDevicePrimaryCtxRelease_v2") &&
-              Load(api.cuCtxSetCurrent, "cuCtxSetCurrent") && Load(api.cuCtxSynchronize, "cuCtxSynchronize") &&
+              Load(api.cuCtxSetCurrent, "cuCtxSetCurrent") &&
               Load(api.cuModuleLoadDataEx, "cuModuleLoadDataEx") && Load(api.cuModuleUnload, "cuModuleUnload") &&
               Load(api.cuModuleGetFunction, "cuModuleGetFunction") &&
               Load(api.cuMemAlloc, "cuMemAlloc_v2") && Load(api.cuMemFree, "cuMemFree_v2") &&
               Load(api.cuMemcpyHtoD, "cuMemcpyHtoD_v2") && Load(api.cuMemcpyDtoH, "cuMemcpyDtoH_v2") &&
+              Load(api.cuStreamCreate, "cuStreamCreate") && Load(api.cuStreamDestroy, "cuStreamDestroy_v2") &&
+              Load(api.cuStreamSynchronize, "cuStreamSynchronize") &&
               Load(api.cuEventCreate, "cuEventCreate") && Load(api.cuEventDestroy, "cuEventDestroy_v2") &&
               Load(api.cuEventRecord, "cuEventRecord") && Load(api.cuEventSynchronize, "cuEventSynchronize") &&
               Load(api.cuEventElapsedTime, "cuEventElapsedTime") && Load(api.cuLaunchKernel, "cuLaunchKernel")))
@@ -234,13 +240,29 @@ struct Lab {
         api.cuDeviceGetAttribute(&smCount, 16, dev);
         if (api.cuDevicePrimaryCtxRetain(&ctx, dev) != CUDA_SUCCESS) { error = "No CUDA context"; ctx = nullptr; return false; }
         api.cuCtxSetCurrent(ctx);
+        if (api.cuStreamCreate(&stream, 1 /*CU_STREAM_NON_BLOCKING*/) != CUDA_SUCCESS || !stream) {
+            error = "cuStreamCreate failed";
+            stream = nullptr;
+            return false;
+        }
         char devName[128] = {};
         api.cuDeviceGetName(devName, sizeof(devName) - 1, dev);
         cache.Init(lib, dev, devName);
         return true;
     }
 
-    ~Lab() { if (ctx && api.cuDevicePrimaryCtxRelease) api.cuDevicePrimaryCtxRelease(dev); }
+    ~Lab()
+    {
+        if (ctx) {
+            if (api.cuCtxSetCurrent) api.cuCtxSetCurrent(ctx);
+            if (stream) {
+                if (api.cuStreamSynchronize) api.cuStreamSynchronize(stream);
+                if (api.cuStreamDestroy) api.cuStreamDestroy(stream);
+            }
+            if (api.cuCtxSetCurrent) api.cuCtxSetCurrent(nullptr);
+            if (api.cuDevicePrimaryCtxRelease) api.cuDevicePrimaryCtxRelease(dev);
+        }
+    }
 
     bool LoadModule(const Spec& sp, CUmodule& mod, std::string& note, std::string& used)
     {
@@ -408,18 +430,24 @@ void RunFormat(Lab& lab, size_t idx, const Spec& sp, TensorResult& res, const st
         }
         std::vector<float> Cf((size_t)(M / 16) * (N / 8) * 32 * 4, -1.0f);
         Dev dA(api), dB(api), dC(api), dSa(api), dSb(api);
-        if (!dA.Alloc(Af.size() * 4) || !dB.Alloc(Bf.size() * 4) || !dC.Alloc(Cf.size() * 4) ||
-            !dSa.Alloc(SAf.size() * 4) || !dSb.Alloc(SBf.size() * 4)) {
+        const bool allocOk = dA.Alloc(Af.size() * 4) && dB.Alloc(Bf.size() * 4) && dC.Alloc(Cf.size() * 4) &&
+                             (!sp.scaled || (dSa.Alloc(SAf.size() * 4) && dSb.Alloc(SBf.size() * 4)));
+        if (!allocOk) {
             res.note += "; verify: alloc failed"; api.cuModuleUnload(mod); return;
         }
-        api.cuMemcpyHtoD(dA.p, Af.data(), Af.size() * 4);
-        api.cuMemcpyHtoD(dB.p, Bf.data(), Bf.size() * 4);
-        api.cuMemcpyHtoD(dSa.p, SAf.data(), SAf.size() * 4);
-        api.cuMemcpyHtoD(dSb.p, SBf.data(), SBf.size() * 4);
+        bool copyOk = api.cuMemcpyHtoD(dA.p, Af.data(), Af.size() * 4) == CUDA_SUCCESS &&
+                      api.cuMemcpyHtoD(dB.p, Bf.data(), Bf.size() * 4) == CUDA_SUCCESS;
+        if (copyOk && sp.scaled) {
+            copyOk = api.cuMemcpyHtoD(dSa.p, SAf.data(), SAf.size() * 4) == CUDA_SUCCESS &&
+                     api.cuMemcpyHtoD(dSb.p, SBf.data(), SBf.size() * 4) == CUDA_SUCCESS;
+        }
+        if (!copyOk) {
+            res.note += "; verify: upload failed"; api.cuModuleUnload(mod); return;
+        }
         unsigned uks = ks;
         void* args[] = { &dA.p, &dB.p, &dC.p, &uks, &dSa.p, &dSb.p };
-        const CUresult lr = api.cuLaunchKernel(fGemm, N / 8, M / 16, 1, 32, 1, 1, 0, nullptr, args, nullptr);
-        const CUresult sr = api.cuCtxSynchronize();
+        const CUresult lr = api.cuLaunchKernel(fGemm, N / 8, M / 16, 1, 32, 1, 1, 0, lab.stream, args, nullptr);
+        const CUresult sr = api.cuStreamSynchronize(lab.stream);
         if (lr != CUDA_SUCCESS || sr != CUDA_SUCCESS) {
             res.note += "; verify launch failed (" + std::to_string(lr) + "/" + std::to_string(sr) + ")";
             api.cuModuleUnload(mod); return;
@@ -462,7 +490,6 @@ void RunFormat(Lab& lab, size_t idx, const Spec& sp, TensorResult& res, const st
             api.cuEventCreate(&e1, 0) != CUDA_SUCCESS) {
             if (e0) api.cuEventDestroy(e0);
             if (e1) api.cuEventDestroy(e1);
-            res.supported = false;
             res.note += "; throughput setup failed (allocation or event creation)";
             api.cuModuleUnload(mod);
             return;
@@ -475,15 +502,16 @@ void RunFormat(Lab& lab, size_t idx, const Spec& sp, TensorResult& res, const st
         for (int rep = 0; rep < 3 && !cancelled(); rep++) {
             unsigned iters = rep == 0 ? 64 : kIters;
             void* args[] = { &dOut.p, &iters, &zero, &patA, &patB, &usa, &usb };
-            api.cuEventRecord(e0, nullptr);
-            const CUresult lr = api.cuLaunchKernel(fTp, blocks, 1, 1, threads, 1, 1, 0, nullptr, args, nullptr);
-            api.cuEventRecord(e1, nullptr);
+            api.cuEventRecord(e0, lab.stream);
+            const CUresult lr = api.cuLaunchKernel(fTp, blocks, 1, 1, threads, 1, 1, 0, lab.stream, args, nullptr);
+            api.cuEventRecord(e1, lab.stream);
             if (lr != CUDA_SUCCESS || api.cuEventSynchronize(e1) != CUDA_SUCCESS) { res.note += "; throughput launch failed"; break; }
-            float ms = 0; api.cuEventElapsedTime(&ms, e0, e1);
-            if (rep > 0) best = std::min(best, (double)ms);
+            float ms = 0;
+            if (api.cuEventElapsedTime(&ms, e0, e1) == CUDA_SUCCESS && ms > 0.0f && rep > 0)
+                best = std::min(best, (double)ms);
         }
         if (cancelled()) res.note += "; cancelled";
-        if (best < 1e29) {
+        if (best < 1e29 && best > 0.0) {
             const double warps = (double)blocks * (threads / 32), mmas = warps * kIters * 8;
             res.tflops = 2.0 * 16 * 8 * sp.K * mmas / (best * 1e-3) / 1e12;
         }

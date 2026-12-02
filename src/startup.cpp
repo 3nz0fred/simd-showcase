@@ -1,6 +1,7 @@
 #include "startup.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
@@ -9,6 +10,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "glass_ui.h"
 #include "imgui.h"
@@ -37,11 +39,12 @@ std::mutex g_mu;
 std::deque<Item> g_items;          // deque: references stay valid while phases are appended
 std::vector<PreWindow> g_windows;
 std::chrono::steady_clock::time_point g_t0;
-bool g_began = false;
+std::atomic<bool> g_began{ false };
 float g_doneTimer = 0;             // seconds since everything finished
 constexpr float kHold = 2.2f, kFade = 0.6f;
 
 double g_firstFrameMs = -1;
+int g_lastReady = 0, g_lastFailed = 0;
 
 double NowMs() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - g_t0).count(); }
 
@@ -100,23 +103,30 @@ void AsyncWorker(int idx, std::function<bool()> job)
     it.state = ok ? State::Ready : State::Failed;
 }
 
-const char* StateText(const Item& it)
+struct ItemSnap {
+    std::string name;
+    State state;
+    double startMs, endMs;
+    int hits, misses;
+};
+
+const char* StateText(State st, int hits, int misses)
 {
-    switch (it.state) {
+    switch (st) {
     case State::Pending: return "Queued";
     case State::Compiling: return "Compiling";
-    case State::Ready: return (it.hits > 0 && it.misses == 0) ? "Cached" : "Ready";
+    case State::Ready: return (hits > 0 && misses == 0) ? "Cached" : "Ready";
     case State::Failed: return "Failed";
     default: return "Unavailable";
     }
 }
 
-ImU32 StateColor(const Item& it)
+ImU32 StateColor(State st, int hits, int misses)
 {
-    switch (it.state) {
+    switch (st) {
     case State::Pending: return IM_COL32(150, 150, 160, 255);
     case State::Compiling: return Glass::kBlue;
-    case State::Ready: return (it.hits > 0 && it.misses == 0) ? Glass::kTeal : Glass::kGreen;
+    case State::Ready: return (hits > 0 && misses == 0) ? Glass::kTeal : Glass::kGreen;
     case State::Failed: return Glass::kRed;
     default: return IM_COL32(150, 150, 160, 255);
     }
@@ -137,8 +147,6 @@ void Summary(double& totalMs, int& cached, int& ready)
 void Begin(bool useCache)
 {
     ShaderCache::SetEnabled(useCache);
-    g_t0 = std::chrono::steady_clock::now();
-    g_began = true;
 
     // Pre-create the hidden windows the D3D9 and OpenGL backends need (see AcquireHiddenWindow).
     HINSTANCE inst = GetModuleHandleW(nullptr);
@@ -148,9 +156,10 @@ void Begin(bool useCache)
     wc.lpszClassName = L"SimdShowcaseGLHidden";
     wc.style = CS_OWNDC;
     RegisterClassW(&wc);
-    g_windows.push_back({ L"STATIC", L"d3d9-hidden", WS_POPUP, 1, 1, nullptr, false });
-    g_windows.push_back({ L"SimdShowcaseGLHidden", L"gl", WS_OVERLAPPED, 16, 16, nullptr, false });
-    for (PreWindow& w : g_windows)
+    std::vector<PreWindow> pre;
+    pre.push_back({ L"STATIC", L"d3d9-hidden", WS_POPUP, 1, 1, nullptr, false });
+    pre.push_back({ L"SimdShowcaseGLHidden", L"gl", WS_OVERLAPPED, 16, 16, nullptr, false });
+    for (PreWindow& w : pre)
         w.hwnd = CreateWindowExW(0, w.cls.c_str(), w.title.c_str(), w.style, 0, 0, w.w, w.h, nullptr, nullptr, inst, nullptr);
 
     static ComputeBackend* (*const factories[])() = { CreateD3D9Backend, CreateD3D10Backend, CreateD3D12Backend, CreateOpenGLBackend,
@@ -159,9 +168,21 @@ void Begin(bool useCache)
     static const char* const names[] = { "D3D9", "D3D10", "D3D12", "OpenGL", "OpenCL", "Vulkan", "CUDA", "HIP" };
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        for (int i = 0; i < 8; ++i) { g_items.emplace_back(); g_items.back().name = names[i]; g_items.back().api = (int)apis[i]; }
+        g_t0 = std::chrono::steady_clock::now();
+        g_doneTimer = 0;
+        g_firstFrameMs = -1;
+        g_lastReady = 0;
+        g_lastFailed = 0;
+        g_items.clear();
+        g_windows = std::move(pre);
+        g_began.store(true, std::memory_order_release);
+        for (int i = 0; i < 8; ++i) {
+            g_items.emplace_back();
+            g_items.back().name = names[i];
+            g_items.back().api = (int)apis[i];
+            g_items.back().th = std::thread(Worker, i, factories[i]);
+        }
     }
-    for (int i = 0; i < 8; ++i) g_items[i].th = std::thread(Worker, i, factories[i]);
 }
 
 HWND AcquireHiddenWindow(const wchar_t* cls, const wchar_t* title, DWORD style, int w, int h)
@@ -176,16 +197,18 @@ HWND AcquireHiddenWindow(const wchar_t* cls, const wchar_t* title, DWORD style, 
 
 void Async(const char* name, std::function<bool()> job)
 {
-    if (!g_began) { job(); return; }   // no splash (e.g. --selftest): just run it inline
-    int idx;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        g_items.emplace_back();
-        idx = (int)g_items.size() - 1;
-        Item& it = g_items.back();
-        it.name = name; it.state = State::Compiling; it.startMs = NowMs();
+        if (g_began.load(std::memory_order_relaxed)) {
+            g_items.emplace_back();
+            const int idx = (int)g_items.size() - 1;
+            Item& it = g_items.back();
+            it.name = name; it.state = State::Compiling; it.startMs = NowMs();
+            it.th = std::thread(AsyncWorker, idx, std::move(job));
+            return;
+        }
     }
-    g_items[idx].th = std::thread(AsyncWorker, idx, std::move(job));
+    job();   // no splash (e.g. --selftest without InitForTest): run inline
 }
 
 void MarkFirstFrame()
@@ -237,49 +260,57 @@ bool Done()
 
 void DrawSplash(float dt)
 {
-    if (!g_began) return;
-    std::lock_guard<std::mutex> lk(g_mu);
+    if (!g_began.load(std::memory_order_acquire)) return;
+    std::vector<ItemSnap> snap;
     bool done = true;
-    for (const Item& it : g_items) if (!IsDone(it.state)) done = false;
-    if (done) g_doneTimer += dt;
-    if (g_doneTimer > kHold + kFade) return;
-    const float alpha = g_doneTimer <= kHold ? 1.0f : 1.0f - (g_doneTimer - kHold) / kFade;
+    float alpha = 1.0f;
+    double total = 0;
+    int cached = 0, ready = 0, finished = 0;
+    double now = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (!g_began.load(std::memory_order_relaxed)) return;
+        for (const Item& it : g_items) {
+            if (!IsDone(it.state)) done = false;
+            else ++finished;
+        }
+        if (done) g_doneTimer += dt;
+        if (g_doneTimer > kHold + kFade) return;
+        alpha = g_doneTimer <= kHold ? 1.0f : 1.0f - (g_doneTimer - kHold) / kFade;
+        Summary(total, cached, ready);
+        now = NowMs();
+        snap.reserve(g_items.size());
+        for (const Item& it : g_items)
+            snap.push_back({ it.name, it.state, it.startMs, it.endMs, it.hits, it.misses });
+    }
 
     const float em = Glass::Em();
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + vp->Size.x * 0.5f, vp->Pos.y + vp->Size.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowSize(ImVec2(em * 27, 0), ImGuiCond_Always);
     ImGui::SetNextWindowFocus();
-    double total; int cached, ready;
-    Summary(total, cached, ready);
     char sub[128];
     if (done) std::snprintf(sub, sizeof(sub), "Shaders ready in %.0f ms (%d cached)", total, cached);
-    else std::snprintf(sub, sizeof(sub), "Compiling GPU shaders on %d threads...", (int)g_items.size());
+    else std::snprintf(sub, sizeof(sub), "Compiling GPU shaders on %d threads...", (int)snap.size());
     Glass::Begin("Shaders", nullptr,
                  ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoInputs,
                  sub, done ? Glass::kGreen : Glass::kBlue);
 
     // Progress bar.
-    int finished = 0;
-    for (const Item& it : g_items) if (IsDone(it.state)) ++finished;
     {
         const ImVec2 p = ImGui::GetCursorScreenPos();
         const float w = ImGui::GetContentRegionAvail().x, h = em * 0.3f;
         ImDrawList* dl = ImGui::GetWindowDrawList();
         dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), IM_COL32(255, 255, 255, 28), h * 0.5f);
-        const float k = g_items.empty() ? 1.0f : (float)finished / (float)g_items.size();
+        const float k = snap.empty() ? 1.0f : (float)finished / (float)snap.size();
         if (k > 0) dl->AddRectFilled(p, ImVec2(p.x + w * k, p.y + h), done ? Glass::kGreen : Glass::kBlue, h * 0.5f);
         ImGui::Dummy(ImVec2(w, h + em * 0.4f));
     }
 
-    const double now = NowMs();
-    for (const Item& it : g_items) {
+    for (const ItemSnap& it : snap) {
         ImGui::TextUnformatted(it.name.c_str());
         ImGui::SameLine(em * 7.5f);
-        Glass::Capsule(StateText(it), StateColor(it));
-        if (it.state == State::Unavailable || it.state == State::Failed) {
-            if (ImGui::IsItemHovered() && !it.error.empty()) ImGui::SetTooltip("%s", it.error.c_str());
-        }
+        Glass::Capsule(StateText(it.state, it.hits, it.misses), StateColor(it.state, it.hits, it.misses));
         char t[32] = "";
         if (it.state == State::Compiling) std::snprintf(t, sizeof(t), "%.0f ms", now - it.startMs);
         else if (IsDone(it.state) && it.state != State::Unavailable) std::snprintf(t, sizeof(t), "%.0f ms", it.endMs - it.startMs);
@@ -302,7 +333,7 @@ void DrawSplash(float dt)
 bool SplashActive()
 {
     std::lock_guard<std::mutex> lk(g_mu);
-    return g_began && g_doneTimer <= kHold + kFade;
+    return g_began.load(std::memory_order_acquire) && g_doneTimer <= kHold + kFade;
 }
 
 void WriteTimings(const wchar_t* path)
@@ -326,20 +357,66 @@ void WriteTimings(const wchar_t* path)
 void Shutdown()
 {
     // The D3D9 / OpenGL hidden windows belong to this thread, and a worker still creating its device can
-    // SendMessage to them; keep pumping messages while waiting so that can't deadlock.
-    for (Item& it : g_items) {
-        if (!it.th.joinable()) continue;
-        HANDLE h = (HANDLE)it.th.native_handle();
-        while (MsgWaitForMultipleObjects(1, &h, FALSE, INFINITE, QS_ALLINPUT) == WAIT_OBJECT_0 + 1) {
+    // SendMessage to them; drain queued messages first and keep pumping while waiting so that can't deadlock.
+    std::vector<std::thread> threads;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        for (Item& it : g_items)
+            if (it.th.joinable()) threads.push_back(std::move(it.th));
+    }
+    for (std::thread& th : threads) {
+        HANDLE h = (HANDLE)th.native_handle();
+        for (;;) {
             MSG m;
             while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); }
+            const DWORD r = MsgWaitForMultipleObjectsEx(1, &h, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            if (r == WAIT_OBJECT_0 || r == WAIT_FAILED) break;
         }
-        it.th.join();
+        th.join();
     }
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_lastReady = 0; g_lastFailed = 0;
+        for (Item& it : g_items) {
+            if (it.state == State::Ready) ++g_lastReady;
+            else if (it.state == State::Failed) ++g_lastFailed;
+            it.backend.reset();   // finished but never collected
+        }
+        g_items.clear();
+        for (PreWindow& p : g_windows) if (p.hwnd && !p.taken) DestroyWindow(p.hwnd);
+        g_windows.clear();
+        g_began.store(false, std::memory_order_release);
+        g_doneTimer = 0;
+        g_firstFrameMs = -1;
+    }
+    UnregisterClassW(L"SimdShowcaseGLHidden", GetModuleHandleW(nullptr));
+}
+
+void InitForTest()
+{
     std::lock_guard<std::mutex> lk(g_mu);
-    for (Item& it : g_items) it.backend.reset();   // finished but never collected
-    for (PreWindow& p : g_windows) if (p.hwnd && !p.taken) DestroyWindow(p.hwnd);
-    g_windows.clear();
+    g_items.clear();
+    g_doneTimer = 0;
+    g_firstFrameMs = -1;
+    g_lastReady = 0;
+    g_lastFailed = 0;
+    g_t0 = std::chrono::steady_clock::now();
+    g_began.store(true, std::memory_order_release);
+}
+
+void QueryForTest(int& ready, int& failed)
+{
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (!g_items.empty()) {
+        ready = 0; failed = 0;
+        for (const Item& it : g_items) {
+            if (it.state == State::Ready) ++ready;
+            else if (it.state == State::Failed) ++failed;
+        }
+    } else {
+        ready = g_lastReady;
+        failed = g_lastFailed;
+    }
 }
 
 } // namespace Startup

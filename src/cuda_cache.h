@@ -13,6 +13,14 @@
 
 #include "shader_cache.h"
 
+// Loads nvcuda.dll at most once per process and never unloads it: NVIDIA's driver
+// owns process-global state/threads that can crash on FreeLibrary or leak refcounts.
+inline HMODULE LoadNvCudaOnce()
+{
+    static HMODULE h = LoadLibraryW(L"nvcuda.dll");
+    return h;
+}
+
 class CudaModuleCache {
 public:
     // Call once after cuInit / context creation. Missing optional entry points only disable caching.
@@ -27,15 +35,28 @@ public:
         auto getAttr = reinterpret_cast<int (__stdcall*)(int*, int, int)>(GetProcAddress(lib, "cuDeviceGetAttribute"));
         if (getVer) getVer(&drv);
         if (getAttr) { getAttr(&ccMaj, 75, dev); getAttr(&ccMin, 76, dev); }
+        std::string dllStamp;
+        wchar_t dllPath[MAX_PATH * 2] = {};
+        const DWORD cap = (DWORD)(sizeof(dllPath) / sizeof(dllPath[0]));
+        const DWORD len = GetModuleFileNameW(lib, dllPath, cap);
+        if (len > 0 && len < cap) {
+            WIN32_FILE_ATTRIBUTE_DATA fa = {};
+            if (GetFileAttributesExW(dllPath, GetFileExInfoStandard, &fa)) {
+                const uint64_t fsz = (uint64_t(fa.nFileSizeHigh) << 32) | fa.nFileSizeLow;
+                const uint64_t fwt = (uint64_t(fa.ftLastWriteTime.dwHighDateTime) << 32) | fa.ftLastWriteTime.dwLowDateTime;
+                dllStamp = "|dll" + std::to_string(fsz) + ":" + std::to_string(fwt);
+            }
+        }
         devKey_ = std::string(deviceName ? deviceName : "") + "|sm" + std::to_string(ccMaj) + "." + std::to_string(ccMin) +
-                  "|drv" + std::to_string(drv);
-        usable_ = link && getVer && getAttr && ShaderCache::Enabled();
+                  "|drv" + std::to_string(drv) + dllStamp;
+        usable_ = loadEx_ && link && getVer && getAttr && ShaderCache::Enabled();
     }
 
     // Loads `ptx` into *mod (a CUmodule). Returns the CUresult (0 = success); `log` receives the JIT error log on failure.
     int Load(const std::string& ptx, void** mod, char* log, size_t logSize)
     {
         *mod = nullptr;
+        if (!loadEx_) return -1;
         std::string key;
         if (usable_) {
             key = ShaderCache::MakeKey({ ptx, devKey_ });

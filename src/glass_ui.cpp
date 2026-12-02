@@ -8,8 +8,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdarg>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <string>
+#include <vector>
 
 #include "imgui_internal.h"
 
@@ -26,10 +29,11 @@ const char* kBlurShader = R"(
 Texture2D<float4> src : register(t0);
 SamplerState samp : register(s0);
 RWTexture2D<float4> dst : register(u0);
-cbuffer C : register(b0) { float2 invDst; float2 dir; float vibrancy; float darken; float2 pad; };
+cbuffer C : register(b0) { float2 invDst; float2 dir; float vibrancy; float darken; uint dstW; uint dstH; };
 
 [numthreads(8, 8, 1)]
 void CSDown(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= dstW || id.y >= dstH) return;
     float2 uv = (id.xy + 0.5) * invDst;
     float2 o = invDst * 0.25;
     float4 c = src.SampleLevel(samp, uv + float2(-o.x, -o.y), 0) + src.SampleLevel(samp, uv + float2(o.x, -o.y), 0)
@@ -39,6 +43,7 @@ void CSDown(uint3 id : SV_DispatchThreadID) {
 
 [numthreads(8, 8, 1)]
 void CSBlur(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= dstW || id.y >= dstH) return;
     float2 uv = (id.xy + 0.5) * invDst;
     float4 acc = 0; float wsum = 0;
     [unroll] for (int i = -10; i <= 10; ++i) {
@@ -55,7 +60,7 @@ void CSBlur(uint3 id : SV_DispatchThreadID) {
 }
 )";
 
-struct Cb { float invDst[2]; float dir[2]; float vibrancy; float darken; float pad[2]; };
+struct Cb { float invDst[2]; float dir[2]; float vibrancy; float darken; uint32_t dstW; uint32_t dstH; };
 
 struct Tex {
     ID3D11Texture2D* tex = nullptr;
@@ -74,18 +79,22 @@ struct Backdrop {
     Tex a, b, c;
     int w = 0, h = 0;
 } g_bd;
+bool g_bdValid = false;
 std::atomic<bool> g_blurReady{ false };   // set (release) by the compile worker once down / blur exist
 
 ID3D11ComputeShader* CompileCs(const char* entry)
 {
     ID3DBlob* blob = nullptr; ID3DBlob* err = nullptr;
-    if (FAILED(ShaderCache::CompileHlsl(kBlurShader, std::strlen(kBlurShader), "glass.hlsl", entry, "cs_5_0",
-                          D3DCOMPILE_OPTIMIZATION_LEVEL3, &blob, &err))) {
+    const HRESULT hr = ShaderCache::CompileHlsl(kBlurShader, std::strlen(kBlurShader), "glass.hlsl", entry, "cs_5_0",
+                          D3DCOMPILE_OPTIMIZATION_LEVEL3, &blob, &err);
+    if (FAILED(hr)) {
         if (err) { OutputDebugStringA((const char*)err->GetBufferPointer()); err->Release(); }
+        if (blob) blob->Release();
         return nullptr;
     }
+    if (err) err->Release();
     ID3D11ComputeShader* cs = nullptr;
-    g_bd.dev->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &cs);
+    if (FAILED(g_bd.dev->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &cs))) cs = nullptr;
     blob->Release();
     return cs;
 }
@@ -98,8 +107,8 @@ bool MakeTex(Tex& t, int w, int h)
     d.Usage = D3D11_USAGE_DEFAULT;
     d.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
     if (FAILED(g_bd.dev->CreateTexture2D(&d, nullptr, &t.tex))) return false;
-    g_bd.dev->CreateShaderResourceView(t.tex, nullptr, &t.srv);
-    g_bd.dev->CreateUnorderedAccessView(t.tex, nullptr, &t.uav);
+    if (FAILED(g_bd.dev->CreateShaderResourceView(t.tex, nullptr, &t.srv))) return false;
+    if (FAILED(g_bd.dev->CreateUnorderedAccessView(t.tex, nullptr, &t.uav))) return false;
     return t.srv && t.uav;
 }
 
@@ -107,7 +116,7 @@ void Pass(ID3D11ComputeShader* cs, ID3D11ShaderResourceView* in, Tex& out, float
 {
     D3D11_MAPPED_SUBRESOURCE m;
     if (SUCCEEDED(g_bd.ctx->Map(g_bd.cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
-        Cb c = { { 1.0f / g_bd.w, 1.0f / g_bd.h }, { dx, dy }, vib, dark, {} };
+        Cb c = { { 1.0f / g_bd.w, 1.0f / g_bd.h }, { dx, dy }, vib, dark, (uint32_t)g_bd.w, (uint32_t)g_bd.h };
         std::memcpy(m.pData, &c, sizeof(c));
         g_bd.ctx->Unmap(g_bd.cb, 0);
     }
@@ -129,7 +138,8 @@ void Pass(ID3D11ComputeShader* cs, ID3D11ShaderResourceView* in, Tex& out, float
 float Smooth(ImGuiID id, float target, float speed = 14.0f)
 {
     float* v = ImGui::GetStateStorage()->GetFloatRef(id, target);
-    *v += (target - *v) * std::min(1.0f, ImGui::GetIO().DeltaTime * speed);
+    const float dt = std::clamp(ImGui::GetIO().DeltaTime, 0.0f, 0.1f);
+    *v += (target - *v) * (1.0f - std::exp(-speed * dt));
     return *v;
 }
 
@@ -223,13 +233,7 @@ bool Init(ID3D11Device* dev, ID3D11DeviceContext* ctx)
         ImGui::AddSettingsHandler(&h);
     }
     g_bd.dev = dev; g_bd.ctx = ctx;
-    // The blur shaders compile on a startup worker; until g_blurReady the panels draw a plain translucent fill.
-    Startup::Async("Glass blur", [] {
-        g_bd.down = CompileCs("CSDown");
-        g_bd.blur = CompileCs("CSBlur");
-        g_blurReady.store(g_bd.down && g_bd.blur, std::memory_order_release);
-        return g_bd.down && g_bd.blur;
-    });
+    g_bdValid = false;
     D3D11_BUFFER_DESC bd = {};
     bd.ByteWidth = sizeof(Cb); bd.Usage = D3D11_USAGE_DYNAMIC;
     bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER; bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -239,6 +243,13 @@ bool Init(ID3D11Device* dev, ID3D11DeviceContext* ctx)
     sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
     sd.MaxLOD = D3D11_FLOAT32_MAX;
     dev->CreateSamplerState(&sd, &g_bd.samp);
+    // The blur shaders compile on a startup worker; until g_blurReady the panels draw a plain translucent fill.
+    Startup::Async("Glass blur", [] {
+        g_bd.down = CompileCs("CSDown");
+        g_bd.blur = CompileCs("CSBlur");
+        g_blurReady.store(g_bd.down && g_bd.blur, std::memory_order_release);
+        return g_bd.down && g_bd.blur;
+    });
     return g_bd.cb && g_bd.samp;
 }
 
@@ -250,38 +261,52 @@ void Shutdown()
     if (g_bd.cb) g_bd.cb->Release();
     if (g_bd.samp) g_bd.samp->Release();
     g_bd = {};
+    g_bdValid = false;
     g_blurReady = false;
 }
 
 void UpdateBackdrop(ID3D11ShaderResourceView* src)
 {
-    if (!src || !g_blurReady.load(std::memory_order_acquire)) return;
+    if (!src) { g_bdValid = false; return; }
+    if (!g_bd.cb || !g_bd.samp || !g_blurReady.load(std::memory_order_acquire)) return;
     const ImVec2 ds = ImGui::GetIO().DisplaySize;
     const int w = std::max(1, (int)ds.x / 4), h = std::max(1, (int)ds.y / 4);
     if (w != g_bd.w || h != g_bd.h) {
         g_bd.a.Release(); g_bd.b.Release(); g_bd.c.Release();
         g_bd.w = w; g_bd.h = h;
-        if (!MakeTex(g_bd.a, w, h) || !MakeTex(g_bd.b, w, h) || !MakeTex(g_bd.c, w, h)) { g_bd.w = g_bd.h = 0; return; }
+        if (!MakeTex(g_bd.a, w, h) || !MakeTex(g_bd.b, w, h) || !MakeTex(g_bd.c, w, h)) {
+            g_bd.a.Release(); g_bd.b.Release(); g_bd.c.Release();
+            g_bd.w = g_bd.h = 0;
+            g_bdValid = false;
+            return;
+        }
     }
     Pass(g_bd.down, src, g_bd.a, 0, 0, 0, 1);
     Pass(g_bd.blur, g_bd.a.srv, g_bd.b, 1, 0, 0, 1);
     Pass(g_bd.blur, g_bd.b.srv, g_bd.c, 0, 1, 1.45f, 0.78f);
     g_bd.ctx->CSSetShader(nullptr, nullptr, 0);
+    g_bdValid = true;
 }
 
 void LoadFonts(float)
 {
     ImGuiIO& io = ImGui::GetIO();
-    auto load = [&](const char* path, float size) -> ImFont* {
-        if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) return nullptr;
-        return io.Fonts->AddFontFromFileTTF(path, size);
+    char winDir[MAX_PATH] = "C:\\Windows";
+    const UINT winLen = GetWindowsDirectoryA(winDir, MAX_PATH);
+    std::string fontDir = (winLen > 0 && winLen < MAX_PATH) ? std::string(winDir, winLen) : std::string("C:\\Windows");
+    if (!fontDir.empty() && fontDir.back() != '\\' && fontDir.back() != '/') fontDir += '\\';
+    fontDir += "Fonts\\";
+    auto load = [&](const char* file, float size) -> ImFont* {
+        const std::string path = fontDir + file;
+        if (GetFileAttributesA(path.c_str()) == INVALID_FILE_ATTRIBUTES) return nullptr;
+        return io.Fonts->AddFontFromFileTTF(path.c_str(), size);
     };
-    g_fonts.body = load("C:\\Windows\\Fonts\\SegUIVar.ttf", 17.0f);
-    if (!g_fonts.body) g_fonts.body = load("C:\\Windows\\Fonts\\segoeui.ttf", 17.0f);
+    g_fonts.body = load("SegUIVar.ttf", 17.0f);
+    if (!g_fonts.body) g_fonts.body = load("segoeui.ttf", 17.0f);
     if (!g_fonts.body) g_fonts.body = io.Fonts->AddFontDefault();
-    g_fonts.semibold = load("C:\\Windows\\Fonts\\seguisb.ttf", 17.0f);
-    g_fonts.bold = load("C:\\Windows\\Fonts\\segoeuib.ttf", 17.0f);
-    g_fonts.black = load("C:\\Windows\\Fonts\\seguibl.ttf", 17.0f);
+    g_fonts.semibold = load("seguisb.ttf", 17.0f);
+    g_fonts.bold = load("segoeuib.ttf", 17.0f);
+    g_fonts.black = load("seguibl.ttf", 17.0f);
     if (!g_fonts.semibold) g_fonts.semibold = g_fonts.body;
     if (!g_fonts.bold) g_fonts.bold = g_fonts.semibold;
     if (!g_fonts.black) g_fonts.black = g_fonts.bold;
@@ -355,8 +380,8 @@ bool Begin(const char* title, bool* open, ImGuiWindowFlags flags, const char* su
     dl->PopClipRect();
 
     // Frosted backdrop: the blurred fractal, positioned exactly behind the panel.
-    if (g_bd.c.srv) {
-        const ImVec2 ds = ImGui::GetIO().DisplaySize;
+    const ImVec2 ds = ImGui::GetIO().DisplaySize;
+    if (g_bdValid && g_bd.c.srv && ds.x > 0 && ds.y > 0) {
         dl->AddImageRounded((ImTextureID)(intptr_t)g_bd.c.srv, a, b, ImVec2(a.x / ds.x, a.y / ds.y), ImVec2(b.x / ds.x, b.y / ds.y),
                             IM_COL32_WHITE, r);
     }
@@ -370,12 +395,15 @@ bool Begin(const char* title, bool* open, ImGuiWindowFlags flags, const char* su
     dl->AddRect(a, b, IM_COL32_WHITE, r, 0, 1.2f);
     VerticalShade(dl, v0, a, b, IM_COL32(255, 255, 255, 70), IM_COL32(255, 255, 255, 14));
     // a whisper of the accent colour along the top edge
-    v0 = dl->VtxBuffer.Size;
-    dl->AddRectFilled(ImVec2(a.x + r, a.y), ImVec2(b.x - r, a.y + 2.0f), IM_COL32_WHITE);
-    for (int i = v0; i < dl->VtxBuffer.Size; ++i) {
-        ImDrawVert& v = dl->VtxBuffer[i];
-        const float k = 1.0f - std::fabs((v.pos.x - (a.x + b.x) * 0.5f) / ((b.x - a.x) * 0.5f - r));
-        v.col = Alpha(accent, std::clamp(k, 0.0f, 1.0f) * 0.85f);
+    const float halfW = (b.x - a.x) * 0.5f - r;
+    if (halfW > 1.0f && b.x - r > a.x + r) {
+        v0 = dl->VtxBuffer.Size;
+        dl->AddRectFilled(ImVec2(a.x + r, a.y), ImVec2(b.x - r, a.y + 2.0f), IM_COL32_WHITE);
+        for (int i = v0; i < dl->VtxBuffer.Size; ++i) {
+            ImDrawVert& v = dl->VtxBuffer[i];
+            const float k = 1.0f - std::fabs((v.pos.x - (a.x + b.x) * 0.5f) / halfW);
+            v.col = Alpha(accent, std::clamp(k, 0.0f, 1.0f) * 0.85f);
+        }
     }
 
     // Header: large bold title, optional subtitle, round close button.
@@ -465,6 +493,7 @@ bool ToggleRow(const char* label, bool* v, bool enabled, const char* hint)
 
 bool Segmented(const char* id, int* v, const char* const* labels, int count, float width, const char* tip)
 {
+    if (count <= 0) return false;
     ImGui::PushID(id);
     const float w = width > 0 ? width : ImGui::GetContentRegionAvail().x;
     const float h = Em() * 1.75f;
@@ -472,12 +501,19 @@ bool Segmented(const char* id, int* v, const char* const* labels, int count, flo
     ImDrawList* dl = ImGui::GetWindowDrawList();
     dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), IM_COL32(255, 255, 255, 22), h * 0.5f);
     const float segW = w / count;
-    const float x = Smooth(ImGui::GetID("sel"), (float)*v);
-    const ImVec2 sa(p.x + 2 + segW * x, p.y + 2), sb(sa.x + segW - 4, p.y + h - 2);
-    dl->AddRectFilled(ImVec2(sa.x, sa.y + 1.5f), ImVec2(sb.x, sb.y + 1.5f), IM_COL32(0, 0, 0, 60), h * 0.5f);
-    const int v0 = dl->VtxBuffer.Size;
-    dl->AddRectFilled(sa, sb, IM_COL32_WHITE, h * 0.5f);
-    VerticalShade(dl, v0, sa, sb, IM_COL32(255, 255, 255, 80), IM_COL32(255, 255, 255, 52));
+    const bool valid = (*v >= 0 && *v < count);
+    const float pillAlpha = Smooth(ImGui::GetID("selA"), valid ? 1.0f : 0.0f);
+    const float curX = std::clamp(ImGui::GetStateStorage()->GetFloat(ImGui::GetID("sel"), 0.0f), 0.0f, (float)(count - 1));
+    const float x = std::clamp(Smooth(ImGui::GetID("sel"), valid ? (float)*v : curX), 0.0f, (float)(count - 1));
+    if (pillAlpha > 0.01f) {
+        const ImVec2 sa(p.x + 2 + segW * x, p.y + 2), sb(sa.x + segW - 4, p.y + h - 2);
+        if (sb.x > sa.x) {
+            dl->AddRectFilled(ImVec2(sa.x, sa.y + 1.5f), ImVec2(sb.x, sb.y + 1.5f), IM_COL32(0, 0, 0, (int)(60 * pillAlpha)), h * 0.5f);
+            const int v0 = dl->VtxBuffer.Size;
+            dl->AddRectFilled(sa, sb, IM_COL32_WHITE, h * 0.5f);
+            VerticalShade(dl, v0, sa, sb, IM_COL32(255, 255, 255, (int)(80 * pillAlpha)), IM_COL32(255, 255, 255, (int)(52 * pillAlpha)));
+        }
+    }
     bool changed = false;
     for (int i = 0; i < count; ++i) {
         ImGui::SetCursorScreenPos(ImVec2(p.x + segW * i, p.y));
@@ -485,7 +521,7 @@ bool Segmented(const char* id, int* v, const char* const* labels, int count, flo
         if (ImGui::InvisibleButton("seg", ImVec2(segW, h)) && *v != i) { *v = i; changed = true; }
         ImGui::PopID();
         const ImVec2 ts = ImGui::CalcTextSize(labels[i]);
-        const float sel = 1.0f - std::min(1.0f, std::fabs(x - i));
+        const float sel = pillAlpha * (1.0f - std::min(1.0f, std::fabs(x - i)));
         dl->AddText(ImVec2(p.x + segW * i + (segW - ts.x) * 0.5f, p.y + (h - ts.y) * 0.5f),
                     IM_COL32(255, 255, 255, (int)(150 + 105 * sel)), labels[i]);
     }
@@ -522,18 +558,20 @@ bool SliderCore(const char* label, double* v, double lo, double hi, const char* 
     ImGui::InvisibleButton("track", ImVec2(w, h));
     ImGui::EndDisabled();
     bool changed = false;
+    const bool useLog = logarithmic && lo > 0.0 && hi > lo;
     auto toT = [&](double x) {
-        if (logarithmic) return (std::log(x) - std::log(lo)) / (std::log(hi) - std::log(lo));
-        return (x - lo) / (hi - lo);
+        if (useLog) return (std::log(std::max(x, lo)) - std::log(lo)) / (std::log(hi) - std::log(lo));
+        return (hi > lo) ? (x - lo) / (hi - lo) : 0.0;
     };
     auto fromT = [&](double t) {
         t = std::clamp(t, 0.0, 1.0);
-        if (logarithmic) return std::exp(std::log(lo) + t * (std::log(hi) - std::log(lo)));
+        if (useLog) return std::exp(std::log(lo) + t * (std::log(hi) - std::log(lo)));
         return lo + t * (hi - lo);
     };
     const float kr = h * 0.42f;
+    const float trackW = std::max(w - 2 * kr, 1.0f);
     if (enabled && ImGui::IsItemActive()) {
-        const double t = (ImGui::GetIO().MousePos.x - (p.x + kr)) / (w - 2 * kr);
+        const double t = (ImGui::GetIO().MousePos.x - (p.x + kr)) / trackW;
         const double nv = fromT(t);
         if (nv != *v) { *v = nv; changed = true; }
     }
@@ -541,7 +579,7 @@ bool SliderCore(const char* label, double* v, double lo, double hi, const char* 
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const float a = enabled ? 1.0f : 0.35f;
     const float ty = p.y + h * 0.5f, th = Em() * 0.14f;
-    const float kx = p.x + kr + (w - 2 * kr) * t;
+    const float kx = p.x + kr + trackW * t;
     dl->AddRectFilled(ImVec2(p.x, ty - th), ImVec2(p.x + w, ty + th), Alpha(IM_COL32(255, 255, 255, 40), a), th);
     dl->AddRectFilled(ImVec2(p.x, ty - th), ImVec2(kx, ty + th), Alpha(kBlue, a), th);
     const bool hot = ImGui::IsItemHovered() || ImGui::IsItemActive();
@@ -639,20 +677,23 @@ void StatCard(const char* label, const char* value, const char* unit, ImU32 acce
 
 void AreaChart(const float* values, int count, int offset, float maxValue, ImVec2 size, ImU32 color)
 {
+    if (!values || count < 2) { ImGui::Dummy(size); return; }
     const ImVec2 p = ImGui::GetCursorScreenPos();
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const ImVec2 b(p.x + size.x, p.y + size.y);
     dl->AddRectFilled(p, b, IM_COL32(255, 255, 255, 10), Em() * 0.6f);
     if (maxValue <= 0) maxValue = 1;
     const float dx = size.x / (count - 1);
-    auto pt = [&](int i) {
-        const float v = values[(offset + i) % count] / maxValue;
-        return ImVec2(p.x + i * dx, b.y - 3 - (size.y - 8) * std::clamp(v, 0.0f, 1.0f));
-    };
+    std::vector<ImVec2> pts((size_t)count);
+    for (int i = 0; i < count; ++i) {
+        const int idx = ((offset + i) % count + count) % count;
+        const float v = values[idx] / maxValue;
+        pts[(size_t)i] = ImVec2(p.x + i * dx, b.y - 3 - (size.y - 8) * std::clamp(v, 0.0f, 1.0f));
+    }
     // gradient fill: one quad strip, then fade by height
     const int v0 = dl->VtxBuffer.Size;
     for (int i = 0; i + 1 < count; ++i) {
-        const ImVec2 a0 = pt(i), a1 = pt(i + 1);
+        const ImVec2 a0 = pts[(size_t)i], a1 = pts[(size_t)(i + 1)];
         // two triangles (AddQuadFilled would anti-alias the seams between strips)
         dl->PrimReserve(6, 4);
         const ImVec2 uv = dl->_Data->TexUvWhitePixel;
@@ -663,8 +704,8 @@ void AreaChart(const float* values, int count, int offset, float maxValue, ImVec
         dl->PrimWriteVtx(ImVec2(a1.x, b.y), uv, IM_COL32_WHITE); dl->PrimWriteVtx(ImVec2(a0.x, b.y), uv, IM_COL32_WHITE);
     }
     VerticalShade(dl, v0, p, b, Alpha(color, 0.45f), Alpha(color, 0.0f));
-    for (int i = 0; i + 1 < count; ++i) dl->AddLine(pt(i), pt(i + 1), color, 2.0f);
-    const ImVec2 last = pt(count - 1);
+    dl->AddPolyline(pts.data(), count, color, ImDrawFlags_None, 2.0f);
+    const ImVec2 last = pts.back();
     dl->AddCircleFilled(last, 4.5f, Alpha(color, 0.35f));
     dl->AddCircleFilled(last, 2.8f, IM_COL32_WHITE);
     ImGui::Dummy(size);

@@ -56,10 +56,14 @@ static void mandel_run(const FractalParams& p, int x0, int y0, int w, int h, uin
                 if (!active) break;
             }
 
-            alignas(64) uint16_t tmp[STEP];
-            for (int u = 0; u < U; ++u) V::store(cnt[u], tmp + u * V::N);
-            const int n = (x0 + w - x) < STEP ? (x0 + w - x) : STEP;
-            for (int k = 0; k < n; ++k) row[x + k] = tmp[k];
+            if (x + STEP <= x0 + w) {
+                for (int u = 0; u < U; ++u) V::store(cnt[u], row + x + u * V::N);
+            } else {
+                alignas(64) uint16_t tmp[STEP];
+                for (int u = 0; u < U; ++u) V::store(cnt[u], tmp + u * V::N);
+                const int n = x0 + w - x;
+                for (int k = 0; k < n; ++k) row[x + k] = tmp[k];
+            }
         }
     }
 }

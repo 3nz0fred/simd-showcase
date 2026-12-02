@@ -2,6 +2,7 @@
 
 #include <windows.h>
 #include <pdh.h>
+#include <pdhmsg.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -20,33 +21,77 @@ struct ProcPerfInfo {            // SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION
     ULONG InterruptCount;
 };
 using NtQuerySystemInformationFn = LONG(WINAPI*)(ULONG, PVOID, ULONG, PULONG);
+using NtQuerySystemInformationExFn = LONG(WINAPI*)(ULONG, PVOID, ULONG, PVOID, ULONG, PULONG);
+
+const wchar_t* FindI(const wchar_t* hay, const wchar_t* needle)
+{
+    if (!hay || !needle || !*needle) return nullptr;
+    const size_t nlen = std::wcslen(needle);
+    for (const wchar_t* p = hay; *p; ++p)
+        if (_wcsnicmp(p, needle, nlen) == 0) return p;
+    return nullptr;
+}
 }
 
 bool CpuLoadSampler::Sample(std::vector<float>& busy)
 {
-    static NtQuerySystemInformationFn nq = (NtQuerySystemInformationFn)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation");
-    if (!nq) return false;
-    // The array covers every processor group, in global order (group 0 first).
-    const DWORD n = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
-    if (n == 0) return false;
-    std::vector<ProcPerfInfo> info(n);
-    ULONG ret = 0;
-    if (nq(8 /*SystemProcessorPerformanceInformation*/, info.data(), (ULONG)(info.size() * sizeof(ProcPerfInfo)), &ret) < 0) return false;
-    const size_t got = std::min<size_t>(n, ret / sizeof(ProcPerfInfo));
-    std::vector<uint64_t> idle(got), total(got);
-    for (size_t i = 0; i < got; ++i) {
-        idle[i] = (uint64_t)info[i].IdleTime.QuadPart;
-        total[i] = (uint64_t)(info[i].KernelTime.QuadPart + info[i].UserTime.QuadPart);   // kernel time includes idle
-    }
-    bool ok = prevIdle_.size() == got;
-    busy.assign(got, 0.0f);
-    if (ok)
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (!ntdll) return false;
+    static NtQuerySystemInformationFn nq = (NtQuerySystemInformationFn)GetProcAddress(ntdll, "NtQuerySystemInformation");
+    static NtQuerySystemInformationExFn nqEx = (NtQuerySystemInformationExFn)GetProcAddress(ntdll, "NtQuerySystemInformationEx");
+    const WORD groups = std::max<WORD>(1, GetActiveProcessorGroupCount());
+    const DWORD totalCpus = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    if (totalCpus == 0) return false;
+
+    curIdle_.clear();
+    curTotal_.clear();
+    curIdle_.reserve(totalCpus);
+    curTotal_.reserve(totalCpus);
+
+    if (groups > 1 && nqEx) {
+        // Multi-group (>64 logical CPUs): query each processor group explicitly in global order.
+        for (WORD g = 0; g < groups; ++g) {
+            const DWORD cnt = GetActiveProcessorCount(g);
+            if (cnt == 0) continue;
+            const size_t needBytes = (size_t)cnt * sizeof(ProcPerfInfo);
+            if (rawBuf_.size() < needBytes) rawBuf_.resize(needBytes);
+            USHORT grp = g;
+            ULONG ret = 0;
+            if (nqEx(8 /*SystemProcessorPerformanceInformation*/, &grp, sizeof(grp), rawBuf_.data(), (ULONG)needBytes, &ret) < 0)
+                return false;
+            const size_t got = std::min<size_t>(cnt, ret / sizeof(ProcPerfInfo));
+            const auto* info = reinterpret_cast<const ProcPerfInfo*>(rawBuf_.data());
+            for (size_t i = 0; i < got; ++i) {
+                curIdle_.push_back((uint64_t)info[i].IdleTime.QuadPart);
+                curTotal_.push_back((uint64_t)(info[i].KernelTime.QuadPart + info[i].UserTime.QuadPart));   // kernel time includes idle
+            }
+        }
+    } else {
+        if (!nq) return false;
+        const size_t needBytes = (size_t)totalCpus * sizeof(ProcPerfInfo);
+        if (rawBuf_.size() < needBytes) rawBuf_.resize(needBytes);
+        ULONG ret = 0;
+        if (nq(8 /*SystemProcessorPerformanceInformation*/, rawBuf_.data(), (ULONG)needBytes, &ret) < 0)
+            return false;
+        const size_t got = std::min<size_t>(totalCpus, ret / sizeof(ProcPerfInfo));
+        const auto* info = reinterpret_cast<const ProcPerfInfo*>(rawBuf_.data());
         for (size_t i = 0; i < got; ++i) {
-            const uint64_t dt = total[i] - prevTotal_[i], di = idle[i] - prevIdle_[i];
+            curIdle_.push_back((uint64_t)info[i].IdleTime.QuadPart);
+            curTotal_.push_back((uint64_t)(info[i].KernelTime.QuadPart + info[i].UserTime.QuadPart));
+        }
+    }
+
+    const size_t got = curIdle_.size();
+    const bool ok = prevIdle_.size() == got;
+    busy.assign(got, 0.0f);
+    if (ok) {
+        for (size_t i = 0; i < got; ++i) {
+            const uint64_t dt = curTotal_[i] - prevTotal_[i], di = curIdle_[i] - prevIdle_[i];
             busy[i] = dt ? std::clamp(1.0f - (float)((double)di / (double)dt), 0.0f, 1.0f) : 0.0f;
         }
-    prevIdle_ = std::move(idle);
-    prevTotal_ = std::move(total);
+    }
+    prevIdle_.swap(curIdle_);
+    prevTotal_.swap(curTotal_);
     return ok;
 }
 
@@ -58,17 +103,28 @@ void GpuUtilSampler::Start(uint32_t luidLow, int32_t luidHigh, bool haveLuid)
     if (th_.joinable()) return;
     luidLow_ = luidLow; luidHigh_ = luidHigh; haveLuid_ = haveLuid;
     stop_ = false;
+    if (!stopEvt_) stopEvt_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    else ResetEvent((HANDLE)stopEvt_);
     th_ = std::thread([this] { Run(); });
 }
 
 void GpuUtilSampler::Stop()
 {
     stop_ = true;
+    if (stopEvt_) SetEvent((HANDLE)stopEvt_);
     if (th_.joinable()) th_.join();
+    if (stopEvt_) { CloseHandle((HANDLE)stopEvt_); stopEvt_ = nullptr; }
 }
 
 void GpuUtilSampler::Run()
 {
+    auto waitStop = [&](DWORD ms) {
+        if (stopEvt_) WaitForSingleObject((HANDLE)stopEvt_, ms);
+        else {
+            const DWORD slices = std::max<DWORD>(1, ms / 50);
+            for (DWORD i = 0; i < slices && !stop_; ++i) Sleep(50);
+        }
+    };
     wchar_t want[48] = {};
     if (haveLuid_) std::swprintf(want, 48, L"luid_0x%08x_0x%08x", (unsigned)luidHigh_, (unsigned)luidLow_);
     PDH_HQUERY q = nullptr;
@@ -76,40 +132,40 @@ void GpuUtilSampler::Run()
     int age = 1000;
     std::vector<char> buf;
     while (!stop_) {
-        // Wildcard instances (one per process/engine) are fixed when the counter is added: rebuild now and then.
-        if (!q || age >= 5) {
+        // Wildcard instances (one per process/engine) are fixed when the counter is added: rebuild periodically.
+        if (!q || age >= 30) {
             if (q) PdhCloseQuery(q);
             q = nullptr; ctr = nullptr; age = 0;
             if (PdhOpenQueryW(nullptr, 0, &q) != ERROR_SUCCESS ||
                 PdhAddEnglishCounterW(q, L"\\GPU Engine(*)\\Utilization Percentage", 0, &ctr) != ERROR_SUCCESS) {
                 if (q) PdhCloseQuery(q);
                 q = nullptr;
-                for (int i = 0; i < 50 && !stop_; ++i) Sleep(100);   // no GPU counters on this system: retry slowly
+                waitStop(5000);   // no GPU counters on this system: retry slowly
                 continue;
             }
             PdhCollectQueryData(q);
         }
-        for (int i = 0; i < 10 && !stop_; ++i) Sleep(100);
+        waitStop(1000);
         if (stop_) break;
         ++age;
         if (PdhCollectQueryData(q) != ERROR_SUCCESS) { age = 1000; continue; }
         DWORD bytes = 0, count = 0;
         PDH_STATUS st = PdhGetFormattedCounterArrayW(ctr, PDH_FMT_DOUBLE, &bytes, &count, nullptr);
-        if (st != (PDH_STATUS)0x800007D2L || !bytes) continue;
+        if (st != (PDH_STATUS)PDH_MORE_DATA || !bytes) continue;
         buf.resize(bytes);
         auto* items = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(buf.data());
         if (PdhGetFormattedCounterArrayW(ctr, PDH_FMT_DOUBLE, &bytes, &count, items) != ERROR_SUCCESS) continue;
         double sum3d = 0, sumCompute = 0;
         for (DWORD i = 0; i < count; ++i) {
-            std::wstring name = items[i].szName ? items[i].szName : L"";
-            for (auto& ch : name) ch = (wchar_t)std::towlower(ch);
-            if (haveLuid_ && name.find(want) == std::wstring::npos) continue;
-            const size_t et = name.find(L"engtype_");
-            if (et == std::wstring::npos) continue;
-            const std::wstring type = name.substr(et + 8);
+            const wchar_t* name = items[i].szName;
+            if (!name) continue;
+            if (haveLuid_ && !FindI(name, want)) continue;
+            const wchar_t* et = FindI(name, L"engtype_");
+            if (!et) continue;
+            const wchar_t* type = et + 8;
             const double v = items[i].FmtValue.CStatus == ERROR_SUCCESS ? items[i].FmtValue.doubleValue : 0.0;
-            if (type.rfind(L"3d", 0) == 0 || type.rfind(L"graphics", 0) == 0) sum3d += v;
-            else if (type.rfind(L"compute", 0) == 0 || type.rfind(L"cuda", 0) == 0) sumCompute += v;
+            if (_wcsnicmp(type, L"3d", 2) == 0 || _wcsnicmp(type, L"graphics", 8) == 0) sum3d += v;
+            else if (_wcsnicmp(type, L"compute", 7) == 0 || _wcsnicmp(type, L"cuda", 4) == 0) sumCompute += v;
         }
         util_ = (float)std::clamp(std::max(sum3d, sumCompute) / 100.0, 0.0, 1.0);
     }
@@ -125,33 +181,6 @@ bool Has(const std::string& s, const char* k)
 {
     auto low = [](std::string x) { for (char& c : x) c = (char)tolower((unsigned char)c); return x; };
     return low(s).find(low(k)) != std::string::npos;
-}
-
-// SMs from the CUDA driver API (nvcuda.dll loaded dynamically, no CUDA backend needed).
-int CudaSmCount(const std::string& model)
-{
-    HMODULE h = LoadLibraryW(L"nvcuda.dll");
-    if (!h) return 0;
-    using FInit = int(__stdcall*)(unsigned);
-    using FCount = int(__stdcall*)(int*);
-    using FGet = int(__stdcall*)(int*, int, int);
-    using FName = int(__stdcall*)(char*, int, int);
-    auto init = (FInit)GetProcAddress(h, "cuInit");
-    auto count = (FCount)GetProcAddress(h, "cuDeviceGetCount");
-    auto attr = (FGet)GetProcAddress(h, "cuDeviceGetAttribute");
-    auto name = (FName)GetProcAddress(h, "cuDeviceGetName");
-    int result = 0, n = 0;
-    if (init && count && attr && name && init(0) == 0 && count(&n) == 0 && n > 0) {
-        int pick = 0;
-        for (int d = 0; d < n; ++d) {
-            char nm[128] = {};
-            if (name(nm, sizeof(nm), d) == 0 && Has(nm, model.c_str())) { pick = d; break; }
-        }
-        int sms = 0;
-        if (attr(&sms, 16 /*CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT*/, pick) == 0) result = sms;
-    }
-    FreeLibrary(h);
-    return result;
 }
 
 struct UnitRow { const char* key; int units, groups; };
@@ -188,13 +217,9 @@ GpuUnits QueryGpuUnits(const std::string& vendor, const std::string& model, uint
     const std::string name = vendor + " " + model;
     if (vendor == "NVIDIA") {
         u.unitName = "SMs";
-        const UnitRow* r = Lookup(kNvidia, std::size(kNvidia), name);
-        const int sm = CudaSmCount(model);
-        if (sm > 0) { u.units = sm; u.exact = true; }
-        else if (r) u.units = r->units;
-        if (u.units) {
-            // Prefer the table's GPC count when it describes the same chip, else ~12 SMs per GPC.
-            u.groups = (r && (u.units == r->units || !u.exact)) ? r->groups : std::max(1, (int)std::lround(u.units / (u.units >= 40 ? 12.0 : 8.0)));
+        if (const UnitRow* r = Lookup(kNvidia, std::size(kNvidia), name)) {
+            u.units = r->units;
+            u.groups = r->groups;
             return u;
         }
     } else if (vendor == "AMD") {

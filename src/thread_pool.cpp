@@ -8,6 +8,13 @@ static double TicksToMs(int64_t d) { static LARGE_INTEGER f = [] { LARGE_INTEGER
 
 ThreadPool::~ThreadPool() { Stop(); }
 
+void ThreadPool::Wait()
+{
+    if (Done()) return;
+    std::unique_lock<std::mutex> lock(mutex_);
+    doneCv_.wait(lock, [&] { return remainingWorkers_.load(std::memory_order_acquire) == 0; });
+}
+
 void ThreadPool::Stop()
 {
     {
@@ -15,16 +22,18 @@ void ThreadPool::Stop()
         quit_ = true;
     }
     cv_.notify_all();
-    for (auto& t : workers_) t.join();
+    for (auto& t : workers_) if (t.joinable()) t.join();
     workers_.clear();
+    remainingWorkers_.store(0, std::memory_order_release);
     quit_ = false;
 }
 
 void ThreadPool::Resize(int threads, const std::vector<int>& cpuOrder, const std::vector<int>& confine)
 {
+    threads = std::max(1, threads);
     Stop();
     stats_.assign(threads, {});
-    remainingWorkers_ = 0;
+    remainingWorkers_.store(0, std::memory_order_release);
     // Real processor groups: global CPU number -> (group, number in group).
     const int groups = std::max<int>(1, GetActiveProcessorGroupCount());
     std::vector<int> base(groups + 1, 0);
@@ -66,21 +75,22 @@ void ThreadPool::Resize(int threads, const std::vector<int>& cpuOrder, const std
 
 void ThreadPool::Start(int tileCount, TileFn fn)
 {
+    if (!Done()) Wait();
     {
         std::lock_guard<std::mutex> lock(mutex_);
         fn_ = std::move(fn);
         tileCount_ = tileCount;
-        nextTile_.store(0);
+        nextTile_.store(0, std::memory_order_relaxed);
         for (auto& s : stats_) { s.tiles = 0; s.busyMs = 0; }
-        remainingWorkers_.store((int)workers_.size());
+        remainingWorkers_.store((int)workers_.size(), std::memory_order_release);
         startTicks_ = Ticks();
-        endTicks_.store(startTicks_);
+        endTicks_.store(startTicks_, std::memory_order_relaxed);
         ++generation_;
     }
     cv_.notify_all();
 }
 
-double ThreadPool::LastJobMs() const { return TicksToMs(endTicks_.load() - startTicks_); }
+double ThreadPool::LastJobMs() const { return TicksToMs(endTicks_.load(std::memory_order_acquire) - startTicks_); }
 
 void ThreadPool::WorkerMain(int id, uint64_t seen)
 {
@@ -103,8 +113,11 @@ void ThreadPool::WorkerMain(int id, uint64_t seen)
         stats_[id].tiles = tiles;
         stats_[id].busyMs = TicksToMs(t1 - t0);
         // Keep the latest finish time; the job's wall time is max(end) - start.
-        int64_t prevEnd = endTicks_.load();
-        while (prevEnd < t1 && !endTicks_.compare_exchange_weak(prevEnd, t1)) {}
-        remainingWorkers_.fetch_sub(1, std::memory_order_acq_rel);
+        int64_t prevEnd = endTicks_.load(std::memory_order_relaxed);
+        while (prevEnd < t1 && !endTicks_.compare_exchange_weak(prevEnd, t1, std::memory_order_acq_rel, std::memory_order_relaxed)) {}
+        if (remainingWorkers_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            doneCv_.notify_all();
+        }
     }
 }

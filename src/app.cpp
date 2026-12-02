@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -36,11 +37,27 @@ const Tier kAutoOrder[] = { Tier::CudaFP64, Tier::HipFP64, Tier::VulkanFP64, Tie
                             Tier::CudaFP32, Tier::HipFP32, Tier::VulkanFP32, Tier::D3D12FP32, Tier::OpenCLFP32, Tier::OpenGLFP32, Tier::D3D11FP32,
                             Tier::D3D10FP32, Tier::D3D9FP32,
                             Tier::AVX10_2, Tier::AVX10_1, Tier::AVX512, Tier::AVX512VL, Tier::AVX2, Tier::FMA4, Tier::AVX,
-                            Tier::SSE41, Tier::SSE3, Tier::SSE2, Tier::SSE, Tier::MMX, Tier::Scalar };
+                            Tier::SSE41, Tier::SSE3, Tier::SSE2, Tier::SSE, Tier::AMD3DNow, Tier::MMX, Tier::Scalar };
 // Number-key shortcuts 1..9, 0
 const Tier kHotkeys[] = { Tier::Scalar, Tier::MMX, Tier::SSE, Tier::SSE2, Tier::AVX, Tier::AVX2,
                           Tier::AVX512, Tier::AVX10_1, Tier::AVX10_2, Tier::CudaFP32 };
 
+// Compact GPU API list for the hardware card: "D3D9-12 · GL · CL · VK · CUDA".
+std::string FormatGpuApis(const GpuCaps& caps)
+{
+    std::string apis;
+    int firstDx = 0, lastDx = 0;
+    for (int v : { 9, 10, 11, 12 }) {
+        const GpuApi a = v == 9 ? GpuApi::D3D9 : v == 10 ? GpuApi::D3D10 : v == 11 ? GpuApi::D3D11 : GpuApi::D3D12;
+        if (caps.Has(a)) { if (!firstDx) firstDx = v; lastDx = v; }
+    }
+    if (firstDx) apis = firstDx == lastDx ? "D3D" + std::to_string(firstDx) : "D3D" + std::to_string(firstDx) + "-" + std::to_string(lastDx);
+    const struct { GpuApi a; const char* s; } shortNames[] = { { GpuApi::OpenGL, "GL" }, { GpuApi::OpenCL, "CL" }, { GpuApi::Vulkan, "VK" },
+                                                                { GpuApi::Cuda, "CUDA" }, { GpuApi::Hip, "HIP" } };
+    for (auto& n : shortNames)
+        if (caps.Has(n.a)) apis += (apis.empty() ? "" : " \xC2\xB7 ") + std::string(n.s);
+    return apis;
+}
 
 fs::path ResultsDir()
 {
@@ -51,7 +68,16 @@ fs::path ResultsDir()
 
 std::string Sanitize(std::string s)
 {
-    for (char& c : s) if (c == ',' || c == '\\' || c == '/' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') c = ' ';
+    for (char& c : s) {
+        if (c == ',' || c == '\\' || c == '/' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' || c == '\r' || c == '\n')
+            c = ' ';
+    }
+    size_t p = 0;
+    while (p < s.size() && (s[p] == ' ' || s[p] == '\t')) ++p;
+    while (p < s.size() && (s[p] == '=' || s[p] == '+' || s[p] == '-' || s[p] == '@')) {
+        s[p] = '_';
+        ++p;
+    }
     return s;
 }
 
@@ -103,18 +129,7 @@ void App::PollStartup()
             for (int p = 2; p < kGpuPrecisionCount; ++p) caps_.cudaLowp[p] = backends_[i]->SupportsPrecision((GpuPrecision)p);
     }
     // Refresh the GPU card's API list ("D3D9-12 · GL · CL · VK · CUDA") from the new caps.
-    std::string apis;
-    int firstDx = 0, lastDx = 0;
-    for (int v : { 9, 10, 11, 12 }) {
-        const GpuApi a = v == 9 ? GpuApi::D3D9 : v == 10 ? GpuApi::D3D10 : v == 11 ? GpuApi::D3D11 : GpuApi::D3D12;
-        if (caps_.Has(a)) { if (!firstDx) firstDx = v; lastDx = v; }
-    }
-    if (firstDx) apis = firstDx == lastDx ? "D3D" + std::to_string(firstDx) : "D3D" + std::to_string(firstDx) + "-" + std::to_string(lastDx);
-    const struct { GpuApi a; const char* s; } shortNames[] = { { GpuApi::OpenGL, "GL" }, { GpuApi::OpenCL, "CL" }, { GpuApi::Vulkan, "VK" },
-                                                                { GpuApi::Cuda, "CUDA" }, { GpuApi::Hip, "HIP" } };
-    for (auto& n : shortNames)
-        if (caps_.Has(n.a)) apis += (apis.empty() ? "" : " \xC2\xB7 ") + std::string(n.s);
-    gpuCard_.apis = apis;
+    gpuCard_.apis = FormatGpuApis(caps_);
 }
 
 void App::InitHardwareCards()
@@ -173,27 +188,15 @@ void App::InitHardwareCards()
         gpuCard_.units = u.units; gpuCard_.groups = u.groups; gpuCard_.unitName = u.unitName;
     }
     RegisterCardSettings();
-    std::string apis;
-    // Compact list: "D3D9-12 · GL · CL · VK · CUDA" so it fits on the card.
-    int firstDx = 0, lastDx = 0;
-    for (int v : { 9, 10, 11, 12 }) {
-        const GpuApi a = v == 9 ? GpuApi::D3D9 : v == 10 ? GpuApi::D3D10 : v == 11 ? GpuApi::D3D11 : GpuApi::D3D12;
-        if (caps_.Has(a)) { if (!firstDx) firstDx = v; lastDx = v; }
-    }
-    if (firstDx) apis = firstDx == lastDx ? "D3D" + std::to_string(firstDx) : "D3D" + std::to_string(firstDx) + "-" + std::to_string(lastDx);
-    const struct { GpuApi a; const char* s; } shortNames[] = { { GpuApi::OpenGL, "GL" }, { GpuApi::OpenCL, "CL" }, { GpuApi::Vulkan, "VK" },
-                                                                { GpuApi::Cuda, "CUDA" }, { GpuApi::Hip, "HIP" } };
-    for (auto& n : shortNames)
-        if (caps_.Has(n.a)) apis += (apis.empty() ? "" : " \xC2\xB7 ") + std::string(n.s);
-    gpuCard_.apis = apis;
+    gpuCard_.apis = FormatGpuApis(caps_);
 }
 
 void App::UpdateHardwareCards(float dt)
 {
     // Real per-logical-CPU load (system-wide), sampled ~8 times a second and smoothed per frame.
     if ((cpuSampleT_ += dt) > 0.12f) { cpuSampleT_ = 0; cpuSampler_.Sample(sysBusy_); }
-    // Which hardware threads the core / SMT selector allows (dimmed otherwise).
-    const std::vector<int> allowed = AllowedCpus();
+    // Ensure cached allowed-CPU mask is up to date (recomputed only when coreSel_/smt_ changes).
+    (void)AllowedCpus();
     const float k = std::min(1.0f, dt * 6.0f);
     for (size_t core = 0; core < cpuCard_.load.size(); ++core) {
         float mx = 0;
@@ -210,7 +213,7 @@ void App::UpdateHardwareCards(float dt)
         unsigned on = 0;
         for (int th = 0; th < 2; ++th) {
             const int idx = cardLogical_[th][core];
-            if (idx >= 0 && std::find(allowed.begin(), allowed.end(), idx) != allowed.end()) on |= 1u << th;
+            if (idx >= 0 && IsCpuAllowed(idx)) on |= 1u << th;
         }
         cpuCard_.threadOn[core] = (unsigned char)on;
     }
@@ -221,7 +224,7 @@ void App::UpdateHardwareCards(float dt)
 void App::UpdateVisualizer(float dt)
 {
     bands_ = audio_.Get();
-    if (!visMode_ || benchRunning_ || !vis_.Ok() || paused_) return;   // paused: keep showing the last frame
+    if (!visMode_ || benchRunning_ || !vis_.Ok() || paused_ || labRunning_ || labPending_ || precRunning_ || precPending_) return;   // paused / lab busy: keep showing the last frame
     if (visCycle_ && (visCycleT_ += dt) > 30.0f) {        // auto-cycle scenes
         visCycleT_ = 0;
         scene_ = (VisScene)(((int)scene_ + 1) % kVisSceneCount);
@@ -305,6 +308,8 @@ void App::ApplyArgs(const wchar_t* cmd)
         static const struct { const wchar_t* alias; Tier t; } aliases[] = {
             { L"D3D11", Tier::D3D11FP32 }, { L"D3D11-64", Tier::D3D11FP64 }, { L"D3D12", Tier::D3D12FP32 },
             { L"D3D12-64", Tier::D3D12FP64 }, { L"CUDA", Tier::CudaFP32 }, { L"CUDA-64", Tier::CudaFP64 },
+            { L"CUDA-FP16", Tier::CudaFP16 }, { L"CUDA-BF16", Tier::CudaBF16 }, { L"CUDA-FP8", Tier::CudaFP8 },
+            { L"CUDA-FP6", Tier::CudaFP6 }, { L"CUDA-FP4", Tier::CudaFP4 },
             { L"AVX512VL", Tier::AVX512VL }, { L"D3D9", Tier::D3D9FP32 }, { L"D3D10", Tier::D3D10FP32 },
             { L"OPENGL", Tier::OpenGLFP32 }, { L"OPENGL-64", Tier::OpenGLFP64 }, { L"OPENCL", Tier::OpenCLFP32 }, { L"OPENCL-64", Tier::OpenCLFP64 },
             { L"VULKAN", Tier::VulkanFP32 }, { L"VULKAN-64", Tier::VulkanFP64 }, { L"HIP", Tier::HipFP32 }, { L"HIP-64", Tier::HipFP64 } };
@@ -439,28 +444,49 @@ void App::ModeFlipCheck(ID3D11ShaderResourceView* srv)
 
 void App::Shutdown()
 {
-    if (modeFlip_) {
+    if (modeFlip_)
         FlipLog("SUMMARY frames checked=" + std::to_string(flipChecked_) + " bad=" + std::to_string(flipBad_) + " steps=" + std::to_string(flipStep_));
-        if (flipStaging_) { flipStaging_->Release(); flipStaging_ = nullptr; }
-    }
-    // Let in-flight work finish before the pool and backends are destroyed.
-    while ((job_ == Job::Cpu || job_ == Job::Colorize) && !pool_.Done()) Sleep(1);
+    if (flipStaging_) { flipStaging_->Release(); flipStaging_ = nullptr; }
+
+    // Stop worker pool (waits for any in-flight CPU/Colorize job and joins workers).
+    pool_.Stop();
+
+    labCancel_ = true;
     if (labThread_.joinable()) labThread_.join();
     precCancel_ = true;   // the lab stops between formats instead of running to the end
     if (precThread_.joinable()) precThread_.join();
-    if (selfTestThread_.joinable()) {   // don't wait minutes for a self-test the user no longer cares about
+    {
+        std::lock_guard<std::mutex> lk(selfTestProcMutex_);
         selfTestCancel_ = true;
-        if (HANDLE h = selfTestProcess_.load()) TerminateProcess(h, 1);
-        selfTestThread_.join();
+        if (selfTestCancelEvt_) SetEvent(selfTestCancelEvt_);
+        if (selfTestProcess_) TerminateProcess(selfTestProcess_, 1);
     }
+    if (selfTestThread_.joinable()) selfTestThread_.join();
+    {
+        std::lock_guard<std::mutex> lk(selfTestProcMutex_);
+        if (selfTestCancelEvt_) { CloseHandle(selfTestCancelEvt_); selfTestCancelEvt_ = nullptr; }
+    }
+
+    gpuSampler_.Stop();
     Updater::Shutdown();
-    if (appliedTimer_) timeEndPeriod(1);
+    if (appliedTimer_) { timeEndPeriod(1); appliedTimer_ = false; }
     Startup::Shutdown();
+    for (auto& b : backends_) {
+        if (b && b->Busy()) {
+            const auto t0 = std::chrono::steady_clock::now();
+            double ms = 0; const uint32_t* counts = nullptr;
+            while (b->Busy() && !b->Poll(ms, counts) &&
+                   std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2))
+                Sleep(1);
+        }
+        b.reset();
+    }
     audio_.Stop();
     vis_.Shutdown();
     gpu_.Shutdown();
-    if (cpuSrv_) cpuSrv_->Release();
-    if (cpuTex_) cpuTex_->Release();
+    if (cpuSrv_) { cpuSrv_->Release(); cpuSrv_ = nullptr; }
+    if (cpuTex_) { cpuTex_->Release(); cpuTex_ = nullptr; }
+    SecureZeroMemory(tokenBuf_, sizeof(tokenBuf_));
 }
 
 Tier App::ActiveTier() const
@@ -484,9 +510,9 @@ void App::ApplyThreadSettings()
     const int want = benchRunning_ && benchIdx_ < benchQueue_.size() && !IsGpuTier(benchQueue_[benchIdx_].tier)
                          ? benchQueue_[benchIdx_].threads : threads_;
     if (want == appliedThreads_ && pinMode_ == appliedPin_ && coreSel_ == appliedCoreSel_ && smt_ == appliedSmt_) return;
-    const std::vector<int> allowed = AllowedCpus();
+    const std::vector<int>& allowed = AllowedCpus();
     std::vector<int> order;
-    if (pinMode_ == 1) { for (int c : cpu_.spreadOrder) if (std::find(allowed.begin(), allowed.end(), c) != allowed.end()) order.push_back(c); }
+    if (pinMode_ == 1) { for (int c : cpu_.spreadOrder) if (IsCpuAllowed(c)) order.push_back(c); }
     else if (pinMode_ == 2) order = allowed;
     // "OS" scheduling still has to respect a core/SMT restriction: confine the
     // threads to the allowed set and let Windows place them within it.
@@ -501,23 +527,44 @@ void App::ApplyThreadSettings()
 
 // Logical processors the user has allowed: big/small core filter (hybrid CPUs)
 // and SMT/Hyper-Threading on or off (off = the first thread of each core only).
-std::vector<int> App::AllowedCpus() const
+// Cached so per-frame card updates don't reallocate.
+const std::vector<int>& App::AllowedCpus() const
 {
+    if (!allowedDirty_ && coreSel_ == cachedCoreSel_ && smt_ == cachedSmt_) return cachedAllowed_;
     int maxEff = 0, minEff = 255;
-    for (auto& l : cpu_.logical) { maxEff = std::max(maxEff, l.efficiencyClass); minEff = std::min(minEff, l.efficiencyClass); }
-    std::vector<int> out;
-    std::vector<bool> coreUsed(std::max(1, cpu_.physicalCores) + 1, false);
+    int maxIdx = 0;
+    for (auto& l : cpu_.logical) {
+        maxEff = std::max(maxEff, l.efficiencyClass);
+        minEff = std::min(minEff, l.efficiencyClass);
+        maxIdx = std::max(maxIdx, l.index);
+    }
+    cachedAllowed_.clear();
+    std::vector<bool> coreUsed((size_t)std::max(1, cpu_.physicalCores) + 1, false);
     for (auto& l : cpu_.logical) {
         if (cpu_.hybrid && coreSel_ == 1 && l.efficiencyClass != maxEff) continue;   // big (P) cores only
         if (cpu_.hybrid && coreSel_ == 2 && l.efficiencyClass != minEff) continue;   // small (E) cores only
         if (!smt_) {
-            if (coreUsed[l.core]) continue;
-            coreUsed[l.core] = true;
+            if (l.core >= 0 && l.core < (int)coreUsed.size()) {
+                if (coreUsed[l.core]) continue;
+                coreUsed[l.core] = true;
+            }
         }
-        out.push_back(l.index);
+        cachedAllowed_.push_back(l.index);
     }
-    if (out.empty()) for (auto& l : cpu_.logical) out.push_back(l.index);
-    return out;
+    if (cachedAllowed_.empty()) for (auto& l : cpu_.logical) cachedAllowed_.push_back(l.index);
+    cachedAllowedMask_.assign((size_t)maxIdx + 1, 0);
+    for (int idx : cachedAllowed_)
+        if (idx >= 0 && idx < (int)cachedAllowedMask_.size()) cachedAllowedMask_[idx] = 1;
+    cachedCoreSel_ = coreSel_;
+    cachedSmt_ = smt_;
+    allowedDirty_ = false;
+    return cachedAllowed_;
+}
+
+bool App::IsCpuAllowed(int idx) const
+{
+    (void)AllowedCpus();
+    return idx >= 0 && idx < (int)cachedAllowedMask_.size() && cachedAllowedMask_[idx] != 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -532,6 +579,7 @@ void App::StartJob()
     FractalParams p{};
     Tier t;
     jobIsBench_ = benchRunning_;
+    jobBenchRunId_ = benchRunning_ ? benchRunId_ : 0;
     if (benchRunning_) {
         const BenchItem& item = benchQueue_[benchIdx_];
         t = item.tier;
@@ -603,7 +651,7 @@ void App::StartColorizeJob(const uint32_t* counts)
                 rgba_[row + x] = lut_[std::min<uint32_t>(c, (uint32_t)params.maxIter)];
             }
         }
-        tileOwner_[tile] = (uint8_t)worker;
+        tileOwner_[tile] = (uint16_t)worker;
         iterSum_.fetch_add(sum, std::memory_order_relaxed);
     });
     job_ = Job::Colorize;
@@ -630,7 +678,7 @@ void App::StartCpuJob(Tier t, const FractalParams& p)
                 rgba_[row + x] = lut_[std::min<int>(it, params.maxIter)];
             }
         }
-        tileOwner_[tile] = (uint8_t)worker;
+        tileOwner_[tile] = (uint16_t)worker;
         iterSum_.fetch_add(sum, std::memory_order_relaxed);
     });
     job_ = Job::Cpu;
@@ -720,20 +768,42 @@ void App::GpuJobFailed(GpuApi api, const std::string& why)
 
 void App::RecordResult(double ms, uint64_t iterations)
 {
-    ms = std::max(ms, 1e-3);
     shownTier_ = jobTier_;
-    lastMs_ = ms;
-    lastGiter_ = (double)iterations / (ms * 1e6);
-    lastMpix_ = (double)jobParams_.width * jobParams_.height / (ms * 1e3);
-    history_[histPos_] = (float)lastGiter_;
-    histPos_ = (histPos_ + 1) % (int)history_.size();
+    const bool validMs = std::isfinite(ms) && ms > 0.0;
+    if (validMs) {
+        lastMs_ = ms;
+        lastGiter_ = (double)iterations / (ms * 1e6);
+        lastMpix_ = (double)jobParams_.width * jobParams_.height / (ms * 1e3);
+        history_[histPos_] = (float)lastGiter_;
+        histPos_ = (histPos_ + 1) % (int)history_.size();
+    }
 
-    if (!jobIsBench_ || !benchRunning_) return;
-    if (benchRep_ == 0 || ms < benchBestMs_) { benchBestMs_ = ms; benchBestGiter_ = lastGiter_; }
+    if (!jobIsBench_ || !benchRunning_ || jobBenchRunId_ != benchRunId_) return;
+    if (!validMs) {
+        // Disjoint/corrupt GPU timestamp: skip sample and retry without recording a fake spike.
+        if (++benchBadSamples_ <= 3) return;
+        // Too many consecutive invalid timings on this tier: move on without corrupting results.
+        benchBadSamples_ = 0;
+        if (benchBestMs_ > 0.0 && benchIdx_ < benchQueue_.size()) {
+            const BenchItem& item = benchQueue_[benchIdx_];
+            benchResults_.push_back({ item.tier, item.threads, unroll_, benchBestMs_, benchBestGiter_ });
+        }
+        benchRep_ = 0; benchBestMs_ = 0; benchBestGiter_ = 0;
+        if (++benchIdx_ >= benchQueue_.size()) {
+            benchRunning_ = false;
+            benchStatus_ = "Finished.";
+            appliedThreads_ = -1;
+        }
+        return;
+    }
+    benchBadSamples_ = 0;
+    if (benchBestMs_ <= 0.0 || ms < benchBestMs_) { benchBestMs_ = ms; benchBestGiter_ = lastGiter_; }
     if (++benchRep_ < kBenchReps) return;
-    const BenchItem& item = benchQueue_[benchIdx_];
-    benchResults_.push_back({ item.tier, item.threads, unroll_, benchBestMs_, benchBestGiter_ });
-    benchRep_ = 0;
+    if (benchIdx_ < benchQueue_.size()) {
+        const BenchItem& item = benchQueue_[benchIdx_];
+        benchResults_.push_back({ item.tier, item.threads, unroll_, benchBestMs_, benchBestGiter_ });
+    }
+    benchRep_ = 0; benchBestMs_ = 0; benchBestGiter_ = 0;
     if (++benchIdx_ >= benchQueue_.size()) {
         benchRunning_ = false;
         benchStatus_ = "Finished.";
@@ -745,20 +815,22 @@ void App::RecordResult(double ms, uint64_t iterations)
 // Benchmark
 // ---------------------------------------------------------------------------
 
-void App::BenchStart()
+void App::BenchStart(bool includeDisabled)
 {
+    ++benchRunId_;
     benchQueue_.clear();
     benchResults_.clear();
     for (int i = 0; i < kTierCount; ++i) {
         const Tier t = (Tier)i;
-        if (!TierSupported(t, cpu_, caps_)) continue;
+        if ((!includeDisabled && !enabled_[i]) || !TierSupported(t, cpu_, caps_)) continue;
         if (IsGpuTier(t)) { benchQueue_.push_back({ t, 0 }); continue; }
         if (benchSingleThread_ && threads_ > 1) benchQueue_.push_back({ t, 1 });
         benchQueue_.push_back({ t, threads_ });
     }
-    benchIdx_ = 0; benchRep_ = 0;
+    benchIdx_ = 0; benchRep_ = 0; benchBadSamples_ = 0;
+    benchBestMs_ = 0; benchBestGiter_ = 0;
     benchRunning_ = !benchQueue_.empty();
-    benchStatus_ = "Running...";
+    benchStatus_ = benchRunning_ ? "Running..." : "No enabled modes to benchmark.";
 }
 
 void App::BenchExport()
@@ -772,7 +844,8 @@ void App::BenchExport()
     for (auto& r : benchResults_)
         out << brand << ',' << GetTier(r.tier).name << ',' << r.threads << ',' << r.unroll << ',' << r.ms << ',' << r.giter
             << ',' << SIMD_SHOWCASE_VERSION << '\n';
-    benchStatus_ = "Saved " + file.string();
+    out.flush();
+    benchStatus_ = out.good() ? ("Saved " + file.string()) : ("Error: failed to write " + file.string());
 }
 
 void App::BenchImport()
@@ -791,8 +864,11 @@ void App::BenchImport()
                 !std::getline(ss, unroll, ',') || !std::getline(ss, ms, ',') || !std::getline(ss, giter, ',')) continue;
             const int ti = TierFromName(tier);
             if (ti < 0) continue;
+            char* end = nullptr;
+            const double val = std::strtod(giter.c_str(), &end);
+            if (end == giter.c_str() || !std::isfinite(val) || val <= 0.0) continue;
             double& best = imported_[cpu][ti];
-            best = std::max(best, std::atof(giter.c_str()));
+            best = std::max(best, val);
         }
     }
     benchStatus_ = "Loaded " + std::to_string(imported_.size()) + " machine(s) from " + ResultsDir().string();
@@ -816,7 +892,7 @@ void App::Frame()
         ApplyPerfSettings();
         if (checkUpdates_ && !offline_) Updater::CheckAsync(updateChannel_ ? Updater::Channel::Nightly : Updater::Channel::Stable);
     }
-    if (benchPending_ && Startup::Done()) { benchPending_ = false; BenchStart(); }   // --bench: include every GPU API
+    if (benchPending_ && Startup::Done()) { benchPending_ = false; BenchStart(true); }   // --bench: include every GPU API
     if (restartForUpdate_) {
         restartForUpdate_ = false;
         if (Updater::InstallAndRestart()) PostQuitMessage(0);   // the new exe is already starting
@@ -849,6 +925,7 @@ void App::Frame()
 
 void App::HandleInput(float dt)
 {
+    if (winW_ <= 0 || winH_ <= 0) return;
     ImGuiIO& io = ImGui::GetIO();
     if (autoZoom_ && !benchRunning_ && !paused_) {
         span_ *= std::exp(-zoomSpeed_ * dt);
@@ -858,7 +935,9 @@ void App::HandleInput(float dt)
         static const ImGuiKey keys[10] = { ImGuiKey_1, ImGuiKey_2, ImGuiKey_3, ImGuiKey_4, ImGuiKey_5,
                                            ImGuiKey_6, ImGuiKey_7, ImGuiKey_8, ImGuiKey_9, ImGuiKey_0 };
         for (int i = 0; i < 10; ++i)
-            if (ImGui::IsKeyPressed(keys[i], false)) { manualTier_ = kHotkeys[i]; autoTier_ = false; }
+            if (ImGui::IsKeyPressed(keys[i], false) && TierSupported(kHotkeys[i], cpu_, caps_)) {
+                manualTier_ = kHotkeys[i]; autoTier_ = false;
+            }
         if (ImGui::IsKeyPressed(ImGuiKey_A, false)) autoTier_ = true;
         if (ImGui::IsKeyPressed(ImGuiKey_Space, false)) autoZoom_ = !autoZoom_;
         if (ImGui::IsKeyPressed(ImGuiKey_T, false)) showTiles_ = !showTiles_;
@@ -929,11 +1008,13 @@ void App::LabStart()
         std::lock_guard<std::mutex> lock(labMutex_);
         for (auto& r : labResults_) r = LabResult{};
     }
+    labCancel_ = false;
     labRunning_ = true;
     labThread_ = std::thread([this] {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
         const auto& tests = LabTests();
         for (size_t i = 0; i < tests.size(); ++i) {
+            if (labCancel_) break;
             if (!tests[i].supported(cpu_)) continue;
             labCurrent_ = (int)i;
             LabResult r = tests[i].run();
@@ -958,6 +1039,7 @@ void App::PrecLabStart()
         std::lock_guard<std::mutex> lock(precMutex_);
         precResults_.clear();
     }
+    precCancel_ = false;
     precRunning_ = true;
     precThread_ = std::thread([this] {
         std::vector<TensorResult> r = RunTensorLab(&precCancel_);

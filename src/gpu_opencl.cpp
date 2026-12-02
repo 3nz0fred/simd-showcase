@@ -64,13 +64,23 @@ using cl_mem = struct _cl_mem*; using cl_program = struct _cl_program*;
 using cl_kernel = struct _cl_kernel*; using cl_event = struct _cl_event*;
 constexpr cl_int CL_SUCCESS = 0;
 constexpr cl_uint CL_DEVICE_TYPE_GPU = 1 << 2;
-constexpr cl_uint CL_DEVICE_NAME = 0x102B, CL_DEVICE_EXTENSIONS = 0x1030, CL_DEVICE_MAX_COMPUTE_UNITS = 0x1002;
+constexpr cl_uint CL_DEVICE_MAX_COMPUTE_UNITS = 0x1002, CL_DEVICE_MAX_WORK_GROUP_SIZE = 0x1004;
+constexpr cl_uint CL_DEVICE_GLOBAL_MEM_SIZE = 0x101F;
+constexpr cl_uint CL_DEVICE_NAME = 0x102B, CL_DEVICE_EXTENSIONS = 0x1030, CL_DEVICE_HOST_UNIFIED_MEMORY = 0x1035;
+constexpr intptr_t CL_CONTEXT_PLATFORM = 0x1084;
 constexpr cl_uint CL_PROGRAM_BUILD_LOG = 0x1183;
+constexpr cl_uint CL_KERNEL_WORK_GROUP_SIZE = 0x11B0;
 constexpr cl_uint CL_QUEUE_PROFILING_ENABLE = 1 << 1;
 constexpr cl_uint CL_MEM_WRITE_ONLY = 1 << 1;
 constexpr cl_uint CL_EVENT_COMMAND_EXECUTION_STATUS = 0x11D3;
 constexpr cl_int CL_COMPLETE = 0;
 constexpr cl_uint CL_PROFILING_COMMAND_START = 0x1282, CL_PROFILING_COMMAND_END = 0x1283;
+
+HMODULE LoadOpenClOnce()
+{
+    static HMODULE h = LoadLibraryW(L"OpenCL.dll");
+    return h;
+}
 
 #define CLAPI __stdcall
 struct ClApi {
@@ -90,6 +100,7 @@ struct ClApi {
     cl_kernel (CLAPI* clCreateKernel)(cl_program, const char*, cl_int*);
     cl_int (CLAPI* clReleaseKernel)(cl_kernel);
     cl_int (CLAPI* clSetKernelArg)(cl_kernel, cl_uint, size_t, const void*);
+    cl_int (CLAPI* clGetKernelWorkGroupInfo)(cl_kernel, cl_device_id, cl_uint, size_t, void*, size_t*);
     cl_mem (CLAPI* clCreateBuffer)(cl_context, cl_bitfield, size_t, void*, cl_int*);
     cl_int (CLAPI* clReleaseMemObject)(cl_mem);
     cl_int (CLAPI* clEnqueueNDRangeKernel)(cl_command_queue, cl_kernel, cl_uint, const size_t*, const size_t*,
@@ -118,7 +129,7 @@ public:
         if (dOut_) api_.clReleaseMemObject(dOut_);
         if (queue_) api_.clReleaseCommandQueue(queue_);
         if (ctx_) api_.clReleaseContext(ctx_);
-        FreeLibrary(lib_);
+        // OpenCL.dll is loaded once via LoadOpenClOnce() and kept loaded to avoid ICD teardown crashes on exit.
     }
 
     bool Ok() const override { return ok_; }
@@ -160,8 +171,11 @@ public:
         if (e != CL_SUCCESS) { error_ = "clSetKernelArg failed"; return false; }
 
         ReleaseEvents();
-        const size_t local[2] = { 16, 16 };
-        const size_t global[2] = { (size_t)(w + 15) / 16 * 16, (size_t)(h + 15) / 16 * 16 };
+        const size_t* local = fp64 ? localD_ : localF_;
+        const size_t global[2] = {
+            (((size_t)w + local[0] - 1) / local[0]) * local[0],
+            (((size_t)h + local[1] - 1) / local[1]) * local[1]
+        };
         e = api_.clEnqueueNDRangeKernel(queue_, k, 2, nullptr, global, local, 0, nullptr, &evKernel_);
         if (e != CL_SUCCESS) { error_ = "clEnqueueNDRangeKernel failed (" + std::to_string(e) + ")"; ReleaseEvents(); return false; }
         e = api_.clEnqueueReadBuffer(queue_, dOut_, 0, 0, bytes, host_.data(), 0, nullptr, &evRead_);
@@ -181,16 +195,27 @@ public:
         if (!busy_) return false;
         cl_int st = 1;
         if (api_.clGetEventInfo(evRead_, CL_EVENT_COMMAND_EXECUTION_STATUS, sizeof(st), &st, nullptr) != CL_SUCCESS) {
+            busy_ = false;
+            ReleaseEvents();
             error_ = "clGetEventInfo failed";
-            return false;
+            counts = nullptr;
+            return true;
         }
         if (st > CL_COMPLETE) return false;
         busy_ = false;
-        if (st < 0) { error_ = "OpenCL execution failed (" + std::to_string(st) + ")"; ReleaseEvents(); return false; }
+        if (st < 0) {
+            error_ = "OpenCL execution failed (" + std::to_string(st) + ")";
+            ReleaseEvents();
+            counts = nullptr;
+            return true;
+        }
         cl_ulong t0 = 0, t1 = 0;
-        api_.clGetEventProfilingInfo(evKernel_, CL_PROFILING_COMMAND_START, sizeof(t0), &t0, nullptr);
-        api_.clGetEventProfilingInfo(evKernel_, CL_PROFILING_COMMAND_END, sizeof(t1), &t1, nullptr);
-        kernelMs = (double)(t1 - t0) * 1e-6;
+        if (api_.clGetEventProfilingInfo(evKernel_, CL_PROFILING_COMMAND_START, sizeof(t0), &t0, nullptr) == CL_SUCCESS &&
+            api_.clGetEventProfilingInfo(evKernel_, CL_PROFILING_COMMAND_END, sizeof(t1), &t1, nullptr) == CL_SUCCESS &&
+            t1 >= t0)
+            kernelMs = (double)(t1 - t0) * 1e-6;
+        else
+            kernelMs = 0.0;
         counts = host_.data();
         ReleaseEvents();
         return true;
@@ -257,7 +282,7 @@ private:
 
     bool Init()
     {
-        lib_ = LoadLibraryW(L"OpenCL.dll");
+        lib_ = LoadOpenClOnce();
         if (!lib_) { error_ = "No OpenCL runtime (OpenCL.dll not found)"; return false; }
         if (!(Load(api_.clGetPlatformIDs, "clGetPlatformIDs") && Load(api_.clGetDeviceIDs, "clGetDeviceIDs") &&
               Load(api_.clGetDeviceInfo, "clGetDeviceInfo") && Load(api_.clCreateContext, "clCreateContext") &&
@@ -269,6 +294,7 @@ private:
               Load(api_.clCreateProgramWithBinary, "clCreateProgramWithBinary") && Load(api_.clGetProgramInfo, "clGetProgramInfo") &&
               Load(api_.clReleaseProgram, "clReleaseProgram") && Load(api_.clCreateKernel, "clCreateKernel") &&
               Load(api_.clReleaseKernel, "clReleaseKernel") && Load(api_.clSetKernelArg, "clSetKernelArg") &&
+              Load(api_.clGetKernelWorkGroupInfo, "clGetKernelWorkGroupInfo") &&
               Load(api_.clCreateBuffer, "clCreateBuffer") && Load(api_.clReleaseMemObject, "clReleaseMemObject") &&
               Load(api_.clEnqueueNDRangeKernel, "clEnqueueNDRangeKernel") &&
               Load(api_.clEnqueueReadBuffer, "clEnqueueReadBuffer") && Load(api_.clFlush, "clFlush") &&
@@ -282,6 +308,9 @@ private:
         std::vector<cl_platform_id> plats(np);
         api_.clGetPlatformIDs(np, plats.data(), nullptr);
 
+        cl_platform_id bestPlat = nullptr;
+        bool bestDiscrete = false;
+        cl_ulong bestMem = 0;
         cl_uint bestCu = 0;
         for (cl_platform_id p : plats) {
             cl_uint nd = 0;
@@ -289,9 +318,16 @@ private:
             std::vector<cl_device_id> devs(nd);
             if (api_.clGetDeviceIDs(p, CL_DEVICE_TYPE_GPU, nd, devs.data(), nullptr) != CL_SUCCESS) continue;
             for (cl_device_id d : devs) {
+                cl_bool unified = 0;
+                api_.clGetDeviceInfo(d, CL_DEVICE_HOST_UNIFIED_MEMORY, sizeof(unified), &unified, nullptr);
+                const bool discrete = (unified == 0);
+                cl_ulong mem = 0;
+                api_.clGetDeviceInfo(d, CL_DEVICE_GLOBAL_MEM_SIZE, sizeof(mem), &mem, nullptr);
                 cl_uint cu = 0;
                 api_.clGetDeviceInfo(d, CL_DEVICE_MAX_COMPUTE_UNITS, sizeof(cu), &cu, nullptr);
-                if (!dev_ || cu > bestCu) { dev_ = d; bestCu = cu; }
+                const bool better = !dev_ ||
+                    (discrete != bestDiscrete ? discrete : (mem != bestMem ? mem > bestMem : cu > bestCu));
+                if (better) { dev_ = d; bestPlat = p; bestDiscrete = discrete; bestMem = mem; bestCu = cu; }
             }
         }
         if (!dev_) { error_ = "No OpenCL GPU device found"; return false; }
@@ -302,16 +338,32 @@ private:
         driverId_ = name_ + "|" + GetStr(dev_, 0x102D) + "|" + GetStr(dev_, 0x102F);
 
         cl_int e = 0;
-        ctx_ = api_.clCreateContext(nullptr, 1, &dev_, nullptr, nullptr, &e);
+        const intptr_t ctxProps[] = { CL_CONTEXT_PLATFORM, (intptr_t)bestPlat, 0 };
+        ctx_ = api_.clCreateContext(ctxProps, 1, &dev_, nullptr, nullptr, &e);
         if (!ctx_ || e != CL_SUCCESS) { ctx_ = nullptr; error_ = "clCreateContext failed"; return false; }
         queue_ = api_.clCreateCommandQueue(ctx_, dev_, CL_QUEUE_PROFILING_ENABLE, &e);
         if (!queue_ || e != CL_SUCCESS) { queue_ = nullptr; error_ = "clCreateCommandQueue failed"; return false; }
+
+        size_t devMaxWg = 256;
+        api_.clGetDeviceInfo(dev_, CL_DEVICE_MAX_WORK_GROUP_SIZE, sizeof(devMaxWg), &devMaxWg, nullptr);
+        auto pickLocal = [&](cl_kernel k, size_t (&out)[2]) {
+            size_t kwg = devMaxWg;
+            if (k && api_.clGetKernelWorkGroupInfo(k, dev_, CL_KERNEL_WORK_GROUP_SIZE, sizeof(kwg), &kwg, nullptr) == CL_SUCCESS && kwg > 0)
+                kwg = (kwg < devMaxWg) ? kwg : devMaxWg;
+            else
+                kwg = devMaxWg;
+            if (kwg >= 256)      { out[0] = 16; out[1] = 16; }
+            else if (kwg >= 128) { out[0] = 16; out[1] = 8; }
+            else if (kwg >= 64)  { out[0] = 8;  out[1] = 8; }
+            else                 { out[0] = 1;  out[1] = 1; }
+        };
 
         std::string log;
         progF_ = Build(kSrcF32, "", log);
         if (!progF_) { error_ = "OpenCL FP32 build failed: " + log; return false; }
         kF_ = api_.clCreateKernel(progF_, "mandel_f32", &e);
         if (!kF_ || e != CL_SUCCESS) { kF_ = nullptr; error_ = "OpenCL kernel mandel_f32 not found"; return false; }
+        pickLocal(kF_, localF_);
 
         if (hasFp64) {
             progD_ = Build(kSrcF64, "", log);
@@ -320,7 +372,8 @@ private:
                 if (!kD_ || e != CL_SUCCESS) kD_ = nullptr;
             }
             fp64_ = kD_ != nullptr;
-            if (!fp64_) OutputDebugStringA(("OpenCL FP64 build failed: " + log).c_str());
+            if (fp64_) pickLocal(kD_, localD_);
+            else OutputDebugStringA(("OpenCL FP64 build failed: " + log).c_str());
         }
         return true;
     }
@@ -334,6 +387,7 @@ private:
     cl_command_queue queue_ = nullptr;
     cl_program progF_ = nullptr, progD_ = nullptr;
     cl_kernel kF_ = nullptr, kD_ = nullptr;
+    size_t localF_[2] = { 16, 16 }, localD_[2] = { 16, 16 };
     cl_mem dOut_ = nullptr;
     cl_event evKernel_ = nullptr, evRead_ = nullptr;
     std::vector<uint32_t> host_;

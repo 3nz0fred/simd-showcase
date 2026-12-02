@@ -4,6 +4,7 @@
 #include <intrin.h>
 #include <immintrin.h>
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -28,6 +29,7 @@ bool FakeTopology(CpuFeatures& f)
     if (const char* e = std::strstr(buf, "ecores=")) ecores = std::clamp(std::atoi(e + 7), 0, 512);
     const int total = cores + ecores, logicalTotal = cores * smt + ecores;
     if (groups < 1) groups = (logicalTotal + 63) / 64;
+    groups = std::clamp(groups, 1, 64);
     f.fakeTopology = true;
     f.groupCount = groups;
     f.groupSize.assign(groups, 0);
@@ -49,7 +51,7 @@ void RealTopology(CpuFeatures& f)
 {
     DWORD len = 0;
     GetLogicalProcessorInformationEx(RelationAll, nullptr, &len);
-    std::vector<char> buf(len);
+    std::vector<uint64_t> buf((len + sizeof(uint64_t) - 1) / sizeof(uint64_t));
     auto* base = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data());
     f.groupCount = std::max<int>(1, GetActiveProcessorGroupCount());
     f.groupSize.assign(f.groupCount, 0);
@@ -68,8 +70,10 @@ void RealTopology(CpuFeatures& f)
                     if (i < f.groupSize[ga.Group]) fn(g);
                 }
         };
+        const auto* bytes = reinterpret_cast<const char*>(buf.data());
         for (DWORD off = 0; off < len;) {
-            auto* e = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data() + off);
+            auto* e = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(bytes + off);
+            if (e->Size == 0 || e->Size > len - off) break;
             if (e->Relationship == RelationProcessorCore) {
                 int sib = 0;
                 for (WORD k = 0; k < std::max<WORD>(1, e->Processor.GroupCount); ++k)
@@ -103,51 +107,57 @@ CpuFeatures DetectCpu()
     CpuFeatures f;
 
     Regs r0 = cpuid(0);
-    const int maxLeaf = r0.a;
+    const uint32_t maxLeaf = static_cast<uint32_t>(r0.a);
     char vendor[13] = {};
     std::memcpy(vendor + 0, &r0.b, 4);
     std::memcpy(vendor + 4, &r0.d, 4);
     std::memcpy(vendor + 8, &r0.c, 4);
     f.vendor = vendor;
 
-    const int maxExt = cpuid(0x80000000).a;
-    if (maxExt >= (int)0x80000004) {
+    const uint32_t maxExt = static_cast<uint32_t>(cpuid(static_cast<int>(0x80000000u)).a);
+    if (maxExt >= 0x80000004u) {
         char brand[49] = {};
         for (int i = 0; i < 3; ++i) {
-            Regs r = cpuid(0x80000002 + i);
+            Regs r = cpuid(static_cast<int>(0x80000002u + static_cast<uint32_t>(i)));
             std::memcpy(brand + i * 16, &r, 16);
         }
         f.brand = brand;
-        f.brand.erase(0, f.brand.find_first_not_of(' '));
+        const size_t first = f.brand.find_first_not_of(' ');
+        if (first == std::string::npos) f.brand.clear();
+        else f.brand.erase(0, first);
         while (!f.brand.empty() && f.brand.back() == ' ') f.brand.pop_back();
     }
 
-    Regs r1 = cpuid(1);
-    f.mmx    = bit(r1.d, 23);
-    f.sse    = bit(r1.d, 25);
-    f.sse2   = bit(r1.d, 26);
-    f.sse3   = bit(r1.c, 0);
-    f.pclmul = bit(r1.c, 1);
-    f.ssse3  = bit(r1.c, 9);
-    f.fma    = bit(r1.c, 12);
-    f.sse41  = bit(r1.c, 19);
-    f.sse42  = bit(r1.c, 20);
-    f.movbe  = bit(r1.c, 22);
-    f.rdrand = bit(r1.c, 30);
-    f.popcnt = bit(r1.c, 23);
-    f.aes    = bit(r1.c, 25);
-    const bool osxsave = bit(r1.c, 27);
-    f.avx    = bit(r1.c, 28);
-    f.f16c   = bit(r1.c, 29);
+    unsigned long long xcr0 = 0;
+    if (maxLeaf >= 1u) {
+        Regs r1 = cpuid(1);
+        f.mmx    = bit(r1.d, 23);
+        f.sse    = bit(r1.d, 25);
+        f.sse2   = bit(r1.d, 26);
+        f.sse3   = bit(r1.c, 0);
+        f.pclmul = bit(r1.c, 1);
+        f.ssse3  = bit(r1.c, 9);
+        f.fma    = bit(r1.c, 12);
+        f.sse41  = bit(r1.c, 19);
+        f.sse42  = bit(r1.c, 20);
+        f.movbe  = bit(r1.c, 22);
+        f.rdrand = bit(r1.c, 30);
+        f.popcnt = bit(r1.c, 23);
+        f.aes    = bit(r1.c, 25);
+        const bool osxsave = bit(r1.c, 27);
+        f.avx    = bit(r1.c, 28);
+        f.f16c   = bit(r1.c, 29);
 
-    if (osxsave) {
-        const unsigned long long xcr0 = _xgetbv(0);
-        f.osAvx    = (xcr0 & 0x6) == 0x6;               // XMM + YMM state
-        f.osAvx512 = (xcr0 & 0xE6) == 0xE6;             // + opmask, ZMM_Hi256, Hi16_ZMM
-        f.osAmx    = (xcr0 & 0x60000) == 0x60000;       // XTILECFG + XTILEDATA
+        if (osxsave) {
+            xcr0 = _xgetbv(0);
+            f.osAvx    = (xcr0 & 0x6ULL) == 0x6ULL;               // XMM + YMM state
+            f.osAvx512 = (xcr0 & 0xE6ULL) == 0xE6ULL;             // + opmask, ZMM_Hi256, Hi16_ZMM
+            f.osAmx    = (xcr0 & 0x60000ULL) == 0x60000ULL;       // XTILECFG + XTILEDATA
+            f.osApx    = (xcr0 & (1ULL << 19)) != 0;              // APX EGPRs state
+        }
     }
 
-    if (maxLeaf >= 7) {
+    if (maxLeaf >= 7u) {
         Regs r7 = cpuid(7, 0);
         f.bmi1         = bit(r7.b, 3);
         f.avx2         = bit(r7.b, 5);
@@ -174,24 +184,26 @@ CpuFeatures DetectCpu()
         f.amxTile      = bit(r7.d, 24);
         f.amxInt8      = bit(r7.d, 25);
 
-        Regs r71 = cpuid(7, 1);
-        f.avxVnni    = bit(r71.a, 4);
-        f.avx512bf16 = bit(r71.a, 5);
-        f.avxIfma    = bit(r71.a, 23);
-        f.avx10      = bit(r71.d, 19);
-        f.apx        = bit(r71.d, 21);
+        if (static_cast<uint32_t>(r7.a) >= 1u) {
+            Regs r71 = cpuid(7, 1);
+            f.avxVnni    = bit(r71.a, 4);
+            f.avx512bf16 = bit(r71.a, 5);
+            f.avxIfma    = bit(r71.a, 23);
+            f.avx10      = bit(r71.d, 19);
+            f.apx        = bit(r71.d, 21);
 
-        if (f.avx10 && maxLeaf >= 0x24) {
-            Regs r24 = cpuid(0x24, 0);
-            f.avx10Version = r24.b & 0xFF;
-            // Bit 18 = 512-bit vectors. (AVX10.2 made 512-bit mandatory, so
-            // newer parts may treat these bits as reserved-set.)
-            f.avx10_512 = bit(r24.b, 18) || f.avx10Version >= 2;
+            if (f.avx10 && maxLeaf >= 0x24u) {
+                Regs r24 = cpuid(0x24, 0);
+                f.avx10Version = r24.b & 0xFF;
+                // Bit 18 = 512-bit vectors. (AVX10.2 made 512-bit mandatory, so
+                // newer parts may treat these bits as reserved-set.)
+                f.avx10_512 = bit(r24.b, 18) || f.avx10Version >= 2;
+            }
         }
     }
 
-    if (maxExt >= (int)0x80000001) {
-        Regs re = cpuid(0x80000001);
+    if (maxExt >= 0x80000001u) {
+        Regs re = cpuid(static_cast<int>(0x80000001u));
         f.lzcnt       = bit(re.c, 5);
         f.sse4a       = bit(re.c, 6);
         f.tbm         = bit(re.c, 21);
@@ -202,6 +214,38 @@ CpuFeatures DetectCpu()
         f.amd3dnow    = bit(re.d, 31);
     }
 
+    // Windows AMX XFD / Optional XState opt-in: verify palette 1 geometry, OS XState
+    // mask, process opt-in and thread-enabled state so AMX cannot fault with #NM.
+    if (f.amxTile && (xcr0 & 0x60000ULL) == 0x60000ULL) {
+        bool amxOk = true;
+        if (maxLeaf >= 0x1Du) {
+            Regs r1d0 = cpuid(0x1D, 0);
+            if (static_cast<uint32_t>(r1d0.a) < 1u) {
+                amxOk = false;
+            } else {
+                Regs r1d1 = cpuid(0x1D, 1);
+                const uint32_t bytesPerTile = (static_cast<uint32_t>(r1d1.a) >> 16) & 0xFFFFu;
+                const uint32_t maxRows = static_cast<uint32_t>(r1d1.c) & 0xFFFFu;
+                if (maxRows < 16u || bytesPerTile < 1024u) amxOk = false;
+            }
+        }
+        constexpr DWORD64 kAmxMask = 0x60000ULL; // XSTATE_MASK_AMX_TILE_CONFIG | XSTATE_MASK_AMX_TILE_DATA
+        if (amxOk && (GetEnabledXStateFeatures() & kAmxMask) != kAmxMask) amxOk = false;
+        if (amxOk) {
+            using EnableOptFn = BOOL(WINAPI*)(DWORD64);
+            using GetThreadXStateFn = DWORD64(WINAPI*)();
+            HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+            auto enableOpt = k32 ? reinterpret_cast<EnableOptFn>(GetProcAddress(k32, "EnableProcessOptionalXStateFeatures")) : nullptr;
+            auto getThreadXState = k32 ? reinterpret_cast<GetThreadXStateFn>(GetProcAddress(k32, "GetThreadEnabledXStateFeatures")) : nullptr;
+            if (!enableOpt || !getThreadXState ||
+                !enableOpt(kAmxMask) ||
+                (getThreadXState() & kAmxMask) != kAmxMask) {
+                amxOk = false;
+            }
+        }
+        if (!amxOk) f.osAmx = false;
+    }
+
     // Without OS support the instructions fault, so mask them off.
     if (!f.osAvx) { f.avx = f.avx2 = f.fma = f.fma4 = f.xop = f.f16c = f.avxVnni = f.avxIfma = f.vaes = f.vpclmul = false; }
     if (!f.osAvx512) {
@@ -209,13 +253,14 @@ CpuFeatures DetectCpu()
         f.avx512vbmi2 = f.avx512vnni = f.avx512bitalg = f.avx512vpopcntdq = f.avx512bf16 = f.avx512fp16 = false;
         f.avx10 = false; f.avx10Version = 0; f.avx10_512 = false;
     }
+    if (!f.osApx) { f.apx = false; }
     if (!f.osAmx) { f.amxTile = f.amxBf16 = f.amxInt8 = false; }
 
     // ---- Topology (all processor groups) -----------------------------------
     if (!FakeTopology(f)) RealTopology(f);
     int minEff = 255, maxEff = 0;
     for (auto& l : f.logical) { minEff = std::min(minEff, l.efficiencyClass); maxEff = std::max(maxEff, l.efficiencyClass); }
-    f.hybrid = maxEff != minEff;
+    f.hybrid = !f.logical.empty() && maxEff != minEff;
 
     // Spread order: first logical of each core (high efficiency class = P-core
     // first), then remaining SMT siblings. Indices are global (group 0 first).

@@ -9,6 +9,11 @@
 // per-group iteration sums are back.
 class GpuFractal {
 public:
+    GpuFractal() = default;
+    ~GpuFractal() { Shutdown(); }
+    GpuFractal(const GpuFractal&) = delete;
+    GpuFractal& operator=(const GpuFractal&) = delete;
+
     // Creates the cheap objects now and compiles the shaders on a startup worker thread (Startup::Async);
     // Ok() / SupportsDoubles() are false until Finished() turns true.
     bool Init(ID3D11Device* dev, ID3D11DeviceContext* ctx);

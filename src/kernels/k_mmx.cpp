@@ -15,9 +15,10 @@ void mmx_mandel_pair(MmxPair* p);
 
 static int32_t to_q24(double v)
 {
-    // Clamp to what a Q.24 dword can hold; anything beyond |c| > 2 escapes anyway.
-    if (v > 100.0) v = 100.0;
-    if (v < -100.0) v = -100.0;
+    // Clamp to [-3.99, +3.99] in Q.24 so pmaddwd / paddd cannot overflow int32;
+    // anything beyond |c| > 2 escapes immediately anyway.
+    if (v > 3.99) v = 3.99;
+    if (v < -3.99) v = -3.99;
     return (int32_t)(v * 16777216.0);
 }
 

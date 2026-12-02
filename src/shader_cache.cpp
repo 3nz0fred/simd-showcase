@@ -22,7 +22,7 @@ const std::wstring& Dir()
         std::wstring d;
         wchar_t buf[MAX_PATH] = {};
         if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, buf))) d = buf;
-        else if (GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH)) d = buf;
+        else if (const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH); n > 0 && n < MAX_PATH) d = buf;
         if (d.empty()) return d;
         d += L"\\SimdShowcase";
         CreateDirectoryW(d.c_str(), nullptr);
@@ -33,16 +33,36 @@ const std::wstring& Dir()
     return dir;
 }
 
+bool IsSafeToken(const char* s)
+{
+    if (!s || !*s) return false;
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(s); *p; ++p) {
+        const unsigned char c = *p;
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'))
+            return false;
+    }
+    return true;
+}
+
 std::wstring PathFor(const char* kind, const std::string& key)
 {
-    const std::string name = std::string(kind) + "-" + key + ".bin";
-    return Dir() + L"\\" + std::wstring(name.begin(), name.end());
+    if (!IsSafeToken(kind) || !IsSafeToken(key.c_str())) return {};
+    const std::wstring& dir = Dir();
+    if (dir.empty()) return {};
+    std::wstring out = dir;
+    out.push_back(L'\\');
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(kind); *p; ++p) out.push_back((wchar_t)*p);
+    out.push_back(L'-');
+    for (char c : key) out.push_back((wchar_t)(unsigned char)c);
+    out += L".bin";
+    return out;
 }
 
 } // namespace
 
 void SetEnabled(bool on) { g_enabled = on; }
 bool Enabled() { return g_enabled; }
+std::wstring Directory() { return Dir(); }
 
 uint64_t Hash64(const void* data, size_t bytes, uint64_t h)
 {
@@ -68,9 +88,11 @@ Counters& ThreadCounters() { thread_local Counters c; return c; }
 
 bool Load(const char* kind, const std::string& key, std::vector<uint8_t>& out)
 {
-    if (!g_enabled || Dir().empty()) return false;
+    if (!g_enabled) return false;
+    const std::wstring path = PathFor(kind, key);
+    if (path.empty()) return false;
     bool ok = false;
-    HANDLE f = CreateFileW(PathFor(kind, key).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f != INVALID_HANDLE_VALUE) {
         LARGE_INTEGER sz = {};
@@ -95,14 +117,23 @@ bool Load(const char* kind, const std::string& key, std::vector<uint8_t>& out)
 
 void Store(const char* kind, const std::string& key, const void* data, size_t bytes)
 {
-    if (!g_enabled || Dir().empty() || !data || !bytes) return;
+    if (!g_enabled || !data || !bytes || bytes >= (1ULL << 31)) return;
     const std::wstring path = PathFor(kind, key);
+    if (path.empty()) return;
     const std::wstring tmp = path + L"." + std::to_wstring(GetCurrentThreadId()) + L".tmp";
     HANDLE f = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PATH_NOT_FOUND) {
+        const std::wstring& dir = Dir();
+        const size_t slash = dir.find_last_of(L'\\');
+        if (slash != std::wstring::npos) CreateDirectoryW(dir.substr(0, slash).c_str(), nullptr);
+        CreateDirectoryW(dir.c_str(), nullptr);
+        f = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
     if (f == INVALID_HANDLE_VALUE) return;
     Header h = { kMagic, 1, bytes, Hash64(data, bytes) };
     DWORD w1 = 0, w2 = 0;
-    const bool ok = WriteFile(f, &h, sizeof(h), &w1, nullptr) && WriteFile(f, data, (DWORD)bytes, &w2, nullptr) && w2 == bytes;
+    const bool ok = WriteFile(f, &h, sizeof(h), &w1, nullptr) && w1 == sizeof(h) &&
+                    WriteFile(f, data, (DWORD)bytes, &w2, nullptr) && w2 == (DWORD)bytes;
     CloseHandle(f);
     // Write-then-rename so a crash or a second instance never leaves a half-written entry.
     if (!ok || !MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) DeleteFileW(tmp.c_str());
@@ -110,8 +141,9 @@ void Store(const char* kind, const std::string& key, const void* data, size_t by
 
 void Remove(const char* kind, const std::string& key)
 {
-    if (Dir().empty()) return;
-    DeleteFileW(PathFor(kind, key).c_str());
+    const std::wstring path = PathFor(kind, key);
+    if (path.empty()) return;
+    DeleteFileW(path.c_str());
 }
 
 HRESULT CompileHlsl(const char* src, size_t len, const char* name, const char* entry, const char* profile,
@@ -120,7 +152,8 @@ HRESULT CompileHlsl(const char* src, size_t len, const char* name, const char* e
     std::string key;
     if (g_enabled) {
         const std::string fl = std::to_string(flags);
-        key = MakeKey({ std::string_view(src, len), name, entry, profile, fl });
+        key = MakeKey({ std::string_view(src ? src : "", src ? len : 0),
+                        name ? name : "", entry ? entry : "", profile ? profile : "", fl });
         std::vector<uint8_t> blob;
         if (Load("d3d", key, blob) && !blob.empty() && SUCCEEDED(D3DCreateBlob(blob.size(), code))) {
             std::memcpy((*code)->GetBufferPointer(), blob.data(), blob.size());

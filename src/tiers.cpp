@@ -181,11 +181,11 @@ bool TierSupported(Tier t, const CpuFeatures& f, const GpuCaps& g)
     case Tier::SSE41:     return f.sse41;
     case Tier::AVX:       return f.avx;
     case Tier::FMA4:      return f.fma4 && f.avx;
-    case Tier::AVX2:      return f.avx2 && f.fma;
+    case Tier::AVX2:      return f.avx2 && f.fma && f.bmi1 && f.bmi2;
     case Tier::AVX512VL:
     case Tier::AVX512:    return f.avx512f && f.avx512cd && f.avx512dq && f.avx512bw && f.avx512vl;
     case Tier::AVX10_1:   return f.avx10 && f.avx10Version >= 1 && f.avx10_512;
-    case Tier::AVX10_2:   return f.avx10 && f.avx10Version >= 2;
+    case Tier::AVX10_2:   return f.avx10 && f.avx10Version >= 2 && f.avx10_512;
     default:              return false;
     }
 }
