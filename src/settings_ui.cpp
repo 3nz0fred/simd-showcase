@@ -17,6 +17,7 @@
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "logo.h"
+#include "release_key.h"
 #include "shader_cache.h"
 #include "updater.h"
 #include "version.h"
@@ -114,6 +115,8 @@ std::string App::SystemInfoText() const
     s += "\nCPU tiers:";
     for (int i = 0; i < kTierCount; ++i)
         if (!IsGpuTier((Tier)i) && TierSupported((Tier)i, cpu_, caps_)) { s += " "; s += GetTier((Tier)i).name; }
+    s += "\nRelease signing: ECDSA P-256 v2 manifest, key ";
+    s += kReleaseKeys[0].id;
     s += "\n";
     return s;
 }
@@ -389,14 +392,13 @@ void App::UiSettings()
             using SS = Updater::SignatureStatus;
             const SS ss = us.latest.signatureStatus;
             if (us.state == Updater::State::Ready || (us.state == Updater::State::Error && ss == SS::Invalid)) {
-                if (ss == SS::Verified)         Glass::Capsule("Signed by the maintainer", Glass::kGreen, true);
+                if (ss == SS::Verified)         Glass::Capsule("Signed by the maintainer (ECDSA P-256)", Glass::kGreen, true);
                 else if (ss == SS::Invalid)     Glass::Capsule("Signature invalid", Glass::kRed, true);
                 else if (nightly)               Glass::Secondary("Nightly builds are unsigned; verified by SHA-256 digest only.");
-                else                            Glass::Capsule("Unsigned (older release, SHA-256 only)", Glass::kOrange, true);
+                else                            Glass::Capsule("Unsigned release (refused)", Glass::kRed, true);
             } else if (us.state == Updater::State::Available) {
                 if (nightly) Glass::Secondary("Nightly builds are not signed; the download is checked against its SHA-256 digest only.");
-                else if (ss == SS::NotRequired) Glass::Secondary("This older release predates signing; it is checked against its SHA-256 digest only.");
-                else Glass::Secondary("The download's signature is checked against the maintainer's key before it can be installed.");
+                else Glass::Secondary("Stable releases require a v2 maintainer signature (binding tag, asset and SHA-256) plus in-process ZIP validation before install.");
             }
         }
         if (!us.message.empty() && us.state != Updater::State::UpToDate) { ImGui::PushTextWrapPos(0); Glass::Secondary("%s", us.message.c_str()); ImGui::PopTextWrapPos(); }
@@ -467,7 +469,7 @@ void App::UiSettings()
         Glass::Capsule(SIMD_SHOWCASE_GIT_HASH, IM_COL32(200, 200, 210, 255)); ImGui::SameLine();
         Glass::Capsule("Built " __DATE__, IM_COL32(200, 200, 210, 255));
         ImGui::EndGroup();
-        Glass::Secondary("MMX to AVX10, nine GPU APIs, tensor cores down to FP4, and a music visualizer, all in one exe.");
+        Glass::Secondary("14 x86 SIMD paths (MMX to AVX10.2), nine GPU APIs, tensor cores down to FP4, 30 extension microbenchmarks, and an audio-reactive visualizer - all in one exe.");
 
         Glass::Section("THIS MACHINE");
         {
@@ -477,19 +479,19 @@ void App::UiSettings()
             ImGui::PopTextWrapPos();
             const float bw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
             if (Glass::Button("Copy system info", false, bw)) ImGui::SetClipboardText(info.c_str());
-            Glass::Tip("Copies the build, OS, CPU, GPU and supported modes, for bug reports.");
+            Glass::Tip("Copies the build, OS, CPU, GPU, supported modes and release-signing key info, for bug reports.");
             ImGui::SameLine();
             if (Glass::Button("Project on GitHub", false, bw)) ShellExecuteA(nullptr, "open", kRepoUrl, nullptr, nullptr, SW_SHOWNORMAL);
         }
 
         Glass::Section("CREDITS");
-        Credit("Made by", "3nz0fred, with Claude (Anthropic) as pair programmer. Open source under the MIT licence.");
+        Credit("Made by", "3nz0fred, with AI pair programming (Claude & Gemini). Open source under the MIT licence.");
         Credit("Dear ImGui", "Omar Cornut and contributors - the immediate-mode UI under the glass (MIT licence)");
-        Credit("Microsoft", "Direct3D 9-12, DXGI, the HLSL compiler, WIC, WASAPI, WinHTTP; Segoe UI, Arial Black and Impact fonts");
-        Credit("Khronos Group", "Vulkan, OpenGL and OpenCL (the Vulkan path runs hand-assembled SPIR-V)");
-        Credit("NVIDIA", "CUDA driver API and PTX; the driver's JIT compiles our hand-written kernels, no toolkit needed");
+        Credit("Microsoft", "Direct3D 9-12, DXGI, the HLSL compiler, WIC, WASAPI, WinHTTP, Windows CNG (ECDSA P-256 / SHA-256); Segoe UI, Arial Black and Impact fonts");
+        Credit("Khronos Group", "Vulkan (hand-assembled SPIR-V, device-local + GPU timestamps), OpenGL and OpenCL");
+        Credit("NVIDIA", "CUDA driver API and hand-written PTX (FP64 down to FP4 & tensor-core MMA), JIT-compiled with no toolkit needed");
         Credit("AMD", "HIP runtime and hipRTC; 3DNow!, SSE4a, XOP and FMA4, remembered fondly");
-        Credit("Intel", "MMX through AVX10 and AMX; the Software Development Emulator for testing what this CPU lacks");
+        Credit("Intel", "MMX through AVX10.2 and AMX (with Windows XFD opt-in); the Software Development Emulator for testing what this CPU lacks");
         Credit("Fractal maths", "Benoit Mandelbrot and Gaston Julia; the Mandelbulb (Daniel White, Paul Nylander); "
                                 "the Buddhabrot / Nebulabrot (Melinda Green); fractal flames (Scott Draves)");
         Credit("Inspiration", "Winamp's visualizer plug-ins, and every CPU box-art badge of the 1990s");

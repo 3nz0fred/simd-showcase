@@ -63,6 +63,12 @@ jobs:
           Get-Content build\selftest.txt
           exit $p.ExitCode
 
+      - name: Updater offline self-test
+        run: |
+          $p = Start-Process build\simd_showcase.exe -ArgumentList '--updatetest','--offline' -Wait -PassThru -NoNewWindow
+          Get-Content build\updatetest.txt
+          exit $p.ExitCode
+
       - name: Package
         id: package
         run: |

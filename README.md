@@ -18,7 +18,7 @@ Prebuilt Windows x64 builds are on the [Releases](https://github.com/3nz0fred/si
 .\build\simd_showcase.exe
 ```
 
-You need the Visual Studio 2026 Build Tools (MSVC, plus the CMake and Ninja that ship with it). Dear ImGui is a git submodule in `third_party/imgui`, pinned to v1.92.9b, so clone with:
+You need Visual Studio 2022 or 2026 (or Build Tools with the C++ x64 toolchain, CMake and Ninja — `build.cmd` locates it automatically with `vswhere.exe`). Dear ImGui is a git submodule in `third_party/imgui`, pinned to v1.92.9b, so clone with:
 
 ```powershell
 git clone --recurse-submodules https://github.com/3nz0fred/simd-showcase
@@ -43,13 +43,13 @@ git clone --recurse-submodules https://github.com/3nz0fred/simd-showcase
 | AVX10.1 | 8 x FP64 | Same instructions as AVX-512, enumerated through CPUID leaf 0x24 |
 | AVX10.2 | 8 x FP64 | Uses the AVX10.2-only `VCVTTPD2QQS` saturating convert |
 | D3D11 FP32 / FP64 | per pixel | Direct3D 11 compute shader |
-| D3D9 PS3 / D3D10 PS4 | per pixel | Graphics-pipeline modes: no compute shaders in these APIs, so a pixel shader on a full-screen quad |
+| D3D9 PS3 / D3D10 PS4 | per pixel | Graphics-pipeline modes: no compute shaders in these APIs, so a pixel shader (`-O3` + IEEE strictness) on a full-screen quad |
 | OpenGL FP32 / FP64 | per pixel | GLSL 4.3 compute shader, driver-compiled |
-| OpenCL FP32 / FP64 | per pixel | OpenCL C kernel built by the vendor's driver at runtime |
-| Vulkan FP32 / FP64 | per pixel | Hand-assembled SPIR-V: no SDK, no shader compiler |
-| HIP FP32 / FP64 | per pixel | AMD HIP + hipRTC when AMD's runtime is installed (untested on NVIDIA) |
+| OpenCL FP32 / FP64 | per pixel | OpenCL C kernel built by the vendor's driver at runtime (prefers discrete GPUs) |
+| Vulkan FP32 / FP64 | per pixel | Hand-assembled SPIR-V (`DEVICE_LOCAL` compute buffer + `HOST_CACHED` staging + GPU timestamps): no SDK, no shader compiler |
+| HIP FP32 / FP64 | per pixel | AMD HIP + hipRTC when AMD's runtime is installed (prefers discrete GPUs; untested on NVIDIA) |
 | D3D12 FP32 / FP64 | per pixel | Direct3D 12: root constants, root UAV, fences, timestamp queries, readback heap |
-| CUDA FP32 / FP64 | per pixel | Hand-written PTX loaded through `nvcuda.dll` and JIT-compiled by the driver, so no CUDA toolkit is needed |
+| CUDA FP32 / FP64 | per pixel | Hand-written PTX loaded through `nvcuda.dll` on a non-blocking stream and JIT-compiled by the driver, so no CUDA toolkit is needed |
 | CUDA FP16 / BF16 | 2 px per instruction | Packed `half2` / `bf16x2` maths on the CUDA cores |
 | CUDA FP8 / FP6 / FP4 | per pixel | Emulated: FP32 maths rounded through the GPU's own E4M3 / E3M2 / E2M1 converters after every operation, so you can watch the image fall apart |
 
@@ -57,9 +57,9 @@ Every GPU mode except D3D11 returns raw iteration counts, which the CPU thread p
 
 ## Visualizer
 
-Press `V`, or pick **Visualizer** at the top of the controls, for audio-reactive, compute-heavy scenes: Julia Dance, Mandelbulb, Nebulabrot, Fractal Flame, Liquid Tunnel and Rollercoaster. They react to whatever your PC is playing, captured live with WASAPI loopback and run through an FFT. Pick another output or a microphone from the audio dropdown, and use the reactivity sliders to weight bass, mids, treble or the beat.
+Press `V`, or pick **Visualizer** at the top of the controls, for audio-reactive, compute-heavy scenes: Julia Dance, Mandelbulb, Nebulabrot, Fractal Flame, Liquid Tunnel and Rollercoaster. They react to whatever your PC is playing, captured live with WASAPI loopback (automatically following default-device switches and recovering from device resets) and run through an FFT. Pick another output or a microphone from the audio dropdown, and use the reactivity sliders to weight bass, mids, treble or the beat.
 
-The **Quality** slider runs up to 2.0 ("extreme"), which allows up to 36 samples per pixel and about a million orbit threads per frame. Press `N` for the next scene.
+The **Quality** slider runs up to 2.0 ("extreme"), which allows up to 36 samples per pixel and about a million orbit threads per frame, with an adaptive TDR guard that scales back if a frame runs too long on slower GPUs. Press `N` for the next scene.
 
 ## Extensions Lab
 
@@ -71,7 +71,7 @@ A table of micro-benchmarks for the "little" extensions. Each one does the job i
 - **Random numbers:** RDRAND, RDSEED.
 - **Integer dot products:** AVX-VNNI, AVX512-VNNI.
 - **Other AVX-512:** VPOPCNTDQ, BITALG, compress-store, conflict detection, IFMA52, VBMI.
-- **AMX:** INT8 and BF16 tile matrix multiplies (Sapphire Rapids and later).
+- **AMX:** INT8 and BF16 tile matrix multiplies (Sapphire Rapids and later, with Windows XFD optional-XState opt-in).
 
 The results bring out quirks of each chip. Zen 1/2 run `PDEP`/`PEXT` in microcode, about 50x slower than the portable C++ code, and Zen 4's compress-to-memory is notoriously slow. Press `L` to open the lab; `--selftest` runs every lab check too.
 
@@ -110,14 +110,14 @@ The gear beside the version (or `S`) opens **Settings**: VSync, a frame-rate cap
 
 The app can update itself from this repository's releases. It checks at start-up (you can turn that off), shows an **Update available** chip, then downloads the release zip, verifies its SHA-256, swaps the files in and restarts. The old files are kept as `.old` until the next launch. Choose **Stable** for tagged releases or **Nightly** for the latest build of `main`.
 
-Stable releases from 0.9.0 on are also **signed**: each carries a `<zip>.sig` file (ECDSA P-256 over the zip's SHA-256) that the app checks against a public key built into it. A bad or missing signature refuses the install; older releases fall back to the digest alone, and the Nightly channel (built by CI) is unsigned by design and says so in Settings.
+Stable releases are **signed** and verified end to end: each carries a `<zip>.sig` file (ECDSA P-256 over a canonical v2 manifest binding the release tag, asset filename and zip SHA-256, checked against the public key built into the app via Windows CNG; v1 signatures remain accepted for `0.9.0`). Before unpacking, an in-process ZIP validator inspects the archive headers to block path traversal, symlinks, reserved filenames, zip bombs and unexpected binaries. A bad or missing signature refuses the install; the Nightly channel (built by CI) is unsigned by design and carries an amber warning in Settings.
 
-The **checkboxes** are the on/off switches for each accelerator. Auto mode falls back to the best mode that is still enabled. **ILP interleave** runs 1, 2 or 4 independent vector chains per loop, which shows the difference between being latency-bound and throughput-bound. **Affinity** compares letting the OS schedule threads against pinning one thread per core first, or packing SMT siblings together.
+The **checkboxes** are the on/off switches for each accelerator. Auto mode falls back to the best mode that is still enabled, and clicking **Run all modes** in the Benchmark panel benchmarks the enabled modes (`--bench` runs every supported CPU and GPU mode). **ILP interleave** runs 1, 2 or 4 independent vector chains per loop, which shows the difference between being latency-bound and throughput-bound. **Affinity** compares letting the OS schedule threads against pinning one thread per core first, or packing SMT siblings together.
 
 ## Releasing
 
 1. Tag and push (`git tag vX.Y.Z; git push origin vX.Y.Z`), then wait for the release workflow to publish the zip.
-2. On your own machine run `.\scripts\Sign-Release.ps1 -Tag vX.Y.Z`. It downloads the zip, checks it against GitHub's digest, signs it with your private key and uploads `<zip>.sig`. `-VerifyOnly` re-checks a published release.
+2. On your own machine run `.\scripts\Sign-Release.ps1 -Tag vX.Y.Z` (pass `-ZipPath <local.zip>` to sign a local build or `-ExpectedSha256 <hex>` to verify an independent digest; otherwise it displays the archive contents and asks for confirmation before signing). It writes a v2 `<zip>.sig` and uploads it to the release. `-VerifyOnly` re-checks a published release against `src/release_key.h` without touching the private key.
 
 One-time setup (done for this repository; key id `7a2a44041b25ded2`):
 - `.\scripts\New-ReleaseKey.ps1` creates the keypair. The private key is saved outside the repo (default `%USERPROFILE%\.simd-showcase\release-signing.key`), DPAPI-encrypted for your Windows user, and never printed or sent to CI. Paste the generated public-key snippet into `src/release_key.h`.
@@ -150,7 +150,7 @@ Replace `-<cpu>` with the flag for a CPU that has the feature (see `sde64 -help`
 | `--selftest` | Check every CPU and GPU kernel against reference images, write `selftest.txt` and exit (`--backend=NAME` tests one GPU API) |
 | `--tensorlab` | Run the Low-Precision Lab headless, write `tensorlab.txt` and exit |
 | `--audiotest` | Check audio capture and exit |
-| `--updatetest` | Check both update channels and exit (developer: `--download`, `--install`, `--pretend-version=X.Y.Z`; `--sigfile=F.sig --zipfile=F.zip` only verifies a local signature) |
+| `--updatetest` | Check both update channels and exit (`--offline` runs offline crypto/JSON/ZIP security unit tests; developer: `--download`, `--install`, `--pretend-version=X.Y.Z`; `--sigfile=F.sig --zipfile=F.zip [--tag=vX.Y.Z]` verifies a local signature) |
 | `--tier=NAME` | Start in a mode, e.g. `AVX2`, `MMX`, `D3D11`, `CUDA` |
 | `--vis=N` | Start in visualizer scene N |
 | `--bench`, `--lab`, `--lowp`, `--gallery`, `--settings` | Open (and run) that panel; `--settingstab=0..3` picks a Settings tab |

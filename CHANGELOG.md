@@ -10,6 +10,29 @@ self-tests the exe, and publishes the release with this section as its notes.
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-02
+
+### Security
+- **Signed release manifest v2 (anti-rollback).** Release signatures now sign a canonical UTF-8 manifest binding the release `tag`, `asset` filename, and ZIP `sha256` with ECDSA P-256 (`simd-showcase-signature v2`). Stable releases strictly require a valid signature (v1 remains accepted only for `0.9.0` and offline `--sigfile` checks).
+- **In-process ZIP pre-validation.** Before invoking any extractor, the updater parses the ZIP EOCD, Central Directory, and Local Headers to block Zip Slip (`..`), absolute/colon paths, Unix symlinks, Windows reserved device names, zip bombs, and unexpected executables/DLLs/scripts. System tools are resolved via `GetSystemDirectoryW()`, and PowerShell `Expand-Archive` is never used as a fallback when `tar.exe` rejects an archive.
+- **WinHTTP & signing script hardening.** Eliminated the `Shutdown()` HTTP handle use-after-close race, fixed TLS 1.3 fallback to TLS 1.2 with `WINHTTP_ENABLE_SSL_REVOCATION`, pinned `Authorization` headers to port 443, hardened `RemoveTree` against root junctions and `IsOldFileUnder` against `/` traversal, validated tokens against CRLF injection with `SecureZeroMemory` cleanup, and hardened `Sign-Release.ps1` (`-ZipPath` / `-ExpectedSha256` / interactive archive check / public-key-only `-VerifyOnly`), `Backup-ReleaseKey.ps1`, and `Restore-ReleaseKey.ps1`.
+- **Offline updater security tests.** `--updatetest --offline` (also run in CI) verifies v1/v2 signature policy, live P-256 tag/asset binding, JSON parser edge cases, and 11 ZIP security test cases without network access.
+
+### Performance
+- **Vulkan ~46x faster on RTX 5090 (0.88 ms -> 0.019 ms FP32, 0.72 ms -> 0.52 ms FP64).** Switched from a single host-visible buffer to a `DEVICE_LOCAL` compute buffer + `HOST_CACHED` staging buffer with real GPU timestamps, and removed the per-frame `std::thread` fence waiter (which also risked a shutdown deadlock on GPU hang).
+- **CUDA FP32 ~8.6x faster (0.19 ms -> 0.022 ms).** Skipped the per-frame `cuMemsetD32Async` debug fill on FP32/FP64 (kept on low-precision tiers for odd-width self-test coverage) and moved both CUDA and the Low-Precision Lab onto dedicated `CU_STREAM_NON_BLOCKING` streams.
+- **D3D9 & D3D10 FP32 shaders** now compile with `-O3` + IEEE strictness instead of `-Od`.
+- **Badge gallery & thread pool.** Added `ImGui::IsRectVisible` culling and raw `PrimReserve` quads for GPU badge grids (~80%+ vertex reduction), 64-byte cache-line alignment on `ThreadPool` atomics/stats, cached `AllowedCpus()`, and removed the synchronous main-thread `nvcuda.dll` load during start-up.
+
+### Fixed
+- **Exit-time `0xC0000005` crash after `--selftest`.** Stopped unloading `nvcuda.dll` and `OpenCL.dll` on teardown and released the primary CUDA context cleanly in `TensorLab::Lab::~Lab()`.
+- **Concurrency & lifecycle.** Fixed the `selfTestProcess_` handle use-after-close and 3-minute shutdown hang, the `Startup::Shutdown()` Win32 `MsgWaitForMultipleObjects` deadlock, `DrawSplash` mutex contention, unchecked swapchain `GetBuffer`/`ResizeBuffers`, minimized-window `0/0` NaN camera corruption, and `App` shutdown ordering.
+- **>64-thread CPU load card.** `CpuLoadSampler` now queries every processor group via `NtQuerySystemInformationEx` instead of stopping at group 0 (64 threads).
+- **CPU/SIMD & Extensions Lab.** Added Windows AMX XFD (`EnableProcessOptionalXStateFeatures`) opt-in and `CPUID(0x1D, 1)` checks, guarded `CPUID(7, 1)` behind `r7.a >= 1`, fixed signed `maxExt` comparison and `osApx` masking, added Win64 `PROC FRAME` unwind info to `k_3dnow.asm`, fixed MMX Q3.12 `PMADDWD` overflow and negative `maxIter` loops, removed `AVX-512DQ` reduction leaks in `TestVpopcnt`/`TestBf16`, stopped MSVC from auto-vectorizing scalar lab baselines (`#pragma loop(no_vector)`), and switched `TimeMs` to calibrated batch loops.
+- **GPU backends.** Fixed D3D12 `UINT64_MAX` device-removed handling and unchecked HRESULTs, `GpuFractal::Resize()` partial-failure rollback and `--modeflip` poison preservation, OpenCL discrete-GPU selection and `CL_CONTEXT_PLATFORM`, and device-lost `Poll()` handling across OpenGL/HIP/D3D9/D3D10/Vulkan.
+- **Audio, Visualizer & UI.** Fixed WASAPI float NaN latching, `double` beat timestamps on long-uptime Windows systems, 100 ms WASAPI buffers, active-channel surround downmix, and `IMMNotificationClient` auto-reconnect; fixed `CSCoaster` OOB constant-buffer read (`trk[80..81]`), `CSTunnel` FP16 negative-RGB NaN feedback, inverted HLSL `smoothstep` UB, and adaptive TDR protection at extreme quality; fixed `Glass::Segmented` off-screen pill when `visPreset_ == -1`, `TransformRange` clip-rect corruption, UTF-8 middot truncation, GPU fan spin reversal, `logo_export.cpp` leaks/`ftell` guard, and Nightly's amber unsigned badge.
+- **Build & CI.** `build.cmd` now discovers Visual Studio via `vswhere.exe` (supporting VS 2022/2026); CI restricts top-level permissions, adds `concurrency`, runs `--updatetest --offline`, and updates the rolling `latest` pre-release atomically.
+
 ## [0.9.0] - 2026-11-29
 
 ### Added
@@ -209,7 +232,8 @@ self-tests the exe, and publishes the release with this section as its notes.
 - Benchmark over all modes, with CSV export and cross-machine comparison.
 - `--selftest` correctness checks and `--capture` screenshots.
 
-[Unreleased]: https://github.com/3nz0fred/simd-showcase/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/3nz0fred/simd-showcase/compare/v0.9.1...HEAD
+[0.9.1]: https://github.com/3nz0fred/simd-showcase/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/3nz0fred/simd-showcase/releases/tag/v0.9.0
 [0.8.0]: https://github.com/3nz0fred/simd-showcase/releases/tag/v0.8.0
 [0.7.0]: https://github.com/3nz0fred/simd-showcase/releases/tag/v0.7.0
