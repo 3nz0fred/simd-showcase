@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security Vulnerability Report
+    url: https://github.com/3nz0fred/simd-showcase/security/advisories/new
+    about: Privately report security issues with the updater, signing, or binary safety.
+  - name: Downloads & Releases
+    url: https://github.com/3nz0fred/simd-showcase/releases
+    about: Download signed Windows x64 builds and view release notes.
+  - name: Roadmap
+    url: https://github.com/3nz0fred/simd-showcase/blob/main/ROADMAP.md
+    about: See planned features and open ideas for upcoming versions.

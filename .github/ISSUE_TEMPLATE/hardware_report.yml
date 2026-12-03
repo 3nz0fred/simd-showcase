@@ -1,0 +1,26 @@
+name: Hardware / benchmark report
+description: Share --selftest or benchmark results from your CPU/GPU (especially hybrid Intel, AVX-512/AVX10/AMX, >64 threads, or AMD HIP).
+title: "[Hardware]: "
+labels: ["hardware"]
+body:
+  - type: textarea
+    id: sysinfo
+    attributes:
+      label: System information
+      description: Paste **Settings → About → Copy system info** (or your CPU/GPU/OS/driver versions).
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: selftest
+    attributes:
+      label: Self-test output (`selftest.txt`)
+      description: Run `simd_showcase.exe --selftest` and paste `selftest.txt`.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes & observations
+      description: Mention anything notable (e.g. P/E-core card rendering, HIP shader cache timing, AMX results, or surprising speedups).

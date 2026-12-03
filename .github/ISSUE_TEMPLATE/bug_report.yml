@@ -1,0 +1,41 @@
+name: Bug report
+description: Report a crash, rendering glitch, incorrect benchmark result, or updater issue.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! For **security vulnerabilities**, please use a private [Security Advisory](https://github.com/3nz0fred/simd-showcase/security/advisories/new) instead of a public issue.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the bug clearly, including which mode/panel was active.
+      placeholder: e.g. Switching from CUDA FP64 to Vulkan FP32 caused...
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Launch simd_showcase.exe
+        2. Switch to ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: sysinfo
+    attributes:
+      label: System information
+      description: Open **Settings → About → Copy system info** and paste it below.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Self-test / log output (optional)
+      description: If relevant, paste `selftest.txt`, `modeflip.txt`, `audio_test.txt`, or `updatetest.txt`.
+      render: text

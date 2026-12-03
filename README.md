@@ -1,6 +1,22 @@
 <p align="center"><img src="resources/logo-256.png" width="128" alt="SIMD Showcase logo"></p>
 
-# SIMD Showcase
+<h1 align="center">SIMD Showcase</h1>
+
+<p align="center">
+  <a href="https://github.com/3nz0fred/simd-showcase/releases/latest"><img src="https://img.shields.io/github/v/release/3nz0fred/simd-showcase?style=flat-square&color=0A84FF" alt="Latest Release"></a>
+  <a href="https://github.com/3nz0fred/simd-showcase/actions/workflows/windows-build.yml"><img src="https://img.shields.io/github/actions/workflow/status/3nz0fred/simd-showcase/windows-build.yml?branch=main&style=flat-square&label=Windows%20build" alt="Windows Build"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/3nz0fred/simd-showcase?style=flat-square" alt="MIT License"></a>
+  <img src="https://img.shields.io/badge/platform-Windows%20x64-blue?style=flat-square" alt="Windows x64">
+  <img src="https://img.shields.io/badge/C%2B%2B-20%20%2B%20MASM-purple?style=flat-square" alt="C++20 + MASM">
+</p>
+
+<p align="center">
+  <a href="https://github.com/3nz0fred/simd-showcase/releases/latest">Download</a> ·
+  <a href="CHANGELOG.md">Changelog</a> ·
+  <a href="ROADMAP.md">Roadmap</a> ·
+  <a href="SECURITY.md">Security</a> ·
+  <a href="CONTRIBUTING.md">Contributing</a>
+</p>
 
 A live Mandelbrot renderer that runs the same workload on every x86 SIMD generation, from MMX (1997) to AVX10.2, and on nine GPU APIs from Direct3D 9 to CUDA, down to 4-bit floats on the tensor cores. You can switch modes on and off as it runs, scale the thread count, and watch each mode's badge animate in as it engages. It also has an audio-reactive visualizer, an Extensions Lab for the oddball instructions, and a Low-Precision Lab for the tensor cores.
 
