@@ -107,7 +107,7 @@ void StampWing(Canvas& c, float cx, float cy, float chord, float aoaDeg, float t
 {
     chord = std::max(chord, 6.0f);
     const float ca = std::cos(aoaDeg * kDeg), sa = std::sin(aoaDeg * kDeg), R = chord * 0.62f;
-    const float t = thickPct * 0.01f, m = camberPct * 0.01f, minHalf = 0.7f / chord;
+    const float t = thickPct * 0.01f, m = camberPct * 0.01f, minHalf = 1.3f / chord;
     Paint(c, cx - R, cy - R, cx + R, cy + R, erase, [&](float x, float y) {
         const float dx = x - cx, dy = y - cy;
         const float lx = dx * ca + dy * sa, ly = -dx * sa + dy * ca;

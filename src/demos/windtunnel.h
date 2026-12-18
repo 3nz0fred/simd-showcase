@@ -174,7 +174,7 @@ private:
 
     // settings: scene / tools
     int preset_ = kPKarman, tool_ = kBrush;
-    float brush_ = 0.025f, size_ = 0.2f, angle_ = 0, aoa_ = 10.0f, thick_ = 12.0f, camber_ = 2.0f;
+    float brush_ = 0.025f, size_ = 0.2f, angle_ = 0, aoa_ = 12.0f, thick_ = 12.0f, camber_ = 2.0f;
     // flow
     float speed_ = 0.20f, wobble_ = 0.15f, visc_ = 0.0f, vort_ = 0.30f, damp_ = 0.0f, fade_ = 0.15f;
     float buoy_ = 0.0f, fanStr_ = 1.0f, tscale_ = 1.0f;
@@ -184,10 +184,10 @@ private:
     float omega_ = 1.85f;
     bool sharp_ = true, sharpV_ = false;
     // look
-    int view_ = kVDye, palette_ = 0, colorMode_ = 0, lanes_ = 14;
+    int view_ = kVDye, palette_ = 0, colorMode_ = 0, lanes_ = 20;
     bool reversed_ = false, palDirty_ = true, overlay_ = false, probeOn_ = true;
     float exps_[kViewCount] = { 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f };
-    float glow_ = 0.5f, duty_ = 0.55f, rim_ = 1.0f;
+    float glow_ = 0.5f, duty_ = 0.32f, rim_ = 1.0f;
     float bg_[3] = { 0.030f, 0.036f, 0.080f };
     float dyeCol_[3] = { 0.24f, 0.88f, 1.0f };
     float smokeIn_ = 1.0f;
@@ -199,6 +199,7 @@ private:
     float stepCellsPerStep_ = 0, lastDtSub_ = 1.0f / 120.0f;
     float itersPerSec_ = 0, maxSpeedRel_ = 0, probeSpeed_ = 0, probeCp_ = 0, probeVx_ = 0, probeVy_ = 0;
     bool probeValid_ = false;
+    float pRef_ = 0, pL_ = 0, pR_ = 0;
     int obsCells_ = 0;
     double frameDtEma_ = 0.016;
 };

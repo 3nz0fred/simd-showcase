@@ -266,7 +266,16 @@ float PnS(int2 q, float c)
 {
     if (id.x >= (uint)gridW || id.y >= (uint)gridH) return;
     InterlockedMax(stat[0], asuint(length(velT[id.xy])));
-    if (id.x == 0 && id.y == 0) stat[1] = asuint(presT[int2(8, gridH / 2)]);   // upstream reference pressure
+    if (id.x == 0 && id.y == 0) {   // mean pressure over a coarse sample of the fluid: the reference for Cp
+        float s = 0, n = 0, sl = 0, nl = 0, sr = 0, nr = 0;
+        for (int j = 0; j < 16; ++j) for (int i = 0; i < 28; ++i) {
+            int2 c = int2((i * 2 + 1) * gridW / 56, (j * 2 + 1) * gridH / 32);
+            if (maskT[c] < 0.5) { float pv = presT[c]; s += pv; n += 1; if (i < 14) { sl += pv; nl += 1; } else { sr += pv; nr += 1; } }
+        }
+        stat[1] = asuint(n > 0 ? s / n : 0.0);
+        stat[2] = asuint(nl > 0 ? sl / nl : 0.0);
+        stat[3] = asuint(nr > 0 ? sr / nr : 0.0);
+    }
 }
 )HLSL";
 
@@ -463,9 +472,14 @@ float3 View(float2 uv, float2 cellp, float3 bg)
         float k = tanh(w * vortScale * expo);
         col += PalS(0.5 + 0.5 * k).rgb * pow(abs(k), 0.75) * 1.25;
     } else if (view == 4) {
-        float p = presT.SampleLevel(sC, uv, 0) - presT[int2(8, gridH / 2)];
-        float k = tanh(p * pressScale * expo);
-        col += PalS(0.5 + 0.5 * k).rgb * (0.04 + 0.96 * pow(abs(k), 0.7)) * 1.15;
+        float pr = probeX + (probeY - probeX) * (uv.x - 0.25) * 2.0;   // streamwise pressure trend from the left/right fluid means
+        float2 px2 = 3.0 / float2(outW, outH);
+        float p = presT.SampleLevel(sC, uv, 0) * 0.4 + 0.15 * (presT.SampleLevel(sC, uv + float2(px2.x, 0), 0) + presT.SampleLevel(sC, uv - float2(px2.x, 0), 0)
+                + presT.SampleLevel(sC, uv + float2(0, px2.y), 0) + presT.SampleLevel(sC, uv - float2(0, px2.y), 0));
+        float k = tanh((p - pr) * pressScale * expo * 0.7);
+        float3 cs = float3(0.15, 0.5, 1.0), cp2 = float3(1.0, 0.28, 0.2);
+        float wallFade = periodic ? 1.0 : smoothstep(0.0, 0.04, min(uv.y, 1.0 - uv.y));
+        col += (k < 0 ? cs : cp2) * pow(abs(k), 0.8) * 1.3 * wallFade;
     } else if (view == 5) {
         float3 tr = trailT.SampleLevel(sC, uv, 0).rgb * expo;
         col += tr / (1.0 + 0.5 * tr) * 1.15;

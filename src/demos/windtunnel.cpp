@@ -228,6 +228,7 @@ DispCB WindTunnel::MakeDispCB(float dtFrame) const
     d.frameNo = (float)(frame_ & 0xFFFF);
     d.partSigma = 0.45f + 0.4f * psize_;
     d.partSeed = (float)(frame_ & 0xFFFF);
+    d.probeX = pL_; d.probeY = pR_;
     return d;
 }
 
@@ -309,7 +310,7 @@ void WindTunnel::Readback()
     if (!stat_.uav) return;
     const UINT zero[4] = {};
     c_.ctx->ClearUnorderedAccessViewUint(stat_.uav, zero);
-    Run(kMaxSpeed, Bnd().T(0, vel_.Src().srv).T(5, prs_.srv).U(7, stat_.uav), gw_, gh_);
+    Run(kMaxSpeed, Bnd().T(0, vel_.Src().srv).T(4, maskTex_.srv).T(5, prs_.srv).U(7, stat_.uav), gw_, gh_);
     Readbk& r = rb_[rbIdx_];
     rbIdx_ = (rbIdx_ + 1) % 3;
     const float U = std::max(1e-3f, speed_ * (float)gw_);
@@ -323,7 +324,7 @@ void WindTunnel::Readback()
                 const float* v = (const float*)mv.pData;
                 probeVx_ = v[0] / U; probeVy_ = v[1] / U;
                 probeSpeed_ = std::sqrt(v[0] * v[0] + v[1] * v[1]) / U;
-                const uint32_t* sb = (const uint32_t*)ms.pData; float pref; std::memcpy(&pref, sb + 1, 4);
+                const uint32_t* sb = (const uint32_t*)ms.pData; float pref; std::memcpy(&pref, sb + 1, 4); pRef_ = pref; std::memcpy(&pL_, sb + 2, 4); std::memcpy(&pR_, sb + 3, 4);
                 probeCp_ = (*(const float*)mp.pData - pref) / std::max(1e-6f, 0.5f * U * U * lastDtSub_);
                 uint32_t bits = *(const uint32_t*)ms.pData; float m; std::memcpy(&m, &bits, 4);
                 maxSpeedRel_ = m / U;
