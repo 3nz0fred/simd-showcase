@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "app_paths.h"
 #include "version.h"
 
 namespace ShaderCache {
@@ -19,13 +20,8 @@ struct Header { uint32_t magic; uint32_t version; uint64_t size; uint64_t hash; 
 const std::wstring& Dir()
 {
     static const std::wstring dir = [] {
-        std::wstring d;
-        wchar_t buf[MAX_PATH] = {};
-        if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, buf))) d = buf;
-        else if (const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH); n > 0 && n < MAX_PATH) d = buf;
+        std::wstring d = AppPaths::DataRoot();
         if (d.empty()) return d;
-        d += L"\\SimdShowcase";
-        CreateDirectoryW(d.c_str(), nullptr);
         d += L"\\shadercache";
         CreateDirectoryW(d.c_str(), nullptr);
         return d;

@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Signs (or verifies) the win64 zip of a SIMD Showcase release using canonical v2 signatures.
+  Signs (or verifies) every download of a SIMD Showcase release (win64 zip, setup.exe, portable.exe) using canonical v2 signatures.
 .DESCRIPTION
   Signs a local release zip (-ZipPath, preferred) or downloads the exact expected win64 zip with gh,
   computes SHA-256(zip), signs the canonical v2 manifest binding tag, asset name, and sha256 with the
@@ -9,6 +9,8 @@
   -VerifyOnly reads the trusted public keys directly from src/release_key.h (without touching the private
   key) and verifies both v1 and v2 signatures.
   -NoUpload signs locally without uploading to GitHub.
+  Each asset gets its own "<asset>.sig". -Asset zip|setup|portable limits the run to one of them; the
+  self-updater only consumes the zip and its .sig. With -ZipPath, the other two files must sit next to the zip.
 .EXAMPLE
   .\scripts\Sign-Release.ps1 -Tag v0.9.1 -ZipPath .\build\simd-showcase-0.9.1-win64.zip
 .EXAMPLE
@@ -22,6 +24,8 @@ param(
     [string]$WorkDir,
     [string]$ZipPath,
     [string]$ExpectedSha256,
+    # Which release asset to handle. 'all' (default) runs this script once for each of the three downloads.
+    [ValidateSet('all', 'zip', 'setup', 'portable')][string]$Asset = 'all',
     [switch]$VerifyOnly,
     [switch]$NoUpload,
     [switch]$Force
@@ -33,7 +37,29 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 if ($Tag -notmatch '^v\d+\.\d+\.\d+$') { throw 'Tag must look like v1.2.3 (nightly builds are not signed)' }
 $version = $Tag.Substring(1)
-$expectedZipName = "simd-showcase-$version-win64.zip"
+$assetSuffix = @{ zip = 'win64.zip'; setup = 'setup.exe'; portable = 'portable.exe' }
+
+if ($Asset -eq 'all') {
+    # One .sig per release asset. With -ZipPath, the setup/portable files are expected next to the zip
+    # under their release names; -ExpectedSha256 only describes one file, so it cannot be used here.
+    if ($ExpectedSha256) { throw '-ExpectedSha256 needs -Asset zip|setup|portable (it describes a single file).' }
+    $failed = @()
+    foreach ($k in 'zip', 'setup', 'portable') {
+        $args2 = @{ Tag = $Tag; KeyPath = $KeyPath; Repo = $Repo; Asset = $k }
+        if ($WorkDir) { $args2.WorkDir = $WorkDir }
+        if ($ZipPath) { $args2.ZipPath = Join-Path (Split-Path -Parent (Resolve-Path -LiteralPath $ZipPath)) "simd-showcase-$version-$($assetSuffix[$k])" }
+        if ($VerifyOnly) { $args2.VerifyOnly = $true }
+        if ($NoUpload) { $args2.NoUpload = $true }
+        if ($Force) { $args2.Force = $true }
+        Write-Host "=== $k ==="
+        & $PSCommandPath @args2
+        if ($LASTEXITCODE) { $failed += $k }
+    }
+    if ($failed.Count) { Write-Host "FAILED: $($failed -join ', ')"; exit 1 }
+    Write-Host 'All assets OK.'
+    exit 0
+}
+$expectedZipName = "simd-showcase-$version-$($assetSuffix[$Asset])"
 
 if ($ExpectedSha256) {
     $ExpectedSha256 = $ExpectedSha256.Trim().ToLowerInvariant()
@@ -174,15 +200,17 @@ try {
     }
 
     if ($downloadedFromGitHub -and -not $ExpectedSha256) {
-        Write-Warning 'Signing a zip downloaded from GitHub without -ExpectedSha256 trusts GitHub/CI contents. Prefer -ZipPath or -ExpectedSha256.'
-        Write-Host "Archive contents ($($zip.Name)):"
-        $za = [IO.Compression.ZipFile]::OpenRead($zip.FullName)
-        try {
-            foreach ($e in $za.Entries) {
-                Write-Host ("  {0,10}  {1}" -f $e.Length, $e.FullName)
+        Write-Warning 'Signing a file downloaded from GitHub without -ExpectedSha256 trusts GitHub/CI contents. Prefer -ZipPath or -ExpectedSha256.'
+        if ($zip.Extension -eq '.zip') {
+            Write-Host "Archive contents ($($zip.Name)):"
+            $za = [IO.Compression.ZipFile]::OpenRead($zip.FullName)
+            try {
+                foreach ($e in $za.Entries) {
+                    Write-Host ("  {0,10}  {1}" -f $e.Length, $e.FullName)
+                }
+            } finally {
+                $za.Dispose()
             }
-        } finally {
-            $za.Dispose()
         }
         if (-not $Force) {
             $confirm = Read-Host "Type 'yes' to confirm signing $Tag / $($zip.Name) (sha256=$actual)"

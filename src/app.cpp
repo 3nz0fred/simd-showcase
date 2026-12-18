@@ -14,6 +14,7 @@
 
 #include "imgui.h"
 #include "imgui_internal.h"
+#include "app_paths.h"
 #include "glass_ui.h"
 #include "startup.h"
 #include "updater.h"
@@ -61,9 +62,7 @@ std::string FormatGpuApis(const GpuCaps& caps)
 
 fs::path ResultsDir()
 {
-    wchar_t buf[MAX_PATH];
-    GetModuleFileNameW(nullptr, buf, MAX_PATH);
-    return fs::path(buf).parent_path() / "results";
+    return fs::path(AppPaths::ResultsDir());
 }
 
 std::string Sanitize(std::string s)

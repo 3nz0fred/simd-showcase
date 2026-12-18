@@ -11,6 +11,7 @@
 #include "imgui_impl_win32.h"
 
 #include "app.h"
+#include "app_paths.h"
 #include "audio_capture.h"
 #include "tensor_lab.h"
 #include "updater.h"
@@ -224,7 +225,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
-    io.IniFilename = "simd_showcase_v2.ini";   // new layout for the glass UI
+    io.IniFilename = AppPaths::IniPathUtf8();   // absolute; storage is static for the process lifetime
     Glass::ApplyStyle(dpi);
     Glass::LoadFonts(dpi);
     Glass::Init(g_device, g_ctx);   // the blur shaders compile on a startup worker

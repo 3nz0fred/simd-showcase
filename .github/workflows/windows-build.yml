@@ -20,6 +20,8 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       zip: ${{ steps.package.outputs.zip }}
+      setup: ${{ steps.package.outputs.setup }}
+      portable: ${{ steps.package.outputs.portable }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -72,12 +74,35 @@ jobs:
       - name: Package
         id: package
         run: |
-          $zip = "simd-showcase-${{ steps.version.outputs.version }}-win64.zip"
-          New-Item -ItemType Directory -Force dist | Out-Null
+          $v = "${{ steps.version.outputs.version }}"
+          $zip = "simd-showcase-$v-win64.zip"
+          $setup = "simd-showcase-$v-setup.exe"
+          $portable = "simd-showcase-$v-portable.exe"
+          New-Item -ItemType Directory -Force dist, out | Out-Null
           Copy-Item build\simd_showcase.exe, build\selftest.txt, README.md, CHANGELOG.md, LICENSE dist\
           Copy-Item third_party\imgui\LICENSE.txt dist\LICENSE-dear-imgui.txt
-          Compress-Archive -Path dist\* -DestinationPath $zip -Force
+          Compress-Archive -Path dist\* -DestinationPath out\$zip -Force
+
+          # Portable: the very same exe; the "portable" in its file name switches on portable mode.
+          Copy-Item build\simd_showcase.exe out\$portable
+
+          # Installer (Inno Setup is preinstalled on windows-latest; install it if missing).
+          $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            $iscc = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          Write-Host "Using $iscc"
+          & $iscc "/DAppVersion=$v" "/DSourceDir=$((Resolve-Path dist).Path)" "/O$((Resolve-Path out).Path)" installer\simd-showcase.iss
+          if ($LASTEXITCODE) { throw "ISCC failed ($LASTEXITCODE)" }
+          foreach ($f in $zip, $setup, $portable) { if (-not (Test-Path "out\$f")) { throw "Missing $f" } }
+          Get-ChildItem out | Format-Table Name, Length
           "zip=$zip" >> $env:GITHUB_OUTPUT
+          "setup=$setup" >> $env:GITHUB_OUTPUT
+          "portable=$portable" >> $env:GITHUB_OUTPUT
 
       - name: Stage release bundle
         if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
@@ -85,9 +110,23 @@ jobs:
         with:
           name: release-bundle
           path: |
-            ${{ steps.package.outputs.zip }}
+            out/${{ steps.package.outputs.zip }}
+            out/${{ steps.package.outputs.setup }}
+            out/${{ steps.package.outputs.portable }}
             build/selftest.txt
           retention-days: 1
+
+      # Pull requests / manual runs: keep the three downloads so they can be tested without publishing.
+      - name: Upload test artifact
+        if: github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: simd-showcase-${{ steps.version.outputs.version }}-downloads
+          path: |
+            out/${{ steps.package.outputs.zip }}
+            out/${{ steps.package.outputs.setup }}
+            out/${{ steps.package.outputs.portable }}
+          retention-days: 7
 
   publish:
     needs: build
@@ -117,18 +156,20 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           $zip = "${{ needs.build.outputs.zip }}"
+          $assets = @("release-bundle\out\${{ needs.build.outputs.zip }}", "release-bundle\out\${{ needs.build.outputs.setup }}", "release-bundle\out\${{ needs.build.outputs.portable }}")
+          $keep = @($zip, "${{ needs.build.outputs.setup }}", "${{ needs.build.outputs.portable }}")
           $v = "${{ needs.build.outputs.version }}"
           $fence = '```'
           $notes = "Automatic build of main at $env:GITHUB_SHA (version $v, unreleased).`n`nSelf-test on the CI runner:`n$fence`n$(Get-Content release-bundle\build\selftest.txt -Raw)$fence"
           Set-Content -Path release_notes.md -Value $notes -Encoding utf8
           gh release view latest 2>$null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload latest "release-bundle\$zip" --clobber
+            gh release upload latest $assets --clobber
             gh release edit latest --target $env:GITHUB_SHA --prerelease --latest=false --title "Latest main build" --notes-file release_notes.md
-            $oldAssets = gh release view latest --json assets --jq ".assets[].name" | Where-Object { $_ -like "simd-showcase-*.zip" -and $_ -ne $zip }
+            $oldAssets = gh release view latest --json assets --jq ".assets[].name" | Where-Object { $_ -like "simd-showcase-*" -and $keep -notcontains $_ }
             foreach ($a in $oldAssets) { gh release delete-asset latest $a --yes }
           } else {
-            gh release create latest "release-bundle\$zip" --prerelease --latest=false --target $env:GITHUB_SHA --title "Latest main build" --notes-file release_notes.md
+            gh release create latest $assets --prerelease --latest=false --target $env:GITHUB_SHA --title "Latest main build" --notes-file release_notes.md
           }
 
       # Tagged release: notes come from this version's CHANGELOG.md section,
@@ -140,6 +181,8 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           $zip = "${{ needs.build.outputs.zip }}"
+          $assets = @("release-bundle\out\${{ needs.build.outputs.zip }}", "release-bundle\out\${{ needs.build.outputs.setup }}", "release-bundle\out\${{ needs.build.outputs.portable }}")
+          $keep = @($zip, "${{ needs.build.outputs.setup }}", "${{ needs.build.outputs.portable }}")
           $v = "${{ needs.build.outputs.version }}"
           $lines = Get-Content CHANGELOG.md
           $start = ($lines | Select-String -Pattern "^## \[$([regex]::Escape($v))\]").LineNumber
@@ -154,8 +197,8 @@ jobs:
           Set-Content -Path release_notes.md -Value $notes -Encoding utf8
           gh release view $env:GITHUB_REF_NAME 2>$null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $env:GITHUB_REF_NAME "release-bundle\$zip" --clobber
+            gh release upload $env:GITHUB_REF_NAME $assets --clobber
             gh release edit $env:GITHUB_REF_NAME --notes-file release_notes.md
           } else {
-            gh release create $env:GITHUB_REF_NAME "release-bundle\$zip" --verify-tag --latest --title "SIMD Showcase v$v" --notes-file release_notes.md
+            gh release create $env:GITHUB_REF_NAME $assets --verify-tag --latest --title "SIMD Showcase v$v" --notes-file release_notes.md
           }

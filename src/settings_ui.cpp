@@ -13,6 +13,7 @@
 #include <fstream>
 #include <string>
 
+#include "app_paths.h"
 #include "glass_ui.h"
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -482,6 +483,22 @@ void App::UiSettings()
             Glass::Tip("Copies the build, OS, CPU, GPU, supported modes and release-signing key info, for bug reports.");
             ImGui::SameLine();
             if (Glass::Button("Project on GitHub", false, bw)) ShellExecuteA(nullptr, "open", kRepoUrl, nullptr, nullptr, SW_SHOWNORMAL);
+        }
+
+        Glass::Section("DATA");
+        {
+            static const std::string cfg = [] { const std::wstring& w = AppPaths::ConfigDir(); auto u = fs::path(w).u8string(); return std::string(u.begin(), u.end()); }();
+            static const std::string loc = [] { const std::wstring& w = AppPaths::DataRoot(); auto u = fs::path(w).u8string(); return std::string(u.begin(), u.end()); }();
+            if (AppPaths::Portable())
+                Glass::Secondary("Portable mode: everything (settings, shader cache, updater files, results) is kept in %s. Nothing is written to AppData or the registry.", loc.c_str());
+            else
+                Glass::Secondary("Installed mode. Settings: %s. Shader cache and updater files: %s.", cfg.c_str(), loc.c_str());
+            const float bw2 = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+            if (Glass::Button("Open data folder", false, bw2)) OpenPath(AppPaths::DataRoot());
+            Glass::Tip("Open the folder holding the shader cache and updater files in Explorer.");
+            ImGui::SameLine();
+            if (Glass::Button("Open settings folder", false, bw2)) OpenPath(AppPaths::ConfigDir());
+            Glass::Tip("Open the folder holding the saved window layout and settings in Explorer.");
         }
 
         Glass::Section("CREDITS");

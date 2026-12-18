@@ -10,6 +10,11 @@ self-tests the exe, and publishes the release with this section as its notes.
 
 ## [Unreleased]
 
+### Added
+- **Installer and portable exe.** Releases now ship `simd-showcase-<ver>-setup.exe` (Inno Setup, per-user, no admin), `-portable.exe` (single self-contained exe; static CRT) and the existing `-win64.zip`. `Sign-Release.ps1` signs all three.
+- **Portable mode and `AppPaths`.** A file name containing "portable" (or a `portable.txt` next to the exe) keeps all data in `SimdShowcaseData` next to the exe. Installed mode keeps the ImGui ini in `%APPDATA%\SimdShowcase` and benchmark results in `Documents\SimdShowcase\results`. Settings > About shows the data folders.
+- The updater replaces only the exe when the running file was renamed (portable).
+
 ## [0.9.1] - 2026-12-02
 
 ### Security

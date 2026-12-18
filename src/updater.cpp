@@ -23,6 +23,7 @@
 #include <thread>
 #include <vector>
 
+#include "app_paths.h"
 #include "release_key.h"
 #include "version.h"
 
@@ -115,13 +116,7 @@ static std::wstring JoinPath(const std::wstring& a, const std::wstring& b)
     if (a.back() == L'\\' || a.back() == L'/') return a + b;
     return a + L"\\" + b;
 }
-static std::wstring DataDir()
-{
-    wchar_t buf[MAX_PATH];
-    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
-    std::wstring base = (n > 0 && n < MAX_PATH) ? std::wstring(buf, n) : DirOf(ExePath());
-    return JoinPath(base, L"SimdShowcase");
-}
+static std::wstring DataDir() { return AppPaths::DataRoot(); }
 static std::wstring UpdatesDir() { return DataDir() + L"\\updates"; }
 static std::wstring StagingDir() { return UpdatesDir() + L"\\staging"; }
 
@@ -1605,8 +1600,14 @@ bool InstallAndRestart()
     };
 
     std::string failMsg;
+    // A renamed exe (e.g. simd-showcase-0.9.2-portable.exe) is a single-file install: replace only
+    // that file with the new simd_showcase.exe and do not scatter the zip's other files next to it.
+    const std::wstring exeName = exe.substr(exe.find_last_of(L"\\/") + 1);
+    const bool singleFile = _wcsicmp(exeName.c_str(), L"simd_showcase.exe") != 0;
     for (auto& rel : files) {
-        const std::wstring src = staging + L"\\" + rel, dest = JoinPath(dir, rel), old = dest + L".old";
+        const bool isMain = _wcsicmp(rel.c_str(), L"simd_showcase.exe") == 0;
+        if (singleFile && !isMain) continue;
+        const std::wstring src = staging + L"\\" + rel, dest = (singleFile && isMain) ? exe : JoinPath(dir, rel), old = dest + L".old";
         const size_t sl = dest.find_last_of(L'\\');
         if (sl != std::wstring::npos) MakeDirs(dest.substr(0, sl));
         bool hadOld = false;

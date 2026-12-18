@@ -22,10 +22,26 @@ A live Mandelbrot renderer that runs the same workload on every x86 SIMD generat
 
 ## Download
 
-Prebuilt Windows x64 builds are on the [Releases](https://github.com/3nz0fred/simd-showcase/releases) page:
+Prebuilt Windows x64 builds are on the [Releases](https://github.com/3nz0fred/simd-showcase/releases) page. Every release has three downloads:
+
+| File | Use it when |
+|---|---|
+| `simd-showcase-<ver>-setup.exe` | **Recommended.** Installer: per-user (no admin rights), Start-menu entry, optional desktop shortcut, in-app updates. |
+| `simd-showcase-<ver>-portable.exe` | A single exe for USB sticks or a folder you control. No install, no registry, nothing outside its own folder. |
+| `simd-showcase-<ver>-win64.zip` | The exe plus README, changelog and licences, for unpacking by hand. The in-app updater downloads this one. |
+
 - Versioned releases are listed there, and each version's changes are in [CHANGELOG.md](CHANGELOG.md).
 - Ideas for upcoming versions live in [ROADMAP.md](ROADMAP.md).
 - The `latest` pre-release is rebuilt on every push to `main`.
+
+**Where your data lives**
+
+- *Installed / zip:* settings (window layout) in `%APPDATA%\SimdShowcase`, shader cache and updater files in `%LOCALAPPDATA%\SimdShowcase`, benchmark CSVs in `Documents\SimdShowcase\results`. Settings > About > Data has "Open" buttons.
+- *Portable:* used automatically when the exe's file name contains "portable" (e.g. `simd-showcase-0.9.1-portable.exe`), or when a file named `portable` or `portable.txt` sits next to the exe. Everything, including results, goes into a `SimdShowcaseData` folder next to the exe; nothing touches `%APPDATA%`, `%LOCALAPPDATA%` or the registry. Delete the folder and the exe to remove it. The in-app updater replaces just the portable exe.
+
+**Uninstall:** Settings > Apps > Installed apps > SIMD Showcase (or the Start-menu uninstaller). It asks whether to also delete your settings and cached data (default: keep). Saved benchmark results in `Documents\SimdShowcase` are never deleted.
+
+**"Windows protected your PC" (SmartScreen):** the binaries are not Authenticode-signed (a code-signing certificate costs money), so Windows may warn on first run. Click *More info*, then *Run anyway*. You can verify a download instead: compare its SHA-256 with the digest GitHub shows on the release, and check the ECDSA `.sig` published next to each file with `.\scripts\Sign-Release.ps1 -Tag vX.Y.Z -VerifyOnly` (public key in `src/release_key.h`).
 
 ## Build and run
 
@@ -132,8 +148,8 @@ The **checkboxes** are the on/off switches for each accelerator. Auto mode falls
 
 ## Releasing
 
-1. Tag and push (`git tag vX.Y.Z; git push origin vX.Y.Z`), then wait for the release workflow to publish the zip.
-2. On your own machine run `.\scripts\Sign-Release.ps1 -Tag vX.Y.Z` (pass `-ZipPath <local.zip>` to sign a local build or `-ExpectedSha256 <hex>` to verify an independent digest; otherwise it displays the archive contents and asks for confirmation before signing). It writes a v2 `<zip>.sig` and uploads it to the release. `-VerifyOnly` re-checks a published release against `src/release_key.h` without touching the private key.
+1. Tag and push (`git tag vX.Y.Z; git push origin vX.Y.Z`), then wait for the release workflow to publish the three downloads (setup.exe, portable.exe, zip).
+2. On your own machine run `.\scripts\Sign-Release.ps1 -Tag vX.Y.Z` (pass `-ZipPath <local.zip>` to sign a local build or `-ExpectedSha256 <hex>` to verify an independent digest; otherwise it displays the archive contents and asks for confirmation before signing). It signs every asset (zip, setup.exe, portable.exe), writing a v2 `<asset>.sig` for each and uploading them to the release (`-Asset zip` limits it to one; with `-ZipPath` the other two files must sit next to the zip). The self-updater only uses the zip and its `.sig`. `-VerifyOnly` re-checks a published release against `src/release_key.h` without touching the private key.
 
 One-time setup (done for this repository; key id `7a2a44041b25ded2`):
 - `.\scripts\New-ReleaseKey.ps1` creates the keypair. The private key is saved outside the repo (default `%USERPROFILE%\.simd-showcase\release-signing.key`), DPAPI-encrypted for your Windows user, and never printed or sent to CI. Paste the generated public-key snippet into `src/release_key.h`.

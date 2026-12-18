@@ -16,6 +16,10 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
+# Static CRT (/MT): the exe depends only on system DLLs, so the portable single exe runs on a clean
+# machine without the VC++ redistributable.
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
+
 set(IMGUI_DIR ${CMAKE_SOURCE_DIR}/third_party/imgui)
 
 set(KERNEL_SOURCES
@@ -40,6 +44,7 @@ set(KERNEL_SOURCES
 add_executable(simd_showcase WIN32
   src/main.cpp
   src/app.cpp
+  src/app_paths.cpp
   src/cpu_features.cpp
   src/thread_pool.cpp
   src/gpu_fractal.cpp
