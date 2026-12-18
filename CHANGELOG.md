@@ -11,6 +11,37 @@ self-tests the exe, and publishes the release with this section as its notes.
 ## [Unreleased]
 
 ### Added
+- **Demos mode** (`D`, or the third mode button). Interactive GPU and CPU showpieces, each with its own settings panel, palettes, quality controls and stats; settings are remembered per demo. `N` picks the next demo and `R` resets it. `--demo=<id>` starts in a demo, and `--demoarg=key=value` scripts it.
+  - **Wind Tunnel:**
+    - **Solver:** a stable-fluids solver up to 2048 wide, with vorticity confinement and a Gauss-Seidel pressure solve.
+    - **Tools:** brush, eraser, line, rectangle, oval, an adjustable NACA wing, cylinder, car, fan and smoke, with undo/redo.
+    - **Presets:** Karman, Wing, City, Porous, Nozzle, Pins, Car and Empty.
+    - **Views:** thin dye streaklines, smoke, speed, vorticity, pressure (Cp), up to a million particles, and animated flow lines.
+    - **Readouts:** a probe under the cursor and a rough Reynolds number.
+  - **Path Tracer:**
+    - **Rendering:** progressive GPU path tracing with area-light sampling and MIS, GGX metals, glass with dispersion, clearcoat, depth of field and an edge-aware denoiser.
+    - **Scenes:** Studio, Cornell box, Glass menagerie, Material swatch, Mirror room, Mandelbulb and Menger sponge.
+    - **Editing:** click an object to edit its material.
+  - **Living Patterns:**
+    - **Modes:** Physarum slime (up to 6 million agents), multi-species slime and Gray-Scott reaction-diffusion.
+    - **Controls:** presets, painting tools (food, walls, seed, erase) and full tuning.
+    - **Audio:** reacts to live music, with a synthetic beat when nothing is playing.
+  - **Galaxy Collider:**
+    - **Physics:** tiled all-pairs gravity with up to 16k massive bodies and millions of tracer stars.
+    - **Scenarios:** collision, minor merger, triple, grand-design spiral, globular cluster and solar-system disc.
+    - **Precision:** an FP32 vs FP16 split screen with a live drift readout.
+    - **Camera:** auto-framing.
+  - **Bit-packed Life:**
+    - **Engines:** one bit per cell, stepped by bitwise adder trees on scalar, AVX2 and AVX-512 (VPTERNLOG) CPU engines plus a GPU engine. Each engine is checked against a reference at start-up.
+    - **Comparison:** an engine benchmark with speed-up bars.
+    - **Field:** grids up to 16384 x 8192 and 11 rules, with an "under the hood" view of the adder tree.
+  - **Neural Paint:**
+    - **Models:** a Fourier-feature MLP or an Instant-NGP-style hash grid learns an image live on the GPU, with gradients verified against a CPU reference.
+    - **Precision:** FP32, FP16, BF16 or FP8, with race mode, master weights and loss scaling.
+    - **Comparison:** an AVX2 CPU trainer for comparison.
+  - **Ocean:**
+    - **Simulation:** a Tessendorf FFT ocean with three cascades and JONSWAP plus swell spectra, choppy waves and Jacobian foam.
+    - **Rendering:** a projected-grid mesh with a time-of-day sky (sun, moon, stars, clouds) and presets from calm to storm.
 - **Installer and portable exe.** Releases now ship `simd-showcase-<ver>-setup.exe` (Inno Setup, per-user, no admin), `-portable.exe` (single self-contained exe; static CRT) and the existing `-win64.zip`. `Sign-Release.ps1` signs all three.
 - **Portable mode and `AppPaths`.** A file name containing "portable" (or a `portable.txt` next to the exe) keeps all data in `SimdShowcaseData` next to the exe. Installed mode keeps the ImGui ini in `%APPDATA%\SimdShowcase` and benchmark results in `Documents\SimdShowcase\results`. Settings > About shows the data folders.
 - The updater replaces only the exe when the running file was renamed (portable).
