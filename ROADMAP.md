@@ -4,7 +4,7 @@ A floating list of ideas for upcoming versions. Nothing here is committed to a
 release until it moves into [CHANGELOG.md](CHANGELOG.md). Add ideas freely; tick
 them off or move them to "Done" when they ship.
 
-## Next version (0.10.0) - architecture, DX & deeper hardware coverage
+## Next version (0.11.0) - architecture, DX & deeper hardware coverage
 
 ### Architecture & maintainability
 - [ ] Decompose `App` into focused subsystems (`FractalEngine`, `BenchmarkSuite`, `HardwareMonitor`, `SettingsStore`, `CliOptions`, and stateless UI views).

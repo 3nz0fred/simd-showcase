@@ -10,6 +10,8 @@ self-tests the exe, and publishes the release with this section as its notes.
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-18
+
 ### Added
 - **Demos mode** (`D`, or the third mode button). Interactive GPU and CPU showpieces, each with its own settings panel, palettes, quality controls and stats; settings are remembered per demo. `N` picks the next demo and `R` resets it. `--demo=<id>` starts in a demo, and `--demoarg=key=value` scripts it.
   - **Wind Tunnel:**
@@ -268,7 +270,8 @@ self-tests the exe, and publishes the release with this section as its notes.
 - Benchmark over all modes, with CSV export and cross-machine comparison.
 - `--selftest` correctness checks and `--capture` screenshots.
 
-[Unreleased]: https://github.com/3nz0fred/simd-showcase/compare/v0.9.1...HEAD
+[Unreleased]: https://github.com/3nz0fred/simd-showcase/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/3nz0fred/simd-showcase/releases/tag/v0.10.0
 [0.9.1]: https://github.com/3nz0fred/simd-showcase/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/3nz0fred/simd-showcase/releases/tag/v0.9.0
 [0.8.0]: https://github.com/3nz0fred/simd-showcase/releases/tag/v0.8.0
