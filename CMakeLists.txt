@@ -82,6 +82,10 @@ add_executable(simd_showcase WIN32
   ${IMGUI_DIR}/backends/imgui_impl_dx11.cpp
 )
 
+# Demos mode: every .cpp under src/demos registers itself (REGISTER_DEMO), so new demos need no list edits.
+file(GLOB DEMO_SOURCES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/demos/*.cpp)
+target_sources(simd_showcase PRIVATE ${DEMO_SOURCES} src/app_demos.cpp)
+
 target_include_directories(simd_showcase PRIVATE src ${CMAKE_BINARY_DIR}/generated ${IMGUI_DIR} ${IMGUI_DIR}/backends)
 target_compile_definitions(simd_showcase PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(simd_showcase PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W3 /utf-8 /permissive- /EHsc>)

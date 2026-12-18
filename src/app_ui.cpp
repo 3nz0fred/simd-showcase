@@ -412,10 +412,13 @@ void App::UiControls()
     }
     DrawHardwareCards(ImGui::GetContentRegionAvail().x, false);
 
-    static const char* modes[] = { "Fractal Bench", "Visualizer" };
-    int mode = visMode_ ? 1 : 0;
-    if (Glass::Segmented("mode", &mode, modes, 2, 0, "Fractal Bench renders a Mandelbrot set on the chosen CPU or GPU path. Visualizer turns GPU compute into music-reactive scenes.")) { visMode_ = mode == 1; sceneTitleT_ = 0; }
-    if (visMode_) UiVisualizerControls();
+    static const char* modes[] = { "Fractal", "Visualizer", "Demos" };
+    int mode = demoMode_ ? 2 : (visMode_ ? 1 : 0);
+    if (Glass::Segmented("mode", &mode, modes, 3, 0, "Fractal renders a Mandelbrot set on the chosen CPU or GPU path. Visualizer turns GPU compute into music-reactive scenes. Demos are interactive simulations: wind tunnel, path tracer and more (D).")) {
+        visMode_ = mode == 1; demoMode_ = mode == 2; sceneTitleT_ = 0;
+    }
+    if (demoMode_) UiDemoControls();
+    else if (visMode_) UiVisualizerControls();
     else {
     Glass::Section("ACCELERATOR");
     Glass::ToggleRow("Automatic: best enabled", &autoTier_, true, "Picks the fastest mode you've left switched on (A). Switch it off to pin a mode by clicking it and compare paths.");
@@ -535,7 +538,15 @@ void App::UiStats()
     ImGui::SetNextWindowPos(ImVec2(vp->Size.x * 0.5f, 14), ImGuiCond_FirstUseEver, ImVec2(0.5f, 0));
     ImGui::SetNextWindowSizeConstraints(ImVec2(em * 22, 0), ImVec2(em * 22, MaxHeightFor("Throughput", 14)));
     const bool vis = visMode_ && !benchRunning_;
-    char sub[96];
+    char sub[128];
+    if (demoMode_ && !benchRunning_) {
+        std::snprintf(sub, sizeof(sub), "%s", demoStats_.subtitle.empty() ? "Demos" : demoStats_.subtitle.c_str());
+        Demos::Demo* dd = demos_.Cur();
+        Glass::Begin("Throughput", nullptr, ImGuiWindowFlags_AlwaysAutoResize, sub, dd ? dd->GetInfo().accent : acc);
+        UiDemoStats();
+        Glass::End();
+        return;
+    }
     if (vis) std::snprintf(sub, sizeof(sub), "Visualizer  \xC2\xB7  %s  \xC2\xB7  D3D11 compute", GetVisScene(scene_).name);
     else std::snprintf(sub, sizeof(sub), "%s  \xC2\xB7  %s  \xC2\xB7  %s", ti.name, ti.lanes, ti.precision);
     Glass::Begin("Throughput", nullptr, ImGuiWindowFlags_AlwaysAutoResize, sub, acc);

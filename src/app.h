@@ -12,6 +12,7 @@
 #include "audio_capture.h"
 #include "badges.h"
 #include "visualizer.h"
+#include "demos/demo_host.h"
 #include "cpu_features.h"
 #include "ext_lab.h"
 #include "gpu_backend.h"
@@ -79,6 +80,10 @@ private:
     std::string SystemInfoText() const;
     void UiVisualizerControls();
     void UpdateVisualizer(float dt);
+    void UpdateDemos(float dt);         // Demos mode: input, simulate, render (src/app_demos.cpp)
+    void UiDemoControls();
+    void UiDemoStats();
+    void DrawDemoOverlay();
     void DrawVisualizerOverlay();
     void PollStartup();
     void InitHardwareCards();
@@ -117,6 +122,12 @@ private:
     int audioDev_ = 0;   // index into audioDevices_ (0 = default system output)
     std::wstring audioDevId_;
     bool visMode_ = false;
+    bool demoMode_ = false;             // third mode: interactive demos (wind tunnel, path tracer, ...)
+    Demos::Host demos_;
+    ID3D11ShaderResourceView* demoSrv_ = nullptr;
+    Demos::Stats demoStats_;
+    bool demoBtn_[3] = {};               // mouse button went down over the demo canvas
+    float demoHistT_ = 0;
     VisScene scene_ = VisScene::Julia;
     float visQuality_ = 0.6f, visRes_ = 0.75f, visIntensity_ = 1.0f;
     bool visCycle_ = true, visSpectrum_ = true;

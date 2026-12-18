@@ -103,6 +103,7 @@ bool App::Init(ID3D11Device* dev, ID3D11DeviceContext* ctx, const BadgeFonts& fo
     labResults_.resize(LabTests().size());
     InitHardwareCards();
     vis_.Init(dev, ctx);
+    { Demos::Context dc; dc.dev = dev; dc.ctx = ctx; dc.cpu = &cpu_; dc.pool = &pool_; demos_.Init(dc); demos_.RegisterIni(); }
     audio_.Start();
     for (int i = 0; i < kTierCount; ++i) enabled_[i] = !IsGpuTier((Tier)i);
     threads_ = (int)cpu_.logical.size();
@@ -335,6 +336,14 @@ void App::ApplyArgs(const wchar_t* cmd)
         std::error_code ec;
         fs::remove(fs::path(buf).parent_path() / "modeflip.txt", ec);
     }
+    if (const size_t dp = s.find(L"--demo="); dp != std::wstring::npos) {
+        const std::wstring id = s.substr(dp + 7, s.find(L' ', dp) - (dp + 7));
+        demoMode_ = true; visMode_ = false; { std::string a; for (wchar_t ch : id) a += (char)ch; demos_.ForceId(a); }
+    }
+    for (size_t da = s.find(L"--demoarg="); da != std::wstring::npos; da = s.find(L"--demoarg=", da + 10)) {
+        const std::wstring kv = s.substr(da + 10, s.find(L' ', da) - (da + 10));
+        { std::string a; for (wchar_t ch : kv) a += (char)ch; demos_.QueueArg(a); }
+    }
     const size_t vp = s.find(L"--vis=");
     if (vp != std::wstring::npos) {
         visMode_ = true; visCycle_ = false;
@@ -481,6 +490,7 @@ void App::Shutdown()
         b.reset();
     }
     audio_.Stop();
+    demos_.Shutdown();
     vis_.Shutdown();
     gpu_.Shutdown();
     if (cpuSrv_) { cpuSrv_->Release(); cpuSrv_ = nullptr; }
@@ -572,7 +582,7 @@ bool App::IsCpuAllowed(int idx) const
 
 void App::StartJob()
 {
-    if (job_ != Job::Idle || labRunning_ || labPending_ || precRunning_ || precPending_ || paused_ || (visMode_ && !benchRunning_)) return;
+    if (job_ != Job::Idle || labRunning_ || labPending_ || precRunning_ || precPending_ || paused_ || ((visMode_ || demoMode_) && !benchRunning_)) return;
     ApplyThreadSettings();
 
     FractalParams p{};
@@ -899,6 +909,7 @@ void App::Frame()
     HandleInput(dt);
     UpdateHardwareCards(dt);
     UpdateVisualizer(dt);
+    UpdateDemos(dt);
     if (autoIter_) maxIter_ = std::clamp((int)(200 + 80 * std::log2(3.5 / span_)), 200, 8000);
 
     PollJob();
@@ -944,11 +955,14 @@ void App::HandleInput(float dt)
         if (ImGui::IsKeyPressed(ImGuiKey_L, false)) showLab_ = !showLab_;
         if (ImGui::IsKeyPressed(ImGuiKey_Q, false)) showPrec_ = !showPrec_;
         if (ImGui::IsKeyPressed(ImGuiKey_S, false)) showSettings_ = !showSettings_;
-        if (ImGui::IsKeyPressed(ImGuiKey_V, false)) visMode_ = !visMode_;
+        if (ImGui::IsKeyPressed(ImGuiKey_V, false)) { visMode_ = !visMode_; if (visMode_) demoMode_ = false; }
         if (ImGui::IsKeyPressed(ImGuiKey_P, false) || ImGui::IsKeyPressed(ImGuiKey_Pause, false)) paused_ = !paused_;
+        if (ImGui::IsKeyPressed(ImGuiKey_D, false)) { demoMode_ = !demoMode_; if (demoMode_) visMode_ = false; }
+        if (demoMode_ && ImGui::IsKeyPressed(ImGuiKey_N, false)) { int n = demos_.Current(); do n = (n + 1) % demos_.Count(); while (!demos_.Visible(n) && n != demos_.Current()); demos_.Select(n); }
+        if (demoMode_ && ImGui::IsKeyPressed(ImGuiKey_R, false)) { if (Demos::Demo* d = demos_.Cur()) d->Reset(); }
         if (ImGui::IsKeyPressed(ImGuiKey_N, false) && visMode_) { scene_ = (VisScene)(((int)scene_ + 1) % kVisSceneCount); sceneTitleT_ = 0; visCycleT_ = 0; }
     }
-    if (io.WantCaptureMouse || benchRunning_) return;
+    if (io.WantCaptureMouse || benchRunning_ || demoMode_) return;   // demos read the mouse themselves (UpdateDemos)
     const double aspect = (double)winH_ / winW_;
     if (io.MouseWheel != 0) {
         const double mx = cx_ + (io.MousePos.x / winW_ - 0.5) * span_;
@@ -974,11 +988,13 @@ void App::DrawBackground()
     // to the last visualizer frame rather than showing nothing or an uninitialised texture.
     ID3D11ShaderResourceView* srv = showingGpu_ ? gpu_.Srv() : cpuSrv_;
     if (!srv) srv = showingGpu_ ? cpuSrv_ : gpu_.Srv();
-    if (visMode_ && !benchRunning_ && visSrv_) srv = visSrv_;
+    if (demoMode_ && !benchRunning_ && demoSrv_) srv = demoSrv_;
+    else if (visMode_ && !benchRunning_ && visSrv_) srv = visSrv_;
     else if (!srv && visSrv_ && !visMode_) srv = visSrv_;   // fractal not ready after leaving the visualizer: hold its last frame
     if (srv) dl->AddImage((ImTextureID)(intptr_t)srv, p0, p1);
     if (modeFlip_) ModeFlipCheck(srv);
     Glass::UpdateBackdrop(srv);   // frosted-glass panels sample a blurred copy of this
+    if (demoMode_ && !benchRunning_) { DrawDemoOverlay(); return; }
     if (visMode_ && !benchRunning_) { DrawVisualizerOverlay(); return; }
 
     if (showTiles_ && !IsGpuTier(shownTier_) && shownTilesX_ > 0) {
