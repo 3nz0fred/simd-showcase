@@ -85,6 +85,9 @@ add_executable(simd_showcase WIN32
 # Demos mode: every .cpp under src/demos registers itself (REGISTER_DEMO), so new demos need no list edits.
 file(GLOB DEMO_SOURCES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/demos/*.cpp)
 target_sources(simd_showcase PRIVATE ${DEMO_SOURCES} src/app_demos.cpp)
+# Per-file SIMD flags for demo CPU kernels (dispatched at runtime from CPUID).
+set_source_files_properties(src/demos/life_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+set_source_files_properties(src/demos/life_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
 
 target_include_directories(simd_showcase PRIVATE src ${CMAKE_BINARY_DIR}/generated ${IMGUI_DIR} ${IMGUI_DIR}/backends)
 target_compile_definitions(simd_showcase PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
