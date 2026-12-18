@@ -22,6 +22,7 @@
 
 namespace {
 
+constexpr float kFrameK = 1.9f;
 constexpr float kKpc = 5.0f, kMyr = 30.0f, kBaseDt = 0.010f;
 
 // ------------------------------------------------------------------ HLSL
@@ -96,23 +97,24 @@ StructuredBuffer<float4> B : register(t1);
 RWStructuredBuffer<float4> outp : register(u0);
 groupshared float4 shA[256];
 groupshared float shD[256];
+groupshared float shR[256];
 [numthreads(256, 1, 1)]
 void CSStat(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 {
     uint i = gid.x * 256 + gi;
-    float4 c = 0; float d = 0;
-    if (i < M) { float4 p = A[i]; c = float4(p.xyz * p.w, p.w); }
+    float4 c = 0; float d = 0; float rr = 0;
+    if (i < M) { float4 p = A[i]; c = float4(p.xyz * p.w, p.w); rr = dot(p.xyz, p.xyz); }
     if (i < M + S) {
         uint j = i < M ? i : M + (i - M) * stride;
         float3 dd = A[j].xyz - B[j].xyz; d = dot(dd, dd);
     }
-    shA[gi] = c; shD[gi] = d;
+    shA[gi] = c; shD[gi] = d; shR[gi] = rr;
     GroupMemoryBarrierWithGroupSync();
     [unroll] for (uint s = 128; s > 0; s >>= 1) {
-        if (gi < s) { shA[gi] += shA[gi + s]; shD[gi] += shD[gi + s]; }
+        if (gi < s) { shA[gi] += shA[gi + s]; shD[gi] += shD[gi + s]; shR[gi] += shR[gi + s]; }
         GroupMemoryBarrierWithGroupSync();
     }
-    if (gi == 0) { outp[gid.x * 2] = shA[0]; outp[gid.x * 2 + 1] = float4(shD[0], 0, 0, 0); }
+    if (gi == 0) { outp[gid.x * 2] = shA[0]; outp[gid.x * 2 + 1] = float4(shD[0], shR[0], 0, 0); }
 }
 )";
 
@@ -156,7 +158,7 @@ void CSSplat(uint3 id : SV_DispatchThreadID)
         else if (md == 1) col = PalS(0.1 + 0.9 * pow(saturate(sp / speedScale), 0.8));
         else col = float3(1, 1, 1);
         if (cl != 0 && p.w > 0) col = lerp(float3(1.0, 0.88, 0.66), float3(0.72, 0.86, 1.0), saturate(log2(max(mr, 1.0)) / 4.0));
-        if (typ == 0) b *= 0.6;
+        if (typ == 0) b *= 0.4;
         b *= (0.55 + 0.9 * rn) * (0.75 + 0.5 * smoothstep(0.0, 2.0, sp));
         if (p.w > 0) b *= clamp(cl != 0 ? pow(mr, 0.9) : sqrt(mr), 0.7, cl != 0 ? 14.0 : 3.0);
     }
@@ -266,6 +268,7 @@ void CSTone(uint3 id : SV_DispatchThreadID)
     float gl = dot(g, float3(0.333, 0.333, 0.333));
     g = lerp(g, float3(1.0, 0.45, 0.8) * gl, gmix);          // glow drifts toward pink like the app's neon
     float3 c = (m + g) * exposure;
+    c *= 1.0 / (1.0 + 0.5 * dot(c, float3(0.2126, 0.7152, 0.0722)));   // compress cores so discs and tails survive
     float lum = dot(c, float3(0.2126, 0.7152, 0.0722));
     float3 t = 1.0 - exp(-c);
     t = lerp(t, (1.0 - exp(-lum)).xxx, smoothstep(0.8, 3.0, lum) * 0.3);
@@ -380,7 +383,7 @@ public:
         // ---- simulate
         int steps = 0;
         if (!a.paused) {
-            steps = preRun_ > 0 ? std::min(preRun_, 48) : (freeze_ ? 0 : subs_);
+            steps = preRun_ > 0 ? std::clamp((int)(4.0e9 / ((double)ic_.N * ic_.M * nUni)), 1, std::min(preRun_, 48)) : (freeze_ ? 0 : subs_);
             preRun_ = std::max(0, preRun_ - steps);
             const float dt = kBaseDt * speed_;
             for (int s = 0; s < steps; ++s) { StepSim(dt); t_ += dt; }
@@ -455,6 +458,8 @@ public:
         Glass::SliderFloat("Trails", &trail_, 0.0f, 0.97f, "%.2f"); Glass::Tip("Persistence of previous frames (motion-blur feedback). Long trails draw each star's path.");
 
         Glass::Section("CAMERA");
+        Glass::ToggleRow("Auto-frame", &autoFrame_, true, "Fit view to system");
+        Glass::Tip("Keeps the whole system filling the view as it spreads out (uses the RMS radius of the massive bodies). The wheel then adjusts the zoom relative to that.");
         Glass::SliderFloat("Auto-orbit", &autoOrbit_, 0.0f, 1.0f, "%.2f"); Glass::Tip("Slow automatic rotation around the system. Pauses while you drag, resumes after a moment.");
         {
             ImGui::TextUnformatted("Follow"); Glass::Tip("Keep the view centred on the system's centre of mass or on one galaxy's core.");
@@ -499,7 +504,7 @@ public:
         io.Int("precision", precision_); io.Bool("compare", compare_);
         io.Int("palette", palette_); io.Bool("reversed", reversed_); io.Int("colorby", colorMode_); io.Int("bg", bg_);
         io.Float("bright", bright_); io.Float("size", size_); io.Float("glow", glow_); io.Float("exposure", exposure_); io.Float("trails", trail_);
-        io.Float("autoorbit", autoOrbit_); io.Int("follow", follow_); io.Float("res", res_);
+        io.Bool("autoframe", autoFrame_); io.Float("autoorbit", autoOrbit_); io.Int("follow", follow_); io.Float("res", res_);
         if (io.Loading()) {
             scenario_ = std::clamp(scenario_, 0, GalaxyIC::kScenarioCount - 1); massIdx_ = std::clamp(massIdx_, 0, 4);
             tracers_ = std::clamp(tracers_, 1000, 4000000); palette_ = std::clamp(palette_, 0, Demos::kPaletteCount - 1);
@@ -554,7 +559,7 @@ public:
             float q[3] = { 0, 0, 0 }; int n = 0; const char* s = v.c_str();
             while (n < 3 && *s) { char* e = nullptr; q[n++] = (float)std::strtod(s, &e); if (e == s) break; s = (*e == ',') ? e + 1 : e; }
             const float y = q[0], p = q[1], d = q[2];
-            if (n >= 2) { yaw_ = y * 0.0174533f; pitch_ = std::clamp(p * 0.0174533f, -1.55f, 1.55f); if (d > 0) camDist_ = d; autoOrbit_ = 0; pitchT_ = NAN; }
+            if (n >= 2) { yaw_ = y * 0.0174533f; pitch_ = std::clamp(p * 0.0174533f, -1.55f, 1.55f); if (d > 0) { camDist_ = d; autoFrame_ = false; } autoOrbit_ = 0; pitchT_ = NAN; }
         }
         else if (k == "time") { argSteps_ = std::max(0, std::atoi(v.c_str())); reupload_ = true; }
         else if (k == "seed") { seed_ = (uint32_t)std::atoi(v.c_str()); RequestRegen(0); }
@@ -572,6 +577,7 @@ public:
         else if (k == "subs") { subs_ = std::clamp(std::atoi(v.c_str()), 1, 8); }
         else if (k == "speed") { speed_ = f; }
         else if (k == "eps") { eps_ = f; }
+        else if (k == "autoframe") { autoFrame_ = f != 0; }
         else if (k == "freeze") { freeze_ = f != 0; }
     }
 
@@ -587,7 +593,7 @@ private:
         scenario_ = i;
         const GalaxyIC::Preset& p = GalaxyIC::GetPreset(i);
         eps_ = p.eps; speed_ = p.speed; subs_ = p.subs; camDist_ = p.camDist; pitch_ = p.camPitch;
-        pitchT_ = NAN;
+        pitchT_ = NAN; zoomMul_ = 1.0f; if (i == GalaxyIC::Cluster) tracers_ = std::min(tracers_, 60000);
         seed_ = seed_ * 747796405u + 2891336453u;
         RequestRegen(0);
     }
@@ -697,7 +703,14 @@ private:
             for (int k = 0; k < 3; ++k) tgt_[k] += -r[k] * in.du * in.aspect * sc + u[k] * in.dv * sc;
             follow_ = 0; touched = true;
         }
-        if (in.hover && in.wheel != 0) camDist_ = std::clamp(camDist_ * std::exp(-in.wheel * 0.12f), 0.4f, 80.0f);
+        if (in.hover && in.wheel != 0) {
+            if (autoFrame_) zoomMul_ = std::clamp(zoomMul_ * std::exp(-in.wheel * 0.12f), 0.15f, 6.0f);
+            else camDist_ = std::clamp(camDist_ * std::exp(-in.wheel * 0.12f), 0.4f, 80.0f);
+        }
+        if (autoFrame_ && haveCom_ && rmsR_ > 0) {
+            const float want = std::clamp((scenario_ == GalaxyIC::Cluster ? 2.8f : kFrameK * rmsR_) * zoomMul_ * (cmpActive_ ? 1.8f : 1.0f), 0.8f, 60.0f);
+            camDist_ += (want - camDist_) * (1.0f - std::exp(-a.dt * 2.5f));
+        }
         if (touched) lastTouch_ = clock_;
         if (!std::isnan(pitchT_)) {
             pitch_ += (pitchT_ - pitch_) * (1.0f - std::exp(-a.dt * 6.0f));
@@ -750,8 +763,8 @@ private:
         ID3D11DeviceContext* ctx = c_.ctx;
         const int nUni = cmp ? 2 : 1;
         const float nvis = (float)std::max(1, ic_.N);
-        const float bright = bright_ * ic_.brightMul * 0.85f * std::min(3.0f, std::pow(32768.0f / nvis, 0.6f));
-        const float sigma = std::max(0.55f, size_ * res_);
+        const float bright = bright_ * ic_.brightMul * 2.2f * std::min(3.0f, std::pow(32768.0f / nvis, 0.6f));
+        const float sigma = std::max(0.5f, size_ * res_ * (scenario_ == GalaxyIC::Cluster ? 0.55f : 1.0f));
         for (int u = 0; u < nUni; ++u) {
             const int vw = cmp ? W / 2 : W, x0 = cmp ? u * (W / 2) : 0;
             SplatCB cb = {};
@@ -810,23 +823,23 @@ private:
             const HRESULT hr = ctx->Map(staging_, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
             if (SUCCEEDED(hr)) {
                 const float* f = (const float*)m.pData;
-                double cm[4] = {}, d2 = 0;
+                double cm[4] = {}, d2 = 0, r2 = 0;
                 for (int g = 0; g < readGroups_; ++g) {
                     for (int k = 0; k < 4; ++k) cm[k] += f[g * 8 + k];
-                    d2 += f[g * 8 + 4];
+                    d2 += f[g * 8 + 4]; r2 += f[g * 8 + 5];
                 }
                 if (cm[3] > 0) { com_[0] = (float)(cm[0] / cm[3]); com_[1] = (float)(cm[1] / cm[3]); com_[2] = (float)(cm[2] / cm[3]); }
                 const float* cr = (const float*)((const char*)m.pData + 128 * 32);
                 for (int g = 0; g < 2; ++g) for (int k = 0; k < 3; ++k) core_[g][k] = cr[g * 4 + k];
                 const int denom = std::max(1, readN_);
                 drift_ = (float)std::sqrt(d2 / denom);
-                haveCom_ = true;
+                rmsR_ = (float)std::sqrt(r2 / std::max(1, ic_.M)); haveCom_ = true;
                 ctx->Unmap(staging_, 0);
                 readPending_ = false;
             }
         }
         if (readPending_ || ++readTick_ < 6) return;
-        if (!cmp && follow_ == 0) return;
+        if (!cmp && follow_ == 0 && !autoFrame_) return;
         readTick_ = 0;
         const int M = ic_.M, S = std::min(8192, ic_.N - M), stride = S > 0 ? std::max(1, (ic_.N - M) / S) : 1;
         const int T = M + S, groups = (T + 255) / 256;
@@ -880,6 +893,7 @@ private:
     float drift_ = 0;
     float com_[3] = {}, core_[2][3] = {};
     bool haveCom_ = false, readPending_ = false;
+    float rmsR_ = 0, zoomMul_ = 1.0f;
     int readTick_ = 0, readGroups_ = 0, readN_ = 1;
 
     // camera
@@ -888,9 +902,9 @@ private:
     bool panned_ = false;
 
     // settings
-    int scenario_ = 0, massIdx_ = 2, tracers_ = 300000, subs_ = 2, precision_ = 0, palette_ = 0, colorMode_ = 0, bg_ = 1, follow_ = 0;
-    float halo_ = 0.4f, eps_ = 0.06f, speed_ = 1.0f, bright_ = 1.0f, size_ = 1.0f, glow_ = 0.6f, exposure_ = 0.6f, trail_ = 0.0f, autoOrbit_ = 0.5f, res_ = 1.0f;
-    bool compare_ = false, reversed_ = false, palDirty_ = true, freeze_ = false;
+    int scenario_ = 0, massIdx_ = 2, tracers_ = 500000, subs_ = 2, precision_ = 0, palette_ = 0, colorMode_ = 0, bg_ = 1, follow_ = 0;
+    float halo_ = 0.8f, eps_ = 0.06f, speed_ = 1.0f, bright_ = 1.0f, size_ = 1.0f, glow_ = 0.3f, exposure_ = 1.1f, trail_ = 0.0f, autoOrbit_ = 0.5f, res_ = 1.0f;
+    bool autoFrame_ = true, compare_ = false, reversed_ = false, palDirty_ = true, freeze_ = false;
 };
 
 } // namespace

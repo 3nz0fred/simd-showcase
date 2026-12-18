@@ -35,13 +35,13 @@ enum Type { Bulge = 0, Disc = 1, Sun = 3, Hidden = 4, Planet = 5 };
 struct Gal {
     int kind = 0;                  // 0 disc galaxy, 1 Plummer cluster, 2 Keplerian disc (star + planets)
     float coreM = 1, starM = 0.5f; // central dark core mass, total mass of the massive stars
-    float hD = 0.32f, aB = 0.14f, rMax = 1.9f, bulgeFrac = 0.22f, armAmp = 0.55f, armWind = 2.4f;
+    float hD = 0.32f, aB = 0.14f, rMax = 1.9f, bulgeFrac = 0.12f, armAmp = 0.55f, armWind = 2.4f;
     float wM = 1, wT = 1;          // share of massive bodies / tracers
     float p[3] = {}, v[3] = {};    // bulk position and velocity
     float R[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
     float v0sq = 0, rc2 = 1.44f;   // dark halo
     float galT = 0.25f;
-    float disp = 0.06f;            // radial velocity dispersion fraction of disc stars
+    float disp = 0.11f;            // radial velocity dispersion fraction of disc stars
 };
 
 void Orient(float* R, float tilt, float az, float spin, int flip)
@@ -247,7 +247,7 @@ void Generate(const Params& P, Result& out)
     out.N = N; out.M = M; out.nGal = nG;
     out.pos.assign(N, F4{}); out.vel.assign(N, F4{});
     out.viewRadius = viewR;
-    out.brightMul = P.scenario == Cluster ? 0.7f : (P.scenario == Solar ? 3.0f : 1.0f);
+    out.brightMul = P.scenario == Cluster ? 5.0f : (P.scenario == Solar ? 3.0f : 1.0f);
 
     const unsigned hw = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
     const int block = 1 << 14, nBlocks = (N + block - 1) / block;
