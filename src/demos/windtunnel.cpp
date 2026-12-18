@@ -1,0 +1,558 @@
+// Wind Tunnel demo: GPU resources, solver stepping, tools / input and display.
+#include "windtunnel.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+namespace wt {
+
+namespace {
+constexpr ID3D11ShaderResourceView* kNoSrv = nullptr;
+const char* const kKernelNames[kKernelCount] = {
+    "CSInitVel", "CSInitDye", "CSAdvVel", "CSMcVel", "CSCurl", "CSForce", "CSDiv", "CSPressR", "CSPressB", "CSProj",
+    "CSMaxSpeed", "CSAdvDye", "CSMcDye", "CSPartInit", "CSPartStep", "CSTrail", "CSDisplay" };
+}
+
+const Demos::Info& WindTunnel::GetInfo() const
+{
+    static const Demos::Info i{ "windtunnel", "Wind Tunnel", "WT",
+        "A 2D stable-fluids wind tunnel on GPU compute: draw wings, cars and cities into the flow and watch dye, smoke, vortices and pressure respond.",
+        IM_COL32(62, 224, 255, 255) };
+    return i;
+}
+
+const char* WindTunnel::Status() const
+{
+    static std::string s;
+    if (fatal_) { s = "Wind Tunnel: " + (err_.empty() ? std::string("GPU resource creation failed") : err_); return s.c_str(); }
+    if (shaders_.Failed()) { s = "Wind Tunnel: shader compile failed - " + shaders_.Error().substr(0, 220); return s.c_str(); }
+    return "Compiling shaders...";
+}
+
+void WindTunnel::Init(const Demos::Context& c)
+{
+    c_ = c;
+    if (!cbSim_.Create(c.dev) || !cbDisp_.Create(c.dev)) { fatal_ = true; err_ = "could not create constant buffers"; return; }
+    timer_.Create(c.dev);
+    D3D11_SAMPLER_DESC sd = {};
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    sd.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP; sd.AddressV = D3D11_TEXTURE_ADDRESS_WRAP; sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.MaxLOD = D3D11_FLOAT32_MAX;
+    c.dev->CreateSamplerState(&sd, &sY_);
+    std::vector<Demos::AsyncShaders::Entry> e;
+    for (int i = 0; i < kKernelCount; ++i) e.push_back({ kKernelNames[i], &cs_[i] });
+    shaders_.Start(c.dev, HlslSource(), "windtunnel.hlsl", e);
+}
+
+void WindTunnel::Shutdown()
+{
+    shaders_.Join();
+    for (auto*& s : cs_) Demos::SafeRelease(s);
+    ReleaseGrid();
+    ReleaseDisplay();
+    pal_.Release(); parts_.Release();
+    cbSim_.Release(); cbDisp_.Release(); timer_.Release();
+    Demos::SafeRelease(sY_);
+}
+
+void WindTunnel::ReleaseGrid()
+{
+    vel_.Release(); dye_.Release();
+    velTmp_.Release(); dyeTmp_.Release(); prs_.Release(); div_.Release(); curl_.Release(); maskTex_.Release(); stat_.Release();
+    for (Readbk& r : rb_) { Demos::SafeRelease(r.v); Demos::SafeRelease(r.p); Demos::SafeRelease(r.s); r.pending = false; }
+}
+
+void WindTunnel::ReleaseDisplay()
+{
+    trail_.Release(); out_.Release(); accum_.Release();
+    ow_ = oh_ = 0;
+}
+
+// ------------------------------------------------------------------------------------------ resources
+bool WindTunnel::BuildDisplay(int w, int h)
+{
+    ReleaseDisplay();
+    if (!out_.Create(c_.dev, w, h, DXGI_FORMAT_R8G8B8A8_UNORM) || !trail_.Create(c_.dev, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT) ||
+        !accum_.Create(c_.dev, 4, (UINT)w * (UINT)h * 2)) {
+        ReleaseDisplay();
+        err_ = "could not create display targets (" + std::to_string(w) + "x" + std::to_string(h) + ")";
+        return false;
+    }
+    trail_.t[0].Clear(c_.ctx); trail_.t[1].Clear(c_.ctx);
+    ow_ = w; oh_ = h;
+    return true;
+}
+
+bool WindTunnel::BuildGrid(int w, int h)
+{
+    ReleaseGrid();
+    // keep the obstacles across a resolution change: nearest-neighbour resample of the CPU mask
+    if (mask_.W > 0 && (mask_.W != w || mask_.H != h)) {
+        Canvas n; n.Resize(w, h);
+        for (int y = 0; y < h; ++y) {
+            const int sy = std::min(mask_.H - 1, (int)((y + 0.5f) * mask_.H / h));
+            for (int x = 0; x < w; ++x) n.m[(size_t)y * w + x] = mask_.m[(size_t)sy * mask_.W + std::min(mask_.W - 1, (int)((x + 0.5f) * mask_.W / w))];
+        }
+        mask_ = std::move(n);
+        undo_.clear(); redo_.clear();
+    } else if (mask_.W == 0) {
+        mask_.Resize(w, h);
+        presetPending_ = true;
+    }
+    gw_ = w; gh_ = h;
+    dw_ = w <= 1024 ? w * 2 : w; dh_ = w <= 1024 ? h * 2 : h;
+    bool ok = vel_.Create(c_.dev, w, h, DXGI_FORMAT_R32G32_FLOAT) && velTmp_.Create(c_.dev, w, h, DXGI_FORMAT_R32G32_FLOAT) &&
+              prs_.Create(c_.dev, w, h, DXGI_FORMAT_R32_FLOAT) && div_.Create(c_.dev, w, h, DXGI_FORMAT_R32_FLOAT) &&
+              curl_.Create(c_.dev, w, h, DXGI_FORMAT_R32_FLOAT) && maskTex_.Create(c_.dev, w, h, DXGI_FORMAT_R8_UNORM) &&
+              dye_.Create(c_.dev, dw_, dh_, DXGI_FORMAT_R16G16B16A16_FLOAT) && dyeTmp_.Create(c_.dev, dw_, dh_, DXGI_FORMAT_R16G16B16A16_FLOAT) &&
+              stat_.Create(c_.dev, 4, 4);
+    if (ok && !parts_.buf) ok = parts_.Create(c_.dev, 16, kMaxParticles);
+    if (ok) {
+        for (Readbk& r : rb_) {
+            D3D11_TEXTURE2D_DESC td = {};
+            td.Width = td.Height = 1; td.MipLevels = td.ArraySize = 1; td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_STAGING; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            td.Format = DXGI_FORMAT_R32G32_FLOAT;
+            ok = ok && SUCCEEDED(c_.dev->CreateTexture2D(&td, nullptr, &r.v));
+            td.Format = DXGI_FORMAT_R32_FLOAT;
+            ok = ok && SUCCEEDED(c_.dev->CreateTexture2D(&td, nullptr, &r.p));
+            D3D11_BUFFER_DESC bd = {}; bd.ByteWidth = 16; bd.Usage = D3D11_USAGE_STAGING; bd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            ok = ok && SUCCEEDED(c_.dev->CreateBuffer(&bd, nullptr, &r.s));
+        }
+    }
+    if (!ok) {
+        ReleaseGrid();
+        err_ = "could not allocate a " + std::to_string(w) + "x" + std::to_string(h) + " grid - try a lower Quality";
+        return false;
+    }
+    maskDirty_ = true;
+    resetPending_ = true;
+    return true;
+}
+
+bool WindTunnel::EnsureResources(const Demos::FrameArgs& a)
+{
+    if (fatal_) return false;
+    const int ow = std::clamp(a.width, 64, 2560);
+    const int oh = std::max(64, (int)((long long)a.height * ow / std::max(1, a.width)));
+    if (ow != ow_ || oh != oh_) {
+        if (!BuildDisplay(ow, oh)) { fatal_ = true; return false; }
+    }
+    const float aspect = (float)a.width / (float)std::max(1, a.height);
+    const int W = kQualityWidth[std::clamp(quality_, 0, kQualityCount - 1)];
+    const bool need = vel_.t[0].tex == nullptr || builtQuality_ != quality_ || std::fabs(aspect - gridAspect_) > 0.06f * gridAspect_;
+    if (need) {
+        const int H = std::max(64, (int)std::lround(W / aspect / 8.0f) * 8);
+        if (!BuildGrid(W, H)) { fatal_ = true; return false; }
+        builtQuality_ = quality_; gridAspect_ = aspect;
+    }
+    return true;
+}
+
+void WindTunnel::Run(Kernel k, const Bnd& b, int nx, int ny, int gx, int gy)
+{
+    Demos::Bind d;
+    d.srv.assign(b.t, b.t + b.nt);
+    d.uav.assign(b.u, b.u + b.nu);
+    d.cb = { cbSim_.buf, cbDisp_.buf };
+    d.samp = { Demos::LinearClamp(c_.dev), sY_ };
+    Demos::Dispatch(c_.ctx, cs_[k], d, (UINT)nx, (UINT)ny, 1, (UINT)gx, (UINT)gy, 1);
+}
+
+void WindTunnel::UploadMask()
+{
+    maskDirty_ = false;
+    if (!maskTex_.tex || mask_.W != maskTex_.w || mask_.H != maskTex_.h) return;
+    c_.ctx->UpdateSubresource(maskTex_.tex, 0, nullptr, mask_.m.data(), (UINT)mask_.W, 0);
+    RecountObstacle();
+}
+
+void WindTunnel::RecountObstacle()
+{
+    frontalRows_ = FrontalRows(mask_);
+    int n = 0;
+    for (uint8_t v : mask_.m) n += v > 127;
+    obsCells_ = n;
+}
+
+// ------------------------------------------------------------------------------------------ constants
+SimCB WindTunnel::MakeSimCB(float dt) const
+{
+    SimCB c = {};
+    const float U = speed_ * (float)gw_;
+    c.gridW = gw_; c.gridH = gh_; c.dyeW = dw_; c.dyeH = dh_; c.outW = ow_; c.outH = oh_;
+    c.periodic = wrap_ ? 1 : 0; c.sharp = sharp_ ? 1 : 0; c.sharpV = sharpV_ ? 1 : 0;
+    c.dt = dt; c.inflow = U; c.wobble = wobble_; c.time = simTime_;
+    c.vort = vort_;
+    c.viscK = std::min(0.24f, visc_ * 20.0f * dt);
+    c.velKeep = std::exp(-damp_ * dt);
+    c.dyeKeep = std::exp(-fade_ * dt);
+    c.buoy = buoy_ * (float)gh_ * 0.8f;
+    c.vmax = std::min(6.0f / dt, std::max(U * 5.0f, 40.0f));
+    c.lanes = std::max(1, lanes_); c.colorMode = colorMode_;
+    c.laneDuty = duty_; c.omega = omega_;
+    if (fanOn_) {
+        c.fanX = fanX_; c.fanY = fanY_; c.fanVX = fanVX_; c.fanVY = fanVY_;
+        c.fanR = std::max(4.0f, brush_ * (float)gh_ * 2.2f);
+        c.fanK = 1.0f - std::exp(-fanStr_ * 10.0f * dt);
+    }
+    if (smokeOn_) { c.smokeX = smokeX_; c.smokeY = smokeY_; c.smokeR = std::max(3.0f, brush_ * (float)gh_ * 1.4f); c.smokeAmt = 9.0f; }
+    c.dyeR = dyeCol_[0]; c.dyeG = dyeCol_[1]; c.dyeB = dyeCol_[2];
+    c.lanePhase = simTime_ * 0.02f;
+    c.smokeIn = smokeIn_;
+    return c;
+}
+
+DispCB WindTunnel::MakeDispCB(float dtFrame) const
+{
+    DispCB d = {};
+    const float U = speed_ * (float)gw_;
+    d.view = view_;
+    d.partOverlay = overlay_ ? 1 : 0;
+    d.partCount = pcount_;
+    d.partColorMode = pcol_;
+    d.expo = exps_[std::clamp(view_, 0, kViewCount - 1)];
+    d.glow = glow_;
+    d.trailDecay = std::exp(-dtFrame / (0.02f + ptrail_ * 1.8f));
+    d.partGain = pgain_;
+    d.bgR = bg_[0]; d.bgG = bg_[1]; d.bgB = bg_[2];
+    d.rimGlow = rim_;
+    d.pressScale = 1.0f / std::max(1e-3f, 0.5f * U * U * lastDtSub_);
+    d.vortScale = 3.0f / std::max(1.0f, U);
+    d.licLen = 22.0f;
+    d.licWave = 5.0f;
+    d.partLife = plife_;
+    d.frameNo = (float)(frame_ & 0xFFFF);
+    d.partSigma = 0.45f + 0.4f * psize_;
+    d.partSeed = (float)(frame_ & 0xFFFF);
+    d.probeX = pL_; d.probeY = pR_;
+    return d;
+}
+
+// ------------------------------------------------------------------------------------------ simulation
+void WindTunnel::ResetFlow()
+{
+    if (!vel_.t[0].tex || !cs_[kInitVel]) return;
+    if (maskDirty_) UploadMask();
+    cbSim_.Update(c_.ctx, MakeSimCB(lastDtSub_));
+    cbDisp_.Update(c_.ctx, MakeDispCB(1.0f / 60.0f));
+    for (int i = 0; i < 2; ++i) {
+        Run(kInitVel, Bnd().T(4, maskTex_.srv).U(0, vel_.t[i].uav), gw_, gh_);
+        Run(kInitDye, Bnd().T(4, maskTex_.srv).T(7, pal_.srv).U(1, dye_.t[i].uav), dw_, dh_);
+        trail_.t[i].Clear(c_.ctx);
+    }
+    vel_.cur = dye_.cur = trail_.cur = 0;
+    prs_.Clear(c_.ctx); div_.Clear(c_.ctx); curl_.Clear(c_.ctx);
+    Run(kPartInit, Bnd().U(5, parts_.uav), pcount_, 1, 64, 1);
+    warm_ = 360;
+    simTime_ = 0;
+}
+
+void WindTunnel::Step(float dt, const Demos::FrameArgs&)
+{
+    cbSim_.Update(c_.ctx, MakeSimCB(dt));
+    lastDtSub_ = dt;
+    // 1. advect velocity (semi-Lagrangian, optional MacCormack correction)
+    if (sharpV_) {
+        Run(kAdvVel, Bnd().T(0, vel_.Src().srv).T(4, maskTex_.srv).U(0, velTmp_.uav), gw_, gh_);
+        Run(kMcVel, Bnd().T(0, vel_.Src().srv).T(1, velTmp_.srv).T(4, maskTex_.srv).U(0, vel_.Dst().uav), gw_, gh_);
+    } else {
+        Run(kAdvVel, Bnd().T(0, vel_.Src().srv).T(4, maskTex_.srv).U(0, vel_.Dst().uav), gw_, gh_);
+    }
+    vel_.Swap();
+    // 2. vorticity confinement, viscosity, buoyancy, fan, inflow
+    Run(kCurl, Bnd().T(0, vel_.Src().srv).T(4, maskTex_.srv).U(2, curl_.uav), gw_, gh_);
+    Run(kForce, Bnd().T(0, vel_.Src().srv).T(2, dye_.Src().srv).T(4, maskTex_.srv).T(6, curl_.srv).U(0, vel_.Dst().uav), gw_, gh_);
+    vel_.Swap();
+    // 3. pressure projection (red-black SOR, warm started from the previous step)
+    Run(kDiv, Bnd().T(0, vel_.Src().srv).T(4, maskTex_.srv).U(2, div_.uav), gw_, gh_);
+    const int hx = (gw_ + 1) / 2;
+    for (int i = 0; i < iters_; ++i) {
+        Run(kPressR, Bnd().T(4, maskTex_.srv).T(6, div_.srv).U(3, prs_.uav), hx, gh_);
+        Run(kPressB, Bnd().T(4, maskTex_.srv).T(6, div_.srv).U(3, prs_.uav), hx, gh_);
+    }
+    Run(kProj, Bnd().T(0, vel_.Src().srv).T(4, maskTex_.srv).T(5, prs_.srv).U(0, vel_.Dst().uav), gw_, gh_);
+    vel_.Swap();
+    // 4. advect dye / smoke
+    if (sharp_) {
+        Run(kAdvDye, Bnd().T(0, vel_.Src().srv).T(2, dye_.Src().srv).T(4, maskTex_.srv).T(7, pal_.srv).U(1, dyeTmp_.uav), dw_, dh_);
+        Run(kMcDye, Bnd().T(0, vel_.Src().srv).T(2, dye_.Src().srv).T(3, dyeTmp_.srv).T(4, maskTex_.srv).T(7, pal_.srv).U(1, dye_.Dst().uav), dw_, dh_);
+    } else {
+        Run(kAdvDye, Bnd().T(0, vel_.Src().srv).T(2, dye_.Src().srv).T(4, maskTex_.srv).T(7, pal_.srv).U(1, dye_.Dst().uav), dw_, dh_);
+    }
+    dye_.Swap();
+    simTime_ += dt;
+}
+
+void WindTunnel::StepParticles(float dtFrame)
+{
+    SimCB c = MakeSimCB(lastDtSub_);
+    c.partDt = dtFrame;
+    cbSim_.Update(c_.ctx, c);
+    const UINT zero[4] = {};
+    c_.ctx->ClearUnorderedAccessViewUint(accum_.uav, zero);
+    Run(kPartStep, Bnd().T(0, vel_.Src().srv).T(4, maskTex_.srv).T(6, curl_.srv).U(5, parts_.uav).U(6, accum_.uav), pcount_, 1, 64, 1);
+    Run(kTrail, Bnd().T(7, pal_.srv).T(8, trail_.Src().srv).T(9, accum_.srv).U(4, trail_.Dst().uav), ow_, oh_);
+    trail_.Swap();
+}
+
+void WindTunnel::Display(const Demos::FrameArgs&)
+{
+    Run(kDisplay, Bnd().T(0, vel_.Src().srv).T(2, dye_.Src().srv).T(4, maskTex_.srv).T(5, prs_.srv).T(6, curl_.srv)
+                      .T(7, pal_.srv).T(8, trail_.Src().srv).U(4, out_.uav), ow_, oh_);
+}
+
+void WindTunnel::Readback()
+{
+    if (!stat_.uav) return;
+    const UINT zero[4] = {};
+    c_.ctx->ClearUnorderedAccessViewUint(stat_.uav, zero);
+    Run(kMaxSpeed, Bnd().T(0, vel_.Src().srv).T(4, maskTex_.srv).T(5, prs_.srv).U(7, stat_.uav), gw_, gh_);
+    Readbk& r = rb_[rbIdx_];
+    rbIdx_ = (rbIdx_ + 1) % 3;
+    const float U = std::max(1e-3f, speed_ * (float)gw_);
+    if (r.pending) {
+        D3D11_MAPPED_SUBRESOURCE mv = {}, mp = {}, ms = {};
+        HRESULT h1 = c_.ctx->Map(r.v, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mv);
+        if (h1 == S_OK) {
+            HRESULT h2 = c_.ctx->Map(r.p, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mp);
+            HRESULT h3 = c_.ctx->Map(r.s, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &ms);
+            if (h2 == S_OK && h3 == S_OK) {
+                const float* v = (const float*)mv.pData;
+                probeVx_ = v[0] / U; probeVy_ = v[1] / U;
+                probeSpeed_ = std::sqrt(v[0] * v[0] + v[1] * v[1]) / U;
+                const uint32_t* sb = (const uint32_t*)ms.pData; float pref; std::memcpy(&pref, sb + 1, 4); pRef_ = pref; std::memcpy(&pL_, sb + 2, 4); std::memcpy(&pR_, sb + 3, 4);
+                probeCp_ = (*(const float*)mp.pData - pref) / std::max(1e-6f, 0.5f * U * U * lastDtSub_);
+                uint32_t bits = *(const uint32_t*)ms.pData; float m; std::memcpy(&m, &bits, 4);
+                maxSpeedRel_ = m / U;
+                probeValid_ = true;
+                r.pending = false;
+            }
+            if (h2 == S_OK) c_.ctx->Unmap(r.p, 0);
+            if (h3 == S_OK) c_.ctx->Unmap(r.s, 0);
+            c_.ctx->Unmap(r.v, 0);
+        }
+    }
+    if (!r.pending) {
+        const int px = std::clamp((int)(ptrU_ * gw_), 0, gw_ - 1), py = std::clamp((int)(ptrV_ * gh_), 0, gh_ - 1);
+        const D3D11_BOX b = { (UINT)px, (UINT)py, 0, (UINT)px + 1, (UINT)py + 1, 1 };
+        c_.ctx->CopySubresourceRegion(r.v, 0, 0, 0, 0, vel_.Src().tex, 0, &b);
+        c_.ctx->CopySubresourceRegion(r.p, 0, 0, 0, 0, prs_.tex, 0, &b);
+        const D3D11_BOX sb = { 0, 0, 0, 16, 1, 1 };
+        c_.ctx->CopySubresourceRegion(r.s, 0, 0, 0, 0, stat_.buf, 0, &sb);
+        r.pending = true;
+    }
+}
+
+// ------------------------------------------------------------------------------------------ scene / undo
+void WindTunnel::PushUndo()
+{
+    if (mask_.m.empty()) return;
+    undo_.push_back(mask_.m);
+    if (undo_.size() > 32) undo_.erase(undo_.begin());
+    redo_.clear();
+}
+void WindTunnel::Undo()
+{
+    if (undo_.empty()) return;
+    redo_.push_back(mask_.m);
+    mask_.m = std::move(undo_.back()); undo_.pop_back();
+    maskDirty_ = true;
+}
+void WindTunnel::Redo()
+{
+    if (redo_.empty()) return;
+    undo_.push_back(mask_.m);
+    mask_.m = std::move(redo_.back()); redo_.pop_back();
+    maskDirty_ = true;
+}
+void WindTunnel::ClearObstacles()
+{
+    PushUndo();
+    std::fill(mask_.m.begin(), mask_.m.end(), (uint8_t)0);
+    maskDirty_ = true;
+}
+void WindTunnel::SetPreset(int p)
+{
+    preset_ = std::clamp(p, 0, kPresetCount - 1);
+    if (mask_.W <= 0) { presetPending_ = true; return; }
+    if (haveScene_) PushUndo();
+    haveScene_ = true;
+    LoadPreset(mask_, preset_, aoa_);
+    if (preset_ == kPCity || preset_ == kPNozzle || preset_ == kPCar) wrap_ = false;
+    maskDirty_ = true;
+    resetPending_ = true;
+}
+
+bool WindTunnel::Rotatable() const { return tool_ == kWing || tool_ == kRect || tool_ == kEllipse || tool_ == kCar; }
+
+void WindTunnel::ApplyShape(int tool, float x0, float y0, float x1, float y1, bool erase)
+{
+    const float H = (float)gh_;
+    switch (tool) {
+    case kBrush: case kEraser: case kLine:
+        StampCapsule(mask_, x0, y0, x1, y1, brush_ * H, erase || tool == kEraser);
+        break;
+    case kRect:
+        StampRect(mask_, (x0 + x1) * 0.5f, (y0 + y1) * 0.5f, std::fabs(x1 - x0) * 0.5f + 0.5f, std::fabs(y1 - y0) * 0.5f + 0.5f, angle_, erase);
+        break;
+    case kEllipse:
+        StampEllipse(mask_, (x0 + x1) * 0.5f, (y0 + y1) * 0.5f, std::fabs(x1 - x0) * 0.5f, std::fabs(y1 - y0) * 0.5f, angle_, erase);
+        break;
+    case kWing: StampWing(mask_, x1, y1, size_ * H * 2.5f, aoa_, thick_, camber_, erase); break;
+    case kCylinder: StampEllipse(mask_, x1, y1, size_ * H * 0.5f, size_ * H * 0.5f, 0, erase); break;
+    case kCar: StampCar(mask_, x1, y1, size_ * H * 2.8f, angle_, erase); break;
+    default: break;
+    }
+    maskDirty_ = true;
+}
+
+// ------------------------------------------------------------------------------------------ input
+void WindTunnel::HandleInput(const Demos::FrameArgs& a)
+{
+    const Demos::Input& in = a.input;
+    ImGuiIO& io = ImGui::GetIO();
+    if (!io.WantTextInput && io.KeyCtrl) {
+        if (ImGui::IsKeyPressed(ImGuiKey_Z, false)) { if (io.KeyShift) Redo(); else Undo(); }
+        if (ImGui::IsKeyPressed(ImGuiKey_Y, false)) Redo();
+    }
+    if (in.hover) { ptrU_ = in.u; ptrV_ = in.v; havePointer_ = true; }
+    else havePointer_ = false;
+    if (!mask_.W) return;
+    const float gx = in.u * (float)gw_, gy = in.v * (float)gh_;
+    const bool maskTool = tool_ <= kCar;
+
+    // wheel: rotate shapes / change size
+    if (in.hover && in.wheel != 0.0f && !dragging_) {
+        if (!in.ctrl && Rotatable()) {
+            if (tool_ == kWing) aoa_ = std::clamp(aoa_ + in.wheel * 2.0f, -45.0f, 45.0f);
+            else { angle_ += in.wheel * 5.0f; if (angle_ > 180) angle_ -= 360; if (angle_ < -180) angle_ += 360; }
+        } else if (tool_ == kBrush || tool_ == kEraser || tool_ == kLine || tool_ == kFan || tool_ == kSmoke)
+            brush_ = std::clamp(brush_ * std::pow(1.1f, in.wheel), 0.003f, 0.15f);
+        else size_ = std::clamp(size_ * std::pow(1.08f, in.wheel), 0.04f, 0.8f);
+    }
+
+    // fan / smoke
+    fanOn_ = smokeOn_ = false;
+    if (tool_ == kFan && in.hover && in.down[0]) {
+        const float vx = in.du * (float)gw_ / std::max(1e-3f, a.dt), vy = in.dv * (float)gh_ / std::max(1e-3f, a.dt);
+        const float U = speed_ * (float)gw_, lim = U * 3.0f, l = std::sqrt(vx * vx + vy * vy);
+        const float s = l > lim ? lim / l : 1.0f;
+        fanVX_ = fanVX_ * 0.6f + vx * s * 0.4f; fanVY_ = fanVY_ * 0.6f + vy * s * 0.4f;
+        fanX_ = gx; fanY_ = gy;
+        fanOn_ = std::sqrt(fanVX_ * fanVX_ + fanVY_ * fanVY_) > 0.04f * U;
+    } else if (tool_ == kFan) { fanVX_ = fanVY_ = 0; }
+    if (tool_ == kSmoke && in.hover && in.down[0]) { smokeOn_ = true; smokeX_ = gx; smokeY_ = gy; }
+    if (scriptFan_.frames > 0) {
+        const float t = 1.0f - (float)scriptFan_.frames / (float)scriptFan_.total;
+        fanX_ = (scriptFan_.x0 + (scriptFan_.x1 - scriptFan_.x0) * t) * gw_; fanY_ = (scriptFan_.y0 + (scriptFan_.y1 - scriptFan_.y0) * t) * gh_;
+        const float inv = 1.0f / ((float)scriptFan_.total * (1.0f / 60.0f));
+        fanVX_ = (scriptFan_.x1 - scriptFan_.x0) * gw_ * inv; fanVY_ = (scriptFan_.y1 - scriptFan_.y0) * gh_ * inv;
+        fanOn_ = true;
+        --scriptFan_.frames;
+    }
+
+    // obstacle drawing
+    if (maskTool && in.hover && (in.pressed[0] || in.pressed[1]) && !dragging_) {
+        dragging_ = true;
+        dragErase_ = tool_ == kEraser || in.shift || in.pressed[1];
+        dragLine_ = (tool_ == kBrush || tool_ == kEraser) && in.ctrl;
+        PushUndo();
+        base_ = mask_.m;
+        dragX0_ = lastX_ = gx; dragY0_ = lastY_ = gy;
+        if ((tool_ == kBrush || tool_ == kEraser) && !dragLine_) ApplyShape(tool_, gx, gy, gx, gy, dragErase_);
+    }
+    if (dragging_) {
+        if (in.down[0] || in.down[1]) {
+            if ((tool_ == kBrush || tool_ == kEraser) && !dragLine_) {
+                ApplyShape(tool_, lastX_, lastY_, gx, gy, dragErase_);
+            } else {
+                mask_.m = base_;
+                ApplyShape(dragLine_ ? kLine : tool_, dragX0_, dragY0_, gx, gy, dragErase_);
+            }
+            lastX_ = gx; lastY_ = gy;
+        } else dragging_ = false;
+    }
+}
+
+void WindTunnel::DrawOverlay(const Demos::FrameArgs& a)
+{
+    const Demos::Input& in = a.input;
+    if (!in.hover || !mask_.W) return;
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    const ImVec2 ds = ImGui::GetIO().DisplaySize;
+    const ImVec2 mp(in.u * ds.x, in.v * ds.y);
+    const ImU32 col = IM_COL32(235, 245, 255, 190), shadow = IM_COL32(0, 0, 0, 120);
+    auto poly = [&](const std::vector<float>& p) {
+        std::vector<ImVec2> pts;
+        for (size_t i = 0; i + 1 < p.size(); i += 2) pts.push_back(ImVec2(p[i] / gw_ * ds.x, p[i + 1] / gh_ * ds.y));
+        dl->AddPolyline(pts.data(), (int)pts.size(), shadow, ImDrawFlags_Closed, 3.0f);
+        dl->AddPolyline(pts.data(), (int)pts.size(), col, ImDrawFlags_Closed, 1.5f);
+    };
+    const float gx = in.u * gw_, gy = in.v * gh_;
+    const bool ers = tool_ == kEraser || in.shift || in.down[1];
+    switch (tool_) {
+    case kBrush: case kEraser: case kLine: case kFan: case kSmoke: {
+        float r = brush_ * ds.y;
+        if (tool_ == kFan) r *= 2.2f; else if (tool_ == kSmoke) r *= 1.4f;
+        dl->AddCircle(mp, r, shadow, 40, 3.0f);
+        dl->AddCircle(mp, r, ers ? IM_COL32(255, 120, 120, 220) : col, 40, 1.5f);
+        break;
+    }
+    case kCylinder: { const float r = size_ * ds.y * 0.5f; dl->AddCircle(mp, r, shadow, 48, 3.0f); dl->AddCircle(mp, r, ers ? IM_COL32(255, 120, 120, 220) : col, 48, 1.5f); break; }
+    case kWing: if (!dragging_) poly(WingOutline(gx, gy, size_ * gh_ * 2.5f, aoa_, thick_, camber_)); break;
+    case kCar: if (!dragging_) poly(CarOutline(gx, gy, size_ * gh_ * 2.8f, angle_)); break;
+    case kRect: case kEllipse: if (!dragging_) { dl->AddCircleFilled(mp, 3.0f, col); } break;
+    default: break;
+    }
+    if (probeOn_ && probeValid_ && !dragging_) {
+        char b[96];
+        std::snprintf(b, sizeof b, "|v| %.2f U   Cp %+.2f", probeSpeed_, probeCp_);
+        const ImVec2 p(mp.x + 16, mp.y + 18);
+        dl->AddText(ImVec2(p.x + 1, p.y + 1), IM_COL32(0, 0, 0, 200), b);
+        dl->AddText(p, IM_COL32(235, 245, 255, 230), b);
+    }
+}
+
+// ------------------------------------------------------------------------------------------ frame
+ID3D11ShaderResourceView* WindTunnel::Frame(const Demos::FrameArgs& a)
+{
+    if (!Ready()) return nullptr;
+    if (!EnsureResources(a)) return nullptr;
+    ++frame_;
+    if (palDirty_) { Demos::PaletteTexture(c_.dev, c_.ctx, pal_, palette_, reversed_); palDirty_ = false; }
+    if (presetPending_) { presetPending_ = false; SetPreset(preset_); }
+    ProcessArgs();
+    HandleInput(a);
+    DrawOverlay(a);
+    if (maskDirty_) UploadMask();
+    if (resetPending_) { resetPending_ = false; ResetFlow(); }
+
+    timer_.Begin(c_.ctx);
+    const float dtF = std::clamp(a.dt, 1.0f / 240.0f, 1.0f / 30.0f);
+    frameDtEma_ = frameDtEma_ * 0.95 + dtF * 0.05;
+    if (!a.paused) {
+        const int subs = std::clamp(subs_, 1, 8);
+        const float dtSub = dtF * std::max(0.05f, tscale_) / (float)subs;
+        const int extra = std::min(warm_, 12);
+        warm_ -= extra;
+        for (int i = 0; i < subs + extra; ++i) Step(dtSub, a);
+        const float ips = (float)(iters_ * subs) / dtF;
+        itersPerSec_ = itersPerSec_ <= 0 ? ips : itersPerSec_ * 0.95f + ips * 0.05f;
+        if (pcount_ > 0 && (view_ == kVParts || overlay_)) StepParticles(dtSub * (float)subs);
+    }
+    cbSim_.Update(c_.ctx, MakeSimCB(lastDtSub_));
+    cbDisp_.Update(c_.ctx, MakeDispCB(dtF));
+    Display(a);
+    Readback();
+    timer_.End(c_.ctx);
+    return out_.srv;
+}
+
+} // namespace wt
+
+using WindTunnelDemo = wt::WindTunnel;
+REGISTER_DEMO(1, "windtunnel", WindTunnelDemo);
