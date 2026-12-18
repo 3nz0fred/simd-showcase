@@ -817,8 +817,8 @@ private:
         // Dynamic resolution: when even one sample per pixel is too slow, shrink the internal resolution (and grow it
         // back when there is headroom). Not used for scripted captures.
         if (dynOn_ && !burst_ && ms > 0.01) {
-            if (sppF_ < 1.1f && ms > 20.0) { if (++dynBad_ > 6) { dynRes_ = std::max(0.35f, dynRes_ * std::clamp(std::sqrt(16.0f / (float)ms), 0.6f, 0.95f)); dynBad_ = 0; dynGood_ = 0; } }
-            else if (dynRes_ < 1.0f && ms < 7.0 && sppF_ > 1.5f) { if (++dynGood_ > 90) { dynRes_ = std::min(1.0f, dynRes_ / 0.85f); dynBad_ = 0; dynGood_ = 0; } }
+            if (sppF_ < 1.1f && ms > 13.0) { if (++dynBad_ > 6) { dynRes_ = std::max(0.35f, dynRes_ * std::clamp(std::sqrt(10.5f / (float)ms), 0.6f, 0.95f)); dynBad_ = 0; dynGood_ = 0; } }
+            else if (dynRes_ < 1.0f && ms < 5.0 && sppF_ > 1.5f) { if (++dynGood_ > 90) { dynRes_ = std::min(1.0f, dynRes_ / 0.85f); dynBad_ = 0; dynGood_ = 0; } }
             else { dynBad_ = std::max(0, dynBad_ - 1); }
         } else if (!dynOn_) dynRes_ = 1.0f;
         (void)w; (void)h;
