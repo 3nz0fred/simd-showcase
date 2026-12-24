@@ -27,14 +27,6 @@ namespace fs = std::filesystem;
 namespace {
 constexpr int kTile = 64;
 
-// Must match Palette() in the GPU shader.
-uint32_t Palette(int i)
-{
-    const float t = i * 0.025f;
-    auto ch = [&](float ph) { return (uint32_t)std::lround(255.0f * (0.5f + 0.5f * std::cos(6.2831853f * (t + ph)))); };
-    return ch(0.0f) | (ch(0.15f) << 8) | (ch(0.30f) << 16) | 0xFF000000u;
-}
-
 // Tier priority for "auto" mode, best first.
 const Tier kAutoOrder[] = { Tier::CudaFP64, Tier::HipFP64, Tier::VulkanFP64, Tier::D3D12FP64, Tier::OpenCLFP64, Tier::OpenGLFP64, Tier::D3D11FP64,
                             Tier::CudaFP32, Tier::HipFP32, Tier::VulkanFP32, Tier::D3D12FP32, Tier::OpenCLFP32, Tier::OpenGLFP32, Tier::D3D11FP32,
@@ -104,6 +96,7 @@ bool App::Init(ID3D11Device* dev, ID3D11DeviceContext* ctx, const BadgeFonts& fo
     caps_.fp64[(int)GpuApi::D3D11] = false;
     labResults_.resize(LabTests().size());
     InitHardwareCards();
+    InitFractalOptions();
     vis_.Init(dev, ctx);
     { Demos::Context dc; dc.dev = dev; dc.ctx = ctx; dc.cpu = &cpu_; dc.pool = &pool_; demos_.Init(dc); demos_.RegisterIni(); }
     audio_.Start();
@@ -330,6 +323,7 @@ void App::ApplyArgs(const wchar_t* cmd)
             { L"VULKAN", Tier::VulkanFP32 }, { L"VULKAN-64", Tier::VulkanFP64 }, { L"HIP", Tier::HipFP32 }, { L"HIP-64", Tier::HipFP64 } };
         for (auto& a : aliases) if (v == a.alias) { manualTier_ = a.t; autoTier_ = false; }
     }
+    fxArgs_ = s;   // fractal switches are applied after the ini has loaded (UpdateFractalOptions)
     if (s.find(L"--gpudie") != std::wstring::npos) { gpuCard_.dieView = true; dieArg_ = true; }
     if (const size_t tp = s.find(L"--threads="); tp != std::wstring::npos)
         threads_ = std::clamp(_wtoi(s.c_str() + tp + 10), 1, std::max(1, (int)cpu_.logical.size()));
@@ -625,17 +619,34 @@ void App::StartJob()
         p.maxIter = maxIter_;
     }
     p.unroll = unroll_;
+    // The benchmark always renders the plain default: Mandelbrot, no extras.
+    jobFx_ = benchRunning_ ? FractalSettings{} : fx_;
+    const FractalLook& look = jobFx_.look;
+    const float phase = look.offset + (benchRunning_ ? 0.0f : cyclePhase_);
     // Fingerprint of everything that changes the picture or its timing. Paused: render once per change.
     struct { double cx, cy, scale; int w, h, it, unroll, tier, threads, pin; } k{ p.cx, p.cy, p.scale, p.width, p.height, p.maxIter, p.unroll, (int)t, threads_, pinMode_ };
-    const uint64_t key = ShaderCache::Hash64(&k, offsetof(decltype(k), pin) + sizeof(k.pin)) | 1;
+    struct { double jx, jy; float phase, density, r, g, b; int formula, palette, flags; } fk{
+        jobFx_.jx, jobFx_.jy, phase, look.density, look.interior[0], look.interior[1], look.interior[2], jobFx_.formula, look.palette,
+        (look.reverse ? 1 : 0) | (look.histogram ? 2 : 0) | (look.supersample ? 4 : 0) | (look.smooth ? 8 : 0) };
+    uint64_t key = ShaderCache::Hash64(&k, offsetof(decltype(k), pin) + sizeof(k.pin));
+    key = ShaderCache::Hash64(&fk, offsetof(decltype(fk), flags) + sizeof(fk.flags), key) | 1;
     if (paused_ && !benchRunning_ && key == renderedKey_) return;
     const uint64_t startedKey = benchRunning_ ? 0 : key;   // after a benchmark the user's own view is redrawn
     jobTier_ = t;
+    outW_ = p.width; outH_ = p.height;
+    if (look.supersample) {   // 2x2 samples around each pixel centre
+        p.width *= 2; p.height *= 2; p.scale *= 0.5;
+        p.cx -= p.scale * 0.5; p.cy += p.scale * 0.5;
+    }
+    jobSimple_ = !look.supersample && !look.histogram;
     jobParams_ = p;
+    colors_.Build(look, phase, p.maxIter);
     badge_.Trigger(t);
 
     if (TierGpuApi(t) == GpuApi::D3D11) {
-        if (gpu_.Begin(p.cx, p.cy, p.scale, p.width, p.height, p.maxIter, TierIsFp64Gpu(t))) {
+        // The shader colours straight into the texture unless the CPU has to see the counts first.
+        const uint32_t* lut = jobSimple_ && !look.smooth ? colors_.Lut() : nullptr;
+        if (gpu_.Begin(p.cx, p.cy, p.scale, p.width, p.height, p.maxIter, TierIsFp64Gpu(t), lut)) {
             job_ = Job::Gpu11;
             jobThreads_ = 0;
             renderedKey_ = startedKey;
@@ -659,41 +670,82 @@ void App::StartJob()
 void App::PrepareCpuBuffers(const FractalParams& p)
 {
     const size_t px = (size_t)p.width * p.height;
-    if (iters_.size() != px) { iters_.assign(px, 0); rgba_.assign(px, 0); }
+    if (iters_.size() != px) iters_.assign(px, 0);
+    if (rgba_.size() != (size_t)outW_ * outH_) rgba_.assign((size_t)outW_ * outH_, 0);
     tilesX_ = (p.width + kTile - 1) / kTile;
     tilesY_ = (p.height + kTile - 1) / kTile;
     tileOwner_.assign((size_t)tilesX_ * tilesY_, 0);
-    if (lutIter_ != p.maxIter) {
-        lut_.resize(p.maxIter + 1);
-        for (int i = 0; i < p.maxIter; ++i) lut_[i] = Palette(i);
-        lut_[p.maxIter] = 0xFF000000u;
-        lutIter_ = p.maxIter;
-    }
+    srcCounts_ = nullptr;
+    histWorker_.assign(jobFx_.look.histogram ? (size_t)pool_.Threads() : 0, std::vector<uint64_t>((size_t)p.maxIter + 1, 0));
     iterSum_ = 0;
 }
 
-// D3D12 / CUDA hand back raw counts; colour them on the CPU pool.
+// Histogram of escape counts over the finished image, one per worker.
+void App::StartFractalPost(const uint32_t* counts)
+{
+    srcCounts_ = counts;
+    if (!jobFx_.look.histogram) { StartColorPass(); return; }
+    const FractalParams params = jobParams_;
+    pool_.Start(params.height, [this, params](int y, int worker) {
+        std::vector<uint64_t>& h = histWorker_[(size_t)worker];
+        const size_t row = (size_t)y * params.width;
+        for (int x = 0; x < params.width; ++x)
+            ++h[std::min<uint32_t>(SourceCount(row + x) & 0xFFFFu, (uint32_t)params.maxIter)];
+    });
+    job_ = Job::Histogram;
+}
+
+// Colour the output image from the counts (averaging 2x2 samples when supersampling).
+void App::StartColorPass()
+{
+    if (jobFx_.look.histogram) {
+        std::vector<uint64_t> total((size_t)jobParams_.maxIter + 1, 0);
+        for (const auto& h : histWorker_)
+            for (size_t i = 0; i < total.size(); ++i) total[i] += h[i];
+        colors_.Equalise(total);
+    }
+    const FractalParams params = jobParams_;
+    const int ow = outW_, oh = outH_, tx = (ow + kTile - 1) / kTile, ty = (oh + kTile - 1) / kTile;
+    const bool sumHere = srcCounts_ != nullptr;   // the CPU kernels have already summed their iterations
+    pool_.Start(tx * ty, [this, params, ow, oh, tx, sumHere](int tile, int) {
+        const int x0 = (tile % tx) * kTile, y0 = (tile / tx) * kTile;
+        const int x1 = std::min(x0 + kTile, ow), y1 = std::min(y0 + kTile, oh);
+        const int s = params.width / ow;          // 1, or 2 when supersampling
+        uint64_t sum = 0;
+        auto count = [&](uint32_t v) { return std::min<uint32_t>(v & 0xFFFFu, (uint32_t)params.maxIter); };
+        for (int y = y0; y < y1; ++y) {
+            uint32_t* out = rgba_.data() + (size_t)y * ow;
+            const size_t row = (size_t)y * s * params.width;
+            if (s == 1) {
+                for (int x = x0; x < x1; ++x) {
+                    const uint32_t v = SourceCount(row + x);
+                    sum += count(v);
+                    out[x] = colors_.Color(v);
+                }
+            } else {
+                for (int x = x0; x < x1; ++x) {
+                    const size_t a = row + (size_t)x * 2, b = a + params.width;
+                    uint32_t r = 2, g = 2, bl = 2;
+                    for (const size_t i : { a, a + 1, b, b + 1 }) {
+                        const uint32_t v = SourceCount(i);
+                        sum += count(v);
+                        const uint32_t c = colors_.Color(v);
+                        r += c & 255; g += (c >> 8) & 255; bl += (c >> 16) & 255;
+                    }
+                    out[x] = (r / 4) | ((g / 4) << 8) | ((bl / 4) << 16) | 0xFF000000u;
+                }
+            }
+        }
+        if (sumHere) iterSum_.fetch_add(sum, std::memory_order_relaxed);
+    });
+    job_ = Job::Colorize;
+}
+
+// Other backends hand back raw counts; colour them on the CPU pool.
 void App::StartColorizeJob(const uint32_t* counts)
 {
     PrepareCpuBuffers(jobParams_);
-    const FractalParams params = jobParams_;
-    pool_.Start(tilesX_ * tilesY_, [this, counts, params](int tile, int worker) {
-        const int tx = tile % tilesX_, ty = tile / tilesX_;
-        const int x0 = tx * kTile, y0 = ty * kTile;
-        const int w = std::min(kTile, params.width - x0), h = std::min(kTile, params.height - y0);
-        uint64_t sum = 0;
-        for (int y = y0; y < y0 + h; ++y) {
-            const size_t row = (size_t)y * params.width;
-            for (int x = x0; x < x0 + w; ++x) {
-                const uint32_t c = counts[row + x];
-                sum += c;
-                rgba_[row + x] = lut_[std::min<uint32_t>(c, (uint32_t)params.maxIter)];
-            }
-        }
-        tileOwner_[tile] = (uint16_t)worker;
-        iterSum_.fetch_add(sum, std::memory_order_relaxed);
-    });
-    job_ = Job::Colorize;
+    StartFractalPost(counts);
 }
 
 void App::StartCpuJob(Tier t, const FractalParams& p)
@@ -703,7 +755,8 @@ void App::StartCpuJob(Tier t, const FractalParams& p)
 
     const KernelFn kernel = GetTier(t).kernel;
     const FractalParams params = p;
-    pool_.Start(tilesX_ * tilesY_, [this, kernel, params](int tile, int worker) {
+    const bool inline_ = jobSimple_;
+    pool_.Start(tilesX_ * tilesY_, [this, kernel, params, inline_](int tile, int worker) {
         const int tx = tile % tilesX_, ty = tile / tilesX_;
         const int x0 = tx * kTile, y0 = ty * kTile;
         const int w = std::min(kTile, params.width - x0), h = std::min(kTile, params.height - y0);
@@ -711,10 +764,14 @@ void App::StartCpuJob(Tier t, const FractalParams& p)
         uint64_t sum = 0;
         for (int y = y0; y < y0 + h; ++y) {
             const size_t row = (size_t)y * params.width;
-            for (int x = x0; x < x0 + w; ++x) {
-                const uint16_t it = iters_[row + x];
-                sum += it;
-                rgba_[row + x] = lut_[std::min<int>(it, params.maxIter)];
+            if (inline_) {
+                for (int x = x0; x < x0 + w; ++x) {
+                    const uint16_t it = iters_[row + x];
+                    sum += it;
+                    rgba_[row + x] = colors_.Color(it);
+                }
+            } else {
+                for (int x = x0; x < x0 + w; ++x) sum += iters_[row + x];
             }
         }
         tileOwner_[tile] = (uint16_t)worker;
@@ -723,9 +780,17 @@ void App::StartCpuJob(Tier t, const FractalParams& p)
     job_ = Job::Cpu;
 }
 
+void App::FinishFractalJob()
+{
+    UploadCpuImage();
+    showingGpu_ = false;
+    job_ = Job::Idle;
+    RecordResult(kernelMs_, iterSum_.load());
+}
+
 void App::UploadCpuImage()
 {
-    const int w = jobParams_.width, h = jobParams_.height;
+    const int w = outW_, h = outH_;
     if ((size_t)w * h != rgba_.size()) return;   // buffers belong to a different job: nothing valid to show
     if (w != cpuTexW_ || h != cpuTexH_ || !cpuTex_) {
         // Build the replacement with the finished image as its initial data and only then retire the
@@ -747,6 +812,7 @@ void App::UploadCpuImage()
         cpuTexW_ = w; cpuTexH_ = h;
         shownTileOwner_ = tileOwner_;
         shownTilesX_ = tilesX_; shownTilesY_ = tilesY_;
+        shownComputeW_ = jobParams_.width; shownComputeH_ = jobParams_.height;
         return;
     }
     D3D11_MAPPED_SUBRESOURCE m;
@@ -757,6 +823,7 @@ void App::UploadCpuImage()
     }
     shownTileOwner_ = tileOwner_;
     shownTilesX_ = tilesX_; shownTilesY_ = tilesY_;
+    shownComputeW_ = jobParams_.width; shownComputeH_ = jobParams_.height;
 }
 
 void App::PollJob()
@@ -765,31 +832,31 @@ void App::PollJob()
     if (job_ != watchedJob_) { watchedJob_ = job_; jobSince_ = std::chrono::steady_clock::now(); }
     const bool jobOverdue = job_ != Job::Idle && std::chrono::steady_clock::now() - jobSince_ > std::chrono::seconds(10);
     if (job_ == Job::Cpu && pool_.Done()) {
-        UploadCpuImage();
         lastWorkers_ = pool_.Stats();
-        showingGpu_ = false;
-        job_ = Job::Idle;
-        RecordResult(pool_.LastJobMs(), iterSum_.load());
+        kernelMs_ = pool_.LastJobMs();
+        if (jobSimple_) FinishFractalJob();
+        else StartFractalPost(nullptr);
     } else if (job_ == Job::GpuExt) {
         const uint32_t* counts = nullptr;
         ComputeBackend* be = BackendFor(jobTier_);
         const bool done = be->Poll(extKernelMs_, counts);
-        if (done && counts) StartColorizeJob(counts);
+        if (done && counts) { kernelMs_ = extKernelMs_; lastWorkers_.clear(); StartColorizeJob(counts); }   // the pool only colours
         // A backend that errored (Poll false but no longer busy, or "done" with no data) or hung would
         // otherwise leave job_ stuck and the display frozen: drop that API and carry on with another mode.
         else if (done || !be->Busy() || jobOverdue) GpuJobFailed(TierGpuApi(jobTier_), jobOverdue ? "timed out" : be->Error());
+    } else if (job_ == Job::Histogram && pool_.Done()) {
+        StartColorPass();
     } else if (job_ == Job::Colorize && pool_.Done()) {
-        UploadCpuImage();
-        lastWorkers_.clear();          // the pool only coloured this frame
-        showingGpu_ = false;
-        job_ = Job::Idle;
-        RecordResult(extKernelMs_, iterSum_.load());
+        FinishFractalJob();
     } else if (job_ == Job::Gpu11) {
-        double ms; uint64_t iters;
-        if (gpu_.Poll(ms, iters)) {
-            showingGpu_ = true;
-            job_ = Job::Idle;
-            RecordResult(ms, iters);
+        double ms; uint64_t iters; const uint32_t* counts = nullptr;
+        if (gpu_.Poll(ms, iters, counts)) {
+            if (counts) { kernelMs_ = ms; lastWorkers_.clear(); StartColorizeJob(counts); }
+            else {
+                showingGpu_ = true;
+                job_ = Job::Idle;
+                RecordResult(ms, iters);
+            }
         } else if (jobOverdue) {
             GpuJobFailed(GpuApi::D3D11, "timed out");
         }
@@ -829,7 +896,7 @@ void App::RecordResult(double ms, uint64_t iterations)
     if (validMs) {
         lastMs_ = ms;
         lastGiter_ = (double)iterations / (ms * 1e6);
-        lastMpix_ = (double)jobParams_.width * jobParams_.height / (ms * 1e3);
+        lastMpix_ = (double)outW_ * outH_ / (ms * 1e3);
         history_[histPos_] = (float)lastGiter_;
         histPos_ = (histPos_ + 1) % (int)history_.size();
     }
@@ -963,6 +1030,7 @@ void App::Frame()
         restartForUpdate_ = false;
         if (Updater::InstallAndRestart()) PostQuitMessage(0);   // the new exe is already starting
     }
+    if (ImGui::GetFrameCount() >= 2) UpdateFractalOptions(dt);
     HandleInput(dt);
     UpdateHardwareCards(dt);
     UpdateVisualizer(dt);
@@ -1057,7 +1125,7 @@ void App::DrawBackground()
     if (visMode_ && !benchRunning_) { DrawVisualizerOverlay(); return; }
 
     if (showTiles_ && !IsGpuTier(shownTier_) && shownTilesX_ > 0) {
-        const float tw = winW_ / ((float)cpuTexW_ / kTile), th = winH_ / ((float)cpuTexH_ / kTile);
+        const float tw = winW_ / ((float)shownComputeW_ / kTile), th = winH_ / ((float)shownComputeH_ / kTile);
         const int n = std::max(1, (int)lastWorkers_.size());
         for (int ty = 0; ty < shownTilesY_; ++ty)
             for (int tx = 0; tx < shownTilesX_; ++tx) {

@@ -494,6 +494,9 @@ void App::UiControls()
     int ilpIdx = unroll_ == 4 ? 2 : (unroll_ == 2 ? 1 : 0);
     if (Glass::Segmented("ilp", &ilpIdx, ilp, 3, 0, "Instruction-level parallelism: independent vector chains per loop. One chain is latency-bound; several keep the FMA pipes full by hiding dependency latency.") && !benchRunning_) unroll_ = ilpIdx == 2 ? 4 : (ilpIdx == 1 ? 2 : 1);
 
+    UiFractalOptions(1);
+    UiFractalOptions(2);
+
     Glass::Section("VIEW");
     Glass::ToggleRow("Auto iterations", &autoIter_, true, "Raises the iteration cap as you zoom in, since deeper views need more iterations to resolve detail.");
     Glass::SliderInt("Iterations", &maxIter_, 32, 8000, "%d", true, !autoIter_);

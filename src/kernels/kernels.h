@@ -11,6 +11,10 @@ struct FractalParams {
     int unroll;         // independent vector chains interleaved per loop (1, 2 or 4)
 };
 
+// Fractal mode formulas. Julia iterates z^2 + c from the pixel with a fixed c; the others start at
+// z = 0 with c from the pixel.
+enum FractalFormula { kMandelbrot, kJulia, kBurningShip, kTricorn, kMultibrot3, kMultibrot4, kFormulaCount };
+
 // Computes iteration counts for the rectangle [x0, x0+w) x [y0, y0+h) into
 // `iters`, which is the full image (row stride = params.width).
 using KernelFn = void (*)(const FractalParams& p, int x0, int y0, int w, int h, uint16_t* iters);
