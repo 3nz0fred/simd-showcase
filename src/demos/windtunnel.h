@@ -23,6 +23,8 @@ enum Preset { kPKarman, kPWing, kPCity, kPPorous, kPNozzle, kPPins, kPCar, kPEmp
 constexpr int kInflowCols = 5;     // columns at the left edge that stay fluid (the inflow)
 constexpr int kMaxParticles = 1000000;
 constexpr int kQualityCount = 6;
+constexpr int kMaxLevels = 12;       // multigrid pressure levels (2048 wide needs 9)
+enum Solver { kMultigrid, kGaussSeidel };
 constexpr int kQualityWidth[kQualityCount] = { 256, 512, 768, 1024, 1536, 2048 };
 
 // ---- the obstacle mask (CPU copy; 0..255 coverage, > 127 is solid) -------------------------------
@@ -71,10 +73,14 @@ struct DispCB {
     float cpRange; int cpAvg; float partLife, frameNo;
     float partSigma, partSeed, pad3, pad4;
 };
-static_assert(sizeof(SimCB) % 16 == 0 && sizeof(DispCB) % 16 == 0, "constant buffer layout");
+struct MgCB {
+    int lw, lh, cw, ch;
+    float smoothW, outFine, outCoarse, pad;
+};
+static_assert(sizeof(MgCB) % 16 == 0 && sizeof(SimCB) % 16 == 0 && sizeof(DispCB) % 16 == 0, "constant buffer layout");
 
 enum Kernel {
-    kInitVel, kInitDye, kAdvVel, kMcVel, kCurl, kForce, kDiv, kPressR, kPressB, kProj, kCoef, kRef, kRowStats, kSumStats, kAvgCp,
+    kInitVel, kInitDye, kAdvVel, kMcVel, kCurl, kForce, kDiv, kPressR, kPressB, kProj, kCoef, kCoarsen, kResidual, kRestrict, kProlong, kRef, kRowStats, kSumStats, kAvgCp,
     kAdvDye, kMcDye, kPartInit, kPartStep, kTrail, kDisplay, kKernelCount
 };
 
@@ -106,6 +112,9 @@ private:
     void Step(float dt, const Demos::FrameArgs& a);
     void StepParticles(float dtFrame);
     void Display(const Demos::FrameArgs& a);
+    void SetLevel(int l, float smoothW);
+    void Smooth(int l, int sweeps);
+    void SolvePressure();
     void Readback();
 
     struct Bnd {
@@ -146,6 +155,10 @@ private:
     Demos::Buffer parts_, accum_, stat_, rows_;
     Demos::ConstBuf<SimCB> cbSim_;
     Demos::ConstBuf<DispCB> cbDisp_;
+    // multigrid: level 0 is the simulation grid (prs_, div_, coef_), each further one half as fine
+    struct Level { int w = 0, h = 0; Demos::Tex2D p, rhs, coef, res; Demos::ConstBuf<MgCB> cb; float omega = 0; };
+    Level lv_[kMaxLevels];
+    int levels_ = 0, curLevel_ = 0;
     Demos::GpuTimer timer_;
     struct Readbk { ID3D11Buffer* s = nullptr; bool pending = false; };
     Readbk rb_[3];
@@ -186,6 +199,7 @@ private:
     float sponge_ = 0.08f;                 // outflow damping zone, fraction of the width (0 = off)
     // solver
     int quality_ = 3, subs_ = 2, iters_ = 40;
+    int solver_ = kMultigrid, cycles_ = 1;
     float omega_ = 1.85f;
     bool sharp_ = true, sharpV_ = false;
     bool cpAverage_ = false;

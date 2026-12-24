@@ -13,7 +13,7 @@ namespace {
 constexpr ID3D11ShaderResourceView* kNoSrv = nullptr;
 const char* const kKernelNames[kKernelCount] = {
     "CSInitVel", "CSInitDye", "CSAdvVel", "CSMcVel", "CSCurl", "CSForce", "CSDiv", "CSPressR", "CSPressB", "CSProj",
-    "CSCoef", "CSRef", "CSRowStats", "CSSumStats", "CSAvgCp", "CSAdvDye", "CSMcDye", "CSPartInit", "CSPartStep", "CSTrail", "CSDisplay" };
+    "CSCoef", "CSCoarsen", "CSResidual", "CSRestrict", "CSProlong", "CSRef", "CSRowStats", "CSSumStats", "CSAvgCp", "CSAdvDye", "CSMcDye", "CSPartInit", "CSPartStep", "CSTrail", "CSDisplay" };
 }
 
 const Demos::Info& WindTunnel::GetInfo() const
@@ -64,6 +64,8 @@ void WindTunnel::ReleaseGrid()
     vel_.Release(); dye_.Release();
     velTmp_.Release(); dyeTmp_.Release(); prs_.Release(); div_.Release(); curl_.Release(); maskTex_.Release(); stat_.Release();
     ref_.Release(); cpAvg_.Release(); rows_.Release(); coef_.Release();
+    for (Level& l : lv_) { l.p.Release(); l.rhs.Release(); l.coef.Release(); l.res.Release(); l.cb.Release(); l.omega = 0; }
+    levels_ = 0;
     for (Readbk& r : rb_) { Demos::SafeRelease(r.s); r.pending = false; }
 }
 
@@ -114,6 +116,17 @@ bool WindTunnel::BuildGrid(int w, int h)
               dye_.Create(c_.dev, dw_, dh_, DXGI_FORMAT_R16G16B16A16_FLOAT) && dyeTmp_.Create(c_.dev, dw_, dh_, DXGI_FORMAT_R16G16B16A16_FLOAT) &&
               ref_.Create(c_.dev, 1, 1, DXGI_FORMAT_R32_FLOAT) && cpAvg_.Create(c_.dev, w, h, DXGI_FORMAT_R32_FLOAT) &&
               stat_.Create(c_.dev, 4, 16) && rows_.Create(c_.dev, 16, (UINT)h * 3);
+    // pressure levels, halving (rounding up) until the grid is a handful of cells
+    for (int lw = w, lh = h; ok && levels_ < kMaxLevels; lw = (lw + 1) / 2, lh = (lh + 1) / 2) {
+        Level& l = lv_[levels_];
+        l.w = lw; l.h = lh;
+        ok = l.cb.Create(c_.dev) && l.res.Create(c_.dev, lw, lh, DXGI_FORMAT_R32_FLOAT);
+        if (ok && levels_ > 0)
+            ok = l.p.Create(c_.dev, lw, lh, DXGI_FORMAT_R32_FLOAT) && l.rhs.Create(c_.dev, lw, lh, DXGI_FORMAT_R32_FLOAT) &&
+                 l.coef.Create(c_.dev, lw, lh, DXGI_FORMAT_R32G32B32A32_FLOAT);
+        ++levels_;
+        if (std::min(lw, lh) <= 8) break;
+    }
     if (ok && !parts_.buf) ok = parts_.Create(c_.dev, 16, kMaxParticles);
     if (ok) {
         for (Readbk& r : rb_) {
@@ -155,7 +168,7 @@ void WindTunnel::Run(Kernel k, const Bnd& b, int nx, int ny, int gx, int gy)
     Demos::Bind d;
     d.srv.assign(b.t, b.t + b.nt);
     d.uav.assign(b.u, b.u + b.nu);
-    d.cb = { cbSim_.buf, cbDisp_.buf };
+    d.cb = { cbSim_.buf, cbDisp_.buf, lv_[curLevel_].cb.buf };
     d.samp = { Demos::LinearClamp(c_.dev), sY_ };
     Demos::Dispatch(c_.ctx, cs_[k], d, (UINT)nx, (UINT)ny, 1, (UINT)gx, (UINT)gy, 1);
 }
@@ -238,6 +251,64 @@ DispCB WindTunnel::MakeDispCB(float dtFrame) const
     return d;
 }
 
+// ------------------------------------------------------------------------------------------ pressure
+// Make level l current: the constants of the pressure kernels describe it and the next coarser one.
+void WindTunnel::SetLevel(int l, float smoothW)
+{
+    curLevel_ = l;
+    Level& a = lv_[l];
+    if (a.omega == smoothW) return;   // the constants only change with the relaxation factor
+    a.omega = smoothW;
+    const auto outlet = [](int level) { const float h = (float)(1 << level); return h / (0.5f * h + 0.5f); };
+    const Level& b = lv_[std::min(l + 1, levels_ - 1)];
+    a.cb.Update(c_.ctx, MgCB{ a.w, a.h, b.w, b.h, smoothW, outlet(l), outlet(l + 1), 0.0f });
+}
+
+void WindTunnel::Smooth(int l, int sweeps)
+{
+    Level& a = lv_[l];
+    ID3D11ShaderResourceView* rhs = l ? a.rhs.srv : div_.srv;
+    ID3D11ShaderResourceView* coef = l ? a.coef.srv : coef_.srv;
+    ID3D11UnorderedAccessView* p = l ? a.p.uav : prs_.uav;
+    for (int i = 0; i < sweeps; ++i) {
+        Run(kPressR, Bnd().T(6, rhs).T(12, coef).U(3, p), (a.w + 1) / 2, a.h);
+        Run(kPressB, Bnd().T(6, rhs).T(12, coef).U(3, p), (a.w + 1) / 2, a.h);
+    }
+}
+
+// div_ and the previous step's pressure in, prs_ out.
+void WindTunnel::SolvePressure()
+{
+    if (solver_ == kGaussSeidel) {
+        SetLevel(0, omega_);
+        Smooth(0, iters_);
+        return;
+    }
+    constexpr float kSmoothW = 1.15f;
+    const int last = levels_ - 1;
+    for (int cycle = 0; cycle < cycles_; ++cycle) {
+        for (int l = 0; l < last; ++l) {
+            Level& a = lv_[l];
+            Level& b = lv_[l + 1];
+            SetLevel(l, kSmoothW);
+            Smooth(l, 2);
+            Run(kResidual, Bnd().T(5, l ? a.p.srv : prs_.srv).T(6, l ? a.rhs.srv : div_.srv).T(12, l ? a.coef.srv : coef_.srv).U(2, a.res.uav), a.w, a.h);
+            Run(kRestrict, Bnd().T(6, a.res.srv).U(2, b.rhs.uav), b.w, b.h);
+            b.p.Clear(c_.ctx);
+        }
+        SetLevel(last, kSmoothW);
+        Smooth(last, 30);   // a few dozen cells: just solve it
+        for (int l = last - 1; l >= 0; --l) {
+            Level& a = lv_[l];
+            Level& b = lv_[l + 1];
+            SetLevel(l, kSmoothW);
+            Run(kProlong, Bnd().T(5, b.p.srv).T(12, l ? a.coef.srv : coef_.srv).T(13, b.coef.srv).U(3, l ? a.p.uav : prs_.uav), a.w, a.h);
+            Smooth(l, 2);
+        }
+    }
+    SetLevel(0, kSmoothW);
+}
+
 // ------------------------------------------------------------------------------------------ simulation
 void WindTunnel::ResetFlow()
 {
@@ -264,6 +335,11 @@ void WindTunnel::Step(float dt, const Demos::FrameArgs&)
     lastDtSub_ = dt;
     if (coefDirty_ || coefWrap_ != wrap_) {
         Run(kCoef, Bnd().T(4, maskTex_.srv).U(1, coef_.uav), gw_, gh_);
+        for (int l = 0; l + 1 < levels_; ++l) {
+            SetLevel(l, 1.0f);
+            Run(kCoarsen, Bnd().T(12, l ? lv_[l].coef.srv : coef_.srv).U(1, lv_[l + 1].coef.uav), lv_[l + 1].w, lv_[l + 1].h);
+        }
+        curLevel_ = 0;
         coefDirty_ = false; coefWrap_ = wrap_;
     }
     // 1. advect velocity (semi-Lagrangian, optional MacCormack correction)
@@ -278,13 +354,9 @@ void WindTunnel::Step(float dt, const Demos::FrameArgs&)
     Run(kCurl, Bnd().T(0, vel_.Src().srv).T(4, maskTex_.srv).U(2, curl_.uav), gw_, gh_);
     Run(kForce, Bnd().T(0, vel_.Src().srv).T(2, dye_.Src().srv).T(4, maskTex_.srv).T(6, curl_.srv).U(0, vel_.Dst().uav), gw_ + 1, gh_ + 1);
     vel_.Swap();
-    // 3. pressure projection (red-black SOR, warm started from the previous step)
+    // 3. pressure projection (multigrid or red-black SOR, warm started from the previous step)
     Run(kDiv, Bnd().T(0, vel_.Src().srv).T(4, maskTex_.srv).U(2, div_.uav), gw_, gh_);
-    const int hx = (gw_ + 1) / 2;
-    for (int i = 0; i < iters_; ++i) {
-        Run(kPressR, Bnd().T(6, div_.srv).T(12, coef_.srv).U(3, prs_.uav), hx, gh_);
-        Run(kPressB, Bnd().T(6, div_.srv).T(12, coef_.srv).U(3, prs_.uav), hx, gh_);
-    }
+    SolvePressure();
     Run(kProj, Bnd().T(0, vel_.Src().srv).T(4, maskTex_.srv).T(5, prs_.srv).U(0, vel_.Dst().uav), gw_ + 1, gh_ + 1);
     vel_.Swap();
     // 4. advect dye / smoke
@@ -548,7 +620,7 @@ ID3D11ShaderResourceView* WindTunnel::Frame(const Demos::FrameArgs& a)
             cbSim_.Update(c_.ctx, cb);
             Run(kAvgCp, Bnd().T(4, maskTex_.srv).T(5, prs_.srv).T(10, ref_.srv).U(2, cpAvg_.uav), gw_, gh_);
         }
-        const float ips = (float)(iters_ * subs) / dtF;
+        const float ips = (float)((solver_ == kMultigrid ? cycles_ : iters_) * subs) / dtF;
         itersPerSec_ = itersPerSec_ <= 0 ? ips : itersPerSec_ * 0.95f + ips * 0.05f;
         if (pcount_ > 0 && (view_ == kVParts || overlay_)) StepParticles(dtSub * (float)subs);
     }

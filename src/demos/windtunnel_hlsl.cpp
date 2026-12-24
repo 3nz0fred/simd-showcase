@@ -41,6 +41,13 @@ Texture2D<float>  auxT  : register(t6);      // curl, or divergence, depending o
 Texture2D<float4> palT  : register(t7);
 Texture2D<float4> trailT: register(t8);
 Texture2D<float4> coefT : register(t12);     // pressure stencil: open fraction of the L, R, top, bottom faces
+Texture2D<float4> coefC : register(t13);     // the same, one multigrid level coarser
+
+cbuffer MG : register(b2)
+{
+    int lw, lh, cw, ch;                      // this pressure level and the next coarser one
+    float smoothW, outFine, outCoarse, mgPad;
+};
 StructuredBuffer<uint> accumS : register(t9);
 Texture2D<float>  refT  : register(t10);     // 1x1: inflow pressure, the Cp reference
 Texture2D<float>  avgT  : register(t11);     // time-averaged Cp
@@ -270,26 +277,94 @@ float Drive(float val, float2 p, int comp, int column, int row)
     }
     outDye[q] = a;
 }
-// Red-black Gauss-Seidel with over-relaxation, in place. One thread per cell of one colour.
+// ---- pressure solve: red-black Gauss-Seidel on one level, and the multigrid transfers between levels.
+// The equation at every level is sum(a * (p_neighbour - p)) = rhs; a = 0 closes a face, and a solid
+// cell has none. Beyond the right edge p = 0 (the outlet).
+int LRow(int y) { return periodic ? (y + lh) % lh : clamp(y, 0, lh - 1); }
+// sum(a * p_neighbour) over the open faces
+float Neighbours(int2 q, float4 a)
+{
+    float s = 0;
+    if (a.x > 0.0) s += a.x * presRW[int2(q.x - 1, q.y)];
+    if (a.y > 0.0 && q.x + 1 < lw) s += a.y * presRW[int2(q.x + 1, q.y)];
+    if (a.z > 0.0) s += a.z * presRW[int2(q.x, LRow(q.y - 1))];
+    if (a.w > 0.0) s += a.w * presRW[int2(q.x, LRow(q.y + 1))];
+    return s;
+}
+// One thread per cell of one colour, in place.
 void PressPass(uint3 id, int color)
 {
     int y = id.y;
     int x = id.x * 2 + ((y + color) & 1);
-    if (x >= gridW || y >= gridH) return;
+    if (x >= lw || y >= lh) return;
     int2 q = int2(x, y);
     float4 a = coefT[q];
     float diag = a.x + a.y + a.z + a.w;
     if (diag <= 0.0) { presRW[q] = 0; return; }
-    float s = 0;
-    if (a.x > 0.0) s += a.x * presRW[int2(x - 1, y)];
-    if (a.y > 0.0 && x + 1 < gridW) s += a.y * presRW[int2(x + 1, y)];
-    if (a.z > 0.0) s += a.z * presRW[int2(x, Row(y - 1))];
-    if (a.w > 0.0) s += a.w * presRW[int2(x, Row(y + 1))];
     float c = presRW[q];
-    presRW[q] = c + omega * ((s - auxT[q]) / diag - c);
+    presRW[q] = c + smoothW * ((Neighbours(q, a) - auxT[q]) / diag - c);
 }
 [numthreads(8, 8, 1)] void CSPressR(uint3 id : SV_DispatchThreadID) { PressPass(id, 0); }
 [numthreads(8, 8, 1)] void CSPressB(uint3 id : SV_DispatchThreadID) { PressPass(id, 1); }
+
+[numthreads(8, 8, 1)] void CSResidual(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= (uint)lw || id.y >= (uint)lh) return;
+    int2 q = id.xy;
+    float4 a = coefT[q];
+    float diag = a.x + a.y + a.z + a.w;
+    float s = 0;
+    if (diag > 0.0) {
+        if (a.x > 0.0) s += a.x * presT[int2(q.x - 1, q.y)];
+        if (a.y > 0.0 && q.x + 1 < lw) s += a.y * presT[int2(q.x + 1, q.y)];
+        if (a.z > 0.0) s += a.z * presT[int2(q.x, LRow(q.y - 1))];
+        if (a.w > 0.0) s += a.w * presT[int2(q.x, LRow(q.y + 1))];
+        s = auxT[q] - (s - diag * presT[q]);
+    }
+    outF[q] = s;
+}
+// Coarse right-hand side: the residuals of the (up to four) cells it covers, added up.
+[numthreads(8, 8, 1)] void CSRestrict(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= (uint)cw || id.y >= (uint)ch) return;
+    int2 f = id.xy * 2;
+    float s = 0;
+    [unroll] for (int j = 0; j < 2; ++j) [unroll] for (int i = 0; i < 2; ++i) {
+        int2 p = f + int2(i, j);
+        if (p.x < lw && p.y < lh) s += auxT[p];
+    }
+    outF[id.xy] = s;
+}
+// Coarse stencil: each face is the mean of the two fine faces it is made of, so thin walls stay partly closed.
+[numthreads(8, 8, 1)] void CSCoarsen(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= (uint)cw || id.y >= (uint)ch) return;
+    int2 f0 = id.xy * 2;
+    int2 f1 = min(f0 + 1, int2(lw - 1, lh - 1));
+    float4 a00 = coefT[f0], a10 = coefT[int2(f1.x, f0.y)], a01 = coefT[int2(f0.x, f1.y)], a11 = coefT[f1];
+    float4 a = 0.5 * float4(a00.x + a01.x, a10.y + a11.y, a00.z + a10.z, a01.w + a11.w);
+    if ((int)id.x == cw - 1) a.y *= outCoarse / outFine;   // the outlet stays where it is as the cells grow
+    outDye[id.xy] = a;
+}
+// Add the coarse correction back, bilinearly between the coarse cells that hold fluid. Dispatched on the fine grid.
+[numthreads(8, 8, 1)] void CSProlong(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= (uint)lw || id.y >= (uint)lh) return;
+    int2 q = id.xy;
+    if (dot(coefT[q], 1.0) <= 0.0) return;
+    int2 base = q >> 1;
+    int2 dir = int2((q.x & 1) ? 1 : -1, (q.y & 1) ? 1 : -1);
+    float s = 0, ws = 0;
+    [unroll] for (int j = 0; j < 2; ++j) [unroll] for (int i = 0; i < 2; ++i) {
+        int2 p = base + int2(i, j) * dir;
+        p.x = clamp(p.x, 0, cw - 1);
+        p.y = periodic ? (p.y + ch) % ch : clamp(p.y, 0, ch - 1);
+        float w = (i ? 0.25 : 0.75) * (j ? 0.25 : 0.75);
+        if (dot(coefC[p], 1.0) <= 0.0) continue;
+        s += w * presT[p]; ws += w;
+    }
+    if (ws > 0.0) presRW[q] += s / ws;
+}
 
 [numthreads(8, 8, 1)] void CSProj(uint3 id : SV_DispatchThreadID)
 {
