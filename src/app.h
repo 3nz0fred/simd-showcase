@@ -60,6 +60,7 @@ private:
     void UiFractalOptions(int pane);                  // 0 Quick, 1 Main, 2 Look, 3 Engine
     void SetFractalFormula(int formula);              // also moves to that formula's home view
     void ResetFractalView();
+    void ApplyFractalPreset(int index);
     void FractalMouse();                              // right button: the Julia constant
     void InitFractalOptions();
     void UpdateFractalOptions(float dt);              // command-line switches, palette cycling

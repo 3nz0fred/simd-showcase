@@ -56,6 +56,26 @@ const Home kHome[kFormulaCount] = {
     { -0.743643887037151, 0.131825904205330, 3.5, 0 },   // the bench's own start: Auto zoom dives from here
     { 0.0, 0.0, 3.4, 2.4 }, { -0.45, 0.5, 3.3, 2.3 }, { -0.3, 0.0, 3.8, 3.6 }, { 0.0, 0.0, 3.0, 2.8 }, { -0.15, 0.0, 3.0, 2.5 } };
 
+// Locations and looks. span is the width of the view; palette is an index into FractalPaletteName.
+struct Preset {
+    const char* name; int formula; double jx, jy, cx, cy, span;
+    int palette; float density, offset; bool smooth, histogram;
+};
+const Preset kPresets[] = {
+    { "Classic set",     kMandelbrot,  0, 0,                  -0.70,         0.0,       3.6,    0, 1.0f, 0.00f, false, false },
+    { "Seahorse valley", kMandelbrot,  0, 0,                  -0.7475,       0.1075,    0.016,  4, 1.0f, 0.00f, true,  false },
+    { "Elephant valley", kMandelbrot,  0, 0,                   0.2825,       0.01,      0.028,  3, 1.0f, 0.10f, true,  false },
+    { "Triple spiral",   kMandelbrot,  0, 0,                  -0.088,        0.654,     0.026,  2, 1.0f, 0.00f, true,  false },
+    { "Mini Mandelbrot", kMandelbrot,  0, 0,                  -1.766,        0.0,       0.11,   6, 0.7f, 0.00f, true,  true  },
+    { "Douady rabbit",   kJulia,      -0.123,     0.745,       0.0,          0.0,       3.4,    9, 1.0f, 0.00f, true,  false },
+    { "Dendrite",        kJulia,       0.0,       1.0,         0.0,          0.0,       3.4,    4, 1.6f, 0.00f, true,  false },
+    { "Siegel disc",     kJulia,      -0.390541, -0.586788,    0.0,          0.0,       3.4,    1, 1.0f, 0.00f, true,  false },
+    { "Ship armada",     kBurningShip, 0, 0,                  -1.772,        0.030,     0.13,   5, 0.8f, 0.00f, true,  false },
+    { "Tricorn neon",    kTricorn,     0, 0,                  -0.30,         0.0,       6.0,    7, 1.4f, 0.00f, true,  false },
+    { "Three-fold",      kMultibrot3,  0, 0,                   0.0,          0.0,       4.8,    8, 1.2f, 0.00f, true,  false },
+};
+constexpr int kPresetCount = (int)(sizeof(kPresets) / sizeof(kPresets[0]));
+
 // A small Mandelbrot set to pick the Julia constant on: c inside it gives a connected set.
 bool JuliaPad(double* jx, double* jy)
 {
@@ -198,6 +218,22 @@ void App::ResetFractalView()
     span_ = std::min(8.0, std::max(h.w, h.h / aspect));
 }
 
+void App::ApplyFractalPreset(int index)
+{
+    const Preset& p = kPresets[std::clamp(index, 0, kPresetCount - 1)];
+    FractalLook& l = fx_.look;
+    fx_.formula = p.formula;
+    if (p.formula == kJulia) { fx_.jx = p.jx; fx_.jy = p.jy; }
+    l.palette = p.palette; l.density = p.density; l.offset = p.offset;
+    l.smooth = p.smooth; l.histogram = p.histogram; l.reverse = false;
+    l.interior[0] = l.interior[1] = l.interior[2] = 0;
+    cx_ = p.cx; cy_ = p.cy; span_ = p.span;
+    autoZoom_ = false;
+    autoIter_ = true;
+    cyclePhase_ = 0;
+    ImGui::MarkIniSettingsDirty();
+}
+
 void App::SetFractalFormula(int formula)
 {
     if (formula == fx_.formula) return;
@@ -243,6 +279,12 @@ void App::UpdateFractalOptions(float dt)
             if (sscanf_s(v.c_str(), "%lf,%lf", &x, &y) == 2) { fx_.jx = std::clamp(x, -2.0, 2.0); fx_.jy = std::clamp(y, -2.0, 2.0); }
         }
         if (fx_.formula != kMandelbrot) { autoZoom_ = false; ResetFractalView(); }   // also for a formula saved in the ini
+        if (const std::string v = Arg(cmd, L"--preset="); !v.empty()) {   // number or (part of a) name; later switches override it
+            if (std::isdigit((unsigned char)v[0])) ApplyFractalPreset(std::atoi(v.c_str()));
+            else
+                for (int i = 0; i < kPresetCount; ++i)
+                    if (Squash(kPresets[i].name).find(Squash(v.c_str())) != std::string::npos) { ApplyFractalPreset(i); break; }
+        }
         if (const std::string v = Arg(cmd, L"--palette="); !v.empty()) {
             if (std::isdigit((unsigned char)v[0])) l.palette = std::clamp(std::atoi(v.c_str()), 0, kFractalPalettes - 1);
             else
@@ -276,6 +318,12 @@ void App::UiFractalOptions(int pane)
     if (pane == 0 || pane == 1) {
         Glass::Section("FORMULA");
         if (const int f = FormulaPicker(fx_.formula); f >= 0) SetFractalFormula(f);
+        Glass::Section("PRESETS");
+        const float gap = Glass::Em() * 0.35f, w = (ImGui::GetContentRegionAvail().x - gap) / 2;
+        for (int i = 0; i < kPresetCount; ++i) {
+            if (i % 2) ImGui::SameLine(0, gap);
+            if (Glass::Button(kPresets[i].name, false, w)) ApplyFractalPreset(i);
+        }
     }
     if (pane == 1) {
         if (fx_.formula == kJulia) {
