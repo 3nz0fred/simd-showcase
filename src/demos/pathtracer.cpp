@@ -512,7 +512,7 @@ public:
                 Glass::Tip("Clear the selection (also: click empty space).");
             } else {
                 ImGui::PushTextWrapPos(0);
-                Glass::Secondary("Click an object to edit it. Alt+click to focus.");
+                Glass::Secondary("Click an object in the view to edit its material. Alt+click sets the focus distance.");
                 ImGui::PopTextWrapPos();
             }
         } else if (pane == Glass::kMain) {

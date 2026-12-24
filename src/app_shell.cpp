@@ -269,7 +269,7 @@ void App::UiRail()
     divider();
     if (item("Bench", Icon::Bench, sheet_ == Sheet::Bench, Glass::kOrange, "Benchmark: every supported mode on a fixed scene, ranked against scalar code (B).")) ToggleSheet(Sheet::Bench);
     if (item("Labs", Icon::Labs, sheet_ == Sheet::Labs, Glass::kPink, "Extensions Lab (L) and Low-Precision Lab (Q).")) ToggleSheet(Sheet::Labs);
-    if (item("Info", Icon::Info, sheet_ == Sheet::Info, Glass::kGreen, "CPU features, badges, this machine's hardware cards, About and credits.")) ToggleSheet(Sheet::Info);
+    if (item("Info", Icon::Info, sheet_ == Sheet::Info, Glass::kGreen, "CPU features, badges, this machine's hardware cards, and About: version, build, credits and system info.")) ToggleSheet(Sheet::Info);
 
     const float bottom = winH_ - l.m * 2 - pad * 2 - h * 2 - pad * 0.5f;
     if (bottom > ImGui::GetCursorPosY()) ImGui::SetCursorPosY(bottom);

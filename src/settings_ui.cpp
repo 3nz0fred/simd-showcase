@@ -241,15 +241,19 @@ void App::UiSettingsBody(int tab)
             if (Glass::Segmented("cardStyle", &s, styles, 2, em * 10)) { gpuCard_.dieView = s == 1; dirty = true; }
         }
         Glass::Section("PANELS");
-        if (Glass::ToggleRow("Pin the feature wall", &pinWall_, true, "Keeps the CPU feature wall on screen as a floating card.")) { noWall_ = false; dirty = true; }
+        if (Glass::ToggleRow("Pin the feature wall", &pinWall_, true, "Feature wall: every CPU instruction-set extension this machine supports, and which ones the current mode uses. Pinning keeps it on screen as a floating card.")) { noWall_ = false; dirty = true; }
         {
             const float bw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
             if (Glass::Button("Benchmark", false, bw)) OpenSheet(Sheet::Bench);
+            Glass::Tip("Runs every supported mode on a fixed scene and ranks them against scalar code (B).");
             ImGui::SameLine();
             if (Glass::Button("Badge gallery", false, bw)) OpenSheet(Sheet::Info, 1);
+            Glass::Tip("Gallery of a badge per mode. Click a supported one to engage it.");
             if (Glass::Button("Extensions Lab", false, bw)) OpenSheet(Sheet::Labs, 0);
+            Glass::Tip("Extensions Lab: oddball extensions doing the job they were designed for, against portable C++ (L).");
             ImGui::SameLine();
             if (Glass::Button("Low-Precision Lab", false, bw)) OpenSheet(Sheet::Labs, 1);
+            Glass::Tip("Tensor-core matrix multiplies from TF32 down to FP4, and how deep each GPU fractal precision can zoom (Q).");
         }
 
         Glass::Section("KEYBOARD");
