@@ -59,6 +59,8 @@ void CSTone(uint3 id : SV_DispatchThreadID)
     float3 c = (m + g) * exposure;
     c *= 1.0 / (1.0 + 0.5 * dot(c, float3(0.2126, 0.7152, 0.0722)));   // compress cores so discs and tails survive
     float lum = dot(c, float3(0.2126, 0.7152, 0.0722));
+    // Lift the faint end (tails, stream stars): x^-0.25 below the knee, nothing above it, so cores are unchanged.
+    c *= pow(clamp(lum / 0.5, 0.02, 1.0), -0.25);
     float3 t = 1.0 - exp(-c);
     t = lerp(t, (1.0 - exp(-lum)).xxx, smoothstep(0.8, 3.0, lum) * 0.3);
 
@@ -76,7 +78,7 @@ void CSTone(uint3 id : SV_DispatchThreadID)
         b += neb1.rgb * smoothstep(0.38, 0.85, n1) * 0.55 + neb2.rgb * smoothstep(0.45, 0.9, n2) * 0.4;
     }
     float3 col = 1.0 - (1.0 - b) * (1.0 - t);
-    col *= 1.0 - 0.35 * smoothstep(0.45, 0.85, rr);
+    col *= 1.0 - 0.25 * smoothstep(0.45, 0.85, rr);
     col = pow(max(col, 0), 0.85);
     if (split && abs((float)id.x + 0.5 - 0.5 * W) < 1.0) col = lerp(col, float3(0.55, 0.65, 1.0), 0.6);
     col += (h21(float2(id.xy) * 1.37 + 0.5) - 0.5) / 255.0;   // dither
