@@ -30,11 +30,11 @@ constexpr float kKpc = 5.0f, kMyr = 30.0f, kBaseDt = 0.010f;
 struct SimCB { uint32_t N, M; float dt, eps2; uint32_t quant, nCores, p0, p1; uint32_t cores[4]; float haloV2[4]; float haloRc2[4]; float haloRt2[4]; };
 struct StatCB { uint32_t M, N, S, stride; };
 struct SplatCB {
-    float vp[16]; uint32_t N, accW, x0, vw; uint32_t vh, mode; float sigma, bright; float speedScale, massRef; uint32_t nGal; float shiftX; float galT[4];
+    float vp[16]; uint32_t N, accW, x0, vw; uint32_t vh, mode; float sigma, bright; float speedScale, massRef; uint32_t nGal; float shiftX; float shiftY, pad0[3]; float galT[4];
 };
 struct ResCB { uint32_t W, H, mode; float decay; float fix, densK, q0, q1; };
 struct BlurCB { uint32_t dw, dh; float dx, dy; float tx, ty, u0, u1; };
-struct ToneCB { uint32_t W, H, bg, split; float exposure, glow, yaw, gmix; float neb1[4]; float neb2[4]; };
+struct ToneCB { uint32_t W, H, bg, split; float exposure, glow, yaw, gmix; float neb1[4]; float neb2[4]; float centre[2], pad1[2]; };
 
 constexpr int kMassiveChoices[5] = { 1024, 2048, 4096, 8192, 16384 };
 
@@ -114,8 +114,9 @@ public:
         if (want != xc_.G()) SwitchApi(want);
         clock_ += a.dt;
         const int W = std::max(64, (int)(a.width * res_)), H = std::max(64, (int)(a.height * res_));
+        const bool moved = UpdateCentre(a, W, H);
         // Paused: no GPU work unless a setting or the canvas just changed (or a new scenario is on its way).
-        if (a.paused && !a.refresh && out_.w == W && out_.h == H && !palDirty_ && !regenPending_ && !reupload_ &&
+        if (a.paused && !a.refresh && !moved && out_.w == W && out_.h == H && !palDirty_ && !regenPending_ && !reupload_ &&
             !genBusy_.load() && !genDone_.load())
             return out_.Srv();
         if (!xc_.Begin()) return out_.Srv();   // device lost: the next frame runs on D3D11
@@ -255,7 +256,7 @@ public:
             const ImU32 col[2] = { IM_COL32(62, 224, 255, 255), IM_COL32(255, 62, 157, 255) };
             for (int k = 0; k < 2; ++k) {
                 const ImVec2 ts = ImGui::CalcTextSize(l[k]);
-                const float cx = k == 0 ? (safe.x0 + ds.x * 0.5f) * 0.5f : ds.x * 0.75f, y = std::min(safe.y1, ds.y) - em * 2.0f;
+                const float cx = k == 0 ? (safe.x0 + ds.x * 0.5f) * 0.5f : (ds.x * 0.5f + std::min(safe.x1, ds.x)) * 0.5f, y = std::min(safe.y1, ds.y) - em * 2.0f;
                 dl->AddRectFilled(ImVec2(cx - ts.x * 0.5f - em * 0.8f, y - em * 0.2f), ImVec2(cx + ts.x * 0.5f + em * 0.8f, y + ts.y + em * 0.2f), IM_COL32(11, 13, 26, 180), em);
                 dl->AddText(ImVec2(cx - ts.x * 0.5f, y), col[k], l[k]);
             }
@@ -572,7 +573,10 @@ private:
             else camDist_ = std::clamp(camDist_ * std::exp(-in.wheel * 0.12f), 0.4f, 80.0f);
         }
         if (autoFrame_ && haveCom_ && rmsR_ > 0) {
-            const float want = std::clamp((scenario_ == GalaxyIC::Cluster ? 2.8f : kFrameK * rmsR_) * zoomMul_ * (cmpActive_ ? 1.8f : 1.0f), 0.8f, 60.0f);
+            // The Toomre encounters get more room: their tails reach far beyond the bodies that set the radius.
+            const bool toomre = scenario_ == GalaxyIC::Antennae || scenario_ == GalaxyIC::Mice;
+            const float open = std::clamp((float)a.height / std::max(1.0f, std::min(a.safe.x1 - a.safe.x0, a.safe.y1 - a.safe.y0)), 1.0f, 1.6f);
+            const float want = std::clamp((scenario_ == GalaxyIC::Cluster ? 2.8f : (toomre ? kFrameK * 1.85f : kFrameK) * rmsR_) * open * zoomMul_ * (cmpActive_ ? 1.8f : 1.0f), 0.8f, 60.0f);
             camDist_ += (want - camDist_) * (1.0f - std::exp(-a.dt * 2.5f));
         }
         if (touched) lastTouch_ = clock_;
@@ -615,12 +619,24 @@ private:
     }
 
     // ------------------------------------------------------------------ rendering
-    // In compare mode the left panel hides part of the left half: slide that universe into the visible part.
-    static float PanelWidth(const Demos::FrameArgs& a) { return std::min(std::max(0.0f, a.safe.x0), a.width * 0.45f); }
-    float CompareShift(const Demos::FrameArgs& a, int W) const
+    // The UI covers part of the window: slide the view so the system sits in the middle of the open part (in
+    // compare mode, each universe in the open part of its half). Offsets are in render pixels; they glide when
+    // a panel opens or closes, and jump while paused. Returns true when they changed.
+    bool UpdateCentre(const Demos::FrameArgs& a, int W, int H)
     {
-        const float k = (float)W / std::max(1, a.width), panel = PanelWidth(a) * k;
-        return (panel + W * 0.5f) * 0.5f - W * 0.25f;
+        const float kx = (float)W / std::max(1, a.width), ky = (float)H / std::max(1, a.height);
+        const float x0 = std::clamp(a.safe.x0 * kx, 0.0f, W * 0.45f), x1 = std::clamp(a.safe.x1 * kx, W * 0.55f, (float)W);
+        const float y0 = std::clamp(a.safe.y0 * ky, 0.0f, H * 0.3f), y1 = std::clamp(a.safe.y1 * ky, H * 0.7f, (float)H);
+        const bool cmp = compare_;
+        const float want[3] = { (cmp ? (x0 + W * 0.5f) * 0.5f - W * 0.25f : (x0 + x1 - W) * 0.5f), (cmp ? (W * 0.5f + x1) * 0.5f - W * 0.75f : 0.0f), (y0 + y1 - H) * 0.5f };
+        const float k = a.paused || !centred_ ? 1.0f : 1.0f - std::exp(-a.dt * 8.0f);
+        bool moved = false;
+        for (int i = 0; i < 3; ++i) {
+            const float d = (want[i] - shift_[i]) * k;
+            if (std::fabs(d) > 0.05f) { shift_[i] += d; moved = true; }
+        }
+        centred_ = true;
+        return moved;
     }
     void Render(const Demos::FrameArgs& a, bool cmp, int W, int H)
     {
@@ -635,7 +651,7 @@ private:
             cb.N = (uint32_t)ic_.N; cb.accW = (uint32_t)W; cb.x0 = (uint32_t)x0; cb.vw = (uint32_t)vw; cb.vh = (uint32_t)H;
             cb.mode = (uint32_t)colorMode_ | (scenario_ == GalaxyIC::Cluster ? 4u : 0u); cb.sigma = sigma; cb.bright = bright;
             cb.speedScale = 1.6f; cb.massRef = ic_.massRef; cb.nGal = (uint32_t)ic_.nGal;
-            if (cmp && u == 0) cb.shiftX = CompareShift(a, W);
+            cb.shiftX = shift_[cmp ? u : 0]; cb.shiftY = shift_[2];
             for (int g = 0; g < 4; ++g) cb.galT[g] = ic_.galT[g];
             xc_.Run(kSplat_, { uni_[u].pos, uni_[u].vel, Pal() }, { accum_ }, &cb, sizeof cb, ((UINT)ic_.N + 255) / 256);
         }
@@ -663,6 +679,7 @@ private:
         tc.exposure = exposure_; tc.glow = glow_ * 0.7f; tc.yaw = yaw_; tc.gmix = 0.2f;
         float c1[3], c2[3]; Demos::PaletteColor(palette_, reversed_ ? 0.75f : 0.25f, c1); Demos::PaletteColor(palette_, reversed_ ? 0.25f : 0.8f, c2);
         for (int i = 0; i < 3; ++i) { tc.neb1[i] = c1[i] * 0.22f; tc.neb2[i] = c2[i] * 0.22f; }
+        tc.centre[0] = 0.5f + shift_[0] / W; tc.centre[1] = 0.5f + shift_[2] / H;
         xc_.Run(kTone_, { hdr_[cur_], g1_, g2_ }, { out_ }, &tc, sizeof tc, (W + 7) / 8, (H + 7) / 8, 1, { lin });
     }
 
@@ -768,6 +785,8 @@ private:
     float yaw_ = 0.6f, pitch_ = 0.75f, camDist_ = 8.5f, tgt_[3] = {}, comTarget_[3] = {}, pitchT_ = NAN;
     double lastTouch_ = -10;
     bool panned_ = false;
+    float shift_[3] = {};   // view centre offset: x (left or only view), x (right view), y
+    bool centred_ = false;
 
     // settings
     int scenario_ = 0, massIdx_ = 2, tracers_ = 500000, subs_ = 2, precision_ = 0, palette_ = 0, colorMode_ = 0, bg_ = 1, follow_ = 0;

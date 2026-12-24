@@ -32,6 +32,7 @@ cbuffer ToneCB : register(b0) {
     uint W; uint H; uint bg; uint split;
     float exposure; float glowAmt; float yaw; float gmix;
     float4 neb1; float4 neb2;
+    float2 centre; float2 pad1;
 };
 SRV(Texture2D<float4>, hdrT, 0);
 SRV(Texture2D<float4>, g1T, 1);
@@ -62,7 +63,7 @@ void CSTone(uint3 id : SV_DispatchThreadID)
     t = lerp(t, (1.0 - exp(-lum)).xxx, smoothstep(0.8, 3.0, lum) * 0.3);
 
     float2 buv = uv; if (split) buv.x = frac(uv.x * 2.0);
-    float rr = length(buv - 0.5);
+    float rr = length(buv - (split ? float2(0.5, 0.5) : centre));
     float3 b = 0;
     if (bg >= 1) {
         b = float3(0.043, 0.051, 0.102) * (0.8 + 0.55 * (1.0 - smoothstep(0.0, 0.8, rr)));

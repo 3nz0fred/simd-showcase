@@ -4,6 +4,7 @@ cbuffer SplatCB : register(b0) {
     uint N; uint accW; uint x0; uint vw;
     uint vh; uint mode; float sigma; float bright;
     float speedScale; float massRef; uint nGal; float shiftX;
+    float shiftY; float3 pad0;
     float4 galT;
 };
 SRV(StructuredBuffer<float4>, pos, 0);
@@ -25,7 +26,7 @@ void CSSplat(uint3 id : SV_DispatchThreadID)
     float cw = dot(r3, P); if (cw < 0.05) return;
     float2 ndc = float2(dot(r0, P), dot(r1, P)) / cw;
     float2 px = float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5) * float2(vw, vh);
-    px.x += shiftX;
+    px += float2(shiftX, shiftY);   // centre of the view in the part of the window the UI leaves open
     if (px.x < -4 || px.y < -4 || px.x > (float)vw + 4 || px.y > (float)vh + 4) return;
     float sp = length(v.xyz);
     float3 col; float b = bright; float sz = sigma;
