@@ -1,7 +1,7 @@
-SRV(StructuredBuffer<float>, Ain, 0);
+SRV(StructuredBuffer<real_t>, Ain, 0);
 SRV(StructuredBuffer<float>, dZ, 1);
 UAV(RWStructuredBuffer<float>, Gp, 0);
-groupshared float sA[16][17];
+groupshared real_t sA[16][17];
 groupshared float sD[16][17];
 
 [numthreads(16, 16, 1)]
@@ -17,7 +17,7 @@ void CSWGrad(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
             uint b = b0 + tid.y, k = gid.y * 16u + tid.x;
             float v = 0;
             if (b < be) { if (k < K) v = Ain[b * K + k]; else if (k == K) v = 1.0; }
-            sA[tid.y][tid.x] = v;
+            sA[tid.y][tid.x] = (real_t)v;
             uint jj = gid.x * 16u + tid.x;
             sD[tid.y][tid.x] = (b < be && jj < N) ? dZ[b * N + jj] : 0.0;
         }

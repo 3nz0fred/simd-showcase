@@ -33,6 +33,7 @@ void CSCompose(uint3 id : SV_DispatchThreadID)
     float3 col = lerp(float3(0.085, 0.095, 0.2), float3(0.035, 0.04, 0.085), saturate(length(q * float2(0.9, 1.1)) * 1.1));
     col += float3(0.5, 0.6, 1.0) * 0.012 * (0.5 + 0.5 * sin(p.x * 0.07) * sin(p.y * 0.07));   // faint dot grid
     float3 glow = 0;
+    {   // (its own scope: the loop below declares i again)
     for (uint i = 0; i < npanel; i++) {
         float4 r = rect[i];
         float2 c = (r.xy + r.zw) * 0.5, h = (r.zw - r.xy) * 0.5;
@@ -40,6 +41,7 @@ void CSCompose(uint3 id : SV_DispatchThreadID)
         float d = sdRound(p, c, h, 10.0);
         float3 ac = (s == 0 || s == 3 || s == 5) ? float3(0.24, 0.88, 1.0) : ((s == 1 || s == 4) ? float3(1.0, 0.24, 0.62) : float3(0.54, 0.49, 1.0));
         glow += ac * exp(-max(d, 0.0) / (0.035 * win.y)) * glowp.x;
+    }
     }
     col += glow;
     for (uint i = 0; i < npanel; i++) {

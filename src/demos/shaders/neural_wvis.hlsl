@@ -1,4 +1,4 @@
-SRV(StructuredBuffer<float>, Wp, 0);
+SRV(StructuredBuffer<real_t>, Wp, 0);
 UAV(RWTexture2D<float4>, tex, 0);
 
 [numthreads(8, 8, 1)]

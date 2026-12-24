@@ -15,9 +15,11 @@
 #include <vector>
 
 #include <wincodec.h>
+#include <DirectXPackedVector.h>
 
 #include "demo.h"
 #include "demo_gpu.h"
+#include "demo_gpu12.h"
 #include "demo_ui.h"
 #include "neural_cpu.h"
 #include "demo_shaders.h"
@@ -44,7 +46,7 @@ struct GParams {
     uint32_t lvl[16] = {};
     float vv[4] = {};
 };
-enum : uint32_t { F_RELU = 1, F_QA = 2, F_QG = 4, F_QW = 8, F_MASTER = 16, F_MASK = 32, F_EVAL = 64 };
+enum : uint32_t { F_RELU = 1, F_QA = 2, F_QG = 4, F_QW = 8, F_MASTER = 16, F_MASK = 32, F_EVAL = 64, F_OUT32 = 128 };
 
 struct CompP {
     float win[2]; float exposure, errScale;
@@ -134,52 +136,41 @@ std::vector<float> MakeInit(const NetCfg& c, const Layout& l, uint32_t seed)
 
 // ------------------------------------------------------------------------------------- GPU plumbing
 struct Kernels {
-    ID3D11ComputeShader *gen = nullptr, *fwd = nullptr, *bwd = nullptr, *wgrad = nullptr, *loss = nullptr, *eval = nullptr,
-                        *reduce = nullptr, *hash = nullptr, *adam = nullptr, *wvis = nullptr, *target = nullptr, *compose = nullptr;
+    Demos::XKernel gen, fwd, bwd, wgrad, loss, eval, reduce, hash, adam, wvis, target, compose;
+    Demos::XKernel gen16, fwd16, bwd16, wgrad16, adam16, wvis16;   // D3D12 native FP16 builds
     void Release() {
-        for (ID3D11ComputeShader** p : { &gen, &fwd, &bwd, &wgrad, &loss, &eval, &reduce, &hash, &adam, &wvis, &target, &compose }) Demos::SafeRelease(*p);
+        for (Demos::XKernel* k : { &gen, &fwd, &bwd, &wgrad, &loss, &eval, &reduce, &hash, &adam, &wvis, &target, &compose,
+                                   &gen16, &fwd16, &bwd16, &wgrad16, &adam16, &wvis16 }) Demos::XShaders::Release(*k);
     }
 };
 
 struct Env {
     ID3D11Device* dev = nullptr;
     ID3D11DeviceContext* ctx = nullptr;
-    Demos::ConstBuf<GParams>* cb = nullptr;
+    Demos::XCompute* x = nullptr;
     const Kernels* k = nullptr;
-    ID3D11ShaderResourceView* tgt = nullptr;
+    Demos::XRef tgt;
 };
 
-void Run(Env& e, ID3D11ComputeShader* cs, const GParams& p, std::initializer_list<ID3D11ShaderResourceView*> srv,
-         std::initializer_list<ID3D11UnorderedAccessView*> uav, UINT gx, UINT gy = 1, UINT gz = 1)
+void Run(Env& e, const Demos::XKernel& k, const GParams& p, std::initializer_list<Demos::XRef> srv,
+         std::initializer_list<Demos::XRef> uav, UINT gx, UINT gy = 1, UINT gz = 1)
 {
-    if (!cs) return;
-    e.cb->Update(e.ctx, p);
-    ID3D11ShaderResourceView* s[8] = {}; ID3D11UnorderedAccessView* u[8] = {};
-    UINT ns = 0, nu = 0;
-    for (auto* x : srv) s[ns++] = x;
-    for (auto* x : uav) u[nu++] = x;
-    e.ctx->CSSetShader(cs, nullptr, 0);
-    e.ctx->CSSetConstantBuffers(0, 1, &e.cb->buf);
-    e.ctx->CSSetShaderResources(0, ns, s);
-    e.ctx->CSSetUnorderedAccessViews(0, nu, u, nullptr);
-    e.ctx->Dispatch(gx, gy, gz);
-    ID3D11ShaderResourceView* ns8[8] = {}; ID3D11UnorderedAccessView* nu8[8] = {};
-    e.ctx->CSSetShaderResources(0, ns, ns8);
-    e.ctx->CSSetUnorderedAccessViews(0, nu, nu8, nullptr);
+    e.x->Run(k, srv, uav, &p, sizeof p, gx, gy, gz);
 }
 
 UINT Div(UINT a, UINT b) { return (a + b - 1) / b; }
 
-// Blocking read of a GPU buffer (verification only).
-bool ReadBuffer(Env& e, ID3D11Buffer* src, size_t bytes, void* dst)
+// Blocking read of a GPU buffer (verification and format changes only). D3D12: not while recording.
+bool ReadBuffer(Env& e, const Demos::XBuf& src, size_t bytes, void* dst)
 {
+    if (e.x->D3D12()) return e.x->G()->ReadNow(*const_cast<Demos::Res12*>(&src.b), dst, bytes);
     D3D11_BUFFER_DESC d = {};
-    src->GetDesc(&d);
+    src.a.buf->GetDesc(&d);
     D3D11_BUFFER_DESC sd = d;
     sd.Usage = D3D11_USAGE_STAGING; sd.BindFlags = 0; sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
     ID3D11Buffer* st = nullptr;
     if (FAILED(e.dev->CreateBuffer(&sd, nullptr, &st))) return false;
-    e.ctx->CopyResource(st, src);
+    e.ctx->CopyResource(st, src.a.buf);
     D3D11_MAPPED_SUBRESOURCE m;
     bool ok = false;
     if (SUCCEEDED(e.ctx->Map(st, 0, D3D11_MAP_READ, 0, &m))) { std::memcpy(dst, m.pData, std::min<size_t>(bytes, d.ByteWidth)); e.ctx->Unmap(st, 0); ok = true; }
@@ -190,19 +181,23 @@ bool ReadBuffer(Env& e, ID3D11Buffer* src, size_t bytes, void* dst)
 // Small ring of staging buffers: results arrive two or three frames later and never stall the frame.
 struct Readback {
     ID3D11Buffer* st[3] = {};
+    Demos::Readback12 r12;
     int wr = 0, issued = 0;
     UINT bytes = 0;
-    bool Create(ID3D11Device* dev, ID3D11Buffer* like)
+    bool Create(Demos::XCompute& x, ID3D11Device* dev, const Demos::XBuf& like)
     {
-        D3D11_BUFFER_DESC d; like->GetDesc(&d);
+        bytes = like.stride * like.count;
+        if (x.D3D12()) return x.G()->CreateReadback(r12, bytes);
+        D3D11_BUFFER_DESC d; like.a.buf->GetDesc(&d);
         d.Usage = D3D11_USAGE_STAGING; d.BindFlags = 0; d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        bytes = d.ByteWidth;
         for (auto& s : st) if (FAILED(dev->CreateBuffer(&d, nullptr, &s))) return false;
         return true;
     }
-    void Release() { for (auto& s : st) Demos::SafeRelease(s); wr = issued = 0; }
-    bool Poll(ID3D11DeviceContext* ctx, void* out)
+    // The D3D12 readback buffers are only ever read on the CPU, so dropping the references is enough.
+    void Release() { for (auto& s : st) Demos::SafeRelease(s); r12 = {}; wr = issued = 0; }
+    bool Poll(Demos::XCompute& x, ID3D11DeviceContext* ctx, void* out)
     {
+        if (x.D3D12()) return x.G()->Poll(r12, out);
         if (issued < 3 || !st[wr]) return false;
         D3D11_MAPPED_SUBRESOURCE m;
         if (ctx->Map(st[wr], 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m) != S_OK) return false;
@@ -210,7 +205,12 @@ struct Readback {
         ctx->Unmap(st[wr], 0);
         return true;
     }
-    void Issue(ID3D11DeviceContext* ctx, ID3D11Buffer* src) { if (!st[wr]) return; ctx->CopyResource(st[wr], src); wr = (wr + 1) % 3; ++issued; }
+    void Issue(Demos::XCompute& x, ID3D11DeviceContext* ctx, Demos::XBuf& src)
+    {
+        if (x.D3D12()) { x.G()->Copy(r12, src.b, 0, 0, bytes); x.G()->Issue(r12); return; }
+        if (!st[wr]) return;
+        ctx->CopyResource(st[wr], src.a.buf); wr = (wr + 1) % 3; ++issued;
+    }
 };
 
 // ----------------------------------------------------------------------------------------- the network
@@ -218,49 +218,81 @@ class GpuNet {
 public:
     NetCfg cfg;
     Layout lay;
-    Demos::Buffer P, Pq, M, V, Gp, GH, X0, O, DZ[2], IDX, E, St;
-    Demos::Buffer A[6];
-    Demos::Tex2D recon;
+    Demos::XBuf P, Pq, M, V, Gp, GH, X0, O, DZ[2], IDX, E, St;
+    Demos::XBuf A[6];
+    Demos::XTex recon;
     Readback rb;
     float stats[8] = {};
     int64_t step = 0;
     bool ok = false;
+    bool half = false;   // Pq, X0 and A[] hold real 16-bit floats (D3D12 only)
 
-    bool Create(ID3D11Device* dev, const NetCfg& c, uint32_t bcap)
+    bool Create(Demos::XCompute& x, ID3D11Device* dev, const NetCfg& c, uint32_t bcap, bool fp16)
     {
         Release();
-        cfg = c; lay = MakeLayout(c); bcap_ = bcap;
+        x_ = &x;
+        cfg = c; lay = MakeLayout(c); bcap_ = bcap; half = fp16;
         const UINT w = (UINT)c.width, f0 = lay.F0;
-        bool g = P.Create(dev, 4, lay.npTot) && Pq.Create(dev, 4, lay.npTot) && M.Create(dev, 4, lay.npTot) && V.Create(dev, 4, lay.npTot) &&
-                 Gp.Create(dev, 4, lay.npMlp * kSplits) && GH.Create(dev, 4, std::max(1u, lay.npHash)) &&
-                 X0.Create(dev, 4, bcap * f0) && O.Create(dev, 4, bcap * 3) && IDX.Create(dev, 4, bcap) &&
-                 E.Create(dev, 4, std::max<UINT>(bcap, (UINT)(c.res * c.res))) && St.Create(dev, 4, 8) &&
-                 DZ[0].Create(dev, 4, bcap * std::max<UINT>(3, std::max(w, f0))) && DZ[1].Create(dev, 4, bcap * std::max<UINT>(3, std::max(w, f0)));
-        for (int l = 0; g && l < c.depth; ++l) g = A[l].Create(dev, 4, bcap * w);
-        if (g) g = recon.Create(dev, c.res, c.res, DXGI_FORMAT_R16G16B16A16_FLOAT);
-        if (g) g = rb.Create(dev, St.buf);
-        if (g) { const float z[8] = {}; (void)z; }
+        bool g = x.Create(P, 4, lay.npTot) && x.Create(M, 4, lay.npTot) && x.Create(V, 4, lay.npTot) &&
+                 x.Create(Gp, 4, lay.npMlp * kSplits) && x.Create(GH, 4, std::max(1u, lay.npHash)) &&
+                 x.Create(O, 4, bcap * 3) && x.Create(IDX, 4, bcap) &&
+                 x.Create(E, 4, std::max<UINT>(bcap, (UINT)(c.res * c.res))) && x.Create(St, 4, 8) &&
+                 x.Create(DZ[0], 4, bcap * std::max<UINT>(3, std::max(w, f0))) && x.Create(DZ[1], 4, bcap * std::max<UINT>(3, std::max(w, f0)));
+        if (g) g = CreateNumbers();
+        if (g) g = x.Create(recon, c.res, c.res, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        if (g) g = rb.Create(x, dev, St);
         ok = g;
         if (!ok) Release();
         return ok;
     }
+    // Everything whose element size follows the number format.
+    bool CreateNumbers()
+    {
+        const UINT sz = half ? 2 : 4;
+        bool g = x_->Create(Pq, sz, lay.npTot) && x_->Create(X0, sz, bcap_ * lay.F0);
+        for (int l = 0; g && l < cfg.depth; ++l) g = x_->Create(A[l], sz, bcap_ * (UINT)cfg.width);
+        return g;
+    }
+    void UploadPq(const std::vector<float>& pq)
+    {
+        if (!half) { x_->Upload(Pq, pq.data()); return; }
+        std::vector<uint16_t> h(pq.size());
+        for (size_t i = 0; i < pq.size(); ++i) h[i] = DirectX::PackedVector::XMConvertFloatToHalf(pq[i]);
+        x_->Upload(Pq, h.data());
+    }
+    // Switches a trained network between 16-bit and 32-bit storage, keeping its weights and optimiser state.
+    bool Reformat(Env& e, bool fp16, const Prec& pr)
+    {
+        std::vector<float> p(lay.npTot);
+        if (!ReadBuffer(e, P, p.size() * 4, p.data())) return false;
+        half = fp16;
+        if (!CreateNumbers()) return false;
+        if (pr.mode && pr.qw) for (float& v : p) v = QuantCpu(v, pr.mode);
+        if (!x_->Begin()) return false;
+        UploadPq(p);
+        x_->End();
+        return true;
+    }
     void Release()
     {
-        for (Demos::Buffer* b : { &P, &Pq, &M, &V, &Gp, &GH, &X0, &O, &DZ[0], &DZ[1], &IDX, &E, &St }) b->Release();
-        for (auto& a : A) a.Release();
-        recon.Release(); rb.Release(); ok = false; step = 0;
+        if (x_) {
+            for (Demos::XBuf* b : { &P, &Pq, &M, &V, &Gp, &GH, &X0, &O, &DZ[0], &DZ[1], &IDX, &E, &St }) x_->Release(*b);
+            for (auto& a : A) x_->Release(a);
+            x_->Release(recon);
+        }
+        rb.Release(); ok = false; step = 0;
     }
 
-    void Upload(ID3D11DeviceContext* ctx, const std::vector<float>& init, const Prec& pr)
+    void Upload(const std::vector<float>& init, const Prec& pr)   // D3D12: inside Begin() / End()
     {
         std::vector<float> p = init, pq = init;
         if (pr.mode && pr.qw) { for (size_t i = 0; i < init.size(); ++i) pq[i] = QuantCpu(init[i], pr.mode); if (!pr.master) p = pq; }
-        ctx->UpdateSubresource(P.buf, 0, nullptr, p.data(), 0, 0);
-        ctx->UpdateSubresource(Pq.buf, 0, nullptr, pq.data(), 0, 0);
-        std::vector<float> z(init.size(), 0.0f);
-        ctx->UpdateSubresource(M.buf, 0, nullptr, z.data(), 0, 0);
-        ctx->UpdateSubresource(V.buf, 0, nullptr, z.data(), 0, 0);
-        ctx->UpdateSubresource(GH.buf, 0, nullptr, z.data(), 0, 0);
+        x_->Upload(P, p.data());
+        UploadPq(pq);
+        std::vector<float> z(std::max<size_t>(init.size(), GH.count), 0.0f);
+        x_->Upload(M, z.data());
+        x_->Upload(V, z.data());
+        x_->Upload(GH, z.data());
         step = 0;
     }
 
@@ -280,15 +312,14 @@ public:
     void Forward(Env& e, GParams p, uint32_t B)
     {
         p.B = B;
-        GParams g = p;
-        Run(e, e.k->gen, g, { nullptr, Pq.srv }, { X0.uav, IDX.uav }, Div(B, 64));
+        Run(e, half ? e.k->gen16 : e.k->gen, p, { nullptr, Pq }, { X0, IDX }, Div(B, 64));
         for (int l = 0; l < lay.nl; ++l) {
             GParams q = p;
             q.K = (uint32_t)lay.K[l]; q.N = (uint32_t)lay.N[l]; q.pOff = lay.off[l];
             q.flags = (p.flags & (F_QA)) | (l < cfg.depth ? F_RELU : 0);
-            ID3D11ShaderResourceView* in = l == 0 ? X0.srv : A[l - 1].srv;
-            ID3D11UnorderedAccessView* out = l == cfg.depth ? O.uav : A[l].uav;
-            Run(e, e.k->fwd, q, { in, Pq.srv }, { out }, Div(B, 64), Div(q.N, 16));
+            const Demos::XBuf& in = l == 0 ? X0 : A[l - 1];
+            if (half && l == cfg.depth) { q.flags |= F_OUT32; Run(e, e.k->fwd16, q, { in, Pq }, { nullptr, O }, Div(B, 64), Div(q.N, 16)); }
+            else Run(e, half ? e.k->fwd16 : e.k->fwd, q, { in, Pq }, { l == cfg.depth ? O : A[l] }, Div(B, 64), Div(q.N, 16));
         }
     }
 
@@ -296,23 +327,21 @@ public:
     void Backward(Env& e, GParams p, uint32_t B, bool wantLoss)
     {
         p.B = B;
-        Run(e, e.k->loss, p, { O.srv, IDX.srv, e.tgt }, { DZ[0].uav, E.uav }, Div(B, 64));
-        if (wantLoss) { GParams r = p; r.slot = 0; Run(e, e.k->reduce, r, { E.srv }, { St.uav }, 1); }
+        Run(e, e.k->loss, p, { O, IDX, e.tgt }, { DZ[0], E }, Div(B, 64));
+        if (wantLoss) { GParams r = p; r.slot = 0; Run(e, e.k->reduce, r, { E }, { St }, 1); }
         int cur = 0;
         for (int l = lay.nl - 1; l >= 0; --l) {
             GParams q = p;
             q.K = (uint32_t)lay.K[l]; q.N = (uint32_t)lay.N[l]; q.pOff = lay.off[l];
-            ID3D11ShaderResourceView* in = l == 0 ? X0.srv : A[l - 1].srv;
-            Run(e, e.k->wgrad, q, { in, DZ[cur].srv }, { Gp.uav }, Div(q.N, 16), Div(q.K + 1, 16), kSplits);
+            Run(e, half ? e.k->wgrad16 : e.k->wgrad, q, { l == 0 ? X0 : A[l - 1], DZ[cur] }, { Gp }, Div(q.N, 16), Div(q.K + 1, 16), kSplits);
             if (l > 0) {
                 q.flags = (p.flags & F_QG) | F_MASK;
-                Run(e, e.k->bwd, q, { DZ[cur].srv, Pq.srv, A[l - 1].srv }, { DZ[cur ^ 1].uav }, Div(B, 64), Div(q.K, 16));
+                Run(e, half ? e.k->bwd16 : e.k->bwd, q, { DZ[cur], Pq, A[l - 1] }, { DZ[cur ^ 1] }, Div(B, 64), Div(q.K, 16));
                 cur ^= 1;
             } else if (cfg.model == 1) {
                 q.flags = (p.flags & F_QG);
-                Run(e, e.k->bwd, q, { DZ[cur].srv, Pq.srv, X0.srv }, { DZ[cur ^ 1].uav }, Div(B, 64), Div(q.K, 16));
-                GParams h = p;
-                Run(e, e.k->hash, h, { DZ[cur ^ 1].srv, IDX.srv }, { GH.uav }, Div(B * (uint32_t)cfg.hashL, 64));
+                Run(e, half ? e.k->bwd16 : e.k->bwd, q, { DZ[cur], Pq, X0 }, { DZ[cur ^ 1] }, Div(B, 64), Div(q.K, 16));
+                Run(e, e.k->hash, p, { DZ[cur ^ 1], IDX }, { GH }, Div(B * (uint32_t)cfg.hashL, 64));
             }
         }
     }
@@ -328,7 +357,7 @@ public:
         p.lr = lr * std::sqrt(c2) / c1;
         p.invB = 1.0f / (float)batch;
         const UINT groups = Div(lay.npTot, 256);
-        Run(e, e.k->adam, p, { Gp.srv }, { P.uav, Pq.uav, M.uav, V.uav, GH.uav }, std::min<UINT>(groups, 1024), Div(groups, 1024));
+        Run(e, half ? e.k->adam16 : e.k->adam, p, { Gp }, { P, Pq, M, V, GH }, std::min<UINT>(groups, 1024), Div(groups, 1024));
     }
 
     // Renders the full image into `recon` and the MSE into stats[1].
@@ -342,16 +371,17 @@ public:
             const uint32_t B = std::min(bcap_, npx - c0);
             Forward(e, p, B);
             GParams q = p; q.B = B;
-            Run(e, e.k->eval, q, { O.srv, IDX.srv, e.tgt }, { recon.uav, E.uav }, Div(B, 64));
+            Run(e, e.k->eval, q, { O, IDX, e.tgt }, { recon, E }, Div(B, 64));
         }
         GParams r = p; r.B = npx; r.slot = 1;
-        Run(e, e.k->reduce, r, { E.srv }, { St.uav }, 1);
-        rb.Issue(e.ctx, St.buf);
+        Run(e, e.k->reduce, r, { E }, { St }, 1);
+        rb.Issue(*e.x, e.ctx, St);
     }
 
-    void PollStats(ID3D11DeviceContext* ctx) { float s[8]; if (rb.Poll(ctx, s)) std::memcpy(stats, s, sizeof s); }
+    void PollStats(ID3D11DeviceContext* ctx) { float s[8]; if (ok && rb.Poll(*x_, ctx, s)) std::memcpy(stats, s, sizeof s); }
 
 private:
+    Demos::XCompute* x_ = nullptr;
     uint32_t bcap_ = kBcap;
 };
 
@@ -479,20 +509,27 @@ public:
         return i;
     }
 
+    bool WantsGpu12() const override { return true; }
+
     void Init(const Demos::Context& c) override
     {
         c_ = c;
-        cb_.Create(c.dev); timer_.Create(c.dev);
-        struct Src { const char* name; const char* entry; ID3D11ComputeShader** out; };
+        xc_.Init(c);
+        timer_.Create(c.dev);
+        const bool fp16 = c.gpu12 && c.gpu12->Caps().fp16;
+        struct Src { const char* name; const char* entry; Demos::XKernel* out; Demos::XKernel* half; };
         const Src srcs[] = {
-            { "gen", "CSGen", &k_.gen }, { "fwd", "CSFwd", &k_.fwd }, { "bwddata", "CSBwdData", &k_.bwd }, { "wgrad", "CSWGrad", &k_.wgrad },
-            { "loss", "CSLoss", &k_.loss }, { "eval", "CSEval", &k_.eval }, { "reduce", "CSReduce", &k_.reduce }, { "hashbwd", "CSHashBwd", &k_.hash },
-            { "adam", "CSAdam", &k_.adam }, { "wvis", "CSWVis", &k_.wvis }, { "target", "CSTarget", &k_.target }, { "compose", "CSCompose", &k_.compose },
+            { "target", "CSTarget", &k_.target, nullptr },   // first: both APIs take the picture from D3D11
+            { "gen", "CSGen", &k_.gen, &k_.gen16 }, { "fwd", "CSFwd", &k_.fwd, &k_.fwd16 }, { "bwddata", "CSBwdData", &k_.bwd, &k_.bwd16 },
+            { "wgrad", "CSWGrad", &k_.wgrad, &k_.wgrad16 }, { "loss", "CSLoss", &k_.loss, nullptr }, { "eval", "CSEval", &k_.eval, nullptr },
+            { "reduce", "CSReduce", &k_.reduce, nullptr }, { "hashbwd", "CSHashBwd", &k_.hash, nullptr },
+            { "adam", "CSAdam", &k_.adam, &k_.adam16 }, { "wvis", "CSWVis", &k_.wvis, &k_.wvis16 }, { "compose", "CSCompose", &k_.compose, nullptr },
         };
         for (const Src& s : srcs) {
-            auto a = std::make_unique<Demos::AsyncShaders>();
-            const std::string prog = std::string("neural_") + s.name;
-            a->Start(c.dev, Demos::Shaders::Source(prog.c_str()), prog + ".hlsl", { { s.entry, s.out } });
+            auto a = std::make_unique<Demos::XShaders>();
+            std::vector<Demos::XShaders::Entry> entries{ { s.entry, s.out } };
+            if (s.half && fp16) entries.push_back({ s.entry, s.half, "fp16" });
+            a->Start(c.dev, c.gpu12, std::string("neural_") + s.name, std::move(entries));
             shaders_.push_back(std::move(a));
         }
         cpuOk_ = NeuralCpu::CpuHasAvx2Fma();
@@ -500,38 +537,77 @@ public:
     void Shutdown() override
     {
         for (auto& s : shaders_) s->Join();
-        netA_.Release(); netB_.Release(); k_.Release();
-        target_.Release(); userTex_.Release(); wvis_.Release(); out_.Release(); cpuImg_.Release(); pal_.Release();
-        Demos::SafeRelease(compBuf_);
-        cb_.Release(); timer_.Release();
+        log_.Flush("neural", Demos::ApiName(xc_.G()));
+        ReleaseResources(); k_.Release();
+        userTex_.Release(); cpuImg_.Release(); target_.Release(); pal_.Release();
+        xc_.Shutdown();
+        timer_.Release();
     }
     bool Ready() const override
     {
-        for (const auto& s : shaders_) if (!s->Ready()) return false;
+        if (shaders_.empty()) return false;
+        if (Want12()) {
+            bool done = true, ok = true;
+            for (const auto& s : shaders_) { done = done && s->Done12(); ok = ok && s->Ready12(); }
+            if (!done) return false;
+            if (ok) return shaders_[0]->Ready11() && !gpuFail_;
+        }
+        for (const auto& s : shaders_) if (!s->Ready11()) return false;
         return !gpuFail_;
     }
     const char* Status() const override
     {
-        for (const auto& s : shaders_) if (s->Failed()) return "Shader compile failed";
+        for (const auto& s : shaders_) if (s->Failed11()) return "Shader compile failed";
         return gpuFail_ ? fail_.c_str() : "Compiling shaders...";
     }
+
+    bool Want12() const { return api_ == 1 && engine_ == 0 && c_.gpu12 && !c_.gpu12->Lost(); }
+    void ReleaseResources()
+    {
+        netA_.Release(); netB_.Release();
+        xc_.Release(out_); xc_.Release(wvis_); xc_.Release(tgt12_); xc_.Release(pal12_);
+    }
+    void SwitchApi(Demos::Gpu12* g)
+    {
+        log_.Flush("neural", Demos::ApiName(xc_.G()));
+        ReleaseResources();          // on the API that made them
+        xc_.Use(g);
+        needTarget_ = needNet_ = palDirty_ = true;
+        verifyPending_ = true;       // the capsule reports the kernels that are running
+    }
+    // Native FP16 needs the D3D12 build and rounded weights and activations; everything else is emulated in FP32.
+    bool HalfFor(const Prec& p) const { return xc_.D3D12() && xc_.G()->Caps().fp16 && p.mode == 1 && p.qw && p.qa; }
 
     // ------------------------------------------------------------------------------------- frame
     ID3D11ShaderResourceView* Frame(const Demos::FrameArgs& a) override
     {
         if (!Ready()) return nullptr;
-        winW_ = std::max(64, std::min(a.width, 3840)); winH_ = std::max(64, std::min(a.height, 2160));
-        if (!out_.tex || out_.w != winW_ || out_.h != winH_) {
-            if (!out_.Create(c_.dev, winW_, winH_, DXGI_FORMAT_R16G16B16A16_FLOAT)) { fail_ = "output texture"; gpuFail_ = true; return nullptr; }
-        }
-        if (palDirty_) { Demos::PaletteTexture(c_.dev, c_.ctx, pal_, palette_, reversed_); palDirty_ = false; }
-        if (!wvis_.tex && !wvis_.Create(c_.dev, 128, 40, DXGI_FORMAT_R8G8B8A8_UNORM)) { fail_ = "weights texture"; gpuFail_ = true; return nullptr; }
+        bool want12 = Want12();
+        for (const auto& s : shaders_) want12 = want12 && s->Ready12();
+        if ((want12 ? c_.gpu12 : nullptr) != xc_.G()) SwitchApi(want12 ? c_.gpu12 : nullptr);
 
-        Env e; e.dev = c_.dev; e.ctx = c_.ctx; e.cb = &cb_; e.k = &k_;
-        if (needTarget_ && !MakeTarget(e)) { gpuFail_ = true; return nullptr; }
-        e.tgt = target_.srv;
-        if (needNet_ && !MakeNets(e)) { fail_ = "network buffers"; gpuFail_ = true; return nullptr; }
+        winW_ = std::max(64, std::min(a.width, 3840)); winH_ = std::max(64, std::min(a.height, 2160));
+        const auto failed = [&](const char* what) -> ID3D11ShaderResourceView* {
+            if (xc_.D3D12()) { api_ = 0; return nullptr; }   // fall back to D3D11 on the next frame
+            fail_ = what; gpuFail_ = true; return nullptr;
+        };
+        if (out_.w != winW_ || out_.h != winH_) {
+            if (!xc_.Create(out_, winW_, winH_, DXGI_FORMAT_R16G16B16A16_FLOAT)) return failed("output texture");
+        }
+        if (palDirty_) { MakePalette(); palDirty_ = false; }
+        if (!wvis_.w && !xc_.Create(wvis_, 128, 40, DXGI_FORMAT_R8G8B8A8_UNORM)) return failed("weights texture");
+
+        Env e; e.dev = c_.dev; e.ctx = c_.ctx; e.x = &xc_; e.k = &k_;
+        e.tgt.srv = target_.srv; e.tgt.r = &tgt12_.b;
+        if (needTarget_ && !MakeTarget(e)) return failed("target picture");
+        e.tgt.srv = target_.srv;
+        if (needNet_ && !MakeNets(e)) return failed("network buffers");
+        if (engine_ == 0) {   // the number format can change under a trained network
+            if (netA_.ok && netA_.half != HalfFor(PrecFor(0)) && !netA_.Reformat(e, HalfFor(PrecFor(0)), PrecFor(0))) return failed("weights");
+            if (netB_.ok && netB_.half != HalfFor(PrecFor(1)) && !netB_.Reformat(e, HalfFor(PrecFor(1)), PrecFor(1))) return failed("weights");
+        }
         if (verifyPending_ && !a.paused) RunVerify(e);
+        if (!xc_.Begin()) return out_.Srv();   // device lost: the next frame runs on D3D11
 
         const double dt = std::max(1e-4, (double)a.dt);
         if (!a.paused) {
@@ -545,7 +621,21 @@ public:
         if (netB_.ok) netB_.PollStats(c_.ctx);
         UpdateSplit(a);
         Compose(a);
-        return out_.srv;
+        xc_.End();
+        return out_.Srv();
+    }
+
+    void MakePalette()
+    {
+        if (!xc_.D3D12()) { Demos::PaletteTexture(c_.dev, c_.ctx, pal_, palette_, reversed_); return; }
+        uint32_t px[256];
+        for (int x = 0; x < 256; ++x) {
+            float c[3]; Demos::PaletteColor(palette_, (reversed_ ? 255 - x : x) / 255.0f, c);
+            const auto u8 = [](float v) { return (uint32_t)std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f); };
+            px[x] = u8(c[0]) | (u8(c[1]) << 8) | (u8(c[2]) << 16) | 0xFF000000u;
+        }
+        if (!pal12_.w && !xc_.Create(pal12_, 256, 1, DXGI_FORMAT_R8G8B8A8_UNORM)) return;
+        if (xc_.Begin()) { xc_.UploadTexture(pal12_, px, sizeof(px)); xc_.End(); }
     }
 
     // ---------------------------------------------------------------------------------- targets
@@ -573,8 +663,21 @@ public:
             }
         }
         GParams p; p.res = (uint32_t)res_; p.model = (uint32_t)mode;
-        Run(e, k_.target, p, { mode == 3 ? userTex_.srv : nullptr }, { target_.uav }, Div((UINT)res_, 8), Div((UINT)res_, 8));
+        {
+            Demos::XCompute x11; x11.Init(c_);   // always D3D11, so both APIs train on identical texels
+            Demos::XRef src, dst; src.srv = mode == 3 ? userTex_.srv : nullptr; dst.uav = target_.uav;
+            x11.Run(k_.target, { src }, { dst }, &p, sizeof p, Div((UINT)res_, 8), Div((UINT)res_, 8));
+            x11.Shutdown();
+        }
         tgtCpuValid_ = false;
+        if (xc_.D3D12()) {
+            if (!FetchTarget(e)) return false;
+            std::vector<float> rgba((size_t)res_ * res_ * 4, 1.0f);
+            for (size_t i = 0; i < (size_t)res_ * res_; ++i) for (int k = 0; k < 3; ++k) rgba[i * 4 + k] = tgtCpu_[i * 3 + k];
+            if (!xc_.Create(tgt12_, res_, res_, DXGI_FORMAT_R32G32B32A32_FLOAT) || !xc_.Begin()) return false;
+            xc_.UploadTexture(tgt12_, rgba.data(), (UINT)res_ * 16);
+            xc_.End();
+        }
         needNet_ = true; cpuSetup_ = false;
         if (firstTarget_) { firstTarget_ = false; verifyPending_ = true; }
         return true;
@@ -623,12 +726,14 @@ public:
         const Layout lay = MakeLayout(c);
         initVec_ = MakeInit(c, lay, seed_);
         if (engine_ == 0) {
-            if (!netA_.Create(c_.dev, c, kBcap)) return false;
-            netA_.Upload(c_.ctx, initVec_, PrecFor(0));
+            if (!netA_.Create(xc_, c_.dev, c, kBcap, HalfFor(PrecFor(0)))) return false;
             if (RaceOn()) {
-                if (!netB_.Create(c_.dev, c, kBcap)) return false;
-                netB_.Upload(c_.ctx, initVec_, PrecFor(1));
+                if (!netB_.Create(xc_, c_.dev, c, kBcap, HalfFor(PrecFor(1)))) return false;
             } else netB_.Release();
+            if (!xc_.Begin()) return false;
+            netA_.Upload(initVec_, PrecFor(0));
+            if (netB_.ok) netB_.Upload(initVec_, PrecFor(1));
+            xc_.End();
         } else { netA_.Release(); netB_.Release(); }
         cpuSetup_ = false;
         step_ = 0; histA_.clear(); histB_.clear();
@@ -661,7 +766,7 @@ public:
         n = std::max(0, n);
         const uint32_t batch = (uint32_t)batch_;
         const auto subT0 = Clock::now();
-        timer_.Begin(c_.ctx);
+        xc_.TimerBegin(0, timer_);
         for (int i = 0; i < n; ++i) {
             const uint32_t seed = Hash32((uint32_t)step_ * 2654435761u + runSeed_);
             const float lr = LrAt(step_);
@@ -672,12 +777,14 @@ public:
         }
         netA_.Eval(e, PrecFor(0));
         if (RaceOn() && netB_.ok) netB_.Eval(e, PrecFor(1));
-        timer_.End(c_.ctx);
+        xc_.TimerEnd(0, timer_);
+        const double gpuMs = xc_.TimerMs(0, timer_);
+        if (n > 0) log_.Add(gpuMs / n);   // per optimiser step (includes this frame's share of the evaluation)
         if (pretrain_ >= 0 && pretrain_ - step_ <= 0) { training_ = false; pretrain_ = -1; }
         // adapt steps/frame so the frame stays smooth: aim for ~9 ms of GPU work
         const double subMs = MsSince(subT0);
-        if (autoSpf_ && n > 0 && pretrain_ < 0 && timer_.Ms() > 0.01) {
-            const double ms = std::max(timer_.Ms(), subMs);
+        if (autoSpf_ && n > 0 && pretrain_ < 0 && gpuMs > 0.01) {
+            const double ms = std::max(gpuMs, subMs);
             const double ratio = std::clamp(9.0 / ms, 0.7, 1.35);
             autoVal_ = std::clamp(autoVal_ * (1.0 + (ratio - 1.0) * 0.25), 1.0, 512.0);
         }
@@ -688,7 +795,7 @@ public:
         if (netB_.ok && netB_.stats[1] > 0) psnr_[1] = Psnr(netB_.stats[1]);
         const float tl = netA_.stats[0];
         if (tl > 0) lossEma_ = lossEma_ == 0 ? tl : lossEma_ * 0.9f + tl * 0.1f;
-        gpuMs_ = timer_.Ms();
+        gpuMs_ = gpuMs;
     }
 
     static float Psnr(float mse) { return 10.0f * std::log10(1.0f / std::max(mse, 1e-10f)); }
@@ -751,32 +858,32 @@ public:
     // ----------------------------------------------------------------------------------- verify
     struct VerifyOut { bool ran = false, ok = false; double rel = 0; };
 
-    void RunVerify(Env& e)
+    // Largest gradient error of one 64-sample step against the CPU reference, relative to the largest gradient.
+    // Negative when it could not run. mode 0 = FP32, 1 = FP16 weights and activations.
+    double GradientError(Env& e, int m, int mode)
     {
-        verifyPending_ = false;
-        if (!FetchTarget(e)) return;
-        for (int m = 0; m < 2; ++m) {
-            NetCfg c; c.model = m; c.width = 16; c.depth = 2; c.bands = 4; c.hashL = 4; c.log2T = 10; c.res = res_;
-            GpuNet n;
-            VerifyOut& vo = verify_[m];
-            vo = VerifyOut{};
-            if (!n.Create(c_.dev, c, 64)) continue;
-            Prec pr; pr.mode = 0;
-            const std::vector<float> init = MakeInit(c, n.lay, 4242);
-            n.Upload(c_.ctx, init, pr);
-            // random-looking non-zero weights everywhere in the hash table so its gradient path is exercised
-            std::vector<float> P = init;
-            if (m == 1) { uint32_t s = 99; for (uint32_t i = n.lay.npMlp; i < n.lay.npTot; ++i) { s = Hash32(s + i); P[i] = ((s >> 8) * (1.0f / 16777216.0f) * 2 - 1) * 0.5f; } n.Upload(c_.ctx, P, pr); }
-            GParams p = n.Base(pr, 64);
-            p.seed = 777;
-            n.Forward(e, p, 64);
-            n.Backward(e, p, 64, false);
-            std::vector<uint32_t> idx(64);
-            std::vector<float> gp((size_t)n.lay.npMlp * kSplits);
-            std::vector<int32_t> gh(std::max(1u, n.lay.npHash));
-            bool okr = ReadBuffer(e, n.IDX.buf, 64 * 4, idx.data()) && ReadBuffer(e, n.Gp.buf, gp.size() * 4, gp.data());
-            if (m == 1) okr = okr && ReadBuffer(e, n.GH.buf, gh.size() * 4, gh.data());
-            if (!okr) { n.Release(); continue; }
+        NetCfg c; c.model = m; c.width = 16; c.depth = 2; c.bands = 4; c.hashL = 4; c.log2T = 10; c.res = res_;
+        Prec pr; pr.mode = mode; pr.qw = pr.qa = true; pr.qg = false;
+        GpuNet n;
+        if (!n.Create(xc_, c_.dev, c, 64, HalfFor(pr))) return -1;
+        std::vector<float> P = MakeInit(c, n.lay, 4242);
+        // random-looking non-zero weights everywhere in the hash table so its gradient path is exercised
+        if (m == 1) { uint32_t s = 99; for (uint32_t i = n.lay.npMlp; i < n.lay.npTot; ++i) { s = Hash32(s + i); P[i] = ((s >> 8) * (1.0f / 16777216.0f) * 2 - 1) * 0.5f; } }
+        if (mode) for (float& v : P) v = QuantCpu(v, mode);
+        if (!xc_.Begin()) { n.Release(); return -1; }
+        n.Upload(P, pr);
+        GParams p = n.Base(pr, 64);
+        p.seed = 777;
+        n.Forward(e, p, 64);
+        n.Backward(e, p, 64, false);
+        xc_.End();
+        std::vector<uint32_t> idx(64);
+        std::vector<float> gp((size_t)n.lay.npMlp * kSplits);
+        std::vector<int32_t> gh(std::max(1u, n.lay.npHash));
+        bool okr = ReadBuffer(e, n.IDX, 64 * 4, idx.data()) && ReadBuffer(e, n.Gp, gp.size() * 4, gp.data());
+        if (m == 1) okr = okr && ReadBuffer(e, n.GH, gh.size() * 4, gh.data());
+        double rel = -1;
+        if (okr) {
             std::vector<double> ref;
             RefGradient(c, n.lay, P, idx, tgtCpu_, ref);
             double maxRef = 1e-12, maxErr = 0;
@@ -787,8 +894,31 @@ public:
                 else g = (double)gh[k - n.lay.npMlp] / 131072.0;
                 maxErr = std::max(maxErr, std::fabs(g - ref[k]));
             }
-            vo.ran = true; vo.rel = maxErr / maxRef; vo.ok = vo.rel < 4e-3;
-            n.Release();
+            rel = maxErr / maxRef;
+        }
+        n.Release();
+        return rel;
+    }
+
+    void RunVerify(Env& e)
+    {
+        verifyPending_ = false;
+        if (!FetchTarget(e)) return;
+        for (int m = 0; m < 2; ++m) {
+            const double rel = GradientError(e, m, 0);
+            verify_[m] = VerifyOut{};
+            if (rel >= 0) { verify_[m].ran = true; verify_[m].rel = rel; verify_[m].ok = rel < 4e-3; }
+        }
+        // Measurement log only: the same check with FP16 weights and activations (native on D3D12, emulated on D3D11).
+        char path[MAX_PATH] = {};
+        if (GetEnvironmentVariableA("SIMD_GPU_LOG", path, MAX_PATH)) {
+            const double h0 = GradientError(e, 0, 1), h1 = GradientError(e, 1, 1);
+            FILE* f = nullptr;
+            if (!fopen_s(&f, path, "a") && f) {
+                std::fprintf(f, "gradients,%s,fp32=%.2e/%.2e,fp16=%.2e/%.2e,native16=%d\n", Demos::ApiName(xc_.G()),
+                             verify_[0].rel, verify_[1].rel, h0, h1, (int)HalfFor(Prec{ 1 }));
+                std::fclose(f);
+            }
         }
     }
 
@@ -859,45 +989,22 @@ public:
             cp.rect[i * 4] = p.x0; cp.rect[i * 4 + 1] = p.y0; cp.rect[i * 4 + 2] = p.x1; cp.rect[i * 4 + 3] = p.y1;
             cp.src[i] = (uint32_t)p.src;
         }
-        ID3D11ShaderResourceView* ra = engine_ == 1 ? cpuImg_.srv : netA_.recon.srv;
-        ID3D11ShaderResourceView* rbv = netB_.ok ? netB_.recon.srv : ra;
-        if (!ra) ra = target_.srv;
-        ID3D11Buffer* cbs[2] = { cb_.buf, nullptr };
-        // upload compose params through a dynamic buffer of the right size
-        if (!ccbOk_) { ccbOk_ = CreateCompBuf(); }
-        if (ccbOk_) {
-            D3D11_MAPPED_SUBRESOURCE m;
-            if (SUCCEEDED(c_.ctx->Map(compBuf_, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) { std::memcpy(m.pData, &cp, sizeof cp); c_.ctx->Unmap(compBuf_, 0); }
-            cbs[1] = compBuf_;
-        }
-        ID3D11ShaderResourceView* srv[4] = { ra, rbv, target_.srv, pal_.srv };
-        ID3D11SamplerState* ss[2] = { Demos::LinearClamp(c_.dev), Demos::PointClamp(c_.dev) };
-        c_.ctx->CSSetShader(k_.compose, nullptr, 0);
-        c_.ctx->CSSetConstantBuffers(0, 2, cbs);
-        c_.ctx->CSSetShaderResources(0, 4, srv);
-        c_.ctx->CSSetSamplers(0, 2, ss);
-        ID3D11UnorderedAccessView* u = out_.uav;
-        c_.ctx->CSSetUnorderedAccessViews(0, 1, &u, nullptr);
-        c_.ctx->Dispatch(Div((UINT)winW_, 8), Div((UINT)winH_, 8), 1);
-        ID3D11ShaderResourceView* ns[4] = {}; ID3D11UnorderedAccessView* nu = nullptr;
-        c_.ctx->CSSetShaderResources(0, 4, ns);
-        c_.ctx->CSSetUnorderedAccessViews(0, 1, &nu, nullptr);
+        Demos::XRef tgt; tgt.srv = target_.srv; tgt.r = &tgt12_.b;
+        Demos::XRef ra = tgt;
+        if (engine_ == 1) { if (cpuImg_.srv) ra.srv = cpuImg_.srv; }
+        else if (netA_.ok) ra = netA_.recon;
+        const Demos::XRef rbv = netB_.ok ? Demos::XRef(netB_.recon) : ra;
+        Demos::XRef pal; pal.srv = pal_.srv; pal.r = &pal12_.b;
+        xc_.Run(k_.compose, { ra, rbv, tgt, pal }, { out_ }, &cp, sizeof cp, Div((UINT)winW_, 8), Div((UINT)winH_, 8), 1,
+                { Demos::LinearClamp(c_.dev), Demos::PointClamp(c_.dev) }, 1);
         // weights picture (first layer) of net A
         if (engine_ == 0 && showW_ && netA_.ok) {
             GParams p = netA_.Base(PrecFor(0), 0);
             p.K = (uint32_t)netA_.lay.K[0]; p.N = (uint32_t)netA_.lay.N[0]; p.pOff = netA_.lay.off[0];
             p.vv[0] = 1.5f / std::sqrt(6.0f / (float)std::max<uint32_t>(1, netA_.lay.F0));
-            Env e; e.dev = c_.dev; e.ctx = c_.ctx; e.cb = &cb_; e.k = &k_;
-            Run(e, k_.wvis, p, { netA_.Pq.srv }, { wvis_.uav }, Div(128, 8), Div(40, 8));
+            Env e; e.dev = c_.dev; e.ctx = c_.ctx; e.x = &xc_; e.k = &k_;
+            Run(e, netA_.half ? k_.wvis16 : k_.wvis, p, { netA_.Pq }, { wvis_ }, Div(128, 8), Div(40, 8));
         }
-    }
-
-    bool CreateCompBuf()
-    {
-        D3D11_BUFFER_DESC d = {};
-        d.ByteWidth = (UINT)((sizeof(CompP) + 15) & ~15u);
-        d.Usage = D3D11_USAGE_DYNAMIC; d.BindFlags = D3D11_BIND_CONSTANT_BUFFER; d.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-        return SUCCEEDED(c_.dev->CreateBuffer(&d, nullptr, &compBuf_));
     }
 
     // -------------------------------------------------------------------------------------- UI
@@ -1017,6 +1124,7 @@ public:
 
         // ---------------------------------------------------------------- engine
         Glass::Section("ENGINE");
+        if (engine_ == 0) Demos::ApiSelector(c_.gpu12, &api_);
         {
             static const char* en[] = { "GPU", "CPU AVX2" };
             int e = engine_;
@@ -1054,11 +1162,11 @@ public:
             if (engine_ == 0) {
                 Glass::ToggleRow("First-layer weights", &showW_, true, "picture");
                 Glass::Tip("Shows the first layer weights as a picture: one column per neuron, one row per input feature, cyan positive and pink negative.");
-                if (showW_ && wvis_.srv) {
+                if (showW_ && wvis_.Srv()) {
                     const float w = ImGui::GetContentRegionAvail().x;
                     const NetCfg c = Cfg();
                     const float cw = (float)(c.width) / 128.0f, rh = (float)MakeLayout(c).F0 / 40.0f;
-                    ImGui::Image((ImTextureID)(intptr_t)wvis_.srv, ImVec2(w, std::max(8.0f, w * (float)MakeLayout(c).F0 / (float)c.width)), ImVec2(0, 0), ImVec2(std::min(1.0f, cw), std::min(1.0f, rh)));
+                    ImGui::Image((ImTextureID)(intptr_t)wvis_.Srv(), ImVec2(w, std::max(8.0f, w * (float)MakeLayout(c).F0 / (float)c.width)), ImVec2(0, 0), ImVec2(std::min(1.0f, cw), std::min(1.0f, rh)));
                 }
             }
         }
@@ -1108,7 +1216,7 @@ public:
     // ---------------------------------------------------------------------------------- settings
     void Settings(Demos::SettingsIO& io) override
     {
-        io.Int("target", target_i_); io.Int("res", res_); io.Int("model", model_); io.Int("width", width_); io.Int("depth", depth_);
+        io.Int("api", api_); io.Int("target", target_i_); io.Int("res", res_); io.Int("model", model_); io.Int("width", width_); io.Int("depth", depth_);
         io.Int("bands", bands_); io.Int("hashl", hashL_); io.Int("log2t", log2T_); io.Int("batch", batch_);
         io.Float("lr", lr_); io.Int("sched", sched_); io.Float("decayk", decayK_); io.Bool("auto", autoSpf_); io.Int("spf", stepsPF_);
         io.Int("prec", precSel_[0]); io.Int("precb", precSel_[1]); io.Bool("qw", qw_); io.Bool("qa", qa_); io.Bool("qg", qg_);
@@ -1116,6 +1224,7 @@ public:
         io.Int("view", view_); io.Float("exposure", exposure_); io.Float("errgain", errGain_); io.Bool("point", point_); io.Bool("showw", showW_);
         io.Int("palette", palette_); io.Bool("reversed", reversed_); io.Bool("training", training_);
         if (io.Loading()) {
+            api_ = std::clamp(api_, 0, 1);
             target_i_ = std::clamp(target_i_, 0, 2);   // a user image cannot be restored without its path
             res_ = std::clamp((res_ + 32) / 64 * 64, 128, 512); resPending_ = res_;
             model_ = std::clamp(model_, 0, 1); width_ = std::clamp((width_ + 4) / 8 * 8, 16, 128); depth_ = std::clamp(depth_, 1, 4);
@@ -1149,7 +1258,7 @@ public:
         char c[128];
         std::snprintf(c, sizeof c, "%s  -  %s  -  %.1f dB", model_ == 0 ? "Fourier MLP" : "Hash grid", engine_ == 1 ? "CPU AVX2" : kPrecName[precSel_[0]], psnr_[0]);
         s.capsule = c;
-        s.subtitle = std::string("Neural Paint  \xC2\xB7  ") + (engine_ == 1 ? "AVX2 + FMA" : "D3D11 compute") + "  \xC2\xB7  " + std::to_string(res_) + " px";
+        s.subtitle = std::string("Neural Paint  \xC2\xB7  ") + (engine_ == 1 ? std::string("AVX2 + FMA") : std::string(Demos::ApiName(xc_.G())) + (netA_.half ? ", native FP16" : " compute")) + "  \xC2\xB7  " + std::to_string(res_) + " px";
     }
 
     void Reset() override { ++seed_; runSeed_ = Hash32(runSeed_ + 1); needNet_ = true; }
@@ -1160,6 +1269,7 @@ public:
         if (eq == std::string::npos) return;
         const std::string k = kv.substr(0, eq), v = kv.substr(eq + 1);
         auto is = [&](const char* s) { return IEq(k, s); };
+        if (is("api")) { api_ = v == "12" || IEq(v, "d3d12") ? 1 : 0; return; }
         if (is("target")) {
             if (IEq(v, "mandel") || IEq(v, "mandelbrot")) target_i_ = 0; else if (IEq(v, "poster")) target_i_ = 1;
             else if (IEq(v, "scene")) target_i_ = 2; else if (IEq(v, "user") || IEq(v, "image")) target_i_ = 3;
@@ -1196,13 +1306,15 @@ public:
 
 private:
     Demos::Context c_;
-    std::vector<std::unique_ptr<Demos::AsyncShaders>> shaders_;
+    Demos::XCompute xc_;
+    std::vector<std::unique_ptr<Demos::XShaders>> shaders_;
     Kernels k_;
-    Demos::ConstBuf<GParams> cb_;
-    ID3D11Buffer* compBuf_ = nullptr;
-    bool ccbOk_ = false;
     Demos::GpuTimer timer_;
-    Demos::Tex2D target_, userTex_, wvis_, out_, cpuImg_, pal_;
+    Demos::GpuLog log_;
+    int api_ = 1;   // D3D12 where it works
+    Demos::Tex2D target_, userTex_, cpuImg_, pal_;   // D3D11: target picture, uploads, CPU engine image
+    Demos::XTex tgt12_, pal12_;                      // D3D12 copies
+    Demos::XOut out_, wvis_;
     GpuNet netA_, netB_;
     NeuralCpu::Engine cpuEng_;
     std::vector<float> tgtCpu_, initVec_;

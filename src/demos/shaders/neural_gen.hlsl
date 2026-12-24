@@ -1,5 +1,5 @@
-SRV(StructuredBuffer<float>, Wp, 1);
-UAV(RWStructuredBuffer<float>, X0, 0);
+SRV(StructuredBuffer<real_t>, Wp, 1);
+UAV(RWStructuredBuffer<real_t>, X0, 0);
 UAV(RWStructuredBuffer<uint>, IDX, 1);
 
 [numthreads(64, 1, 1)]
@@ -14,11 +14,11 @@ void CSGen(uint3 id : SV_DispatchThreadID)
     uint o = b * F0;
     if (model == 0u) {
         float x = p.x * 2.0 - 1.0, y = p.y * 2.0 - 1.0;
-        X0[o] = x; X0[o + 1u] = y;
+        X0[o] = (real_t)x; X0[o + 1u] = (real_t)y;
         for (uint k = 0; k < NF; k++) {
             float f = 3.14159265358979 * (float)(1u << k);
-            X0[o + 2u + 4u * k] = sin(f * x); X0[o + 3u + 4u * k] = cos(f * x);
-            X0[o + 4u + 4u * k] = sin(f * y); X0[o + 5u + 4u * k] = cos(f * y);
+            X0[o + 2u + 4u * k] = (real_t)sin(f * x); X0[o + 3u + 4u * k] = (real_t)cos(f * x);
+            X0[o + 4u + 4u * k] = (real_t)sin(f * y); X0[o + 5u + 4u * k] = (real_t)cos(f * y);
         }
     } else {
         for (uint l = 0; l < L; l++) {
@@ -34,7 +34,7 @@ void CSGen(uint3 id : SV_DispatchThreadID)
                 uint bse = hashOff + ((l << log2T) + i) * 2u;
                 f0 += w * Wp[bse]; f1 += w * Wp[bse + 1u];
             }
-            X0[o + 2u * l] = f0; X0[o + 2u * l + 1u] = f1;
+            X0[o + 2u * l] = (real_t)f0; X0[o + 2u * l + 1u] = (real_t)f1;
         }
     }
 }

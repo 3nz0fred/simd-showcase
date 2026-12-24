@@ -1,9 +1,9 @@
 SRV(StructuredBuffer<float>, dZ, 0);
-SRV(StructuredBuffer<float>, Wp, 1);
-SRV(StructuredBuffer<float>, Aprev, 2);
+SRV(StructuredBuffer<real_t>, Wp, 1);
+SRV(StructuredBuffer<real_t>, Aprev, 2);
 UAV(RWStructuredBuffer<float>, dOut, 0);
 groupshared float sA[64][17];
-groupshared float sW[16][17];
+groupshared real_t sW[16][17];
 
 [numthreads(16, 16, 1)]
 void CSBwdData(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
@@ -20,7 +20,7 @@ void CSBwdData(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
         }
         {
             uint jj = j0 + tid.y, ii = gid.y * 16u + tid.x;
-            sW[tid.y][tid.x] = (jj < N && ii < K) ? Wp[pOff + ii * N + jj] : 0.0;
+            sW[tid.y][tid.x] = (jj < N && ii < K) ? Wp[pOff + ii * N + jj] : (real_t)0.0;
         }
         GroupMemoryBarrierWithGroupSync();
         for (uint kk = 0; kk < 16u; kk++) {

@@ -1,6 +1,6 @@
 SRV(StructuredBuffer<float>, Gp, 0);
 UAV(RWStructuredBuffer<float>, P, 0);
-UAV(RWStructuredBuffer<float>, Pq, 1);
+UAV(RWStructuredBuffer<real_t>, Pq, 1);
 UAV(RWStructuredBuffer<float>, M, 2);
 UAV(RWStructuredBuffer<float>, V, 3);
 UAV(RWStructuredBuffer<int>, GH, 4);
@@ -21,5 +21,5 @@ void CSAdam(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
     float p = P[idx] - lr * m / (sqrt(v) + 1e-8);
     if ((flags & F_QW) && !(flags & F_MASTER)) p = Qf(p, qmode);
     P[idx] = p;
-    Pq[idx] = (flags & F_QW) ? Qf(p, qmode) : p;
+    Pq[idx] = (real_t)((flags & F_QW) ? Qf(p, qmode) : p);
 }

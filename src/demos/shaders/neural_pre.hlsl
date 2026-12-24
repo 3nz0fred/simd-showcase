@@ -5,6 +5,12 @@
 #define F_MASTER 16u
 #define F_MASK 32u
 #define F_EVAL 64u
+#define F_OUT32 128u     // FP16 build of the forward pass: the last layer writes the FP32 output buffer
+#ifdef REAL16
+typedef float16_t real_t;   // D3D12 FP16: weights, inputs and activations really are 16-bit
+#else
+typedef float real_t;
+#endif
 cbuffer C : register(b0)
 {
     uint B, K, N, flags;
