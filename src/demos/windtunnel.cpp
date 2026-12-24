@@ -257,6 +257,8 @@ void WindTunnel::SetLevel(int l, float smoothW)
 {
     curLevel_ = l;
     Level& a = lv_[l];
+    // wrapped with an odd row count, the first and last rows share a colour: over-relaxing them would blow up
+    if (wrap_ && (a.h & 1)) smoothW = std::min(smoothW, 0.9f);
     if (a.omega == smoothW) return;   // the constants only change with the relaxation factor
     a.omega = smoothW;
     const auto outlet = [](int level) { const float h = (float)(1 << level); return h / (0.5f * h + 0.5f); };
@@ -285,7 +287,9 @@ void WindTunnel::SolvePressure()
         return;
     }
     constexpr float kSmoothW = 1.15f;
-    const int last = levels_ - 1;
+    // Wrapped, the grid only halves cleanly while the row count is even: an odd level is the coarsest one.
+    int last = levels_ - 1;
+    if (wrap_) for (last = 0; last < levels_ - 1 && !(lv_[last].h & 1); ++last) {}
     for (int cycle = 0; cycle < cycles_; ++cycle) {
         for (int l = 0; l < last; ++l) {
             Level& a = lv_[l];
@@ -297,7 +301,7 @@ void WindTunnel::SolvePressure()
             b.p.Clear(c_.ctx);
         }
         SetLevel(last, kSmoothW);
-        Smooth(last, 30);   // a few dozen cells: just solve it
+        Smooth(last, wrap_ ? 80 : 30);   // the coarsest level: just solve it
         for (int l = last - 1; l >= 0; --l) {
             Level& a = lv_[l];
             Level& b = lv_[l + 1];
