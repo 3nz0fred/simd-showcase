@@ -18,7 +18,20 @@
   <a href="CONTRIBUTING.md">Contributing</a>
 </p>
 
-A live Mandelbrot renderer that runs the same workload on every x86 SIMD generation, from MMX (1997) to AVX10.2, and on nine GPU APIs from Direct3D 9 to CUDA, down to 4-bit floats on the tensor cores. You can switch modes on and off as it runs, scale the thread count, and watch each mode's badge animate in as it engages. It also has an audio-reactive visualizer, an Extensions Lab for the oddball instructions, and a Low-Precision Lab for the tensor cores.
+**SIMD Showcase is a free, open-source Windows app that shows what your CPU and GPU can do.** It draws live fractals on every x86 SIMD generation from MMX (1997) to AVX-512 and AVX10.2, and on nine GPU APIs including Direct3D 12, Vulkan, OpenGL, OpenCL and CUDA, so you can compare them side by side. It also has seven interactive GPU demos, an audio-reactive music visualizer, a CPU and GPU benchmark, and labs for unusual instructions and 4-bit tensor-core maths.
+
+<p align="center"><img src="docs/images/fractal.jpg" width="100%" alt="SIMD Showcase drawing Seahorse Valley in the Mandelbrot set, with the mode panel on the left and live throughput at the bottom right"></p>
+
+| | |
+|:---:|:---:|
+| <img src="docs/images/galaxy.jpg" alt="Galaxy Collider demo: two spiral galaxies pulling long tidal tails out of each other"><br>**Galaxy Collider**: N-body gravity | <img src="docs/images/ocean.jpg" alt="Ocean demo: FFT ocean waves at dusk with sun glitter"><br>**Ocean**: FFT waves |
+| <img src="docs/images/pathtracer.jpg" alt="Path Tracer demo: glass, chrome and coloured spheres lit by neon softboxes"><br>**Path Tracer**: glass, metal, fractals | <img src="docs/images/windtunnel.jpg" alt="Wind Tunnel demo: dye streaklines flowing past an obstacle and shedding vortices"><br>**Wind Tunnel**: draw your own shapes |
+| <img src="docs/images/living.jpg" alt="Living Patterns demo: slime-mould agents forming glowing networks"><br>**Living Patterns**: slime mould, reaction-diffusion | <img src="docs/images/neural.jpg" alt="Neural Paint demo: a neural network learning a fractal image beside the target"><br>**Neural Paint**: a network learns a picture |
+| <img src="docs/images/life.jpg" alt="Bit-packed Life demo: Conway's Game of Life at one bit per cell"><br>**Bit-packed Life**: up to 134 million cells | <img src="docs/images/visualizer.jpg" alt="Rollercoaster visualizer scene: a neon coaster through a synthwave night"><br>**Visualizer**: reacts to your music |
+
+*Screenshots show the current `main` build (Nightly). The latest stable release may look different; [CHANGELOG.md](CHANGELOG.md) lists what is still unreleased.*
+
+**Contents:** [Download](#download) · [Demos](#demos) · [Modes](#modes) · [Fractal options](#fractal-options) · [Visualizer](#visualizer) · [Extensions Lab](#extensions-lab) · [Low-Precision Lab](#low-precision-lab) · [Controls](#controls) · [Build](#build-and-run) · [Command line](#command-line-switches)
 
 ## Download
 
@@ -37,7 +50,7 @@ Prebuilt Windows x64 builds are on the [Releases](https://github.com/3nz0fred/si
 **Where your data lives**
 
 - *Installed / zip:* settings (window layout) in `%APPDATA%\SimdShowcase`, shader cache and updater files in `%LOCALAPPDATA%\SimdShowcase`, benchmark CSVs in `Documents\SimdShowcase\results`. Settings > About > Data has "Open" buttons.
-- *Portable:* used automatically when the exe's file name contains "portable" (e.g. `simd-showcase-0.9.1-portable.exe`), or when a file named `portable` or `portable.txt` sits next to the exe. Everything, including results, goes into a `SimdShowcaseData` folder next to the exe; nothing touches `%APPDATA%`, `%LOCALAPPDATA%` or the registry. Delete the folder and the exe to remove it. The in-app updater replaces just the portable exe.
+- *Portable:* used automatically when the exe's file name contains "portable" (e.g. `simd-showcase-0.10.0-portable.exe`), or when a file named `portable` or `portable.txt` sits next to the exe. Everything, including results, goes into a `SimdShowcaseData` folder next to the exe; nothing touches `%APPDATA%`, `%LOCALAPPDATA%` or the registry. Delete the folder and the exe to remove it. The in-app updater replaces just the portable exe.
 
 **Uninstall:** Settings > Apps > Installed apps > SIMD Showcase (or the Start-menu uninstaller). It asks whether to also delete your settings and cached data (default: keep). Saved benchmark results in `Documents\SimdShowcase` are never deleted.
 
@@ -55,6 +68,22 @@ You need Visual Studio 2022 or 2026 (or Build Tools with the C++ x64 toolchain, 
 ```powershell
 git clone --recurse-submodules https://github.com/3nz0fred/simd-showcase
 ```
+
+## Demos
+
+Press `D`, or pick **Demos** on the left rail. Each demo has its own presets, palettes, quality settings and live stats, and remembers what you chose.
+
+| Demo | What it does |
+|---|---|
+| **Wind Tunnel** | Draw wings, cars and cities into a 2D airflow and watch dye, vortices and pressure respond, with drag and lift readouts |
+| **Path Tracer** | Progressive GPU path tracing: glass with dispersion, metals, depth of field, a Mandelbulb and a Menger sponge. Click an object to change its material |
+| **Living Patterns** | Millions of slime-mould agents or reaction-diffusion chemistry. Paint food and walls, or let music drive it |
+| **Galaxy Collider** | Millions of stars under all-pairs gravity, including models of the Antennae and Mice galaxies, with an FP32 vs FP16 comparison |
+| **Bit-packed Life** | Game of Life at one bit per cell on scalar, AVX2, AVX-512 and the GPU, up to 134 million cells |
+| **Neural Paint** | A small neural network learns an image live, in FP32, FP16, BF16 or FP8, on the GPU or the CPU |
+| **Ocean** | Tessendorf FFT waves with foam and a dawn-to-night sky |
+
+The demos run on Direct3D 11 compute shaders. Ocean, Neural Paint and Galaxy Collider can also use Direct3D 12 with Shader Model 6.6 (**Engine > Compute API**) and fall back to Direct3D 11 if it is unavailable.
 
 ## Modes
 
@@ -87,9 +116,19 @@ git clone --recurse-submodules https://github.com/3nz0fred/simd-showcase
 
 Every GPU mode except D3D11 returns raw iteration counts, which the CPU thread pool then colours. Their timings are GPU kernel time only. Shaders compile on worker threads at start-up and are cached in `%LOCALAPPDATA%\SimdShowcase\shadercache`, so later launches are ready in about half a second. The FP64 shaders are compiled with FXC's optimiser off, because `--selftest` caught FXC miscompiling the double-precision loop.
 
+## Fractal options
+
+Every fractal mode shares the same options, on the **Main** and **Look** tabs:
+
+- **Formulas:** Mandelbrot, Julia, Burning Ship, Tricorn, Multibrot 3 and Multibrot 4. MMX and 3DNow! draw Mandelbrot and Julia only.
+- **Colour:** 11 palettes with offset, density, reverse and cycling, smooth colouring, histogram equalisation, interior colour and 2x2 supersampling.
+- **Presets:** eleven locations and looks, from Seahorse Valley to the Burning Ship's armada.
+
+The benchmark always draws the same plain Mandelbrot scene, so results stay comparable.
+
 ## Visualizer
 
-Press `V`, or pick **Visualizer** at the top of the controls, for audio-reactive, compute-heavy scenes: Julia Dance, Mandelbulb, Nebulabrot, Fractal Flame, Liquid Tunnel and Rollercoaster. They react to whatever your PC is playing, captured live with WASAPI loopback (automatically following default-device switches and recovering from device resets) and run through an FFT. Pick another output or a microphone from the audio dropdown, and use the reactivity sliders to weight bass, mids, treble or the beat.
+Press `V`, or pick **Visual** on the left rail, for audio-reactive, compute-heavy scenes: Julia Dance, Mandelbulb, Nebulabrot, Fractal Flame, Liquid Tunnel and Rollercoaster. They react to whatever your PC is playing, captured live with WASAPI loopback (automatically following default-device switches and recovering from device resets) and run through an FFT. Pick another output or a microphone from the audio dropdown, and use the reactivity sliders to weight bass, mids, treble or the beat.
 
 The **Quality** slider runs up to 2.0 ("extreme"), which allows up to 36 samples per pixel and about a million orbit threads per frame, with an adaptive TDR guard that scales back if a frame runs too long on slower GPUs. Press `N` for the next scene.
 
@@ -130,7 +169,9 @@ Press `Q` for tensor-core matrix multiplies in every format the GPU supports: TF
 | `L` | Extensions Lab |
 | `Q` | Low-Precision Lab |
 | `V` | Visualizer on / off |
-| `N` | Next visualizer scene |
+| `D` | Demos on / off |
+| `N` | Next demo or visualizer scene |
+| `R` | Reset the current demo |
 | `P` / `Pause` | Pause the picture; panels, benchmark and labs keep working |
 | `S` | Settings |
 | `H` | Hide / show the whole interface |
@@ -146,7 +187,7 @@ The app can update itself from this repository's releases. It checks at start-up
 
 Stable releases are **signed** and verified end to end: each carries a `<zip>.sig` file (ECDSA P-256 over a canonical v2 manifest binding the release tag, asset filename and zip SHA-256, checked against the public key built into the app via Windows CNG; v1 signatures remain accepted for `0.9.0`). Before unpacking, an in-process ZIP validator inspects the archive headers to block path traversal, symlinks, reserved filenames, zip bombs and unexpected binaries. A bad or missing signature refuses the install; the Nightly channel (built by CI) is unsigned by design and carries an amber warning in Settings.
 
-The **checkboxes** are the on/off switches for each accelerator. Auto mode falls back to the best mode that is still enabled, and clicking **Run all modes** in the Benchmark panel benchmarks the enabled modes (`--bench` runs every supported CPU and GPU mode). **ILP interleave** runs 1, 2 or 4 independent vector chains per loop, which shows the difference between being latency-bound and throughput-bound. **Affinity** compares letting the OS schedule threads against pinning one thread per core first, or packing SMT siblings together.
+Each accelerator has its own on/off switch in the mode picker. Auto mode falls back to the best mode that is still enabled, and clicking **Run all modes** in the Benchmark panel benchmarks the enabled modes (`--bench` runs every supported CPU and GPU mode). **ILP interleave** runs 1, 2 or 4 independent vector chains per loop, which shows the difference between being latency-bound and throughput-bound. **Affinity** compares letting the OS schedule threads against pinning one thread per core first, or packing SMT siblings together.
 
 ## Releasing
 
@@ -162,9 +203,11 @@ One-time setup (done for this repository; key id `7a2a44041b25ded2`):
 
 ## Cross-machine comparison
 
+<p align="center"><img src="docs/images/benchmark.jpg" width="80%" alt="Benchmark sheet comparing scalar, MMX, SSE and AVX speed on one and 48 threads"></p>
+
 1. Run the **Benchmark** on each machine (a fixed 1280x720 scene, so results are comparable).
-2. Click **Export CSV**. The results land in `build\results\<cpu>.csv`.
-3. Copy all the CSVs into one `results` folder.
+2. Click **Export CSV**. The results land in `Documents\SimdShowcase\results\<cpu>.csv` (portable: `SimdShowcaseData\results`).
+3. Copy all the CSVs into that `results` folder on one machine.
 4. Click **Compare machines** to see them side by side.
 
 ## Testing modes your CPU lacks
@@ -187,6 +230,11 @@ Replace `-<cpu>` with the flag for a CPU that has the feature (see `sde64 -help`
 | `--updatetest` | Check both update channels and exit (`--offline` runs offline crypto/JSON/ZIP security unit tests; developer: `--download`, `--install`, `--pretend-version=X.Y.Z`; `--sigfile=F.sig --zipfile=F.zip [--tag=vX.Y.Z]` verifies a local signature) |
 | `--tier=NAME` | Start in a mode, e.g. `AVX2`, `MMX`, `D3D11`, `CUDA` |
 | `--vis=N` | Start in visualizer scene N |
+| `--demo=ID` | Start in a demo: `windtunnel`, `pathtracer`, `living`, `galaxy`, `life`, `neural` or `ocean`. `--demoarg=key=value` sets one of its options (repeat it for more) |
+| `--formula=`, `--julia=re,im`, `--preset=`, `--palette=` | Fractal formula, Julia constant, preset and palette. Also `--offset=`, `--density=`, `--reverse`, `--cycle`, `--histogram`, `--smooth`, `--ss`, `--interior=`, `--view=`, `--iters=` |
+| `--benchout=FILE` | Run the benchmark, write a CSV and exit |
+| `--paused` | Start with the picture paused |
+| `--uitab=quick\|main\|look\|engine`, `--sheet=NAME`, `--hideui` | Open a panel tab or a side sheet (`bench`, `ext`, `lowp`, `features`, `badges`, `machine`, `about`, `general`, `performance`, `updates`), or hide the interface |
 | `--bench`, `--lab`, `--lowp`, `--gallery`, `--settings` | Open (and run) that panel; `--settingstab=0..3` picks a Settings tab |
 | `--tiles`, `--nowall`, `--gpudie`, `--nosmt` | Tile heatmap on, feature wall off, GPU die view, SMT off |
 | `--nocache` | Compile shaders without the disk cache |

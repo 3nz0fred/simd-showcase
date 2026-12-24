@@ -20,6 +20,7 @@ self-tests the exe, and publishes the release with this section as its notes.
   - The benchmark still renders the plain Mandelbrot scene, so results stay comparable.
 - Command-line switches for the fractal options (`--formula`, `--julia`, `--preset`, `--palette`, ...), the interface (`--uitab`, `--sheet`, `--hideui`, ...) and `--benchout=<file>`, which runs the benchmark, writes a CSV and quits.
 - The self-test checks every formula on every supported mode against scalar code.
+- README: screenshots, a demo guide, fractal options, and the missing shortcuts and command-line switches.
 
 ### Changed
 - **Galaxy Collider:** discs are colder and thinner and rotate according to their own gravity, so they stay crisp and show spiral structure. Dark halos end just outside the disc, the main collision makes a wider first pass, faint tails are easier to see, and the view is centred in the space the panels leave open.
