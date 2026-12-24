@@ -4,8 +4,10 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
+#include "../glass_ui.h"
 #include "../shader_cache.h"
 #include "demo_shaders.h"
 
@@ -740,6 +742,12 @@ void Gpu12::Submit()
     ID3D12CommandList* lists[] = { list_.Get() };
     queue_->ExecuteCommandLists(1, lists);
     f.fence = ++next_;
+    // Test hook: SIMD_D3D12_KILL=<n> removes the device after n submissions, to exercise the D3D11 fallback.
+    static const int killAfter = [] { char b[16] = {}; return GetEnvironmentVariableA("SIMD_D3D12_KILL", b, sizeof b) ? std::atoi(b) : 0; }();
+    if (killAfter > 0 && next_ == (uint64_t)killAfter) {
+        ComPtr<ID3D12Device5> d5;
+        if (SUCCEEDED(dev_.As(&d5))) d5->RemoveDevice();
+    }
     if (FAILED(queue_->Signal(fenceOut_.Get(), next_)) || CheckLost()) { lost_ = true; return; }
     ctx11_->Wait(fenceOut11_.Get(), next_);   // GPU wait: the CPU does not block
 }
@@ -854,8 +862,21 @@ void XCompute::Clear(XTex& x)
     if (g_) g_->Clear(x.b, z);
     else x.a.Clear(c_.ctx);
 }
-void XCompute::TimerBegin(int slot, GpuTimer& d3d11) { if (g_) g_->TimerBegin(slot); else d3d11.Begin(c_.ctx); }
-void XCompute::TimerEnd(int slot, GpuTimer& d3d11) { if (g_) g_->TimerEnd(slot); else d3d11.End(c_.ctx); }
+// The D3D11 path flushes on both sides of a timed region. Without that the driver can submit the closing
+// timestamp with the next batch (at Present), and the "GPU time" then includes the wait for the frame limit:
+// the Ocean read 4.0 ms at 240 Hz for about 0.35 ms of work.
+void XCompute::TimerBegin(int slot, GpuTimer& d3d11)
+{
+    if (g_) { g_->TimerBegin(slot); return; }
+    c_.ctx->Flush();
+    d3d11.Begin(c_.ctx);
+}
+void XCompute::TimerEnd(int slot, GpuTimer& d3d11)
+{
+    if (g_) { g_->TimerEnd(slot); return; }
+    d3d11.End(c_.ctx);
+    c_.ctx->Flush();
+}
 
 void XShaders::Start(ID3D11Device* dev, Gpu12* gpu12, std::string program, std::vector<Entry> entries)
 {
@@ -902,6 +923,18 @@ void GpuLog::Flush(const char* name, const char* api)
     }
     samples_.clear();
 }
+
+void ApiSelector(const Gpu12* gpu12, int* api)
+{
+    if (!gpu12) return;
+    static const char* const names[] = { "D3D11", "D3D12" };
+    int v = gpu12->Lost() ? 0 : *api;
+    ImGui::TextUnformatted("Compute API");
+    if (Glass::Segmented("api", &v, names, 2, 0, "D3D11: cs_5_0, compiled at run time. D3D12: the same HLSL built ahead of time for Shader Model 6.6, on its own queue, sharing the finished image with D3D11.") && !gpu12->Lost())
+        *api = v;
+}
+
+const char* ApiName(const Gpu12* active) { return active ? "D3D12 SM 6.6" : "D3D11"; }
 
 // ------------------------------------------------------------------------------------------------ self-test
 

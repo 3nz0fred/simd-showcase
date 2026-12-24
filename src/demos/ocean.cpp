@@ -19,6 +19,7 @@
 
 #include "demo.h"
 #include "demo_gpu.h"
+#include "demo_gpu12.h"
 #include "demo_shaders.h"
 #include "demo_ui.h"
 #include "../glass_ui.h"
@@ -86,15 +87,33 @@ struct MipTex {
     void Release() { SafeRelease(uav); SafeRelease(srv); SafeRelease(tex); n = 0; }
 };
 
-// Compiles vertex / pixel shaders on a background thread (through the app's shader cache).
+// The same mipped texture on whichever API is running the frame.
+struct XMip {
+    MipTex a; Demos::Res12 b;
+    Demos::XRef Ref() const
+    {
+        Demos::XRef x; x.srv = a.srv; x.uav = a.uav; x.r = const_cast<Demos::Res12*>(&b); return x;
+    }
+};
+
+// Compiles vertex / pixel shaders on a background thread (through the app's shader cache), and builds the
+// two D3D12 raster pipelines (from DXIL) when that path exists.
 class AsyncGfx {
 public:
     struct Entry { const char* entry; bool vertex; void** out; };
     ~AsyncGfx() { Join(); }
-    void Start(ID3D11Device* dev, std::string src, std::vector<Entry> entries)
+    void Start(ID3D11Device* dev, Demos::Gpu12* g, std::string src, std::vector<Entry> entries, ID3D12PipelineState** water, ID3D12PipelineState** sky)
     {
-        Join(); done_ = false; ok_ = false;
-        th_ = std::thread([this, dev, src = std::move(src), entries = std::move(entries)] {
+        Join(); done_ = false; ok_ = false; done12_ = false; ok12_ = false;
+        th_ = std::thread([this, dev, g, src = std::move(src), entries = std::move(entries), water, sky] {
+            if (g) {
+                namespace Sh = Demos::Shaders;
+                const Sh::Blob vw = Sh::Dxil("ocean", "VSWater"), pw = Sh::Dxil("ocean", "PSWater"), vs = Sh::Dxil("ocean", "VSSky"), ps = Sh::Dxil("ocean", "PSSky");
+                *water = g->GraphicsPso(vw.data, vw.size, pw.data, pw.size, DXGI_FORMAT_R16G16B16A16_FLOAT, true);
+                *sky = g->GraphicsPso(vs.data, vs.size, ps.data, ps.size, DXGI_FORMAT_R16G16B16A16_FLOAT, false);
+                ok12_ = *water && *sky;
+            }
+            done12_.store(true, std::memory_order_release);
             bool ok = true; std::string err;
             for (const Entry& e : entries) {
                 ID3DBlob* blob = nullptr; ID3DBlob* log = nullptr;
@@ -115,9 +134,11 @@ public:
     }
     bool Ready() const { return done_.load(std::memory_order_acquire) && ok_; }
     bool Failed() const { return done_.load(std::memory_order_acquire) && !ok_; }
+    bool Done12() const { return done12_.load(std::memory_order_acquire); }
+    bool Ready12() const { return Done12() && ok12_; }
     void Join() { if (th_.joinable()) th_.join(); }
 private:
-    std::thread th_; std::atomic<bool> done_{ false }; bool ok_ = false; std::mutex mu_; std::string err_;
+    std::thread th_; std::atomic<bool> done_{ false }, done12_{ false }; bool ok_ = false, ok12_ = false; std::mutex mu_; std::string err_;
 };
 
 float Sat(float x) { return std::clamp(x, 0.0f, 1.0f); }
@@ -160,18 +181,20 @@ public:
         return i;
     }
 
+    bool WantsGpu12() const override { return true; }
+
     void Init(const Demos::Context& c) override
     {
         c_ = c;
+        xc_.Init(c);
         ok_ = cb_.Create(c.dev);
         timerSim_.Create(c.dev); timerGfx_.Create(c.dev);
-        const std::string src = Demos::Shaders::Source("ocean");
-        cs_.Start(c.dev, src, "ocean.hlsl", {
-            { "CSSpectrum", &csSpectrum_ }, { "CSFFTH", &csFftH_ }, { "CSFFTV", &csFftV_ }, { "CSFinalize", &csFinal_ },
-            { "CSDown", &csDown_ }, { "CSBlur", &csBlur_ }, { "CSPost", &csPost_ } });
-        gfx_.Start(c.dev, src, {
+        cs_.Start(c.dev, c.gpu12, "ocean", {
+            { "CSSpectrum", &kSpectrum_ }, { "CSFFTH", &kFftH_ }, { "CSFFTV", &kFftV_ }, { "CSFinalize", &kFinal_ },
+            { "CSDown", &kDown_ }, { "CSBlur", &kBlur_ }, { "CSPost", &kPost_ } });
+        gfx_.Start(c.dev, c.gpu12, Demos::Shaders::Source("ocean"), {
             { "VSWater", true, (void**)&vsWater_ }, { "PSWater", false, (void**)&psWater_ },
-            { "VSSky", true, (void**)&vsSky_ }, { "PSSky", false, (void**)&psSky_ } });
+            { "VSSky", true, (void**)&vsSky_ }, { "PSSky", false, (void**)&psSky_ } }, &psoWater_, &psoSky_);
         D3D11_RASTERIZER_DESC rd = {}; rd.FillMode = D3D11_FILL_SOLID; rd.CullMode = D3D11_CULL_NONE; rd.DepthClipEnable = TRUE;
         c.dev->CreateRasterizerState(&rd, &rs_);
         D3D11_DEPTH_STENCIL_DESC dd = {}; dd.DepthEnable = TRUE; dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL; dd.DepthFunc = D3D11_COMPARISON_LESS;
@@ -186,19 +209,29 @@ public:
     void Shutdown() override
     {
         cs_.Join(); gfx_.Join();
-        SafeRelease(csSpectrum_); SafeRelease(csFftH_); SafeRelease(csFftV_); SafeRelease(csFinal_);
-        SafeRelease(csDown_); SafeRelease(csBlur_); SafeRelease(csPost_);
+        log_.Flush("ocean", Demos::ApiName(xc_.G()));
+        ReleaseSim(); ReleaseTargets();
+        for (Demos::XKernel* k : { &kSpectrum_, &kFftH_, &kFftV_, &kFinal_, &kDown_, &kBlur_, &kPost_ }) Demos::XShaders::Release(*k);
+        SafeRelease(psoWater_); SafeRelease(psoSky_);
         SafeRelease(vsWater_); SafeRelease(psWater_); SafeRelease(vsSky_); SafeRelease(psSky_);
         SafeRelease(rs_); SafeRelease(dsOn_); SafeRelease(dsOff_); SafeRelease(sampWrap_);
-        ReleaseSim(); ReleaseTargets();
+        xc_.Shutdown();
         cb_.Release(); timerSim_.Release(); timerGfx_.Release();
     }
 
-    bool Ready() const override { return ok_ && cs_.Ready() && gfx_.Ready(); }
+    bool Ready() const override
+    {
+        if (!ok_) return false;
+        if (Want12()) {
+            if (!cs_.Done12() || !gfx_.Done12()) return false;
+            if (cs_.Ready12() && gfx_.Ready12()) return true;
+        }
+        return cs_.Ready11() && gfx_.Ready();
+    }
     const char* Status() const override
     {
         if (!ok_) return "GPU resource creation failed";
-        if (cs_.Failed() || gfx_.Failed()) return "Shader compile failed";
+        if (cs_.Failed11() || gfx_.Failed()) return "Shader compile failed";
         if (failed_) return "GPU resource creation failed (try a smaller FFT size)";
         return "Compiling shaders...";
     }
@@ -210,7 +243,15 @@ public:
         const float scale = std::clamp(resScale_, 0.4f, 1.6f);
         const int w = std::clamp((int)(a.width * scale), 160, 3840), h = std::clamp((int)(a.height * scale), 90, 2160);
         const int n = 128 << std::clamp(fftIdx_, 0, 2);
-        if (!EnsureTargets(w, h) || !EnsureSim(n)) { failed_ = true; return nullptr; }
+
+        // Pick the API for this frame. Switching (or losing the D3D12 device) rebuilds the resources.
+        Demos::Gpu12* want = Want12() && cs_.Ready12() && gfx_.Ready12() ? c_.gpu12 : nullptr;
+        if (want != xc_.G()) SwitchApi(want);
+        if (!EnsureTargets(w, h) || !EnsureSim(n)) {
+            if (!xc_.D3D12()) { failed_ = true; return nullptr; }
+            api_ = 0; SwitchApi(nullptr);   // D3D12 could not allocate: fall back rather than fail
+            if (!EnsureTargets(w, h) || !EnsureSim(n)) { failed_ = true; return nullptr; }
+        }
 
         // camera input
         const float aspect = (float)w / (float)h;
@@ -222,9 +263,9 @@ public:
         }
         if (a.input.hover && a.input.wheel != 0) height_ = std::clamp(height_ * std::pow(1.12f, -a.input.wheel), 1.5f, 400.0f);
 
-        if (a.paused && !a.refresh) return out_.srv;
+        if (a.paused && !a.refresh && !redraw_) return out_.Srv();
 
-        const float dt = a.paused ? 0.0f : std::min(a.dt, 0.1f);
+        const float dt = a.paused || freeze_ ? 0.0f : std::min(a.dt, 0.1f);
         simT_ += dt * timeScale_;
         animT_ += dt;
         if (todAnim_) { tod_ += dt * todRate_ / 60.0f; if (tod_ >= 24.0f) tod_ -= 24.0f; }
@@ -233,31 +274,34 @@ public:
         Params p = {};
         FillParams(p, w, h, aspect, dt);
 
-        ID3D11DeviceContext* ctx = c_.ctx;
         // ---- ocean simulation
-        timerSim_.Begin(ctx);
+        if (!xc_.Begin()) return out_.Srv();   // device lost: the next frame runs on D3D11
+        if (slopeClear_) { ClearSlopes(); slopeClear_ = false; }
+        xc_.TimerBegin(0, timerSim_);
         const int nc = std::clamp(cascades_, 1, kMaxCascades);
         for (int c = 0; c < nc; ++c) {
             SetCascade(p, c, nc, n);
-            cb_.Update(ctx, p);
             const UINT nn = (UINT)n;
-            Demos::Dispatch(ctx, csSpectrum_, { {}, { fftA_.uav }, { cb_.buf }, { Demos::LinearClamp(c_.dev) } }, nn, nn);
-            Demos::Dispatch(ctx, csFftH_, { { fftA_.srv }, { fftB_.uav }, { cb_.buf }, {} }, 256, 4 * nn, 1, 256, 1, 1);
-            Demos::Dispatch(ctx, csFftV_, { { fftB_.srv }, { fftA_.uav }, { cb_.buf }, {} }, 256 * nn, 4, 1, 256, 1, 1);
+            xc_.Run(kSpectrum_, {}, { fftA_ }, &p, sizeof p, (nn + 7) / 8, (nn + 7) / 8, 1, { Demos::LinearClamp(c_.dev) });
+            xc_.Run(kFftH_, { fftA_ }, { fftB_ }, &p, sizeof p, 1, 4 * nn);
+            xc_.Run(kFftV_, { fftB_ }, { fftA_ }, &p, sizeof p, nn, 4);
             const int prev = slopeCur_[c], next = prev ^ 1;
-            Demos::Dispatch(ctx, csFinal_, { { fftA_.srv, slope_[c][prev].srv }, { disp_[c].uav, slope_[c][next].uav }, { cb_.buf }, {} }, nn, nn);
+            xc_.Run(kFinal_, { fftA_, slope_[c][prev].Ref() }, { disp_[c].Ref(), slope_[c][next].Ref() }, &p, sizeof p, (nn + 7) / 8, (nn + 7) / 8);
             slopeCur_[c] = next;
-            ctx->GenerateMips(disp_[c].srv);
-            ctx->GenerateMips(slope_[c][next].srv);
+            Mips(disp_[c]);
+            Mips(slope_[c][next]);
         }
-        timerSim_.End(ctx);
+        xc_.TimerEnd(0, timerSim_);
 
         // ---- render
-        timerGfx_.Begin(ctx);
+        xc_.TimerBegin(1, timerGfx_);
         Render(p, w, h, nc);
-        timerGfx_.End(ctx);
+        xc_.TimerEnd(1, timerGfx_);
+        xc_.End();
+        log_.Add(xc_.TimerMs(0, timerSim_) + xc_.TimerMs(1, timerGfx_));
+        redraw_ = false;
         frames_++;
-        return out_.srv;
+        return out_.Srv();
     }
 
     // ------------------------------------------------------------------------------------------ UI
@@ -341,6 +385,7 @@ public:
         Glass::Tip("Colour intensity of the final image.");
 
         Glass::Section("QUALITY");
+        Demos::ApiSelector(c_.gpu12, &api_);
         {
             static const char* const sizes[] = { "128", "256", "512" };
             if (Glass::Segmented("fft", &fftIdx_, sizes, 3, 0, "FFT grid size per cascade. 512 resolves the finest ripples; 128 is for slow GPUs. Cost grows about 4x per step.")) {}
@@ -366,8 +411,9 @@ public:
         io.Float("sss", sss_); io.Float("glint", glint_); io.Float("rough", rough_);
         io.Bool("drift", drift_); io.Float("height", height_); io.Float("yaw", yaw_); io.Float("pitch", pitch_); io.Float("fov", fov_);
         io.Float("exposure", exposure_); io.Bool("autoExp", autoExp_); io.Float("glow", glow_); io.Float("sat", sat_);
-        io.Int("fft", fftIdx_); io.Int("cascades", cascades_); io.Float("res", resScale_); io.Int("mesh", meshCells_);
+        io.Int("api", api_); io.Int("fft", fftIdx_); io.Int("cascades", cascades_); io.Float("res", resScale_); io.Int("mesh", meshCells_);
         if (io.Loading()) {
+            api_ = std::clamp(api_, 0, 1);
             fftIdx_ = std::clamp(fftIdx_, 0, 2); cascades_ = std::clamp(cascades_, 1, 3);
             resScale_ = std::clamp(resScale_, 0.5f, 1.5f); meshCells_ = std::clamp(meshCells_, 192, 1536);
             height_ = std::clamp(height_, 1.5f, 400.0f); pitch_ = std::clamp(pitch_, -85.0f, 70.0f);
@@ -377,7 +423,7 @@ public:
     void GetStats(Demos::Stats& s) const override
     {
         char b[48];
-        const double sim = timerSim_.Ms(), gfx = timerGfx_.Ms(), tot = sim + gfx;
+        const double sim = xc_.TimerMs(0, timerSim_), gfx = xc_.TimerMs(1, timerGfx_), tot = sim + gfx;
         const int n = 128 << std::clamp(fftIdx_, 0, 2), nc = std::clamp(cascades_, 1, kMaxCascades);
         std::snprintf(b, sizeof b, "%.2f", tot); s.cards[0] = { "GPU TIME", b, "ms", "GPU time for the whole frame: FFT simulation plus drawing." };
         const double mpts = sim > 0 ? (double)nc * 4.0 * n * n / (sim * 1e3) : 0.0;
@@ -389,7 +435,7 @@ public:
         char cap[160];
         std::snprintf(cap, sizeof cap, "%.1f m/s wind  -  Hs %.1f m  -  sun %.0f deg  -  %s", wind_, hs_, sunEl_, b);
         s.capsule = cap;
-        s.subtitle = "Ocean  \xC2\xB7  FFT + D3D11 raster  \xC2\xB7  " + std::to_string(outW_) + " x " + std::to_string(outH_);
+        s.subtitle = std::string("Ocean  \xC2\xB7  FFT + raster, ") + Demos::ApiName(xc_.G()) + "  \xC2\xB7  " + std::to_string(outW_) + " x " + std::to_string(outH_);
     }
 
     void Reset() override
@@ -405,6 +451,8 @@ public:
         const std::string k = kv.substr(0, eq), v = kv.substr(eq + 1);
         const float f = (float)std::atof(v.c_str());
         if (k == "tod") { tod_ = f; todAnim_ = false; }
+        else if (k == "api") api_ = v == "12" || v == "d3d12" ? 1 : 0;
+        else if (k == "freeze") freeze_ = f != 0;   // hold the sea, clouds and camera still (repeatable screenshots)
         else if (k == "wind") wind_ = f;
         else if (k == "dir") windDeg_ = f;
         else if (k == "chop") chop_ = f;
@@ -449,52 +497,77 @@ private:
     }
 
     // ------------------------------------------------------------------------------------------ resources
+    bool Want12() const { return api_ == 1 && c_.gpu12 && !c_.gpu12->Lost(); }
+    void SwitchApi(Demos::Gpu12* g)
+    {
+        log_.Flush("ocean", Demos::ApiName(xc_.G()));
+        ReleaseSim(); ReleaseTargets();   // on the API that made them
+        xc_.Use(g);
+        redraw_ = true;
+    }
+    void ReleaseMip(XMip& m) { m.a.Release(); if (m.b && xc_.G()) xc_.G()->Release(m.b); }
+    bool CreateMip(XMip& m, int n)
+    {
+        ReleaseMip(m);
+        if (xc_.D3D12()) return xc_.G()->CreateTexture(m.b, n, n, DXGI_FORMAT_R16G16B16A16_FLOAT, 0);
+        return m.a.Create(c_.dev, n, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    }
+    void Mips(XMip& m) { if (xc_.D3D12()) xc_.G()->GenerateMips(m.b); else c_.ctx->GenerateMips(m.a.srv); }
     void ReleaseSim()
     {
-        fftA_.Release(); fftB_.Release();
-        for (int c = 0; c < kMaxCascades; ++c) { disp_[c].Release(); slope_[c][0].Release(); slope_[c][1].Release(); }
+        xc_.Release(fftA_); xc_.Release(fftB_);
+        for (int c = 0; c < kMaxCascades; ++c) { ReleaseMip(disp_[c]); ReleaseMip(slope_[c][0]); ReleaseMip(slope_[c][1]); }
         simN_ = 0;
     }
     void ReleaseTargets()
     {
-        hdr_.Release(); out_.Release();
-        for (auto& t : bloom_) t.Release();
+        xc_.Release(hdr_); xc_.Release(out_);
+        for (auto& t : bloom_) xc_.Release(t);
         SafeRelease(depthDsv_); SafeRelease(depthTex_);
+        if (depth12_ && xc_.G()) xc_.G()->Release(depth12_);
         outW_ = outH_ = 0;
     }
     bool EnsureSim(int n)
     {
-        if (simN_ == n && slope_[0][0].tex) {
-            if (slopeClear_) { ClearSlopes(); slopeClear_ = false; }
-            return true;
-        }
+        if (simN_ == n) return true;
         ReleaseSim();
-        if (!fftA_.Create(c_.dev, n, 4 * n, DXGI_FORMAT_R32G32_FLOAT) || !fftB_.Create(c_.dev, n, 4 * n, DXGI_FORMAT_R32G32_FLOAT)) return false;
+        if (!xc_.Create(fftA_, n, 4 * n, DXGI_FORMAT_R32G32_FLOAT) || !xc_.Create(fftB_, n, 4 * n, DXGI_FORMAT_R32G32_FLOAT)) return false;
         for (int c = 0; c < kMaxCascades; ++c)
-            if (!disp_[c].Create(c_.dev, n, DXGI_FORMAT_R16G16B16A16_FLOAT) || !slope_[c][0].Create(c_.dev, n, DXGI_FORMAT_R16G16B16A16_FLOAT) ||
-                !slope_[c][1].Create(c_.dev, n, DXGI_FORMAT_R16G16B16A16_FLOAT)) return false;
+            if (!CreateMip(disp_[c], n) || !CreateMip(slope_[c][0], n) || !CreateMip(slope_[c][1], n)) return false;
         simN_ = n; slopeCur_[0] = slopeCur_[1] = slopeCur_[2] = 0;
-        ClearSlopes();
+        slopeClear_ = true;   // cleared at the start of the next frame's work
+        redraw_ = true;
         return true;
     }
     void ClearSlopes()
     {
         const float z[4] = {};
-        for (int c = 0; c < kMaxCascades; ++c) for (int k = 0; k < 2; ++k) if (slope_[c][k].uav) c_.ctx->ClearUnorderedAccessViewFloat(slope_[c][k].uav, z);
+        for (int c = 0; c < kMaxCascades; ++c) for (int k = 0; k < 2; ++k) {
+            if (xc_.D3D12()) xc_.G()->Clear(slope_[c][k].b, z);
+            else if (slope_[c][k].a.uav) c_.ctx->ClearUnorderedAccessViewFloat(slope_[c][k].a.uav, z);
+        }
     }
     bool EnsureTargets(int w, int h)
     {
-        if (outW_ == w && outH_ == h && hdr_.tex) return true;
+        if (outW_ == w && outH_ == h) return true;
         ReleaseTargets();
-        if (!hdr_.Create(c_.dev, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, true) || !out_.Create(c_.dev, w, h, DXGI_FORMAT_R8G8B8A8_UNORM)) return false;
+        Demos::Gpu12* g = xc_.G();
+        const DXGI_FORMAT hdrFmt = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        if (g ? !g->CreateTexture(hdr_.b, w, h, hdrFmt, 1, true) : !hdr_.a.Create(c_.dev, w, h, hdrFmt, true)) return false;
+        hdr_.w = w; hdr_.h = h;
+        if (!xc_.Create(out_, w, h, DXGI_FORMAT_R8G8B8A8_UNORM)) return false;
         const int qw = std::max(8, w / 4), qh = std::max(8, h / 4), sw = std::max(4, w / 16), sh = std::max(4, h / 16);
-        if (!bloom_[0].Create(c_.dev, qw, qh, DXGI_FORMAT_R16G16B16A16_FLOAT) || !bloom_[1].Create(c_.dev, qw, qh, DXGI_FORMAT_R16G16B16A16_FLOAT) ||
-            !bloom_[2].Create(c_.dev, sw, sh, DXGI_FORMAT_R16G16B16A16_FLOAT) || !bloom_[3].Create(c_.dev, sw, sh, DXGI_FORMAT_R16G16B16A16_FLOAT)) return false;
-        D3D11_TEXTURE2D_DESC d = {};
-        d.Width = (UINT)w; d.Height = (UINT)h; d.MipLevels = 1; d.ArraySize = 1; d.Format = DXGI_FORMAT_D32_FLOAT;
-        d.SampleDesc.Count = 1; d.Usage = D3D11_USAGE_DEFAULT; d.BindFlags = D3D11_BIND_DEPTH_STENCIL;
-        if (FAILED(c_.dev->CreateTexture2D(&d, nullptr, &depthTex_)) || FAILED(c_.dev->CreateDepthStencilView(depthTex_, nullptr, &depthDsv_))) return false;
+        if (!xc_.Create(bloom_[0], qw, qh, hdrFmt) || !xc_.Create(bloom_[1], qw, qh, hdrFmt) ||
+            !xc_.Create(bloom_[2], sw, sh, hdrFmt) || !xc_.Create(bloom_[3], sw, sh, hdrFmt)) return false;
+        if (g) { if (!g->CreateDepth(depth12_, w, h)) return false; }
+        else {
+            D3D11_TEXTURE2D_DESC d = {};
+            d.Width = (UINT)w; d.Height = (UINT)h; d.MipLevels = 1; d.ArraySize = 1; d.Format = DXGI_FORMAT_D32_FLOAT;
+            d.SampleDesc.Count = 1; d.Usage = D3D11_USAGE_DEFAULT; d.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+            if (FAILED(c_.dev->CreateTexture2D(&d, nullptr, &depthTex_)) || FAILED(c_.dev->CreateDepthStencilView(depthTex_, nullptr, &depthDsv_))) return false;
+        }
         outW_ = w; outH_ = h;
+        redraw_ = true;
         return true;
     }
 
@@ -635,7 +708,7 @@ private:
     }
 
     // ------------------------------------------------------------------------------------------ drawing
-    void Render(Params& p, int w, int h, int nc)
+    void DrawScene11(const Params& p, int w, int h, int nc)
     {
         ID3D11DeviceContext* ctx = c_.ctx;
         // save the pipeline state we touch
@@ -650,7 +723,6 @@ private:
         ID3D11VertexShader* oldVs = nullptr; ctx->VSGetShader(&oldVs, nullptr, nullptr);
         ID3D11PixelShader* oldPs = nullptr; ctx->PSGetShader(&oldPs, nullptr, nullptr);
 
-        SetCascade(p, 0, nc, simN_);
         cb_.Update(ctx, p);
         D3D11_VIEWPORT vp = { 0, 0, (float)w, (float)h, 0, 1 };
         ctx->RSSetViewports(1, &vp);
@@ -658,7 +730,7 @@ private:
         ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
         ctx->IASetInputLayout(nullptr);
         ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        ctx->OMSetRenderTargets(1, &hdr_.rtv, depthDsv_);
+        ctx->OMSetRenderTargets(1, &hdr_.a.rtv, depthDsv_);
         ctx->ClearDepthStencilView(depthDsv_, D3D11_CLEAR_DEPTH, 1.0f, 0);
         ID3D11Buffer* cbs[1] = { cb_.buf };
         ctx->VSSetConstantBuffers(0, 1, cbs); ctx->PSSetConstantBuffers(0, 1, cbs);
@@ -672,7 +744,7 @@ private:
         // water
         if (drawWater_) {
             ID3D11ShaderResourceView* srvs[6] = {};
-            for (int c = 0; c < nc; ++c) { srvs[c] = disp_[c].srv; srvs[3 + c] = slope_[c][slopeCur_[c]].srv; }
+            for (int c = 0; c < nc; ++c) { srvs[c] = disp_[c].a.srv; srvs[3 + c] = slope_[c][slopeCur_[c]].a.srv; }
             ctx->VSSetShaderResources(0, 3, srvs); ctx->PSSetShaderResources(3, 3, srvs + 3);
             ctx->OMSetDepthStencilState(dsOn_, 0);
             ctx->VSSetShader(vsWater_, nullptr, 0); ctx->PSSetShader(psWater_, nullptr, 0);
@@ -691,33 +763,50 @@ private:
         ctx->VSSetShader(oldVs, nullptr, 0); ctx->PSSetShader(oldPs, nullptr, 0);
         SafeRelease(oldRtv); SafeRelease(oldDsv); SafeRelease(oldRs); SafeRelease(oldDs); SafeRelease(oldBs);
         SafeRelease(oldIl); SafeRelease(oldVs); SafeRelease(oldPs);
+    }
+
+    void DrawScene12(const Params& p, int nc)
+    {
+        Demos::Gpu12* g = xc_.G();
+        g->Draw(psoSky_, nullptr, 0, &p, sizeof p, hdr_.b, depth12_, true, 3);
+        if (!drawWater_) return;
+        Demos::Res12* srvs[6] = {};
+        for (int c = 0; c < nc; ++c) { srvs[c] = &disp_[c].b; srvs[3 + c] = &slope_[c][slopeCur_[c]].b; }
+        g->Draw(psoWater_, srvs, 6, &p, sizeof p, hdr_.b, depth12_, false, (UINT)(gridX_ * gridY_ * 6));
+    }
+
+    void Render(Params& p, int w, int h, int nc)
+    {
+        SetCascade(p, 0, nc, simN_);
+        if (xc_.D3D12()) DrawScene12(p, nc);
+        else DrawScene11(p, w, h, nc);
 
         // bloom + tonemap
-        auto setDir = [&](int dw, int dh, float x, float y) { p.dirv[0] = (float)dw; p.dirv[1] = (float)dh; p.dirv[2] = x; p.dirv[3] = y; cb_.Update(ctx, p); };
         ID3D11SamplerState* lin = Demos::LinearClamp(c_.dev);
-        const int qw = bloom_[0].w, qh = bloom_[0].h, sw = bloom_[2].w, sh = bloom_[2].h;
-        setDir(qw, qh, 1, 0);
-        Demos::Dispatch(ctx, csDown_, { { hdr_.srv }, { bloom_[0].uav }, { cb_.buf }, { lin } }, qw, qh);
-        setDir(qw, qh, 1, 0);
-        Demos::Dispatch(ctx, csBlur_, { { bloom_[0].srv }, { bloom_[1].uav }, { cb_.buf }, { lin } }, qw, qh);
-        setDir(qw, qh, 0, 1);
-        Demos::Dispatch(ctx, csBlur_, { { bloom_[1].srv }, { bloom_[0].uav }, { cb_.buf }, { lin } }, qw, qh);
-        setDir(sw, sh, 0, 0);
-        Demos::Dispatch(ctx, csDown_, { { bloom_[0].srv }, { bloom_[2].uav }, { cb_.buf }, { lin } }, sw, sh);
-        setDir(sw, sh, 1, 0);
-        Demos::Dispatch(ctx, csBlur_, { { bloom_[2].srv }, { bloom_[3].uav }, { cb_.buf }, { lin } }, sw, sh);
-        setDir(sw, sh, 0, 1);
-        Demos::Dispatch(ctx, csBlur_, { { bloom_[3].srv }, { bloom_[2].uav }, { cb_.buf }, { lin } }, sw, sh);
-        cb_.Update(ctx, p);
-        Demos::Dispatch(ctx, csPost_, { { hdr_.srv, bloom_[0].srv, bloom_[2].srv }, { out_.uav }, { cb_.buf }, { lin } }, w, h);
+        auto pass = [&](const Demos::XKernel& k, const Demos::XTex& src, const Demos::XTex& dst, float x, float y) {
+            p.dirv[0] = (float)dst.w; p.dirv[1] = (float)dst.h; p.dirv[2] = x; p.dirv[3] = y;
+            xc_.Run(k, { src }, { dst }, &p, sizeof p, (dst.w + 7) / 8, (dst.h + 7) / 8, 1, { lin });
+        };
+        pass(kDown_, hdr_, bloom_[0], 1, 0);
+        pass(kBlur_, bloom_[0], bloom_[1], 1, 0);
+        pass(kBlur_, bloom_[1], bloom_[0], 0, 1);
+        pass(kDown_, bloom_[0], bloom_[2], 0, 0);
+        pass(kBlur_, bloom_[2], bloom_[3], 1, 0);
+        pass(kBlur_, bloom_[3], bloom_[2], 0, 1);
+        xc_.Run(kPost_, { hdr_, bloom_[0], bloom_[2] }, { out_ }, &p, sizeof p, (w + 7) / 8, (h + 7) / 8, 1, { lin });
     }
 
     // ------------------------------------------------------------------------------------------ state
     Demos::Context c_;
     bool ok_ = false, failed_ = false, drawWater_ = true, slopeClear_ = false;
-    Demos::AsyncShaders cs_;
+    Demos::XCompute xc_;
+    Demos::XShaders cs_;
     AsyncGfx gfx_;
-    ID3D11ComputeShader *csSpectrum_ = nullptr, *csFftH_ = nullptr, *csFftV_ = nullptr, *csFinal_ = nullptr, *csDown_ = nullptr, *csBlur_ = nullptr, *csPost_ = nullptr;
+    Demos::XKernel kSpectrum_, kFftH_, kFftV_, kFinal_, kDown_, kBlur_, kPost_;
+    ID3D12PipelineState *psoWater_ = nullptr, *psoSky_ = nullptr;
+    Demos::GpuLog log_;
+    bool redraw_ = false, freeze_ = false;
+    int api_ = 1;   // D3D12 where it works (about the same GPU time as D3D11 here)
     ID3D11VertexShader *vsWater_ = nullptr, *vsSky_ = nullptr;
     ID3D11PixelShader *psWater_ = nullptr, *psSky_ = nullptr;
     ID3D11RasterizerState* rs_ = nullptr;
@@ -726,11 +815,13 @@ private:
     Demos::ConstBuf<Params> cb_;
     Demos::GpuTimer timerSim_, timerGfx_;
 
-    Demos::Tex2D fftA_, fftB_;
-    MipTex disp_[kMaxCascades], slope_[kMaxCascades][2];
+    Demos::XTex fftA_, fftB_;
+    XMip disp_[kMaxCascades], slope_[kMaxCascades][2];
     int slopeCur_[kMaxCascades] = {};
     int simN_ = 0;
-    Demos::Tex2D hdr_, out_, bloom_[4];
+    Demos::XTex hdr_, bloom_[4];
+    Demos::XOut out_;
+    Demos::Res12 depth12_;
     ID3D11Texture2D* depthTex_ = nullptr; ID3D11DepthStencilView* depthDsv_ = nullptr;
     int outW_ = 0, outH_ = 0, gridX_ = 0, gridY_ = 0;
     uint64_t frames_ = 0;

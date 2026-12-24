@@ -263,6 +263,11 @@ private:
     bool on_ = GetEnvironmentVariableA("SIMD_GPU_LOG", nullptr, 0) > 0;
 };
 
+// The one "API: D3D11 / D3D12" row of a ported demo's settings (nothing when D3D12 is unavailable).
+void ApiSelector(const Gpu12* gpu12, int* api);
+// "D3D11 compute" or "D3D12 compute, SM 6.6" for a demo's subtitle.
+const char* ApiName(const Gpu12* active);
+
 // --selftest: load DXIL, dispatch, read back, and round-trip a shared texture to D3D11. Returns failures.
 int Gpu12SelfTest(void (*out)(const char*, ...));
 
