@@ -125,6 +125,13 @@ void WindTunnel::ProcessArgs()
         else if (KeyVal(kv, "overlay", v)) overlay_ = std::atoi(v.c_str()) != 0;
         else if (KeyVal(kv, "colors", v)) { static const char* n[] = { "lanes", "rainbow", "single" }; const int i = Lookup(v, n, 3); if (i >= 0) colorMode_ = i; }
         else if (KeyVal(kv, "probe", v) && Floats(v, f, 2)) { ptrU_ = f[0]; ptrV_ = f[1]; }
+        else if (KeyVal(kv, "cpavg", v)) cpAverage_ = std::atoi(v.c_str()) != 0;
+        else if (KeyVal(kv, "cprange", v)) cpRange_ = std::clamp((float)std::atof(v.c_str()), 0.25f, 4.0f);
+        else if (KeyVal(kv, "log", v)) {   // per-frame statistics as CSV, for verification
+            if (log_) std::fclose(log_);
+            log_ = nullptr;
+            if (fopen_s(&log_, v.c_str(), "w") == 0 && log_) std::fprintf(log_, "t,cd,cl,divrms,divmax,noise,backflow,wakev,gpums\n");
+        }
     }
 }
 
@@ -144,6 +151,7 @@ void WindTunnel::Settings(Demos::SettingsIO& io)
     io.Bool("overlay", overlay_); io.Bool("probe", probeOn_);
     static const char* ek[kViewCount] = { "exp0", "exp1", "exp2", "exp3", "exp4", "exp5", "exp6" };
     for (int i = 0; i < kViewCount; ++i) io.Float(ek[i], exps_[i]);
+    io.Bool("cpavg", cpAverage_); io.Float("cprange", cpRange_); io.Float("cptau", cpTau_);
     io.Float("glow", glow_); io.Float("rim", rim_); io.Float("smokein", smokeIn_);
     io.Color("bg", bg_); io.Color("dyecol", dyeCol_);
     io.Int("pcount", pcount_); io.Int("pcol", pcol_);
@@ -154,6 +162,7 @@ void WindTunnel::Settings(Demos::SettingsIO& io)
         quality_ = std::clamp(quality_, 0, kQualityCount - 1); subs_ = std::clamp(subs_, 1, 8); iters_ = std::clamp(iters_, 2, 200);
         colorMode_ = std::clamp(colorMode_, 0, 2); pcol_ = std::clamp(pcol_, 0, 2);
         pcount_ = std::clamp(pcount_, 0, kMaxParticles); lanes_ = std::clamp(lanes_, 2, 48);
+        cpRange_ = std::clamp(cpRange_, 0.25f, 4.0f); cpTau_ = std::clamp(cpTau_, 0.5f, 20.0f);
         speed_ = std::clamp(speed_, 0.05f, 0.6f); omega_ = std::clamp(omega_, 1.0f, 1.98f);
         for (float& e : exps_) e = std::clamp(e, 0.2f, 4.0f);
         palDirty_ = true; presetPending_ = true;
@@ -272,6 +281,16 @@ void WindTunnel::Ui(Demos::Pane pane)
                 SliderFloat("Intensity", &e, 0.2f, 4.0f, "%.2f", true);
                 Tip("Exposure for the current view. Each view remembers its own setting.");
             }
+            if (view_ == kVPress) {
+                SliderFloat("Cp range", &cpRange_, 0.25f, 4.0f, "+/- %.2f");
+                Tip("Pressure coefficient at full colour, the same both ways. Free-stream pressure (Cp 0, measured at the inflow) stays neutral.");
+                ToggleRow("Time-averaged Cp", &cpAverage_, true, "mean flow");
+                Tip("Shows the mean pressure instead of the instantaneous one, so the steady loading stands out from the passing vortices.");
+                if (cpAverage_ && More(1)) {
+                    SliderFloat("Averaging time", &cpTau_, 0.5f, 20.0f, "%.1f s");
+                    Tip("How much simulated time the average remembers.");
+                }
+            }
             Demos::ColorRow("Background", bg_, "Colour of the empty tunnel.");
             ToggleRow("Particles overlay", &overlay_, true, "on any view");
             Tip("Draw the tracer particles on top of the current view, not only in the Parts view.");
@@ -335,6 +354,12 @@ void WindTunnel::Ui(Demos::Pane pane)
             Demos::Readout("Pressure Cp", "%+.2f", probeCp_);
             Demos::Readout("Max speed", "%.2f x U", maxSpeedRel_);
             Demos::Readout("Obstacle", "%d cells", obsCells_);
+            Demos::Readout("Drag Cd", "%+.2f", cdMean_);
+            Tip("Pressure drag on all obstacles over the free-stream dynamic pressure and their frontal height (smoothed).");
+            Demos::Readout("Lift Cl", "%+.2f", clMean_);
+            Tip("Pressure lift, same scaling; positive is up (smoothed).");
+            Demos::Readout("Divergence", "%.1e", divRms_);
+            Tip("RMS velocity divergence left after the pressure solve, in units of U per cell. Zero would be perfectly incompressible.");
         }
     }
 }

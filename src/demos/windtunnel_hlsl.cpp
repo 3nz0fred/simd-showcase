@@ -17,7 +17,8 @@ cbuffer S : register(b0)
     float fanVX, fanVY, fanR, fanK;
     float smokeX, smokeY, smokeR, smokeAmt;
     float dyeR, dyeG, dyeB, lanePhase;
-    float smokeIn, partDt; int sharpV; int pad2;
+    float smokeIn, partDt; int sharpV; float avgAlpha;
+    int probeCellX, probeCellY; float cpScale, frontal;
 };
 cbuffer D : register(b1)
 {
@@ -25,7 +26,7 @@ cbuffer D : register(b1)
     float expo, glow, trailDecay, partGain;
     float bgR, bgG, bgB, rimGlow;
     float pressScale, vortScale, licLen, licWave;
-    float probeX, probeY, partLife, frameNo;
+    float cpRange; int cpAvg; float partLife, frameNo;
     float partSigma, partSeed, pad3, pad4;
 };
 
@@ -39,6 +40,8 @@ Texture2D<float>  auxT  : register(t6);      // curl, or divergence, depending o
 Texture2D<float4> palT  : register(t7);
 Texture2D<float4> trailT: register(t8);
 StructuredBuffer<uint> accumS : register(t9);
+Texture2D<float>  refT  : register(t10);     // 1x1: inflow pressure, the Cp reference
+Texture2D<float>  avgT  : register(t11);     // time-averaged Cp
 
 SamplerState sC : register(s0);   // linear, clamp
 SamplerState sY : register(s1);   // linear, clamp in x / wrap in y
@@ -51,6 +54,8 @@ RWTexture2D<float4> outImg  : register(u4);
 RWStructuredBuffer<float4> parts : register(u5);
 RWStructuredBuffer<uint> accum   : register(u6);
 RWStructuredBuffer<uint> stat    : register(u7);
+RWStructuredBuffer<float4> rows  : register(u7);     // row pass writes here
+RWStructuredBuffer<float4> rowsIn : register(u6);    // sum pass reads here
 
 // ---------------------------------------------------------------- helpers
 int WrapY(int y) { return (y % gridH + gridH) % gridH; }
@@ -262,20 +267,72 @@ float PnS(int2 q, float c)
     if (!periodic && (q.y == 0 || q.y == gridH - 1)) nv.y = 0;   // free-slip walls
     outVel[q] = nv;
 }
-[numthreads(8, 8, 1)] void CSMaxSpeed(uint3 id : SV_DispatchThreadID)
+// ---------------------------------------------------------------- reference pressure, statistics
+// Mean pressure of the fluid in a column just behind the inflow: the free-stream value Cp is measured from.
+[numthreads(1, 1, 1)] void CSRef(uint3 id : SV_DispatchThreadID)
+{
+    float s = 0, n = 0;
+    [loop] for (int y = 0; y < gridH; ++y) {
+        int2 c = int2(6, y);
+        if (maskT[c] < 0.5) { s += presT[c]; n += 1; }
+    }
+    outF[int2(0, 0)] = n > 0 ? s / n : 0.0;
+}
+[numthreads(8, 8, 1)] void CSAvgCp(uint3 id : SV_DispatchThreadID)
 {
     if (id.x >= (uint)gridW || id.y >= (uint)gridH) return;
-    InterlockedMax(stat[0], asuint(length(velT[id.xy])));
-    if (id.x == 0 && id.y == 0) {   // mean pressure over a coarse sample of the fluid: the reference for Cp
-        float s = 0, n = 0, sl = 0, nl = 0, sr = 0, nr = 0;
-        for (int j = 0; j < 16; ++j) for (int i = 0; i < 28; ++i) {
-            int2 c = int2((i * 2 + 1) * gridW / 56, (j * 2 + 1) * gridH / 32);
-            if (maskT[c] < 0.5) { float pv = presT[c]; s += pv; n += 1; if (i < 14) { sl += pv; nl += 1; } else { sr += pv; nr += 1; } }
+    int2 q = id.xy;
+    float cp = maskT[q] > 0.5 ? 0.0 : (presT[q] - refT[int2(0, 0)]) * cpScale;
+    outF[q] = lerp(outF[q], cp, avgAlpha);
+}
+// One thread per row: divergence, grid-scale noise, pressure force on the obstacles, outflow backflow.
+[numthreads(1, 1, 1)] void CSRowStats(uint3 id : SV_DispatchThreadID)
+{
+    int y = id.y;
+    if (y >= gridH) return;
+    float ds = 0, dm = 0, n = 0, fx = 0, fy = 0, ns = 0, vm = 0, back = 0;
+    [loop] for (int x = 0; x < gridW; ++x) {
+        int2 q = int2(x, y);
+        if (maskT[q] > 0.5) continue;
+        float2 v = velT[q];
+        vm = max(vm, length(v));
+        float d = 0.5 * (V(q + int2(1, 0)).x - V(q - int2(1, 0)).x + V(q + int2(0, 1)).y - V(q - int2(0, 1)).y);
+        if (x >= 3) {
+            ds += d * d; dm = max(dm, abs(d)); n += 1;
+            float2 lap = 0.25 * (V(q + int2(1, 0)) + V(q - int2(1, 0)) + V(q + int2(0, 1)) + V(q - int2(0, 1))) - v;
+            if (x < gridW - 1) ns += dot(lap, lap);
         }
-        stat[1] = asuint(n > 0 ? s / n : 0.0);
-        stat[2] = asuint(nl > 0 ? sl / nl : 0.0);
-        stat[3] = asuint(nr > 0 ? sr / nr : 0.0);
+        // force on the solid: the pressure of every fluid cell that touches it, pointing into it
+        float p = (presT[q] - refT[int2(0, 0)]) * cpScale;
+        if (x + 1 < gridW && maskT[q + int2(1, 0)] > 0.5) fx += p;
+        if (x > 0 && maskT[q - int2(1, 0)] > 0.5) fx -= p;
+        if (y + 1 < gridH && maskT[q + int2(0, 1)] > 0.5) fy += p;
+        if (y > 0 && maskT[q - int2(0, 1)] > 0.5) fy -= p;
+        if (x == gridW - 1) back = max(back, -v.x);
     }
+    rows[y * 3 + 0] = float4(ds, dm, n, vm);
+    rows[y * 3 + 1] = float4(fx, fy, ns, back);
+    rows[y * 3 + 2] = float4(0, 0, 0, 0);
+}
+[numthreads(1, 1, 1)] void CSSumStats(uint3 id : SV_DispatchThreadID)
+{
+    float ds = 0, dm = 0, n = 0, fx = 0, fy = 0, ns = 0, vm = 0, back = 0;
+    [loop] for (int y = 0; y < gridH; ++y) {
+        float4 a = rowsIn[y * 3 + 0], b = rowsIn[y * 3 + 1];
+        ds += a.x; dm = max(dm, a.y); n += a.z; vm = max(vm, a.w);
+        fx += b.x; fy += b.y; ns += b.z; back = max(back, b.w);
+    }
+    float U = max(inflow, 1e-3);
+    n = max(n, 1.0);
+    int2 pc = int2(probeCellX, probeCellY);
+    float2 pv = V(pc);
+    float pp = maskT[pc] > 0.5 ? 0.0 : (presT[pc] - refT[int2(0, 0)]) * cpScale;
+    int2 wake = int2(gridW * 55 / 100, gridH * 45 / 100);
+    float f[16] = { vm / U, refT[int2(0, 0)], sqrt(ds / n) / U, dm / U,
+                    fx / frontal, -fy / frontal, sqrt(ns / n) / U, back / U,     // screen y points down: lift is -fy
+                    pv.x / U, pv.y / U, pp, avgT[pc],
+                    time, V(wake).y / U, 0, 0 };
+    [unroll] for (int i = 0; i < 16; ++i) stat[i] = asuint(f[i]);
 }
 )HLSL";
 
@@ -472,14 +529,18 @@ float3 View(float2 uv, float2 cellp, float3 bg)
         float k = tanh(w * vortScale * expo);
         col += PalS(0.5 + 0.5 * k).rgb * pow(abs(k), 0.75) * 1.25;
     } else if (view == 4) {
-        float pr = probeX + (probeY - probeX) * (uv.x - 0.25) * 2.0;   // streamwise pressure trend from the left/right fluid means
-        float2 px2 = 3.0 / float2(outW, outH);
-        float p = presT.SampleLevel(sC, uv, 0) * 0.4 + 0.15 * (presT.SampleLevel(sC, uv + float2(px2.x, 0), 0) + presT.SampleLevel(sC, uv - float2(px2.x, 0), 0)
-                + presT.SampleLevel(sC, uv + float2(0, px2.y), 0) + presT.SampleLevel(sC, uv - float2(0, px2.y), 0));
-        float k = tanh((p - pr) * pressScale * expo * 0.7);
+        // Pressure coefficient against the inflow, on a symmetric blue / red scale: free stream is the background.
+        float cp = 0;
+        if (cpAvg != 0) cp = avgT.SampleLevel(sC, uv, 0);
+        else {
+            float2 px2 = 3.0 / float2(outW, outH);
+            float p = presT.SampleLevel(sC, uv, 0) * 0.4 + 0.15 * (presT.SampleLevel(sC, uv + float2(px2.x, 0), 0) + presT.SampleLevel(sC, uv - float2(px2.x, 0), 0)
+                    + presT.SampleLevel(sC, uv + float2(0, px2.y), 0) + presT.SampleLevel(sC, uv - float2(0, px2.y), 0));
+            cp = (p - refT[int2(0, 0)]) * cpScale;
+        }
+        float k = clamp(cp * expo / max(cpRange, 0.05), -1.0, 1.0);
         float3 cs = float3(0.15, 0.5, 1.0), cp2 = float3(1.0, 0.28, 0.2);
-        float wallFade = periodic ? 1.0 : smoothstep(0.0, 0.04, min(uv.y, 1.0 - uv.y));
-        col += (k < 0 ? cs : cp2) * pow(abs(k), 0.8) * 1.3 * wallFade;
+        col += (k < 0 ? cs : cp2) * pow(abs(k), 0.8) * 1.3;
     } else if (view == 5) {
         float3 tr = trailT.SampleLevel(sC, uv, 0).rgb * expo;
         col += tr / (1.0 + 0.5 * tr) * 1.15;

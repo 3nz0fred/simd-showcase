@@ -13,7 +13,7 @@ namespace {
 constexpr ID3D11ShaderResourceView* kNoSrv = nullptr;
 const char* const kKernelNames[kKernelCount] = {
     "CSInitVel", "CSInitDye", "CSAdvVel", "CSMcVel", "CSCurl", "CSForce", "CSDiv", "CSPressR", "CSPressB", "CSProj",
-    "CSMaxSpeed", "CSAdvDye", "CSMcDye", "CSPartInit", "CSPartStep", "CSTrail", "CSDisplay" };
+    "CSRef", "CSRowStats", "CSSumStats", "CSAvgCp", "CSAdvDye", "CSMcDye", "CSPartInit", "CSPartStep", "CSTrail", "CSDisplay" };
 }
 
 const Demos::Info& WindTunnel::GetInfo() const
@@ -54,6 +54,7 @@ void WindTunnel::Shutdown()
     ReleaseGrid();
     ReleaseDisplay();
     pal_.Release(); parts_.Release();
+    if (log_) { std::fclose(log_); log_ = nullptr; }
     cbSim_.Release(); cbDisp_.Release(); timer_.Release();
     Demos::SafeRelease(sY_);
 }
@@ -62,7 +63,8 @@ void WindTunnel::ReleaseGrid()
 {
     vel_.Release(); dye_.Release();
     velTmp_.Release(); dyeTmp_.Release(); prs_.Release(); div_.Release(); curl_.Release(); maskTex_.Release(); stat_.Release();
-    for (Readbk& r : rb_) { Demos::SafeRelease(r.v); Demos::SafeRelease(r.p); Demos::SafeRelease(r.s); r.pending = false; }
+    ref_.Release(); cpAvg_.Release(); rows_.Release();
+    for (Readbk& r : rb_) { Demos::SafeRelease(r.s); r.pending = false; }
 }
 
 void WindTunnel::ReleaseDisplay()
@@ -108,18 +110,12 @@ bool WindTunnel::BuildGrid(int w, int h)
               prs_.Create(c_.dev, w, h, DXGI_FORMAT_R32_FLOAT) && div_.Create(c_.dev, w, h, DXGI_FORMAT_R32_FLOAT) &&
               curl_.Create(c_.dev, w, h, DXGI_FORMAT_R32_FLOAT) && maskTex_.Create(c_.dev, w, h, DXGI_FORMAT_R8_UNORM) &&
               dye_.Create(c_.dev, dw_, dh_, DXGI_FORMAT_R16G16B16A16_FLOAT) && dyeTmp_.Create(c_.dev, dw_, dh_, DXGI_FORMAT_R16G16B16A16_FLOAT) &&
-              stat_.Create(c_.dev, 4, 4);
+              ref_.Create(c_.dev, 1, 1, DXGI_FORMAT_R32_FLOAT) && cpAvg_.Create(c_.dev, w, h, DXGI_FORMAT_R32_FLOAT) &&
+              stat_.Create(c_.dev, 4, 16) && rows_.Create(c_.dev, 16, (UINT)h * 3);
     if (ok && !parts_.buf) ok = parts_.Create(c_.dev, 16, kMaxParticles);
     if (ok) {
         for (Readbk& r : rb_) {
-            D3D11_TEXTURE2D_DESC td = {};
-            td.Width = td.Height = 1; td.MipLevels = td.ArraySize = 1; td.SampleDesc.Count = 1;
-            td.Usage = D3D11_USAGE_STAGING; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-            td.Format = DXGI_FORMAT_R32G32_FLOAT;
-            ok = ok && SUCCEEDED(c_.dev->CreateTexture2D(&td, nullptr, &r.v));
-            td.Format = DXGI_FORMAT_R32_FLOAT;
-            ok = ok && SUCCEEDED(c_.dev->CreateTexture2D(&td, nullptr, &r.p));
-            D3D11_BUFFER_DESC bd = {}; bd.ByteWidth = 16; bd.Usage = D3D11_USAGE_STAGING; bd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            D3D11_BUFFER_DESC bd = {}; bd.ByteWidth = 64; bd.Usage = D3D11_USAGE_STAGING; bd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
             ok = ok && SUCCEEDED(c_.dev->CreateBuffer(&bd, nullptr, &r.s));
         }
     }
@@ -165,6 +161,7 @@ void WindTunnel::Run(Kernel k, const Bnd& b, int nx, int ny, int gx, int gy)
 void WindTunnel::UploadMask()
 {
     maskDirty_ = false;
+    avgFrames_ = 0;
     if (!maskTex_.tex || mask_.W != maskTex_.w || mask_.H != maskTex_.h) return;
     c_.ctx->UpdateSubresource(maskTex_.tex, 0, nullptr, mask_.m.data(), (UINT)mask_.W, 0);
     RecountObstacle();
@@ -203,6 +200,10 @@ SimCB WindTunnel::MakeSimCB(float dt) const
     c.dyeR = dyeCol_[0]; c.dyeG = dyeCol_[1]; c.dyeB = dyeCol_[2];
     c.lanePhase = simTime_ * 0.02f;
     c.smokeIn = smokeIn_;
+    c.probeCellX = std::clamp((int)(ptrU_ * gw_), 0, std::max(0, gw_ - 1));
+    c.probeCellY = std::clamp((int)(ptrV_ * gh_), 0, std::max(0, gh_ - 1));
+    c.cpScale = 1.0f / std::max(1e-6f, 0.5f * U * U * dt);   // projection pressure is dt-scaled
+    c.frontal = (float)std::max(frontalRows_, 1);
     return c;
 }
 
@@ -220,7 +221,8 @@ DispCB WindTunnel::MakeDispCB(float dtFrame) const
     d.partGain = pgain_;
     d.bgR = bg_[0]; d.bgG = bg_[1]; d.bgB = bg_[2];
     d.rimGlow = rim_;
-    d.pressScale = 1.0f / std::max(1e-3f, 0.5f * U * U * lastDtSub_);
+    d.cpRange = cpRange_;
+    d.cpAvg = cpAverage_ ? 1 : 0;
     d.vortScale = 3.0f / std::max(1.0f, U);
     d.licLen = 22.0f;
     d.licWave = 5.0f;
@@ -228,7 +230,6 @@ DispCB WindTunnel::MakeDispCB(float dtFrame) const
     d.frameNo = (float)(frame_ & 0xFFFF);
     d.partSigma = 0.45f + 0.4f * psize_;
     d.partSeed = (float)(frame_ & 0xFFFF);
-    d.probeX = pL_; d.probeY = pR_;
     return d;
 }
 
@@ -246,6 +247,7 @@ void WindTunnel::ResetFlow()
     }
     vel_.cur = dye_.cur = trail_.cur = 0;
     prs_.Clear(c_.ctx); div_.Clear(c_.ctx); curl_.Clear(c_.ctx);
+    ref_.Clear(c_.ctx); cpAvg_.Clear(c_.ctx); avgFrames_ = 0;
     Run(kPartInit, Bnd().U(5, parts_.uav), pcount_, 1, 64, 1);
     warm_ = 360;
     simTime_ = 0;
@@ -302,46 +304,34 @@ void WindTunnel::StepParticles(float dtFrame)
 void WindTunnel::Display(const Demos::FrameArgs&)
 {
     Run(kDisplay, Bnd().T(0, vel_.Src().srv).T(2, dye_.Src().srv).T(4, maskTex_.srv).T(5, prs_.srv).T(6, curl_.srv)
-                      .T(7, pal_.srv).T(8, trail_.Src().srv).U(4, out_.uav), ow_, oh_);
+                      .T(7, pal_.srv).T(8, trail_.Src().srv).T(10, ref_.srv).T(11, cpAvg_.srv).U(4, out_.uav), ow_, oh_);
 }
 
 void WindTunnel::Readback()
 {
     if (!stat_.uav) return;
-    const UINT zero[4] = {};
-    c_.ctx->ClearUnorderedAccessViewUint(stat_.uav, zero);
-    Run(kMaxSpeed, Bnd().T(0, vel_.Src().srv).T(4, maskTex_.srv).T(5, prs_.srv).U(7, stat_.uav), gw_, gh_);
+    Run(kRowStats, Bnd().T(0, vel_.Src().srv).T(4, maskTex_.srv).T(5, prs_.srv).T(10, ref_.srv).U(7, rows_.uav), 1, gh_, 1, 1);
+    Run(kSumStats, Bnd().T(0, vel_.Src().srv).T(4, maskTex_.srv).T(5, prs_.srv).T(10, ref_.srv).T(11, cpAvg_.srv).U(6, rows_.uav).U(7, stat_.uav), 1, 1, 1, 1);
     Readbk& r = rb_[rbIdx_];
     rbIdx_ = (rbIdx_ + 1) % 3;
-    const float U = std::max(1e-3f, speed_ * (float)gw_);
     if (r.pending) {
-        D3D11_MAPPED_SUBRESOURCE mv = {}, mp = {}, ms = {};
-        HRESULT h1 = c_.ctx->Map(r.v, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mv);
-        if (h1 == S_OK) {
-            HRESULT h2 = c_.ctx->Map(r.p, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mp);
-            HRESULT h3 = c_.ctx->Map(r.s, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &ms);
-            if (h2 == S_OK && h3 == S_OK) {
-                const float* v = (const float*)mv.pData;
-                probeVx_ = v[0] / U; probeVy_ = v[1] / U;
-                probeSpeed_ = std::sqrt(v[0] * v[0] + v[1] * v[1]) / U;
-                const uint32_t* sb = (const uint32_t*)ms.pData; float pref; std::memcpy(&pref, sb + 1, 4); pRef_ = pref; std::memcpy(&pL_, sb + 2, 4); std::memcpy(&pR_, sb + 3, 4);
-                probeCp_ = (*(const float*)mp.pData - pref) / std::max(1e-6f, 0.5f * U * U * lastDtSub_);
-                uint32_t bits = *(const uint32_t*)ms.pData; float m; std::memcpy(&m, &bits, 4);
-                maxSpeedRel_ = m / U;
-                probeValid_ = true;
-                r.pending = false;
-            }
-            if (h2 == S_OK) c_.ctx->Unmap(r.p, 0);
-            if (h3 == S_OK) c_.ctx->Unmap(r.s, 0);
-            c_.ctx->Unmap(r.v, 0);
+        D3D11_MAPPED_SUBRESOURCE ms = {};
+        if (c_.ctx->Map(r.s, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &ms) == S_OK) {
+            float f[16]; std::memcpy(f, ms.pData, sizeof f);
+            c_.ctx->Unmap(r.s, 0);
+            maxSpeedRel_ = f[0]; divRms_ = f[2]; divMax_ = f[3];
+            cd_ = f[4]; cl_ = f[5]; noise_ = f[6]; backflow_ = f[7];
+            probeSpeed_ = std::sqrt(f[8] * f[8] + f[9] * f[9]); probeCp_ = f[10]; probeCpAvg_ = f[11];
+            // smoothed values for the readouts (the raw ones oscillate with every shed vortex)
+            cdMean_ += (cd_ - cdMean_) * 0.01f; clMean_ += (cl_ - clMean_) * 0.01f;
+            probeValid_ = true;
+            r.pending = false;
+            if (log_ && f[12] > 0)
+                std::fprintf(log_, "%.4f,%.5f,%.5f,%.4e,%.4e,%.4e,%.5f,%.5f,%.3f\n", f[12], cd_, cl_, divRms_, divMax_, noise_, backflow_, f[13], timer_.Ms());
         }
     }
     if (!r.pending) {
-        const int px = std::clamp((int)(ptrU_ * gw_), 0, gw_ - 1), py = std::clamp((int)(ptrV_ * gh_), 0, gh_ - 1);
-        const D3D11_BOX b = { (UINT)px, (UINT)py, 0, (UINT)px + 1, (UINT)py + 1, 1 };
-        c_.ctx->CopySubresourceRegion(r.v, 0, 0, 0, 0, vel_.Src().tex, 0, &b);
-        c_.ctx->CopySubresourceRegion(r.p, 0, 0, 0, 0, prs_.tex, 0, &b);
-        const D3D11_BOX sb = { 0, 0, 0, 16, 1, 1 };
+        const D3D11_BOX sb = { 0, 0, 0, 64, 1, 1 };
         c_.ctx->CopySubresourceRegion(r.s, 0, 0, 0, 0, stat_.buf, 0, &sb);
         r.pending = true;
     }
@@ -510,7 +500,7 @@ void WindTunnel::DrawOverlay(const Demos::FrameArgs& a)
     }
     if (probeOn_ && probeValid_ && !dragging_) {
         char b[96];
-        std::snprintf(b, sizeof b, "|v| %.2f U   Cp %+.2f", probeSpeed_, probeCp_);
+        std::snprintf(b, sizeof b, cpAverage_ ? "|v| %.2f U   Cp %+.2f (average)" : "|v| %.2f U   Cp %+.2f", probeSpeed_, cpAverage_ ? probeCpAvg_ : probeCp_);
         const ImVec2 p(mp.x + 16, mp.y + 18);
         dl->AddText(ImVec2(p.x + 1, p.y + 1), IM_COL32(0, 0, 0, 200), b);
         dl->AddText(p, IM_COL32(235, 245, 255, 230), b);
@@ -540,6 +530,15 @@ ID3D11ShaderResourceView* WindTunnel::Frame(const Demos::FrameArgs& a)
         const int extra = std::min(warm_, 12);
         warm_ -= extra;
         for (int i = 0; i < subs + extra; ++i) Step(dtSub, a);
+        Run(kRef, Bnd().T(4, maskTex_.srv).T(5, prs_.srv).U(2, ref_.uav), 1, 1, 1, 1);
+        if (warm_ > 0) avgFrames_ = 0;
+        else {
+            SimCB cb = MakeSimCB(dtSub);
+            ++avgFrames_;   // a true mean at first, then an exponential one over cpTau_ seconds
+            cb.avgAlpha = std::max(1.0f / (float)avgFrames_, dtSub * (float)subs / std::max(0.1f, cpTau_));
+            cbSim_.Update(c_.ctx, cb);
+            Run(kAvgCp, Bnd().T(4, maskTex_.srv).T(5, prs_.srv).T(10, ref_.srv).U(2, cpAvg_.uav), gw_, gh_);
+        }
         const float ips = (float)(iters_ * subs) / dtF;
         itersPerSec_ = itersPerSec_ <= 0 ? ips : itersPerSec_ * 0.95f + ips * 0.05f;
         if (pcount_ > 0 && (view_ == kVParts || overlay_)) StepParticles(dtSub * (float)subs);

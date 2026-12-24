@@ -5,6 +5,7 @@
 //   windtunnel_scene.cpp  - CPU obstacle mask: shape rasterisers, presets, undo
 //   windtunnel_hlsl.cpp   - the compute shaders
 #include <cstdint>
+#include <cstdio>
 #include <string>
 #include <vector>
 
@@ -58,20 +59,21 @@ struct SimCB {
     float fanVX, fanVY, fanR, fanK;
     float smokeX, smokeY, smokeR, smokeAmt;
     float dyeR, dyeG, dyeB, lanePhase;
-    float smokeIn, partDt; int sharpV, pad2;
+    float smokeIn, partDt; int sharpV; float avgAlpha;
+    int probeCellX, probeCellY; float cpScale, frontal;
 };
 struct DispCB {
     int view, partOverlay, partCount, partColorMode;
     float expo, glow, trailDecay, partGain;
     float bgR, bgG, bgB, rimGlow;
     float pressScale, vortScale, licLen, licWave;
-    float probeX, probeY, partLife, frameNo;
+    float cpRange; int cpAvg; float partLife, frameNo;
     float partSigma, partSeed, pad3, pad4;
 };
 static_assert(sizeof(SimCB) % 16 == 0 && sizeof(DispCB) % 16 == 0, "constant buffer layout");
 
 enum Kernel {
-    kInitVel, kInitDye, kAdvVel, kMcVel, kCurl, kForce, kDiv, kPressR, kPressB, kProj, kMaxSpeed,
+    kInitVel, kInitDye, kAdvVel, kMcVel, kCurl, kForce, kDiv, kPressR, kPressB, kProj, kRef, kRowStats, kSumStats, kAvgCp,
     kAdvDye, kMcDye, kPartInit, kPartStep, kTrail, kDisplay, kKernelCount
 };
 
@@ -139,12 +141,12 @@ private:
 
     // GPU resources
     Demos::PingPong vel_, dye_, trail_;
-    Demos::Tex2D velTmp_, dyeTmp_, prs_, div_, curl_, maskTex_, pal_, out_;
-    Demos::Buffer parts_, accum_, stat_;
+    Demos::Tex2D velTmp_, dyeTmp_, prs_, div_, curl_, maskTex_, pal_, out_, ref_, cpAvg_;
+    Demos::Buffer parts_, accum_, stat_, rows_;
     Demos::ConstBuf<SimCB> cbSim_;
     Demos::ConstBuf<DispCB> cbDisp_;
     Demos::GpuTimer timer_;
-    struct Readbk { ID3D11Texture2D* v = nullptr; ID3D11Texture2D* p = nullptr; ID3D11Buffer* s = nullptr; bool pending = false; };
+    struct Readbk { ID3D11Buffer* s = nullptr; bool pending = false; };
     Readbk rb_[3];
     int rbIdx_ = 0;
     int gw_ = 0, gh_ = 0, dw_ = 0, dh_ = 0, ow_ = 0, oh_ = 0;
@@ -183,6 +185,8 @@ private:
     int quality_ = 3, subs_ = 2, iters_ = 40;
     float omega_ = 1.85f;
     bool sharp_ = true, sharpV_ = false;
+    bool cpAverage_ = false;
+    float cpRange_ = 1.5f, cpTau_ = 4.0f;
     // look
     int view_ = kVDye, palette_ = 0, colorMode_ = 0, lanes_ = 20;
     bool reversed_ = false, palDirty_ = true, overlay_ = false, probeOn_ = true;
@@ -197,9 +201,11 @@ private:
 
     // stats / probe (written during Frame, read by GetStats / Ui)
     float stepCellsPerStep_ = 0, lastDtSub_ = 1.0f / 120.0f;
-    float itersPerSec_ = 0, maxSpeedRel_ = 0, probeSpeed_ = 0, probeCp_ = 0, probeVx_ = 0, probeVy_ = 0;
+    float itersPerSec_ = 0, maxSpeedRel_ = 0, probeSpeed_ = 0, probeCp_ = 0, probeCpAvg_ = 0;
+    float divRms_ = 0, divMax_ = 0, cd_ = 0, cl_ = 0, cdMean_ = 0, clMean_ = 0, noise_ = 0, backflow_ = 0;
+    int avgFrames_ = 0;
+    std::FILE* log_ = nullptr;
     bool probeValid_ = false;
-    float pRef_ = 0, pL_ = 0, pR_ = 0;
     int obsCells_ = 0;
     double frameDtEma_ = 0.016;
 };
