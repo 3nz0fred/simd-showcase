@@ -404,11 +404,30 @@ void Gpu12::Release(Res12& r)
     r = Res12{};
 }
 
+// D3D11 draws a shared texture after the D3D12 work that filled it, so the D3D12 fence alone does not say
+// the texture is finished with. Freeing it early hung the GPU (device removed, DXGI_ERROR_DEVICE_HUNG) when
+// a demo with long command lists was resized, so wait for the D3D11 queue as well.
+void Gpu12::DrainD3D11()
+{
+    if (lost_ || !fenceIn11_) return;
+    ctx11_->Signal(fenceIn11_.Get(), ++inValue_);
+    ctx11_->Flush();
+    if (FAILED(fenceIn_->SetEventOnCompletion(inValue_, event_)) || WaitForSingleObject(event_, 5000) != WAIT_OBJECT_0) lost_ = true;
+}
+
 void Gpu12::Release(Shared12& s)
 {
+    if (s.tex) DrainD3D11();
     SafeRelease(s.srv11);
     SafeRelease(s.tex11);   // D3D11 keeps its own reference until its queued commands are done
     Release(s.tex);
+}
+
+// The GPU writes these, so they stay alive until the submissions that copy into them have finished.
+void Gpu12::Release(Readback12& rb)
+{
+    for (auto& b : rb.buf) if (b) Retire(std::move(b));
+    rb = Readback12{};
 }
 
 bool Gpu12::CreateReadback(Readback12& rb, uint64_t bytes)
@@ -924,14 +943,24 @@ void GpuLog::Flush(const char* name, const char* api)
     samples_.clear();
 }
 
-void ApiSelector(const Gpu12* gpu12, int* api)
+// Fallback notes wrap: the panel is narrow.
+static void Note(const char* text)
 {
-    if (!gpu12) return;
+    ImGui::PushTextWrapPos(0.0f);
+    Glass::Secondary("%s", text);
+    ImGui::PopTextWrapPos();
+}
+
+void ApiSelector(const Gpu12* gpu12, const Gpu12* active, int* api)
+{
+    if (!gpu12) { Note("Direct3D 12 compute is not available here: running on D3D11."); return; }
     static const char* const names[] = { "D3D11", "D3D12" };
     int v = gpu12->Lost() ? 0 : *api;
     ImGui::TextUnformatted("Compute API");
     if (Glass::Segmented("api", &v, names, 2, 0, "D3D11: cs_5_0, compiled at run time. D3D12: the same HLSL built ahead of time for Shader Model 6.6, on its own queue, sharing the finished image with D3D11.") && !gpu12->Lost())
         *api = v;
+    if (gpu12->Lost()) Note("The Direct3D 12 device was lost: running on D3D11 until the app restarts.");
+    else if (*api == 1 && !active) Note("Direct3D 12 could not be used for this demo: running on D3D11.");
 }
 
 const char* ApiName(const Gpu12* active) { return active ? "D3D12 SM 6.6" : "D3D11"; }

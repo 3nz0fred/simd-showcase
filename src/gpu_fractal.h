@@ -3,6 +3,9 @@
 #include <vector>
 #include <cstdint>
 #include <atomic>
+#include <map>
+
+#include "kernels/kernels.h"
 
 // D3D11 compute-shader Mandelbrot. One GPU thread per pixel; asynchronous like
 // the CPU path: Begin() dispatches, Poll() returns true once timings and the
@@ -22,8 +25,12 @@ public:
     bool SupportsDoubles() const { return Finished() && doubles_; }
     bool Ok() const { return Finished() && csF_ != nullptr; }
 
-    bool Begin(double cx, double cy, double scale, int width, int height, int maxIter, bool fp64);
-    bool Poll(double& gpuMs, uint64_t& iterations);
+    // lut (maxIter + 1 RGBA entries): colour straight into Srv(). lut == nullptr: return raw counts.
+    bool Begin(double cx, double cy, double scale, int width, int height, int maxIter, bool fp64, const uint32_t* lut);
+    // Another formula, Julia or smooth colouring: always a counts job.
+    bool BeginVariant(const FractalVariant& v, double cx, double cy, double scale, int width, int height, int maxIter, bool fp64);
+    // counts is non-null only for a counts job (then iterations is 0 and Srv() is unchanged).
+    bool Poll(double& gpuMs, uint64_t& iterations, const uint32_t*& counts);
     bool Busy() const { return busy_; }
 
     // The last COMPLETE image (nullptr until the first dispatch has finished). While a resized
@@ -34,11 +41,25 @@ public:
 
 private:
     bool Resize(int w, int h);
+    bool EnsureCounts(int width, int height);
+    bool BeginImpl(ID3D11ComputeShader* cs, const void* constants, size_t bytes, int width, int height, const uint32_t* lut, int maxIter);
+    bool EnsureLut();
 
     ID3D11Device* dev_ = nullptr;
     ID3D11DeviceContext* ctx_ = nullptr;
     ID3D11ComputeShader* csF_ = nullptr;
     ID3D11ComputeShader* csD_ = nullptr;
+    ID3D11ComputeShader* countsF_ = nullptr;
+    ID3D11ComputeShader* countsD_ = nullptr;
+    ID3D11Buffer* lutBuf_ = nullptr;
+    ID3D11ShaderResourceView* lutSrv_ = nullptr;
+    ID3D11Buffer* countsBuf_ = nullptr;
+    ID3D11UnorderedAccessView* countsUav_ = nullptr;
+    ID3D11Buffer* countsStaging_ = nullptr;
+    std::map<int, ID3D11ComputeShader*> variants_;   // compiled on first use
+    size_t countsCap_ = 0, pixels_ = 0;
+    bool countsMode_ = false;
+    std::vector<uint32_t> host_;
     ID3D11Buffer* cb_ = nullptr;
     ID3D11Texture2D* tex_ = nullptr;
     ID3D11UnorderedAccessView* uav_ = nullptr;

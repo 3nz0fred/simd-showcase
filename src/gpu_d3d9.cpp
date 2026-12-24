@@ -4,6 +4,7 @@
 // GetRenderTargetData. FP32 only (SM3 has no doubles).
 #include "gpu_backend.h"
 #include "shader_cache.h"
+#include "fractal_shader.h"
 #include "startup.h"
 
 #include <windows.h>
@@ -12,6 +13,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <map>
+#include <string>
 #include <vector>
 
 #pragma comment(lib, "d3d9.lib")
@@ -51,6 +54,30 @@ float4 PSMain(float2 vpos : VPOS) : COLOR0 {
 }
 )";
 
+// The same loop for another formula. SM3 has no integers, so a smooth result is returned as
+// count * 256 + fraction * 255 (exact in a float up to 2^24) and repacked after readback.
+std::string VariantShader9(const FractalVariant& v)
+{
+    const bool smooth = v.smooth != 0;
+    std::string s = "#define TOF(x) (x)\nfloat4 P0 : register(c0); float4 P1 : register(c1); float4 P2 : register(c2);\n"
+        "float4 PSMain(float2 vpos : VPOS) : COLOR0 {\n"
+        "float x = floor(vpos.x), y = floor(vpos.y);\n"
+        "float px = P0.x + (x - P1.x * 0.5) * P0.z, py = P0.y - (y - P1.y * 0.5) * P0.z;\n"
+        "float jx = P2.x, jy = P2.y;\n";
+    s += FractalInitSrc(v.formula, "float");
+    s += "float n = 0, m2 = 0, maxIter = P0.w;\nbool done = false;\n"
+         "[loop] for (int blk = 0; blk < 128; ++blk) {\n[loop] for (int j = 0; j < 128; ++j) {\n"
+         "if (n >= maxIter) { done = true; break; }\n"
+         "float zr2 = zr * zr, zi2 = zi * zi;\n"
+         "if (zr2 + zi2 > " + std::string(smooth ? "65536" : "4") + ") { m2 = zr2 + zi2; done = true; break; }\n";
+    s += FractalStepSrc(v.formula, "float");
+    s += "n += 1.0;\n}\nif (done) break;\n}\n";
+    if (smooth)
+        s += "float r = n * 256.0;\nif (n < maxIter) { " + FractalFracSrc(v.formula) + "r += floor(f * 255.0 + 0.5); }\nreturn float4(r, 0, 0, 1);\n}\n";
+    else s += "return float4(n, 0, 0, 1);\n}\n";
+    return s;
+}
+
 struct Vtx { float x, y, z, rhw; };
 constexpr DWORD kFvf = D3DFVF_XYZRHW;
 
@@ -68,6 +95,7 @@ public:
         }
         ReleaseTargets();
         Rel(qEvent_); Rel(qDisjoint_); Rel(qStart_); Rel(qEnd_); Rel(qFreq_);
+        for (auto& [key, ps] : variants_) Rel(ps);
         Rel(ps_); Rel(dev_); Rel(d3d_);
         if (hwnd_) DestroyWindow(hwnd_);
     }
@@ -80,7 +108,32 @@ public:
 
     bool Begin(double cx, double cy, double scale, int w, int h, int maxIter, bool fp64) override
     {
-        if (!ok_ || busy_ || fp64 || w <= 0 || h <= 0) return false;
+        if (fp64) return false;
+        return Submit(ps_, {}, cx, cy, scale, w, h, maxIter);
+    }
+
+    bool BeginVariant(const FractalVariant& v, double cx, double cy, double scale, int w, int h, int maxIter, GpuPrecision p) override
+    {
+        if (p != GpuPrecision::FP32 || !ok_) return false;
+        if (IsPlain(v)) return Submit(ps_, {}, cx, cy, scale, w, h, maxIter);
+        IDirect3DPixelShader9*& ps = variants_[FractalVariantKey(v, false)];
+        if (!ps) {
+            const std::string src = VariantShader9(v);
+            ID3DBlob* code = nullptr; ID3DBlob* err = nullptr;
+            const HRESULT hr = ShaderCache::CompileHlsl(src.c_str(), src.size(), "fractal9.hlsl", "PSMain", "ps_3_0",
+                                                        D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_IEEE_STRICTNESS, &code, &err);
+            if (err) { OutputDebugStringA((const char*)err->GetBufferPointer()); if (FAILED(hr)) error_ = (const char*)err->GetBufferPointer(); err->Release(); }
+            if (FAILED(hr)) return false;
+            dev_->CreatePixelShader((const DWORD*)code->GetBufferPointer(), &ps);
+            code->Release();
+            if (!ps) return Fail("CreatePixelShader (variant) failed");
+        }
+        return Submit(ps, v, cx, cy, scale, w, h, maxIter);
+    }
+
+    bool Submit(IDirect3DPixelShader9* ps, const FractalVariant& v, double cx, double cy, double scale, int w, int h, int maxIter)
+    {
+        if (!ok_ || busy_ || w <= 0 || h <= 0) return false;
         if (maxIter > kMaxIterD3D9) { error_ = "maxIter exceeds D3D9 loop capacity"; return false; }
         if (!EnsureTargets(w, h)) return false;
 
@@ -101,7 +154,10 @@ public:
         dev_->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
         dev_->SetVertexShader(nullptr);
         dev_->SetFVF(kFvf);
-        dev_->SetPixelShader(ps_);
+        dev_->SetPixelShader(ps);
+        const float p2[4] = { (float)v.jx, (float)v.jy, 0.0f, 0.0f };
+        dev_->SetPixelShaderConstantF(2, p2, 1);
+        smoothJob_ = v.smooth != 0;
         dev_->SetPixelShaderConstantF(0, p0, 1);
         dev_->SetPixelShaderConstantF(1, p1, 1);
 
@@ -169,7 +225,8 @@ public:
             uint32_t* dst = host_.data() + (size_t)y * w_;
             for (int x = 0; x < w_; ++x) {
                 const float v = src[x];
-                dst[x] = (std::isfinite(v) && v > 0.0f) ? (uint32_t)(v + 0.5f) : 0u;
+                const uint32_t n = (std::isfinite(v) && v > 0.0f) ? (uint32_t)(v + 0.5f) : 0u;
+                dst[x] = smoothJob_ ? (n >> 8) | (((n & 255u) * 257u) << 16) : n;
             }
         }
         sysSurf_->UnlockRect();
@@ -258,6 +315,8 @@ private:
     IDirect3D9Ex* d3d_ = nullptr;
     IDirect3DDevice9Ex* dev_ = nullptr;
     IDirect3DPixelShader9* ps_ = nullptr;
+    std::map<int, IDirect3DPixelShader9*> variants_;   // compiled on first use
+    bool smoothJob_ = false;
     IDirect3DTexture9* rtTex_ = nullptr;
     IDirect3DSurface9* rtSurf_ = nullptr;
     IDirect3DSurface9* sysSurf_ = nullptr;

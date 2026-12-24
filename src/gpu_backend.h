@@ -2,6 +2,8 @@
 #include <cstdint>
 #include <string>
 
+#include "kernels/kernels.h"
+
 // A GPU compute path that produces raw iteration counts (one uint32 per pixel)
 // which the app then colours on the CPU thread pool. Used by D3D12 and CUDA;
 // asynchronous: Begin() submits, Poll() returns true once results are back.
@@ -26,6 +28,12 @@ public:
     {
         if (p == GpuPrecision::FP32 || p == GpuPrecision::FP64) return Begin(cx, cy, scale, width, height, maxIter, p == GpuPrecision::FP64);
         return false;
+    }
+    // Other formulas, Julia and smooth colouring. Results are count | (fraction << 16). The plain
+    // Mandelbrot goes through the kernels above, unchanged.
+    virtual bool BeginVariant(const FractalVariant& v, double cx, double cy, double scale, int width, int height, int maxIter, GpuPrecision p)
+    {
+        return IsPlain(v) && BeginPrecision(cx, cy, scale, width, height, maxIter, p);
     }
     virtual bool Ok() const = 0;
     virtual bool SupportsFp64() const = 0;

@@ -111,6 +111,7 @@ void Host::Init(const Context& c)
 
 void Host::Shutdown()
 {
+    if (gpu12_) gpu12_->WaitIdle();   // demos drop their pipelines in Shutdown: nothing may still be running
     for (Slot& s : slots_) if (s.demo && s.inited) s.demo->Shutdown();
     slots_.clear();
     gpu12_.reset();   // after the demos: they release their D3D12 resources through it

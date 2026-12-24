@@ -3,10 +3,12 @@
 // and compile the kernels from source with the driver's own compiler.
 #include "gpu_backend.h"
 #include "shader_cache.h"
+#include "fractal_shader.h"
 
 #include <windows.h>
 #include <cstdint>
 #include <cstring>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -54,6 +56,21 @@ __kernel void mandel_f64(__global uint* out, double cx, double cy, double scale,
     out[y * width + x] = i;
 }
 )CL";
+
+// Kernel "fractal" for the other formulas (results: count | fraction << 16).
+std::string VariantSource(const FractalVariant& v, bool fp64)
+{
+    const std::string real = fp64 ? "double" : "float";
+    return std::string(fp64 ? "#pragma OPENCL EXTENSION cl_khr_fp64 : enable\n" : "") +
+           "#pragma OPENCL FP_CONTRACT OFF\n#define TOF(x) ((float)(x))\n#define TOU(x) ((uint)(x))\n"
+           "__kernel void fractal(__global uint* out, " + real + " cx, " + real + " cy, " + real + " scale,\n"
+           "                      uint width, uint height, uint maxIter, " + real + " jx, " + real + " jy)\n{\n"
+           "uint x = (uint)get_global_id(0), y = (uint)get_global_id(1);\n"
+           "if (x >= width || y >= height) return;\n" +
+           real + " px = fma((" + real + ")x - (" + real + ")width / 2, scale, cx);\n" +
+           real + " py = fma((" + real + ")height / 2 - (" + real + ")y, scale, cy);\n" +
+           FractalLoopSrc(v.formula, v.smooth != 0, real) + "out[y * width + x] = v;\n}\n";
+}
 
 // Minimal OpenCL declarations.
 using cl_int = int; using cl_uint = unsigned; using cl_ulong = unsigned long long;
@@ -126,6 +143,10 @@ public:
         if (kD_) api_.clReleaseKernel(kD_);
         if (progF_) api_.clReleaseProgram(progF_);
         if (progD_) api_.clReleaseProgram(progD_);
+        for (auto& [key, vk] : variants_) {
+            if (vk.kernel) api_.clReleaseKernel(vk.kernel);
+            if (vk.program) api_.clReleaseProgram(vk.program);
+        }
         if (dOut_) api_.clReleaseMemObject(dOut_);
         if (queue_) api_.clReleaseCommandQueue(queue_);
         if (ctx_) api_.clReleaseContext(ctx_);
@@ -140,8 +161,36 @@ public:
 
     bool Begin(double cx, double cy, double scale, int w, int h, int maxIter, bool fp64) override
     {
+        return Submit({}, cx, cy, scale, w, h, maxIter, fp64);
+    }
+
+    bool BeginVariant(const FractalVariant& v, double cx, double cy, double scale, int w, int h, int maxIter, GpuPrecision p) override
+    {
+        if (p != GpuPrecision::FP32 && p != GpuPrecision::FP64) return false;
+        return Submit(v, cx, cy, scale, w, h, maxIter, p == GpuPrecision::FP64);
+    }
+
+    bool Submit(const FractalVariant& v, double cx, double cy, double scale, int w, int h, int maxIter, bool fp64)
+    {
         if (!ok_ || busy_ || w <= 0 || h <= 0) return false;
         if (fp64 && !fp64_) { error_ = "Device has no FP64 support"; return false; }
+        cl_kernel k = fp64 ? kD_ : kF_;
+        const size_t* local = fp64 ? localD_ : localF_;
+        if (!IsPlain(v)) {
+            Variant& vk = variants_[FractalVariantKey(v, fp64)];
+            if (!vk.kernel) {
+                const std::string src = VariantSource(v, fp64);
+                std::string log;
+                vk.program = Build(src.c_str(), "", log);
+                if (!vk.program) { error_ = "OpenCL variant build failed: " + log; return false; }
+                cl_int ke = 0;
+                vk.kernel = api_.clCreateKernel(vk.program, "fractal", &ke);
+                if (!vk.kernel || ke != CL_SUCCESS) { vk.kernel = nullptr; error_ = "OpenCL variant kernel not found"; return false; }
+                PickLocal(vk.kernel, vk.local);
+            }
+            k = vk.kernel;
+            local = vk.local;
+        }
         const size_t bytes = (size_t)w * h * 4;
         if (bytes > capacity_) {
             if (dOut_) api_.clReleaseMemObject(dOut_);
@@ -152,7 +201,6 @@ public:
             host_.resize(bytes / 4);
             capacity_ = bytes;
         }
-        cl_kernel k = fp64 ? kD_ : kF_;
         cl_uint uw = (cl_uint)w, uh = (cl_uint)h, ui = (cl_uint)maxIter;
         cl_int e = api_.clSetKernelArg(k, 0, sizeof(cl_mem), &dOut_);
         if (fp64) {
@@ -168,10 +216,14 @@ public:
         e |= api_.clSetKernelArg(k, 4, sizeof(cl_uint), &uw);
         e |= api_.clSetKernelArg(k, 5, sizeof(cl_uint), &uh);
         e |= api_.clSetKernelArg(k, 6, sizeof(cl_uint), &ui);
+        if (!IsPlain(v)) {
+            const float jxf = (float)v.jx, jyf = (float)v.jy;
+            e |= api_.clSetKernelArg(k, 7, fp64 ? sizeof(double) : sizeof(float), fp64 ? (const void*)&v.jx : (const void*)&jxf);
+            e |= api_.clSetKernelArg(k, 8, fp64 ? sizeof(double) : sizeof(float), fp64 ? (const void*)&v.jy : (const void*)&jyf);
+        }
         if (e != CL_SUCCESS) { error_ = "clSetKernelArg failed"; return false; }
 
         ReleaseEvents();
-        const size_t* local = fp64 ? localD_ : localF_;
         const size_t global[2] = {
             (((size_t)w + local[0] - 1) / local[0]) * local[0],
             (((size_t)h + local[1] - 1) / local[1]) * local[1]
@@ -280,6 +332,21 @@ private:
         return p;
     }
 
+    void PickLocal(cl_kernel k, size_t (&out)[2])
+    {
+        size_t devMaxWg = 256;
+        api_.clGetDeviceInfo(dev_, CL_DEVICE_MAX_WORK_GROUP_SIZE, sizeof(devMaxWg), &devMaxWg, nullptr);
+        size_t kwg = devMaxWg;
+        if (k && api_.clGetKernelWorkGroupInfo(k, dev_, CL_KERNEL_WORK_GROUP_SIZE, sizeof(kwg), &kwg, nullptr) == CL_SUCCESS && kwg > 0)
+            kwg = (kwg < devMaxWg) ? kwg : devMaxWg;
+        else
+            kwg = devMaxWg;
+        if (kwg >= 256)      { out[0] = 16; out[1] = 16; }
+        else if (kwg >= 128) { out[0] = 16; out[1] = 8; }
+        else if (kwg >= 64)  { out[0] = 8;  out[1] = 8; }
+        else                 { out[0] = 1;  out[1] = 1; }
+    }
+
     bool Init()
     {
         lib_ = LoadOpenClOnce();
@@ -344,26 +411,12 @@ private:
         queue_ = api_.clCreateCommandQueue(ctx_, dev_, CL_QUEUE_PROFILING_ENABLE, &e);
         if (!queue_ || e != CL_SUCCESS) { queue_ = nullptr; error_ = "clCreateCommandQueue failed"; return false; }
 
-        size_t devMaxWg = 256;
-        api_.clGetDeviceInfo(dev_, CL_DEVICE_MAX_WORK_GROUP_SIZE, sizeof(devMaxWg), &devMaxWg, nullptr);
-        auto pickLocal = [&](cl_kernel k, size_t (&out)[2]) {
-            size_t kwg = devMaxWg;
-            if (k && api_.clGetKernelWorkGroupInfo(k, dev_, CL_KERNEL_WORK_GROUP_SIZE, sizeof(kwg), &kwg, nullptr) == CL_SUCCESS && kwg > 0)
-                kwg = (kwg < devMaxWg) ? kwg : devMaxWg;
-            else
-                kwg = devMaxWg;
-            if (kwg >= 256)      { out[0] = 16; out[1] = 16; }
-            else if (kwg >= 128) { out[0] = 16; out[1] = 8; }
-            else if (kwg >= 64)  { out[0] = 8;  out[1] = 8; }
-            else                 { out[0] = 1;  out[1] = 1; }
-        };
-
         std::string log;
         progF_ = Build(kSrcF32, "", log);
         if (!progF_) { error_ = "OpenCL FP32 build failed: " + log; return false; }
         kF_ = api_.clCreateKernel(progF_, "mandel_f32", &e);
         if (!kF_ || e != CL_SUCCESS) { kF_ = nullptr; error_ = "OpenCL kernel mandel_f32 not found"; return false; }
-        pickLocal(kF_, localF_);
+        PickLocal(kF_, localF_);
 
         if (hasFp64) {
             progD_ = Build(kSrcF64, "", log);
@@ -372,12 +425,14 @@ private:
                 if (!kD_ || e != CL_SUCCESS) kD_ = nullptr;
             }
             fp64_ = kD_ != nullptr;
-            if (fp64_) pickLocal(kD_, localD_);
+            if (fp64_) PickLocal(kD_, localD_);
             else OutputDebugStringA(("OpenCL FP64 build failed: " + log).c_str());
         }
         return true;
     }
 
+    struct Variant { cl_program program = nullptr; cl_kernel kernel = nullptr; size_t local[2] = { 16, 16 }; };
+    std::map<int, Variant> variants_;   // compiled on first use
     HMODULE lib_ = nullptr;
     ClApi api_ = {};
     bool ok_ = false, busy_ = false, fp64_ = false;

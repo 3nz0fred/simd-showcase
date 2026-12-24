@@ -12,57 +12,10 @@
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "version.h"
+#include "ui_common.h"
 
-namespace {
-
-// Tallest an auto-sized panel may get without running off the bottom of the
-// screen, given where it currently sits (it scrolls beyond that).
-float MaxHeightFor(const char* window, float defaultTop, float bottomReserve = 0)
-{
-    const ImGuiWindow* w = ImGui::FindWindowByName(window);
-    const float top = w ? w->Pos.y : defaultTop;
-    return std::max(Glass::Em() * 10.0f, ImGui::GetIO().DisplaySize.y - top - 14.0f - bottomReserve);
-}
-
-const char* TierGlyph(Tier t)
-{
-    switch (t) {
-    case Tier::Scalar: return "x1";    case Tier::MMX: return "MMX";    case Tier::AMD3DNow: return "3D!";
-    case Tier::SSE: return "SSE";      case Tier::SSE2: return "S2";    case Tier::SSE3: return "S3";
-    case Tier::SSE41: return "4.1";    case Tier::AVX: return "AVX";    case Tier::FMA4: return "F4";
-    case Tier::AVX2: return "AV2";     case Tier::AVX512VL: return "VL";   case Tier::AVX512: return "512";
-    case Tier::AVX10_1: return "10.1"; case Tier::AVX10_2: return "10.2";
-    case Tier::D3D9FP32: return "9";      case Tier::D3D10FP32: return "10";
-    case Tier::OpenGLFP32: case Tier::OpenGLFP64: return "GL";
-    case Tier::OpenCLFP32: case Tier::OpenCLFP64: return "CL";
-    case Tier::VulkanFP32: case Tier::VulkanFP64: return "VK";
-    case Tier::HipFP32: case Tier::HipFP64: return "HIP";
-    case Tier::D3D11FP32: case Tier::D3D11FP64: return "11";
-    case Tier::D3D12FP32: case Tier::D3D12FP64: return "12";
-    case Tier::CudaFP32: case Tier::CudaFP64: return "CU";
-    case Tier::CudaFP16: return "F16"; case Tier::CudaBF16: return "BF";
-    case Tier::CudaFP8: return "F8";   case Tier::CudaFP6: return "F6"; case Tier::CudaFP4: return "F4";
-    default: return "?";
-    }
-}
-
-// App-icon style rounded square with a vertical gradient and a glyph.
-void IconSquare(ImDrawList* dl, ImVec2 p, float size, ImU32 color, const char* glyph, float alpha = 1.0f)
-{
-    const ImVec2 b(p.x + size, p.y + size);
-    const float r = size * 0.28f;
-    const int v0 = dl->VtxBuffer.Size;
-    dl->AddRectFilled(p, b, IM_COL32_WHITE, r);
-    ImGui::ShadeVertsLinearColorGradientKeepAlpha(dl, v0, dl->VtxBuffer.Size, p, ImVec2(p.x, b.y),
-        Glass::Alpha(Glass::Mix(color, IM_COL32_WHITE, 0.25f), alpha), Glass::Alpha(Glass::Mix(color, IM_COL32_BLACK, 0.25f), alpha));
-    dl->AddRect(p, b, IM_COL32(255, 255, 255, (int)(60 * alpha)), r);
-    ImFont* f = Glass::GetFonts().bold;
-    const float fs = size * (std::strlen(glyph) >= 4 ? 0.34f : (std::strlen(glyph) == 3 ? 0.38f : 0.46f));
-    const ImVec2 ts = f->CalcTextSizeA(fs, FLT_MAX, 0, glyph);
-    dl->AddText(f, fs, ImVec2(p.x + (size - ts.x) * 0.5f, p.y + (size - ts.y) * 0.5f), IM_COL32(255, 255, 255, (int)(255 * alpha)), glyph);
-}
-
-} // namespace
+using UiCommon::IconSquare;
+using UiCommon::TierGlyph;
 
 // ---------------------------------------------------------------------------
 // Hardware cards (CPU + GPU side by side, tilting toward the mouse)
@@ -99,7 +52,7 @@ void App::DrawHardwareCards(float width, bool reflection)
         else DrawGpuCard(dl, gpuCard_, c, s, caps_.Has(GpuApi::D3D11) ? 1.0f : 0.4f, shine, time_, fx);
         bool onPill = false;
         if (i == 1) {   // "Fans | Die" switch, in screen space on the card's top-right corner
-            const float pw = em * 1.55f, ph = em * 0.95f;
+            const float pw = em * 1.9f, ph = Glass::Hit(em * 1.2f);
             const ImVec2 pr1(c.x + kBadgeW * s * 0.5f - em * 0.6f, c.y - kBadgeH * s * 0.5f + ph * 0.5f);
             const ImVec2 pr0(pr1.x - pw * 2, pr1.y - ph);
             const ImVec2 mp = ImGui::GetIO().MousePos;
@@ -118,7 +71,7 @@ void App::DrawHardwareCards(float width, bool reflection)
                 if (sel) dl->AddRectFilled(q0, q1, Glass::Alpha(acc, 0.85f * pa), (ph - 4) * 0.5f);
                 const char* lab = k ? "Die" : "Fans";
                 const ImVec2 ts = ImGui::CalcTextSize(lab);
-                const float fs = em * 0.62f, k2 = fs / ImGui::GetFontSize();
+                const float fs = em * 0.74f, k2 = fs / ImGui::GetFontSize();
                 dl->AddText(nullptr, fs, ImVec2((q0.x + q1.x - ts.x * k2) * 0.5f, (q0.y + q1.y - ts.y * k2) * 0.5f),
                             sel ? IM_COL32(10, 12, 16, 255) : IM_COL32(255, 255, 255, (int)(170 * pa)), lab);
             }
@@ -140,10 +93,10 @@ void App::DrawHardwareCards(float width, bool reflection)
 
 // The GPU card style lives in the ImGui ini:  [SimdShowcase][Cards]  GpuDie=0/1
 struct CardSettingsAccess {
-    // Both sections ([Cards] and [Settings]) share one handler; keys are unique across them.
+    // All sections ([Cards], [Settings], [UI]) share one handler; keys are unique across them.
     static void* Open(ImGuiContext*, ImGuiSettingsHandler* h, const char* name)
     {
-        return (std::strcmp(name, "Cards") == 0 || std::strcmp(name, "Settings") == 0) ? h->UserData : nullptr;
+        return (std::strcmp(name, "Cards") == 0 || std::strcmp(name, "Settings") == 0 || std::strcmp(name, "UI") == 0) ? h->UserData : nullptr;
     }
     static void Line(ImGuiContext*, ImGuiSettingsHandler*, void* entry, const char* line)
     {
@@ -156,6 +109,10 @@ struct CardSettingsAccess {
         else if (sscanf_s(line, "HiResTimer=%d", &v) == 1) app->hiResTimer_ = v != 0;
         else if (sscanf_s(line, "CheckUpdates=%d", &v) == 1) app->checkUpdates_ = v != 0;
         else if (sscanf_s(line, "UpdateChannel=%d", &v) == 1) app->updateChannel_ = std::clamp(v, 0, 1);
+        else if (sscanf_s(line, "Inspector=%d", &v) == 1) app->inspectorOpen_ = v != 0;
+        else if (sscanf_s(line, "Tab=%d", &v) == 1) app->pane_ = std::clamp(v, (int)Glass::kMain, (int)Glass::kEngine);
+        else if (sscanf_s(line, "Throughput=%d", &v) == 1) app->statsOpen_ = v != 0;
+        else if (sscanf_s(line, "PinWall=%d", &v) == 1) app->pinWall_ = v != 0;
     }
     static void Write(ImGuiContext*, ImGuiSettingsHandler* h, ImGuiTextBuffer* out)
     {
@@ -163,6 +120,8 @@ struct CardSettingsAccess {
         out->appendf("[%s][Cards]\nGpuDie=%d\n\n", h->TypeName, app->gpuCard_.dieView ? 1 : 0);
         out->appendf("[%s][Settings]\nVSync=%d\nFpsCap=%d\nPriority=%d\nHiResTimer=%d\nCheckUpdates=%d\nUpdateChannel=%d\n\n", h->TypeName,
                      app->vsync_ ? 1 : 0, app->fpsCap_, app->priority_, app->hiResTimer_ ? 1 : 0, app->checkUpdates_ ? 1 : 0, app->updateChannel_);
+        out->appendf("[%s][UI]\nInspector=%d\nTab=%d\nThroughput=%d\nPinWall=%d\n\n", h->TypeName, app->inspectorOpen_ ? 1 : 0,
+                     std::clamp(app->pane_, (int)Glass::kMain, (int)Glass::kEngine), app->statsOpen_ ? 1 : 0, app->pinWall_ ? 1 : 0);
     }
 };
 
@@ -179,16 +138,12 @@ void App::RegisterCardSettings()
 }
 
 // ---------------------------------------------------------------------------
-// Visualizer controls (shown in the main panel in Visualizer mode)
+// Visualizer controls
 // ---------------------------------------------------------------------------
-void App::UiVisualizerControls()
+// Device picker: system output (loopback) by default, any other output, or a mic / line-in.
+void App::AudioDeviceCombo()
 {
     const float em = Glass::Em();
-    static const ImU32 sceneCol[kVisSceneCount] = { Glass::kTeal, Glass::kPurple, Glass::kPink, Glass::kOrange, Glass::kGreen, Glass::kYellow };
-    static const char* sceneGlyph[kVisSceneCount] = { "J", "MB", "NB", "FF", "LT", "RC" };
-
-    Glass::Section("AUDIO INPUT");
-    // Device picker: system output (loopback) by default, any other output, or a mic / line-in.
     if (audioDevices_.empty()) audioDevices_ = AudioAnalyzer::ListDevices();
     {
         const char* cur = (audioDev_ >= 0 && audioDev_ < (int)audioDevices_.size()) ? audioDevices_[audioDev_].name.c_str() : "System output (default)";
@@ -218,265 +173,107 @@ void App::UiVisualizerControls()
         ImGui::PopStyleVar(2);
         Glass::Tip("Where the visuals get their sound. System output (loopback) listens to whatever you are playing, no cable needed; or pick a specific output, microphone or line-in.");
     }
-    const std::string status = audio_.Status();
-    if (bands_.live) Glass::Capsule(("Live  \xC2\xB7  " + status).c_str(), Glass::kGreen);
-    else Glass::Capsule((status + "  \xC2\xB7  play some music").c_str(), status.rfind("Device error", 0) == 0 ? Glass::kRed : Glass::kOrange);
-    {   // mini level meters
-        const ImVec2 p = ImGui::GetCursorScreenPos();
-        const float W = ImGui::GetContentRegionAvail().x, h = em * 0.45f;
-        ImDrawList* dl = ImGui::GetWindowDrawList();
-        const float vals[4] = { bands_.bass, bands_.mid, bands_.treble, bands_.beat };
-        const ImU32 cols[4] = { Glass::kPink, Glass::kOrange, Glass::kTeal, IM_COL32_WHITE };
-        const char* names[4] = { "BASS", "MID", "TREBLE", "BEAT" };
-        for (int i = 0; i < 4; ++i) {
-            const float y = p.y + i * (h + em * 0.35f);
-            dl->AddText(nullptr, em * 0.7f, ImVec2(p.x, y - em * 0.12f), IM_COL32(255, 255, 255, 130), names[i]);
-            const float x0 = p.x + em * 3.6f, x1 = p.x + W;
-            dl->AddRectFilled(ImVec2(x0, y), ImVec2(x1, y + h), IM_COL32(255, 255, 255, 18), h);
-            dl->AddRectFilled(ImVec2(x0, y), ImVec2(x0 + (x1 - x0) * std::clamp(vals[i], 0.0f, 1.0f), y + h), cols[i], h);
-        }
-        ImGui::Dummy(ImVec2(W, 4 * (h + em * 0.35f)));
-        Glass::Tip("Live analysis of the audio: bass, mids and treble energy, and a beat detector. These drive the scenes, scaled by the weights below.");
-    }
-
-    // Reactivity weights: what the visuals respond to.
-    Glass::Section("REACT TO");
-    static const char* presets[] = { "Balanced", "Beat", "Bass", "Mids", "Highs" };
-    static const float presetW[5][4] = { { 1, 1, 1, 1 }, { 0.5f, 0.4f, 0.4f, 2 }, { 2, 0.5f, 0.4f, 1 }, { 0.5f, 2, 0.6f, 0.6f }, { 0.4f, 0.6f, 2, 0.6f } };
-    if (Glass::Segmented("react", &visPreset_, presets, 5, 0, "Presets for what the visuals respond to most. Pick one, then fine-tune with the sliders; changing a slider makes it custom."))
-        for (int k = 0; k < 4; ++k) visWeight_[k] = presetW[visPreset_][k];
-    static const char* wNames[4] = { "Bass weight", "Mids weight", "Treble weight", "Beat weight" };
-    for (int k = 0; k < 4; ++k)
-    {
-        static const char* wTips[4] = {
-            "How strongly low frequencies (kick, bass lines) push the visuals. Raise it for punchy, heavy music.",
-            "How strongly mid frequencies (vocals, guitars, snares) drive the visuals.",
-            "How strongly high frequencies (hi-hats, cymbals, sparkle) drive the visuals.",
-            "How strongly detected beats trigger flashes and pulses. Higher makes the scene hit on every kick." };
-        if (Glass::SliderFloat(wNames[k], &visWeight_[k], 0.0f, 2.0f, "%.2fx")) visPreset_ = -1;   // custom mix
-        Glass::Tip(wTips[k]);
-    }
-
-    Glass::Section("SCENE");
-    const float rowH = em * 2.4f, icon = em * 1.75f;
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    for (int i = 0; i < kVisSceneCount; ++i) {
-        const VisSceneInfo& si = GetVisScene((VisScene)i);
-        ImGui::PushID(i + 500);
-        const ImVec2 p = ImGui::GetCursorScreenPos();
-        const float w = ImGui::GetContentRegionAvail().x;
-        if (ImGui::InvisibleButton("scene", ImVec2(w, rowH))) { scene_ = (VisScene)i; sceneTitleT_ = 0; visCycleT_ = 0; }
-        const bool hov = ImGui::IsItemHovered();
-        Glass::Tip(si.blurb);
-        const ImVec2 b(p.x + w, p.y + rowH);
-        if ((int)scene_ == i) {
-            dl->AddRectFilled(p, b, Glass::Alpha(sceneCol[i], 0.22f), em * 0.7f);
-            dl->AddRect(p, b, Glass::Alpha(sceneCol[i], 0.55f), em * 0.7f, 0, 1.2f);
-        } else if (hov) dl->AddRectFilled(p, b, IM_COL32(255, 255, 255, 14), em * 0.7f);
-        IconSquare(dl, ImVec2(p.x + em * 0.35f, p.y + (rowH - icon) * 0.5f), icon, sceneCol[i], sceneGlyph[i]);
-        const float tx = p.x + em * 0.35f + icon + em * 0.6f;
-        dl->AddText(Glass::GetFonts().semibold, em, ImVec2(tx, p.y + em * 0.25f), IM_COL32(255, 255, 255, 240), si.name);
-        char sub[64]; std::snprintf(sub, sizeof(sub), "GPU compute  \xC2\xB7  %s", si.metric);
-        dl->AddText(nullptr, em * 0.82f, ImVec2(tx, p.y + em * 1.33f), IM_COL32(255, 255, 255, 125), sub);
-        ImGui::SetCursorScreenPos(ImVec2(p.x, b.y + em * 0.15f));
-        ImGui::Dummy(ImVec2(0, 0));
-        ImGui::PopID();
-    }
-    Glass::ToggleRow("Auto-cycle scenes (30 s)", &visCycle_, true, "Switches to the next scene every 30 seconds so you can sit back and watch.");
-
-    Glass::Section("LOOK");
-    Glass::SliderFloat("Quality", &visQuality_, 0.0f, 2.0f, visQuality_ > 1.0f ? "%.2f  extreme" : "%.2f");
-    Glass::Tip("Supersampling, iteration counts and sample budgets.\nAbove 1.0 is the extreme range (up to 36 samples per pixel), which costs GPU time.");
-    Glass::SliderFloat("Resolution", &visRes_, 0.25f, 1.0f, "%.2fx");
-    Glass::Tip("Internal render size relative to the window. Lower is faster but softer; the GPU cost scales with pixel count.");
-    Glass::SliderFloat("Audio intensity", &visIntensity_, 0.0f, 2.0f, "%.2f");
-    Glass::Tip("Overall gain on how hard the audio pushes the visuals, on top of the per-band weights.");
-    Glass::ToggleRow("Spectrum bars", &visSpectrum_, true, "Overlays a frequency spectrum along the bottom of the scene.");
-    if (!vis_.Finished()) Glass::Capsule("Compiling shaders...", Glass::kBlue);
-    else if (!vis_.Ok()) Glass::Capsule(vis_.Error(), Glass::kRed);
 }
 
-// ---------------------------------------------------------------------------
-// HUD: FPS counter and the big pause / resume button (bottom-right)
-// ---------------------------------------------------------------------------
-void App::UiHud()
+void App::UiVisualizerControls(int pane)
 {
     const float em = Glass::Em();
-    const ImGuiIO& io = ImGui::GetIO();
-    const ImGuiViewport* vp = ImGui::GetMainViewport();
-    const float d = em * 3.4f;                                    // button diameter
-    ImGui::SetNextWindowPos(ImVec2(vp->Size.x - 18, vp->Size.y - 18), ImGuiCond_Always, ImVec2(1, 1));
-    ImGui::Begin("##hud", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_AlwaysAutoResize |
-                                   ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav);
-    ImDrawList* dl = ImGui::GetWindowDrawList();
+    static const char* bandNames[4] = { "BASS", "MID", "TREBLE", "BEAT" };
+    static const ImU32 bandCols[4] = { Glass::kPink, Glass::kOrange, Glass::kTeal, IM_COL32_WHITE };
+    const float vals[4] = { bands_.bass, bands_.mid, bands_.treble, bands_.beat };
+    static const char* meterTip = "Live analysis of the audio: bass, mids and treble energy, and a beat detector. These drive the scenes, scaled by the weights.";
 
-    // "Update available" chip: opens Settings > Updates.
-    {
-        const Updater::Status us = Updater::GetStatus();
-        if (us.state == Updater::State::Available || us.state == Updater::State::Ready) {
-            char t[64];
-            std::snprintf(t, sizeof(t), us.state == Updater::State::Ready ? "Restart to update" : "Update %s",
-                          us.latest.tag == "latest" ? "available" : us.latest.tag.c_str());
-            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (d - ImGui::GetFrameHeight()) * 0.5f);
-            Glass::Capsule(t, Glass::kBlue, true);
-            if (ImGui::IsItemClicked()) { showSettings_ = true; settingsTab_ = 2; }
-            Glass::Tip("A newer build is on GitHub. Click to see what's new and install it.");
-            ImGui::SameLine(0, em * 0.6f);
-            ImGui::SetCursorPosY(ImGui::GetCursorPosY() - (d - ImGui::GetFrameHeight()) * 0.5f);
-        }
-    }
-
-    // FPS capsule: app frame rate (UI + display), colour-coded.
-    char fps[64];
-    std::snprintf(fps, sizeof(fps), "%.0f FPS  \xC2\xB7  %.1f ms", io.Framerate, 1000.0f / std::max(io.Framerate, 1.0f));
-    const ImU32 fc = io.Framerate >= 100 ? Glass::kGreen : (io.Framerate >= 45 ? Glass::kYellow : Glass::kRed);
-    const ImVec2 ts = ImGui::CalcTextSize(fps);
-    const ImVec2 p = ImGui::GetCursorScreenPos();
-    const ImVec2 ca(p.x, p.y + (d - ts.y - em * 0.6f) * 0.5f), cb(ca.x + ts.x + em * 1.6f, ca.y + ts.y + em * 0.6f);
-    dl->AddRectFilled(ca, cb, IM_COL32(16, 16, 22, 190), (cb.y - ca.y) * 0.5f);
-    dl->AddRect(ca, cb, IM_COL32(255, 255, 255, 40), (cb.y - ca.y) * 0.5f);
-    dl->AddCircleFilled(ImVec2(ca.x + em * 0.55f, (ca.y + cb.y) * 0.5f), em * 0.2f, fc);
-    dl->AddText(ImVec2(ca.x + em * 0.95f, ca.y + em * 0.3f), IM_COL32_WHITE, fps);
-    ImGui::Dummy(ImVec2(cb.x - ca.x, d));
-    Glass::Tip("App frame rate: UI plus display, not the compute rate (see the Throughput panel). Green is 100+ FPS, yellow 45+, red below.");
-    ImGui::SameLine(0, em * 0.6f);
-
-    // Big round pause / resume button.
-    const ImVec2 bp = ImGui::GetCursorScreenPos();
-    if (ImGui::InvisibleButton("pause", ImVec2(d, d))) paused_ = !paused_;
-    const bool hov = ImGui::IsItemHovered();
-    Glass::Tip(paused_ ? "Resume (P)" : "Pause the picture (P): stops zoom, animation and the compute load so you can inspect a frame. Panels, settings, the benchmark and the labs all keep working.");
-    const ImVec2 c(bp.x + d * 0.5f, bp.y + d * 0.5f);
-    for (int i = 4; i >= 1; --i) dl->AddCircleFilled(ImVec2(c.x, c.y + 3), d * 0.5f + i * 2.0f, IM_COL32(0, 0, 0, 18));
-    dl->AddCircleFilled(c, d * 0.5f, paused_ ? Glass::Alpha(Glass::kGreen, hov ? 1.0f : 0.9f) : IM_COL32(28, 28, 36, hov ? 240 : 215), 48);
-    dl->AddCircle(c, d * 0.5f, IM_COL32(255, 255, 255, 60), 48, 1.5f);
-    if (paused_) {                                                // play triangle
-        const float r = d * 0.22f;
-        dl->AddTriangleFilled(ImVec2(c.x - r * 0.7f, c.y - r), ImVec2(c.x - r * 0.7f, c.y + r), ImVec2(c.x + r * 1.05f, c.y), IM_COL32_WHITE);
-    } else {                                                      // pause bars
-        const float h = d * 0.22f, w = d * 0.09f, g = d * 0.07f;
-        dl->AddRectFilled(ImVec2(c.x - g - w, c.y - h), ImVec2(c.x - g, c.y + h), IM_COL32_WHITE, w * 0.4f);
-        dl->AddRectFilled(ImVec2(c.x + g, c.y - h), ImVec2(c.x + g + w, c.y + h), IM_COL32_WHITE, w * 0.4f);
-    }
-    ImGui::End();
-
-    if (paused_ || benchRunning_) {                               // status banner, top centre: clear of the windows docked along the bottom
-        ImDrawList* fg = ImGui::GetForegroundDrawList();
-        const char* t = benchRunning_ ? "BENCHMARK RUNNING  \xC2\xB7  everything else is paused" : "PAUSED  \xC2\xB7  press P or the button to resume";
-        const ImVec2 s2 = ImGui::CalcTextSize(t);
-        const ImVec2 a(vp->Size.x * 0.5f - s2.x * 0.5f - em, 14.0f);
-        const ImVec2 b(a.x + s2.x + em * 2, a.y + s2.y + em * 0.7f);
-        fg->AddRectFilled(a, b, Glass::Alpha(benchRunning_ ? Glass::kOrange : Glass::kGreen, 0.85f), (b.y - a.y) * 0.5f);
-        fg->AddText(ImVec2(a.x + em, a.y + em * 0.35f), IM_COL32(10, 20, 12, 255), t);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Controls
-// ---------------------------------------------------------------------------
-void App::UiControls()
-{
-    const float em = Glass::Em();
-    const Tier active = ActiveTier();
-    ImGui::SetNextWindowPos(ImVec2(14, 14), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowSizeConstraints(ImVec2(em * 24, 0), ImVec2(em * 24, MaxHeightFor("SIMD Showcase", 14)));
-    Glass::Begin("SIMD Showcase", nullptr, ImGuiWindowFlags_AlwaysAutoResize, nullptr, TierAccent(active));
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    {
-        const ImVec2 back = ImGui::GetCursorPos();   // version capsule + settings gear up beside the title
-        const float gd = em * 1.55f;
-        const float vx = ImGui::GetWindowContentRegionMax().x - gd - em * 0.5f;
-        ImGui::SetCursorPos(ImVec2(vx - ImGui::CalcTextSize("v" SIMD_SHOWCASE_VERSION).x - em * 1.6f, ImGui::GetStyle().WindowPadding.y + em * 0.35f));
-        Glass::Capsule("v" SIMD_SHOWCASE_VERSION, Glass::kBlue);
-        if (ImGui::IsItemClicked()) { showSettings_ = true; settingsTab_ = 3; }
-        Glass::Tip("Version and build. Click for About, credits and system info.");
-        ImGui::SetCursorPos(ImVec2(vx, ImGui::GetStyle().WindowPadding.y + em * 0.32f));
-        const ImVec2 gp = ImGui::GetCursorScreenPos();
-        if (ImGui::InvisibleButton("gear", ImVec2(gd, gd))) showSettings_ = !showSettings_;
-        const bool gh = ImGui::IsItemHovered();
-        Glass::Tip("Settings (S): display, performance, updates, credits.");
-        {   // gear: a toothed ring
-            const ImVec2 c(gp.x + gd * 0.5f, gp.y + gd * 0.5f);
-            const ImU32 col = gh || showSettings_ ? IM_COL32_WHITE : IM_COL32(220, 220, 230, 200);
-            const float r = gd * 0.30f;
-            for (int k = 0; k < 8; ++k) {
-                const float a = k * IM_PI / 4 + time_ * (gh ? 1.5f : 0.0f);
-                const ImVec2 d(std::cos(a), std::sin(a)), n(-d.y, d.x);
-                const float t0 = r * 0.85f, t1 = r * 1.45f, w = r * 0.28f;
-                dl->AddQuadFilled(ImVec2(c.x + d.x * t0 - n.x * w, c.y + d.y * t0 - n.y * w), ImVec2(c.x + d.x * t1 - n.x * w, c.y + d.y * t1 - n.y * w),
-                                  ImVec2(c.x + d.x * t1 + n.x * w, c.y + d.y * t1 + n.y * w), ImVec2(c.x + d.x * t0 + n.x * w, c.y + d.y * t0 + n.y * w), col);
-            }
-            dl->AddCircle(c, r * 0.78f, col, 24, r * 0.55f);
-        }
-        ImGui::SetCursorPos(back);
-    }
-    DrawHardwareCards(ImGui::GetContentRegionAvail().x, false);
-
-    static const char* modes[] = { "Fractal", "Visualizer", "Demos" };
-    int mode = demoMode_ ? 2 : (visMode_ ? 1 : 0);
-    if (Glass::Segmented("mode", &mode, modes, 3, 0, "Fractal renders a Mandelbrot set on the chosen CPU or GPU path. Visualizer turns GPU compute into music-reactive scenes. Demos are interactive simulations: wind tunnel, path tracer and more (D).")) {
-        visMode_ = mode == 1; demoMode_ = mode == 2; sceneTitleT_ = 0;
-    }
-    if (demoMode_) UiDemoControls();
-    else if (visMode_) UiVisualizerControls();
-    else {
-    Glass::Section("ACCELERATOR");
-    Glass::ToggleRow("Automatic: best enabled", &autoTier_, true, "Picks the fastest mode you've left switched on (A). Switch it off to pin a mode by clicking it and compare paths.");
-
-    const float rowH = em * 2.4f, icon = em * 1.75f;
-    ImGui::BeginChild("modes", ImVec2(0, (rowH + em * 0.15f) * 5), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
-    {
-        ImDrawList* cdl = ImGui::GetWindowDrawList();
-        const float th = em * 1.35f, tw = th * 1.72f;
-        for (int i = 0; i < kTierCount; ++i) {
-            const Tier t = (Tier)i;
-            const TierInfo& ti = GetTier(t);
-            const bool sup = TierSupported(t, cpu_, caps_);
-            const ImU32 acc = TierAccent(t);
-            ImGui::PushID(i);
+    if (pane == Glass::kQuick) {
+        static const char* presets[] = { "Balanced", "Beat", "Bass", "Mids", "Highs" };
+        static const float presetW[5][4] = { { 1, 1, 1, 1 }, { 0.5f, 0.4f, 0.4f, 2 }, { 2, 0.5f, 0.4f, 1 }, { 0.5f, 2, 0.6f, 0.6f }, { 0.4f, 0.6f, 2, 0.6f } };
+        ImGui::TextUnformatted("React to");
+        if (Glass::Segmented("react", &visPreset_, presets, 5, 0, "Presets for what the visuals respond to most. Pick one, then fine-tune with the weights in the Main tab; changing a weight makes it custom."))
+            for (int k = 0; k < 4; ++k) visWeight_[k] = presetW[visPreset_][k];
+        Glass::SliderFloat("Audio intensity", &visIntensity_, 0.0f, 2.0f, "%.2f");
+        Glass::Tip("Overall gain on how hard the audio pushes the visuals, on top of the per-band weights.");
+        AudioDeviceCombo();
+        const std::string status = audio_.Status();
+        if (bands_.live) Glass::Capsule(("Live  \xC2\xB7  " + status).c_str(), Glass::kGreen);
+        else Glass::Capsule((status + "  \xC2\xB7  play some music").c_str(), status.rfind("Device error", 0) == 0 ? Glass::kRed : Glass::kOrange);
+        Glass::Tip(status.c_str());
+        {   // compact level meters, one row
             const ImVec2 p = ImGui::GetCursorScreenPos();
-            const float w = ImGui::GetContentRegionAvail().x;
-            if (ImGui::InvisibleButton("row", ImVec2(w - tw - em * 0.6f, rowH)) && sup) { manualTier_ = t; autoTier_ = false; }
-            const bool hov = ImGui::IsItemHovered();
-            if (hov && Glass::TipBegin()) {
-                ImGui::Text("%s  \xC2\xB7  %s  \xC2\xB7  %s", ti.name, ti.vendor, ti.year);
-                Glass::Secondary("%s  |  %s", ti.lanes, ti.precision);
-                ImGui::TextUnformatted(ti.blurb);
-                if (TierIsFp64Gpu(t)) Glass::Secondary("Double precision: deeper zooms before pixels go blocky, at a fraction of the FP32 rate on consumer GPUs.");
-                if (!sup) Glass::Secondary("Not available on this machine.");
-                Glass::TipEnd();
+            const float W = ImGui::GetContentRegionAvail().x, gap = em * 0.5f, w = (W - gap * 3) / 4, h = em * 0.4f;
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            for (int i = 0; i < 4; ++i) {
+                const float x = p.x + i * (w + gap);
+                dl->AddText(nullptr, em * 0.72f, ImVec2(x, p.y), IM_COL32(255, 255, 255, 190), bandNames[i]);
+                const float y = p.y + em * 0.95f;
+                dl->AddRectFilled(ImVec2(x, y), ImVec2(x + w, y + h), IM_COL32(255, 255, 255, 30), h);
+                dl->AddRectFilled(ImVec2(x, y), ImVec2(x + w * std::clamp(vals[i], 0.0f, 1.0f), y + h), bandCols[i], h);
             }
-            const ImVec2 b(p.x + w, p.y + rowH);
-            if (t == active) {
-                cdl->AddRectFilled(p, b, Glass::Alpha(acc, 0.22f), em * 0.7f);
-                cdl->AddRect(p, b, Glass::Alpha(acc, 0.55f), em * 0.7f, 0, 1.2f);
-            } else if (hov) {
-                cdl->AddRectFilled(p, b, IM_COL32(255, 255, 255, 14), em * 0.7f);
-            }
-            IconSquare(cdl, ImVec2(p.x + em * 0.35f, p.y + (rowH - icon) * 0.5f), icon, acc, TierGlyph(t), sup ? 1.0f : 0.35f);
-            const float tx = p.x + em * 0.35f + icon + em * 0.6f;
-            cdl->AddText(Glass::GetFonts().semibold, em, ImVec2(tx, p.y + em * 0.25f), IM_COL32(255, 255, 255, sup ? 240 : 110), ti.name);
-            char sub[96];
-            if (sup) std::snprintf(sub, sizeof(sub), "%s  \xC2\xB7  %s", ti.year, ti.lanes);
-            else std::snprintf(sub, sizeof(sub), "%s  \xC2\xB7  not on this machine", ti.year);
-            cdl->AddText(nullptr, em * 0.82f, ImVec2(tx, p.y + em * 1.33f), IM_COL32(255, 255, 255, sup ? 125 : 70), sub);
-            if (t == active) {   // live "engaged" dot
-                const float k = 0.5f + 0.5f * std::sin(time_ * 4.0f);
-                cdl->AddCircleFilled(ImVec2(p.x + em * 0.35f + icon - 2, p.y + (rowH - icon) * 0.5f + 2), em * 0.22f + k * 1.5f, Glass::kGreen);
-            }
-            ImGui::SetCursorScreenPos(ImVec2(b.x - tw - em * 0.3f, p.y + (rowH - th) * 0.5f));
-            Glass::Toggle("en", &enabled_[i], sup);
-            Glass::Tip("Include this mode when Automatic picks the fastest one. Switch off to skip it in auto and the benchmark.");
-            ImGui::SetCursorScreenPos(ImVec2(p.x, b.y + em * 0.15f));
-            ImGui::Dummy(ImVec2(0, 0));
-            ImGui::PopID();
+            ImGui::Dummy(ImVec2(W, em * 0.95f + h));
+            Glass::Tip(meterTip);
         }
+        if (vis_.Finished() && !vis_.Ok()) Glass::Capsule(vis_.Error(), Glass::kRed);
+    } else if (pane == Glass::kMain) {
+        if (Glass::Section("REACT WEIGHTS", true)) {
+            static const char* wNames[4] = { "Bass weight", "Mids weight", "Treble weight", "Beat weight" };
+            static const char* wTips[4] = {
+                "How strongly low frequencies (kick, bass lines) push the visuals. Raise it for punchy, heavy music.",
+                "How strongly mid frequencies (vocals, guitars, snares) drive the visuals.",
+                "How strongly high frequencies (hi-hats, cymbals, sparkle) drive the visuals.",
+                "How strongly detected beats trigger flashes and pulses. Higher makes the scene hit on every kick." };
+            for (int k = 0; k < 4; ++k) {
+                if (Glass::SliderFloat(wNames[k], &visWeight_[k], 0.0f, 2.0f, "%.2fx")) visPreset_ = -1;   // custom mix
+                Glass::Tip(wTips[k]);
+            }
+        }
+        if (Glass::Section("SCENES", true))
+            Glass::ToggleRow("Auto-cycle scenes (30 s)", &visCycle_, true, "Switches to the next scene every 30 seconds so you can sit back and watch.");
+    } else if (pane == Glass::kLook) {
+        if (Glass::Section("OVERLAY", true))
+            Glass::ToggleRow("Spectrum bars", &visSpectrum_, true, "Overlays a frequency spectrum along the bottom of the scene.");
+    } else if (pane == Glass::kEngine) {
+        if (Glass::Section("RENDERING", true)) {
+            Glass::SliderFloat("Quality", &visQuality_, 0.0f, 2.0f, visQuality_ > 1.0f ? "%.2f  extreme" : "%.2f");
+            Glass::Tip("Supersampling, iteration counts and sample budgets.\nAbove 1.0 is the extreme range (up to 36 samples per pixel), which costs GPU time.");
+            Glass::SliderFloat("Resolution", &visRes_, 0.25f, 1.0f, "%.2fx");
+            Glass::Tip("Internal render size relative to the window. Lower is faster but softer; the GPU cost scales with pixel count.");
+        }
+        if (!vis_.Finished()) Glass::Capsule("Compiling shaders...", Glass::kBlue);
+        else if (!vis_.Ok()) Glass::Capsule(vis_.Error(), Glass::kRed);
     }
-    ImGui::EndChild();
+}
 
-    Glass::Section("THREADS");
+// ---------------------------------------------------------------------------
+// Fractal controls (the tier itself is picked from the inspector header)
+// ---------------------------------------------------------------------------
+void App::UiFractalControls(int pane)
+{
+    if (pane == Glass::kMain) UiFractalOptions(pane);   // formula and presets come first
+    if (pane == Glass::kQuick) {
+        Glass::ToggleRow("Automatic: best enabled", &autoTier_, true, "Picks the fastest mode you've left switched on (A). Switch it off to pin a mode: pick one from the list above to compare paths.");
+        Glass::ToggleRow("Auto zoom", &autoZoom_, true, "Keeps zooming into the set. Eventually the precision limit of the chosen mode shows up as blocky pixels (Space).");
+        Glass::SliderFloat("Zoom speed", &zoomSpeed_, 0.05f, 1.5f, "%.2f", false, autoZoom_);
+        Glass::Tip("How fast Auto zoom dives. Available when Auto zoom is on.");
+        Glass::SliderFloat("Resolution", &resScale_, 0.25f, 1.0f, "%.2fx");
+        Glass::Tip("Render size relative to the window. Lower is faster but softer; work scales with pixel count.");
+        Glass::ToggleRow("Tile heatmap", &showTiles_, true, "Colours each tile by the thread that rendered it, showing how work is shared across cores (T).");
+        if (Glass::Button("Reset view", false, ImGui::GetContentRegionAvail().x)) ResetSubject();
+        Glass::Tip("Jump back to the starting view of the current formula.");
+    } else if (pane == Glass::kMain) {
+        if (Glass::Section("ITERATIONS", true)) {
+            Glass::ToggleRow("Auto iterations", &autoIter_, true, "Raises the iteration cap as you zoom in, since deeper views need more iterations to resolve detail.");
+            Glass::SliderInt("Iterations", &maxIter_, 32, 8000, "%d", true, !autoIter_);
+            Glass::Tip("Maximum iterations per pixel. More means finer detail near the set's edge but proportionally more work.");
+        }
+    } else if (pane == Glass::kEngine) {
+        if (Glass::Section("THREADS", true)) {
+            if (IsGpuTier(ActiveTier())) {
+                ImGui::PushTextWrapPos(0);
+                Glass::Secondary("A GPU mode is active: these apply to the CPU modes and the benchmark.");
+                ImGui::PopTextWrapPos();
+            }
     // Which cores may run work: big/small (hybrid CPUs) and SMT / Hyper-Threading.
+    ImGui::PushTextWrapPos(0);
     Glass::Secondary(cpu_.hybrid ? "Cores" : "Cores  (not a hybrid CPU: all cores are the same type)");
+    ImGui::PopTextWrapPos();
     static const char* coreOpts[] = { "All", "Big (P)", "Small (E)" };
     if (cpu_.hybrid && !benchRunning_) Glass::Segmented("cores", &coreSel_, coreOpts, 3, 0, "Which cores may run work. Big (P) cores are fast and wide; Small (E) cores are efficient. Compare them to see the performance gap.");
     if (!cpu_.hybrid) coreSel_ = 0;
@@ -486,6 +283,7 @@ void App::UiControls()
     threads_ = std::clamp(threads_, 1, maxThreads);
     Glass::SliderInt("Threads", &threads_, 1, maxThreads, "%d", false, !benchRunning_);
     Glass::Tip("Worker threads rendering tiles in parallel. Scaling is near-linear until you run out of physical cores, then SMT adds a smaller bonus.");
+            if (Glass::More(2)) {
     Glass::Secondary("Affinity");
     static const char* pins[] = { "OS", "Spread", "Packed" };
     if (!benchRunning_) Glass::Segmented("aff", &pinMode_, pins, 3, 0, "Thread pinning. OS lets Windows schedule freely; Spread puts one thread per core first; Packed fills SMT siblings and neighbours. Matters for caches and SMT.");
@@ -493,63 +291,22 @@ void App::UiControls()
     static const char* ilp[] = { "x1", "x2", "x4" };
     int ilpIdx = unroll_ == 4 ? 2 : (unroll_ == 2 ? 1 : 0);
     if (Glass::Segmented("ilp", &ilpIdx, ilp, 3, 0, "Instruction-level parallelism: independent vector chains per loop. One chain is latency-bound; several keep the FMA pipes full by hiding dependency latency.") && !benchRunning_) unroll_ = ilpIdx == 2 ? 4 : (ilpIdx == 1 ? 2 : 1);
-
-    Glass::Section("VIEW");
-    Glass::ToggleRow("Auto iterations", &autoIter_, true, "Raises the iteration cap as you zoom in, since deeper views need more iterations to resolve detail.");
-    Glass::SliderInt("Iterations", &maxIter_, 32, 8000, "%d", true, !autoIter_);
-    Glass::Tip("Maximum iterations per pixel. More means finer detail near the set's edge but proportionally more work.");
-    Glass::SliderFloat("Resolution", &resScale_, 0.25f, 1.0f, "%.2fx");
-    Glass::Tip("Render size relative to the window. Lower is faster but softer; work scales with pixel count.");
-    Glass::ToggleRow("Auto zoom", &autoZoom_, true, "Keeps zooming into the set. Eventually the precision limit of the chosen mode shows up as blocky pixels (Space).");
-    Glass::SliderFloat("Zoom speed", &zoomSpeed_, 0.05f, 1.5f, "%.2f", false, autoZoom_);
-    Glass::Tip("How fast Auto zoom dives. Available when Auto zoom is on.");
-    Glass::ToggleRow("Tile heatmap", &showTiles_, true, "Colours each tile by the thread that rendered it, showing how work is shared across cores (T).");
-    if (Glass::Button("Reset view", false, ImGui::GetContentRegionAvail().x)) { cx_ = -0.743643887037151; cy_ = 0.131825904205330; span_ = 3.5; }
-    Glass::Tip("Jump back to the starting view of the Mandelbrot set.");
-    }   // fractal-bench controls
-
-    Glass::Section("PANELS");
-    const float tileW = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
-    const ImVec2 ts(tileW, em * 2.6f);
-    Glass::Tile("Features", "F", &showWall_, ts, Glass::kGreen);  Glass::Tip("Feature wall: every CPU instruction-set extension this machine supports, and which ones the current mode uses."); ImGui::SameLine();
-    Glass::Tile("Benchmark", "B", &showBench_, ts, Glass::kOrange); Glass::Tip("Runs every supported mode on a fixed scene and ranks them against scalar code (B).");
-    Glass::Tile("Badges", "G", &showGallery_, ts, Glass::kPurple); Glass::Tip("Gallery of a badge per mode. Click a supported one to engage it."); ImGui::SameLine();
-    Glass::Tile("Lab", "L", &showLab_, ts, Glass::kPink); Glass::Tip("Extensions Lab: oddball extensions doing the job they were designed for, against portable C++ (L).");
-    Glass::Tile("Low-Precision Lab", "Q", &showPrec_, ImVec2(ImGui::GetContentRegionAvail().x, ts.y), Glass::kYellow);
-    Glass::Tip("Tensor-core matrix multiplies from TF32 down to FP4, and how deep each GPU fractal precision can zoom (Q).");
-    if (Glass::ToggleRow("Tooltips", &Glass::tooltipsEnabled, true, "Show these explanations when you hover a control.")) ImGui::MarkIniSettingsDirty();
-    ImGui::Dummy(ImVec2(0, em * 0.2f));
-    ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 0.78f);
-    Glass::Secondary("1-9, 0 modes  \xC2\xB7  A auto  \xC2\xB7  Space zoom  \xC2\xB7  T tiles  \xC2\xB7  B bench  \xC2\xB7  L lab  \xC2\xB7  Q low-prec  \xC2\xB7  S settings");
-    ImGui::PopFont();
-    (void)dl;
-    Glass::End();
+            }
+        }
+    }
+    if (pane == Glass::kLook || pane == Glass::kEngine) UiFractalOptions(pane);
 }
 
 // ---------------------------------------------------------------------------
-// Throughput
+// Throughput (the expanded HUD card)
 // ---------------------------------------------------------------------------
-void App::UiStats()
+void App::UiStatsBody()
 {
     const float em = Glass::Em();
-    const ImGuiViewport* vp = ImGui::GetMainViewport();
     const TierInfo& ti = GetTier(shownTier_);
     const ImU32 acc = TierAccent(shownTier_);
-    ImGui::SetNextWindowPos(ImVec2(vp->Size.x * 0.5f, 14), ImGuiCond_FirstUseEver, ImVec2(0.5f, 0));
-    ImGui::SetNextWindowSizeConstraints(ImVec2(em * 22, 0), ImVec2(em * 22, MaxHeightFor("Throughput", 14)));
     const bool vis = visMode_ && !benchRunning_;
-    char sub[128];
-    if (demoMode_ && !benchRunning_) {
-        std::snprintf(sub, sizeof(sub), "%s", demoStats_.subtitle.empty() ? "Demos" : demoStats_.subtitle.c_str());
-        Demos::Demo* dd = demos_.Cur();
-        Glass::Begin("Throughput", nullptr, ImGuiWindowFlags_AlwaysAutoResize, sub, dd ? dd->GetInfo().accent : acc);
-        UiDemoStats();
-        Glass::End();
-        return;
-    }
-    if (vis) std::snprintf(sub, sizeof(sub), "Visualizer  \xC2\xB7  %s  \xC2\xB7  D3D11 compute", GetVisScene(scene_).name);
-    else std::snprintf(sub, sizeof(sub), "%s  \xC2\xB7  %s  \xC2\xB7  %s", ti.name, ti.lanes, ti.precision);
-    Glass::Begin("Throughput", nullptr, ImGuiWindowFlags_AlwaysAutoResize, sub, acc);
+    if (demoMode_ && !benchRunning_) { UiDemoStats(); return; }
 
     const float cw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
     char v[32];
@@ -634,20 +391,14 @@ void App::UiStats()
             }
         }
     }
-    Glass::End();
 }
 
 // ---------------------------------------------------------------------------
 // Feature wall
 // ---------------------------------------------------------------------------
-void App::UiFeatureWall()
+void App::UiFeatureWallBody()
 {
     const float em = Glass::Em();
-    const ImGuiViewport* vp = ImGui::GetMainViewport();
-    ImGui::SetNextWindowPos(ImVec2(vp->Size.x - 14, em * 7), ImGuiCond_FirstUseEver, ImVec2(1, 0));
-    ImGui::SetNextWindowSizeConstraints(ImVec2(em * 24, 0), ImVec2(em * 24, MaxHeightFor("Feature Wall", em * 7, em * 4.2f)));
-    char sub[96]; std::snprintf(sub, sizeof(sub), "%s  \xC2\xB7  AVX10 version %d", cpu_.vendor.c_str(), cpu_.avx10Version);
-    Glass::Begin("Feature Wall", &showWall_, ImGuiWindowFlags_AlwaysAutoResize, sub, Glass::kGreen);
     const TierInfo& active = GetTier(shownTier_);
     const ImU32 acc = TierAccent(shownTier_);
     const auto chips = FeatureWall(cpu_);
@@ -700,22 +451,14 @@ void App::UiFeatureWall()
             Glass::TipEnd();
         }
     }
-    Glass::End();
 }
 
 // ---------------------------------------------------------------------------
 // Benchmark
 // ---------------------------------------------------------------------------
-void App::UiBenchmark()
+void App::UiBenchmarkBody()
 {
     const float em = Glass::Em();
-    const ImGuiViewport* vp = ImGui::GetMainViewport();
-    ImGui::SetNextWindowPos(ImVec2(vp->Size.x * 0.5f, vp->Size.y - 14), ImGuiCond_FirstUseEver, ImVec2(0.5f, 1));
-    ImGui::SetNextWindowSize(ImVec2(em * 32, em * 26), ImGuiCond_FirstUseEver);
-    char sub[128];
-    std::snprintf(sub, sizeof(sub), "Fixed scene %dx%d  \xC2\xB7  %d iterations  \xC2\xB7  best of %d  \xC2\xB7  ILP x%d", kBenchW, kBenchH, kBenchIter, kBenchReps, unroll_);
-    Glass::Begin("Benchmark", &showBench_, 0, sub, Glass::kOrange);
-
     if (!benchRunning_) {
         if (Glass::Button("Run all modes", true, em * 9, Glass::kOrange)) BenchStart();
         Glass::Tip("Renders one fixed scene in every supported mode, best of several runs, and ranks them against scalar code. Results are comparable across machines.");
@@ -800,19 +543,14 @@ void App::UiBenchmark()
     ImGui::SameLine();
     if (Glass::Button("Compare machines")) BenchImport();
     Glass::Tip("Load CSVs exported on other computers and show their best results side by side.");
-    Glass::End();
 }
 
 // ---------------------------------------------------------------------------
 // Badge gallery
 // ---------------------------------------------------------------------------
-void App::UiGallery()
+void App::UiGalleryBody()
 {
     const float em = Glass::Em();
-    const ImGuiViewport* vp = ImGui::GetMainViewport();
-    ImGui::SetNextWindowPos(ImVec2(vp->Size.x * 0.5f, vp->Size.y * 0.5f), ImGuiCond_FirstUseEver, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(em * 46, em * 40), ImGuiCond_FirstUseEver);
-    Glass::Begin("Badge Gallery", &showGallery_, 0, "Hover to tilt. Click a supported mode to engage it.", Glass::kPurple);
     ImGui::BeginChild("grid", ImVec2(0, 0), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
     Glass::Section("YOUR HARDWARE");
     DrawHardwareCards(ImGui::GetContentRegionAvail().x, true);
@@ -862,21 +600,14 @@ void App::UiGallery()
         }
     }
     ImGui::EndChild();
-    Glass::End();
 }
 
 // ---------------------------------------------------------------------------
 // Extensions Lab
 // ---------------------------------------------------------------------------
-void App::UiLab()
+void App::UiLabBody()
 {
     const float em = Glass::Em();
-    const ImGuiViewport* vp = ImGui::GetMainViewport();
-    ImGui::SetNextWindowPos(ImVec2(vp->Size.x * 0.5f, vp->Size.y * 0.5f), ImGuiCond_FirstUseEver, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(em * 50, em * 36), ImGuiCond_FirstUseEver);
-    Glass::Begin("Extensions Lab", &showLab_, 0,
-                 "Each oddball extension doing the job it was designed for, against portable C++. Single-threaded, results verified.",
-                 Glass::kPink);
     if (labRunning_) {
         const int c = labCurrent_;
         char t[96]; std::snprintf(t, sizeof(t), "Running  \xC2\xB7  %s", c >= 0 ? LabTests()[c].ext : "");
@@ -961,7 +692,6 @@ void App::UiLab()
         }
         ImGui::EndTable();
     }
-    Glass::End();
 }
 
 // ---------------------------------------------------------------------------
@@ -980,15 +710,9 @@ static void DrawBitLayout(ImDrawList* dl, ImVec2 p, float cell, float h, int bit
     }
 }
 
-void App::UiPrecisionLab()
+void App::UiPrecisionLabBody()
 {
     const float em = Glass::Em();
-    const ImGuiViewport* vp = ImGui::GetMainViewport();
-    ImGui::SetNextWindowPos(ImVec2(vp->Size.x * 0.5f, vp->Size.y * 0.5f), ImGuiCond_FirstUseEver, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(em * 54, std::min(em * 52, vp->Size.y - 40)), ImGuiCond_FirstUseEver);
-    Glass::Begin("Low-Precision Lab", &showPrec_, 0,
-                 "Tensor-core matrix multiplies from TF32 down to 4-bit floats, checked against a CPU reference. FP32 accumulate.",
-                 Glass::kYellow);
     if (precRunning_) Glass::Capsule("Running on the tensor cores...", Glass::kYellow);
     else if (Glass::Button("Run tensor-core tests", true, em * 12, Glass::kYellow)) precPending_ = true;
     ImGui::SameLine();
@@ -1142,5 +866,4 @@ void App::UiPrecisionLab()
         }
         ImGui::EndTable();
     }
-    Glass::End();
 }

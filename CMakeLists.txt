@@ -66,6 +66,9 @@ add_executable(simd_showcase WIN32
   src/hw_stats.cpp
   src/glass_ui.cpp
   src/app_ui.cpp
+  src/app_shell.cpp
+  src/fractal_ui.cpp
+  src/fractal_color.cpp
   src/tiers.cpp
   src/selftest.cpp
   src/shader_cache.cpp

@@ -38,8 +38,21 @@ void UpdateBackdrop(ID3D11ShaderResourceView* fullscreenImage);
 bool Begin(const char* title, bool* open = nullptr, ImGuiWindowFlags flags = 0, const char* subtitle = nullptr, ImU32 accent = kBlue);
 void End();
 
+// ---- Inspector layout. Demos, scenes and fractal options never lay anything out themselves: the app
+// draws the tab bar and asks them for one pane at a time; they only group controls with these.
+enum Pane { kQuick = 0, kMain = 1, kLook = 2, kEngine = 3 };
+void BeginTabs(const char* id, int* pane);   // the fixed Main | Look | Engine bar (kQuick selects none)
+bool Tab(int pane);                          // is this the selected tab?
+void EndTabs();
+// Collapsible section; open state is remembered in the ini. Returns true when its contents should be drawn.
+bool Section(const char* title, bool defaultOpen);
+// At most one per section: "More (n)" for the n advanced controls. Returns true when open.
+bool More(int count);
+extern bool expandAll;                       // --uiexpand: every section and More open (screenshots, coverage checks)
+float Hit(float height);                     // height raised to the minimum pointer target (24 px at 100% scaling)
+
 // Widgets
-void Section(const char* title);
+void Section(const char* title);             // plain heading (sheets and cards)
 bool Toggle(const char* id, bool* v, bool enabled = true);
 bool ToggleRow(const char* label, bool* v, bool enabled = true, const char* hint = nullptr);
 bool Segmented(const char* id, int* v, const char* const* labels, int count, float width = 0, const char* tip = nullptr);

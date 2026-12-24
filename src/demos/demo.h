@@ -17,6 +17,7 @@
 
 #include "../audio_capture.h"
 #include "../cpu_features.h"
+#include "../glass_ui.h"
 #include "imgui.h"
 
 class ThreadPool;
@@ -49,6 +50,12 @@ struct Input {
     float aspect = 1.0f;              // window width / height
 };
 
+// Which part of the inspector is being drawn: the Quick block at the top, or one of the three tabs.
+using Pane = Glass::Pane;
+
+// A rectangle in window pixels.
+struct Rect { float x0 = 0, y0 = 0, x1 = 0, y1 = 0; };
+
 struct FrameArgs {
     float dt = 0;                     // seconds since last frame (clamped to 0.1)
     double time = 0;                  // seconds since the app started
@@ -57,6 +64,7 @@ struct FrameArgs {
                                       // current state (no time step) so the change shows; otherwise ignore it
     int width = 0, height = 0;        // window size in pixels; render at or below this (your own quality/resolution setting)
     Input input;
+    Rect safe;                        // the part of the window not covered by the UI
     AudioBands audio;                 // live audio analysis (bass/mid/treble/beat/level 0..~1.5; spectrum[64]); optional use
 };
 
@@ -106,9 +114,15 @@ public:
     // stretched to the window), or nullptr to keep showing the previous one.
     virtual ID3D11ShaderResourceView* Frame(const FrameArgs& args) = 0;
 
-    // Draw the demo's controls inside the app's left glass panel (fixed width ~24 em). Use the Glass::
-    // widgets (glass_ui.h) and Glass::Tip() so it matches the rest of the app. Group with Glass::Section().
-    virtual void Ui() = 0;
+    // Draw the controls of one pane inside the app's inspector (fixed width ~23 em). Use the Glass:: widgets
+    // (glass_ui.h) and Glass::Tip(); group with Glass::Section(name, open) and put advanced controls behind
+    // one Glass::More(n) per section. Quick holds at most 8 everyday controls. The app does the layout.
+    // A demo that only overrides Ui() shows everything in the Main tab.
+    virtual void Ui(Pane pane) { if (pane == Glass::kMain) Ui(); }
+    virtual void Ui() {}
+    // Labels and insets drawn over the image, every frame whether or not the controls are on screen.
+    // Draw on the background draw list, inside `safe`.
+    virtual void Overlay(const Rect& safe) { (void)safe; }
     // Visit every persistent setting (both directions). Called after Init() to load, and on save.
     virtual void Settings(SettingsIO& io) = 0;
     virtual void GetStats(Stats& out) const = 0;

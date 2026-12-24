@@ -182,19 +182,24 @@ bool ReadBuffer(Env& e, const Demos::XBuf& src, size_t bytes, void* dst)
 struct Readback {
     ID3D11Buffer* st[3] = {};
     Demos::Readback12 r12;
+    Demos::Gpu12* g12 = nullptr;   // the layer that owns r12
     int wr = 0, issued = 0;
     UINT bytes = 0;
     bool Create(Demos::XCompute& x, ID3D11Device* dev, const Demos::XBuf& like)
     {
         bytes = like.stride * like.count;
-        if (x.D3D12()) return x.G()->CreateReadback(r12, bytes);
+        if (x.D3D12()) { g12 = x.G(); return g12->CreateReadback(r12, bytes); }
         D3D11_BUFFER_DESC d; like.a.buf->GetDesc(&d);
         d.Usage = D3D11_USAGE_STAGING; d.BindFlags = 0; d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
         for (auto& s : st) if (FAILED(dev->CreateBuffer(&d, nullptr, &s))) return false;
         return true;
     }
-    // The D3D12 readback buffers are only ever read on the CPU, so dropping the references is enough.
-    void Release() { for (auto& s : st) Demos::SafeRelease(s); r12 = {}; wr = issued = 0; }
+    void Release()
+    {
+        for (auto& s : st) Demos::SafeRelease(s);
+        if (g12) g12->Release(r12);
+        g12 = nullptr; wr = issued = 0;
+    }
     bool Poll(Demos::XCompute& x, ID3D11DeviceContext* ctx, void* out)
     {
         if (x.D3D12()) return x.G()->Poll(r12, out);
@@ -572,7 +577,7 @@ public:
         log_.Flush("neural", Demos::ApiName(xc_.G()));
         ReleaseResources();          // on the API that made them
         xc_.Use(g);
-        needTarget_ = needNet_ = palDirty_ = true;
+        needTarget_ = needNet_ = palDirty_ = redraw_ = true;
         verifyPending_ = true;       // the capsule reports the kernels that are running
     }
     // Native FP16 needs the D3D12 build and rounded weights and activations; everything else is emulated in FP32.
@@ -593,6 +598,13 @@ public:
         };
         if (out_.w != winW_ || out_.h != winH_) {
             if (!xc_.Create(out_, winW_, winH_, DXGI_FORMAT_R16G16B16A16_FLOAT)) return failed("output texture");
+            redraw_ = true;
+        }
+        // Paused: no GPU work unless a setting or the canvas just changed.
+        if (a.paused && !a.refresh && !redraw_ && !needTarget_ && !needNet_ && !palDirty_) {
+            if (netA_.ok) netA_.PollStats(c_.ctx);
+            if (netB_.ok) netB_.PollStats(c_.ctx);
+            return out_.Srv();
         }
         if (palDirty_) { MakePalette(); palDirty_ = false; }
         if (!wvis_.w && !xc_.Create(wvis_, 128, 40, DXGI_FORMAT_R8G8B8A8_UNORM)) return failed("weights texture");
@@ -601,6 +613,7 @@ public:
         e.tgt.srv = target_.srv; e.tgt.r = &tgt12_.b;
         if (needTarget_ && !MakeTarget(e)) return failed("target picture");
         e.tgt.srv = target_.srv;
+        const bool newNet = needNet_;
         if (needNet_ && !MakeNets(e)) return failed("network buffers");
         if (engine_ == 0) {   // the number format can change under a trained network
             if (netA_.ok && netA_.half != HalfFor(PrecFor(0)) && !netA_.Reformat(e, HalfFor(PrecFor(0)), PrecFor(0))) return failed("weights");
@@ -616,12 +629,17 @@ public:
             histT_ += dt;
             if (histT_ > 0.12) { histT_ = 0; PushHist(); }
         }
+        if (a.paused && newNet && engine_ == 0 && netA_.ok) {   // show the fresh network although no step runs
+            netA_.Eval(e, PrecFor(0));
+            if (RaceOn() && netB_.ok) netB_.Eval(e, PrecFor(1));
+        }
         if (benchReq_) { RunBench(e); benchReq_ = false; }
         if (netA_.ok) netA_.PollStats(c_.ctx);
         if (netB_.ok) netB_.PollStats(c_.ctx);
         UpdateSplit(a);
         Compose(a);
         xc_.End();
+        redraw_ = false;
         return out_.Srv();
     }
 
@@ -960,8 +978,7 @@ public:
         else if (view_ == kSplit) list.push_back({ 5, "Target | " + la });
         else { list.push_back({ 0, la }); if (race) list.push_back({ 1, lb }); list.push_back({ 3, "Error  " + std::string(race ? "A" : "") }); if (race) list.push_back({ 4, "Error  B" }); }
         const int n = (int)list.size();
-        const float em = Glass::Em();
-        const float left = std::min(winW_ * 0.45f, 27.0f * em), right = 0.0f, top = 18.0f, bot = 18.0f;
+        const float left = std::min(winW_ * 0.45f, std::max(18.0f, a.safe.x0)), right = 0.0f, top = 18.0f, bot = std::max(18.0f, winH_ - a.safe.y1);
         const float availW = std::max(64.0f, winW_ - left - right - 36.0f), availH = std::max(64.0f, winH_ - top - bot - 18.0f);
         const float gap = 22.0f;
         float bestS = 0; int bestRows = 1, bestCols = n;
@@ -1017,172 +1034,180 @@ public:
         dl->AddText(ImVec2(p.x + padX, p.y + padY), IM_COL32(233, 236, 255, 255), text);
     }
 
-    void Ui() override
+    void Ui(Demos::Pane pane) override
     {
-        ImDrawList* bg = ImGui::GetBackgroundDrawList();
-        for (const PanelInfo& p : panels_) Pill(bg, ImVec2(p.x0 + 10, p.y0 + 10), p.label.c_str(), p.col);
-        if (!cpuOk_) { /* the CPU engine is simply disabled */ }
-
-        if (scrollY_ >= 0 && scrollFrames_-- > 0) ImGui::SetScrollY(scrollY_);
         const float em = Glass::Em();
-        // ---------------------------------------------------------------- target
-        Glass::Section("TARGET");
-        {
-            static const char* names[] = { "Mandel", "Poster", "Scene", "Image" };
-            int t = target_i_;
-            if (Glass::Segmented("target", &t, names, 4, 0, "The picture the network must learn. Mandelbrot: dense fractal detail. Poster: sharp neon text and bars. Scene: smooth gradients. Image: your own file.")) {
-                if (t == 3) {
-                    if (userPath_[0]) { target_i_ = 3; userPix_.clear(); needTarget_ = true; }
-                    else userMsg_ = "Paste an image path below, then press Load.";
-                } else { target_i_ = t; needTarget_ = true; }
-            }
-            ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - em * 3.6f);
-            ImGui::InputTextWithHint("##path", "C:\\path\\to\\picture.png", userPath_, sizeof userPath_);
-            Glass::Tip("Paste the path of a PNG, JPG, BMP or other image Windows can decode, then press Load. It is cropped to a square and resized to the training resolution.");
-            ImGui::SameLine();
-            if (Glass::Button("Load", false, ImGui::GetContentRegionAvail().x)) { userPix_.clear(); target_i_ = 3; needTarget_ = true; }
-            Glass::Tip("Load the image from the path on the left and train on it.");
-            if (!userMsg_.empty()) Glass::Secondary("%s", userMsg_.c_str());
-            if (resPending_ == 0) resPending_ = res_;
-            int r = resPending_;
-            if (Glass::SliderInt("Resolution", &r, 128, 512, "%d px")) resPending_ = std::clamp((r + 32) / 64 * 64, 128, 512);
-            if (resPending_ != res_ && !ImGui::IsMouseDown(0)) { res_ = resPending_; userPix_.clear(); needTarget_ = true; }
-            Glass::Tip("Image size the network is trained on, in pixels per side (snaps to multiples of 64). More pixels means more detail to learn and a longer evaluation each frame.");
+        if (race_ != raceApplied_) { raceApplied_ = race_; needNet_ = true; }
+        // Commit a released Resolution slider whichever tab is showing.
+        if (resPending_ == 0) resPending_ = res_;
+        if (resPending_ != res_ && !ImGui::IsMouseDown(0)) { res_ = resPending_; userPix_.clear(); needTarget_ = true; }
+        if (pane != Glass::kQuick) {
+            if (scrollY_ >= 0 && scrollFrames_-- > 0) ImGui::SetScrollY(scrollY_);
         }
-
-        // ---------------------------------------------------------------- model
-        Glass::Section("MODEL");
-        {
-            static const char* mn[] = { "Fourier MLP", "Hash grid" };
-            int m = model_;
-            if (Glass::Segmented("model", &m, mn, 2, 0, "Fourier MLP: a plain network fed sin/cos position features; smooth, slow to reach fine detail. Hash grid: Instant-NGP style multi-resolution tables of learned features plus a tiny MLP; far sharper and faster.")) {
-                model_ = m; lr_ = m == 1 ? 0.01f : 0.004f; needNet_ = true;
+        if (pane == Glass::kQuick) {
+            {
+                static const char* names[] = { "Mandel", "Poster", "Scene", "Image" };
+                int t = target_i_;
+                if (Glass::Segmented("target", &t, names, 4, 0, "The picture the network must learn. Mandelbrot: dense fractal detail. Poster: sharp neon text and bars. Scene: smooth gradients. Image: your own file.")) {
+                    if (t == 3) {
+                        if (userPath_[0]) { target_i_ = 3; userPix_.clear(); needTarget_ = true; }
+                        else userMsg_ = "Paste an image path below, then press Load.";
+                    } else { target_i_ = t; needTarget_ = true; }
+                }
             }
-            int w = width_;
-            if (Glass::SliderInt("Width", &w, 16, 128, "%d")) { width_ = std::clamp((w + 4) / 8 * 8, 16, 128); needNet_ = true; }
-            Glass::Tip("Neurons per hidden layer. Wider networks fit more detail per step but cost quadratically more compute.");
-            if (Glass::SliderInt("Hidden layers", &depth_, 1, 4, "%d")) needNet_ = true;
-            Glass::Tip("Number of hidden layers (the output layer is extra). Deeper networks can model more complex pictures.");
-            if (model_ == 0) {
-                if (Glass::SliderInt("Fourier bands", &bands_, 3, 7, "%d")) needNet_ = true;
-                Glass::Tip("How many octaves of sin/cos position features the network sees. More bands let it represent finer detail.");
-            } else {
-                if (Glass::SliderInt("Grid levels", &hashL_, 4, 16, "%d")) needNet_ = true;
-                Glass::Tip("Resolution levels in the hash grid, from a coarse 16x16 mesh up to the image resolution.");
-                if (Glass::SliderInt("Table size", &log2T_, 12, 18, "2^%d")) needNet_ = true;
-                Glass::Tip("Entries per level (as a power of two). Small tables force hash collisions that blur fine detail; big tables use more memory.");
+            {
+                static const char* mn[] = { "Fourier MLP", "Hash grid" };
+                int m = model_;
+                if (Glass::Segmented("model", &m, mn, 2, 0, "Fourier MLP: a plain network fed sin/cos position features; smooth, slow to reach fine detail. Hash grid: Instant-NGP style multi-resolution tables of learned features plus a tiny MLP; far sharper and faster.")) {
+                    model_ = m; lr_ = m == 1 ? 0.01f : 0.004f; needNet_ = true;
+                }
             }
-            const NetCfg c = Cfg(); const Layout l = MakeLayout(c);
-            Demos::Readout("Parameters", "%.1fk (%.1fk MLP)", l.npTot / 1000.0, l.npMlp / 1000.0);
-        }
-
-        // ---------------------------------------------------------------- training
-        Glass::Section("TRAINING");
-        {
             Glass::ToggleRow("Training", &training_, true, "run");
             Glass::Tip("Run or freeze the optimiser. Frozen, you can still change the view and precision to inspect the current network.");
-            int lb = (int)std::lround(std::log2((double)batch_));
-            if (Glass::SliderInt("Batch size", &lb, 8, 14, "2^%d")) batch_ = std::clamp(1 << lb, 256, (int)kBcap);
-            Demos::Readout("Pixels per step", "%d", batch_);
-            Glass::Tip("Random pixels per optimiser step (256 to 16384). Bigger batches give smoother gradients; smaller ones give more steps per second.");
-            Glass::SliderFloat("Learning rate", &lr_, 1e-4f, 3e-2f, "%.4f", true);
-            Glass::Tip("Adam step size. Too low learns slowly; too high is noisy. Hash grids like about 0.01, Fourier MLPs about 0.004. FP8 often needs more.");
-            static const char* sn[] = { "Constant", "Cosine", "Decay" };
-            Glass::Segmented("sched", &sched_, sn, 3, 0, "Learning-rate schedule after a short warm-up: constant, cosine anneal to 3%, or exponential decay to 3%.");
-            if (sched_ > 0) { Glass::SliderFloat("Decay over", &decayK_, 0.5f, 60.0f, "%.1fk steps"); Glass::Tip("Number of steps (thousands) over which the schedule reaches its minimum."); }
-            Glass::ToggleRow("Auto speed", &autoSpf_, engine_ == 0, "adapt");
-            Glass::Tip("Pick the number of optimiser steps per frame automatically to keep the interface smooth (about 9 ms of GPU work).");
-            if (!autoSpf_) { Glass::SliderInt("Steps per frame", &stepsPF_, 1, 256, "%d", true); Glass::Tip("Optimiser steps run each frame. More steps learn faster but cost frame time."); }
-        }
-
-        // ---------------------------------------------------------------- precision
-        Glass::Section("PRECISION");
-        {
-            static const char* pn[] = { "FP32", "FP16", "BF16", "FP8" };
-            Glass::Segmented("prec", &precSel_[0], pn, 4, 0, "Number format the network is rounded to. FP16: 10-bit mantissa. BF16: 7-bit mantissa, FP32 range. FP8 E4M3: 3-bit mantissa, max 448. FP32 is the reference.");
-            if (precSel_[0] > 0) {
-                Glass::ToggleRow("Weights", &qw_, true, "round");
-                Glass::Tip("Round the stored weights to the chosen format after every update. Tiny updates then round away and learning stalls (unless FP32 masters are kept).");
-                Glass::ToggleRow("Activations", &qa_, true, "round");
-                Glass::Tip("Round every layer output (the forward pass) to the chosen format.");
-                Glass::ToggleRow("Gradients", &qg_, true, "round");
-                Glass::Tip("Round the back-propagated gradients. FP8 gradients underflow to zero unless you add loss scaling.");
-                Glass::ToggleRow("FP32 master weights", &master_, qw_, "mixed");
-                Glass::Tip("Keep a full-precision copy of the weights and round only the copy used for compute. This is how real mixed-precision training avoids stalling.");
-                if (qg_) { Glass::SliderFloat("Loss scale", &lossScaleLog2_, 0.0f, 14.0f, "2^%.0f"); Glass::Tip("Multiplies the loss gradient before rounding and divides it out in the optimiser, lifting small gradients above the FP8/FP16 underflow limit."); }
+            {
+                static const char* pn[] = { "FP32", "FP16", "BF16", "FP8" };
+                Glass::Segmented("prec", &precSel_[0], pn, 4, 0, "Number format the network is rounded to. FP16: 10-bit mantissa. BF16: 7-bit mantissa, FP32 range. FP8 E4M3: 3-bit mantissa, max 448. FP32 is the reference.");
             }
-            Glass::ToggleRow("Race mode", &race_, engine_ == 0, "A vs B");
-            Glass::Tip("Train two identical networks side by side from the same initialisation and the same random pixels, at two different precisions, each with its own PSNR.");
-            if (race_ && engine_ == 0) {
-                static const char* rn[] = { "FP32", "FP16", "BF16", "FP8" };
-                Glass::Secondary("Network B precision");
-                if (Glass::Segmented("precb", &precSel_[1], rn, 4, 0, "Precision of the second (pink) network in the race. Network A uses the setting above.")) {}
-                if (precSel_[0] == 0) Glass::Secondary("Network A: FP32 reference");
+            {
+                static const char* vn[] = { "Network", "Side", "Wipe", "Error" };
+                Glass::Segmented("view", &view_, vn, 4, 0, "Network: just the reconstruction. Side: next to the target. Wipe: drag on the image to slide between target and network. Error: heat-map of the difference.");
             }
-            if (race_ != raceApplied_) { raceApplied_ = race_; needNet_ = true; }
-        }
-
-        // ---------------------------------------------------------------- engine
-        Glass::Section("ENGINE");
-        if (engine_ == 0) Demos::ApiSelector(c_.gpu12, &api_);
-        {
-            static const char* en[] = { "GPU", "CPU AVX2" };
-            int e = engine_;
-            if (Glass::Segmented("engine", &e, en, 2, 0, "Where the network trains. GPU: D3D11 compute shaders. CPU AVX2: the same Fourier MLP in FP32, multithreaded with 8-wide FMA on the app's thread pool.")) {
-                if (e == 1 && !cpuOk_) userMsg_ = "This CPU has no AVX2+FMA.";
-                else { engine_ = e; needNet_ = true; }
+            if (RaceOn() && netB_.ok) {
+                Demos::Readout("PSNR A | B", "%.2f | %.2f dB", psnr_[0], psnr_[1]);
+            } else Demos::Readout("PSNR", "%.2f dB", psnr_[0]);
+        } else if (pane == Glass::kMain) {
+            if (Glass::Section("TARGET", true)) {
+                ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - em * 3.6f);
+                ImGui::InputTextWithHint("##path", "C:\\path\\to\\picture.png", userPath_, sizeof userPath_);
+                Glass::Tip("Paste the path of a PNG, JPG, BMP or other image Windows can decode, then press Load. It is cropped to a square and resized to the training resolution.");
+                ImGui::SameLine();
+                if (Glass::Button("Load", false, ImGui::GetContentRegionAvail().x)) { userPix_.clear(); target_i_ = 3; needTarget_ = true; }
+                Glass::Tip("Load the image from the path on the left and train on it.");
+                if (!userMsg_.empty()) Glass::Secondary("%s", userMsg_.c_str());
+                int r = resPending_;
+                if (Glass::SliderInt("Resolution", &r, 128, 512, "%d px")) resPending_ = std::clamp((r + 32) / 64 * 64, 128, 512);
+                Glass::Tip("Image size the network is trained on, in pixels per side (snaps to multiples of 64). More pixels means more detail to learn and a longer evaluation each frame.");
             }
-            if (engine_ == 1 && model_ == 1) Glass::Secondary("CPU engine trains the Fourier MLP only.");
-            if (!cpuOk_) Glass::Secondary("No AVX2+FMA on this CPU.");
-            else if (Glass::Button("Benchmark CPU", false, ImGui::GetContentRegionAvail().x)) benchReq_ = true;
-            Glass::Tip("Time the multithreaded AVX2 trainer on the current settings for a quarter of a second (the app pauses for that moment) and compare it with the GPU.");
-            if (benchSps_ > 0) Demos::Readout("CPU", "%.0f steps/s (%d thr)", benchSps_, benchThreads_);
-            const double gs = engine_ == 0 ? sps_ : 0;
-            if (benchSps_ > 0 && gs > 0) Demos::Readout("GPU speedup", "%.1fx", gs / benchSps_);
-            if (verify_[0].ran || verify_[1].ran) {
-                const bool ok0 = verify_[0].ok, ok1 = verify_[1].ok;
-                char b[128];
-                std::snprintf(b, sizeof b, "Gradients %s  (%.0e, %.0e)", ok0 && ok1 ? "verified" : "MISMATCH", verify_[0].rel, verify_[1].rel);
-                Glass::Capsule(b, ok0 && ok1 ? Glass::kGreen : Glass::kOrange);
-                Glass::Tip("At startup one training step's gradients from the GPU kernels were compared with a scalar double-precision CPU back-propagation of a small network, for both the Fourier and the hash-grid models.");
+            if (Glass::Section("MODEL", true)) {
+                int w = width_;
+                if (Glass::SliderInt("Width", &w, 16, 128, "%d")) { width_ = std::clamp((w + 4) / 8 * 8, 16, 128); needNet_ = true; }
+                Glass::Tip("Neurons per hidden layer. Wider networks fit more detail per step but cost quadratically more compute.");
+                if (Glass::SliderInt("Hidden layers", &depth_, 1, 4, "%d")) needNet_ = true;
+                Glass::Tip("Number of hidden layers (the output layer is extra). Deeper networks can model more complex pictures.");
+                const NetCfg c = Cfg(); const Layout l = MakeLayout(c);
+                Demos::Readout("Parameters", "%.1fk (%.1fk MLP)", l.npTot / 1000.0, l.npMlp / 1000.0);
+                if (Glass::More(model_ == 0 ? 1 : 2)) {
+                    if (model_ == 0) {
+                        if (Glass::SliderInt("Fourier bands", &bands_, 3, 7, "%d")) needNet_ = true;
+                        Glass::Tip("How many octaves of sin/cos position features the network sees. More bands let it represent finer detail.");
+                    } else {
+                        if (Glass::SliderInt("Grid levels", &hashL_, 4, 16, "%d")) needNet_ = true;
+                        Glass::Tip("Resolution levels in the hash grid, from a coarse 16x16 mesh up to the image resolution.");
+                        if (Glass::SliderInt("Table size", &log2T_, 12, 18, "2^%d")) needNet_ = true;
+                        Glass::Tip("Entries per level (as a power of two). Small tables force hash collisions that blur fine detail; big tables use more memory.");
+                    }
+                }
             }
-        }
-
-        // ---------------------------------------------------------------- view
-        Glass::Section("VIEW");
-        {
-            static const char* vn[] = { "Network", "Side", "Wipe", "Error" };
-            Glass::Segmented("view", &view_, vn, 4, 0, "Network: just the reconstruction. Side: next to the target. Wipe: drag on the image to slide between target and network. Error: heat-map of the difference.");
-            Glass::SliderFloat("Exposure", &exposure_, -2.0f, 2.0f, "%+.1f EV");
-            Glass::Tip("Brightness of the reconstruction and target, in stops. Useful for judging detail in the shadows.");
-            if (view_ == kError) { Glass::SliderFloat("Error gain", &errGain_, 1.0f, 30.0f, "%.0fx", true); Glass::Tip("Amplifies the per-pixel error before colouring it, to reveal small mistakes."); }
-            Glass::ToggleRow("Pixel sampling", &point_, true, "sharp");
-            Glass::Tip("Show individual pixels instead of smooth interpolation.");
-            if (view_ == kError) { if (Demos::PalettePicker("pal", &palette_, &reversed_, "Colours of the error heat-map.")) palDirty_ = true; }
-            if (engine_ == 0) {
-                Glass::ToggleRow("First-layer weights", &showW_, true, "picture");
-                Glass::Tip("Shows the first layer weights as a picture: one column per neuron, one row per input feature, cyan positive and pink negative.");
-                if (showW_ && wvis_.Srv()) {
-                    const float w = ImGui::GetContentRegionAvail().x;
-                    const NetCfg c = Cfg();
-                    const float cw = (float)(c.width) / 128.0f, rh = (float)MakeLayout(c).F0 / 40.0f;
-                    ImGui::Image((ImTextureID)(intptr_t)wvis_.Srv(), ImVec2(w, std::max(8.0f, w * (float)MakeLayout(c).F0 / (float)c.width)), ImVec2(0, 0), ImVec2(std::min(1.0f, cw), std::min(1.0f, rh)));
+            if (Glass::Section("TRAINING", true)) {
+                int lb = (int)std::lround(std::log2((double)batch_));
+                if (Glass::SliderInt("Batch size", &lb, 8, 14, "2^%d")) batch_ = std::clamp(1 << lb, 256, (int)kBcap);
+                Demos::Readout("Pixels per step", "%d", batch_);
+                Glass::Tip("Random pixels per optimiser step (256 to 16384). Bigger batches give smoother gradients; smaller ones give more steps per second.");
+                Glass::SliderFloat("Learning rate", &lr_, 1e-4f, 3e-2f, "%.4f", true);
+                Glass::Tip("Adam step size. Too low learns slowly; too high is noisy. Hash grids like about 0.01, Fourier MLPs about 0.004. FP8 often needs more.");
+                if (Glass::More(4)) {
+                    static const char* sn[] = { "Constant", "Cosine", "Decay" };
+                    Glass::Segmented("sched", &sched_, sn, 3, 0, "Learning-rate schedule after a short warm-up: constant, cosine anneal to 3%, or exponential decay to 3%.");
+                    if (sched_ > 0) { Glass::SliderFloat("Decay over", &decayK_, 0.5f, 60.0f, "%.1fk steps"); Glass::Tip("Number of steps (thousands) over which the schedule reaches its minimum."); }
+                    Glass::ToggleRow("Auto speed", &autoSpf_, engine_ == 0, "adapt");
+                    Glass::Tip("Pick the number of optimiser steps per frame automatically to keep the interface smooth (about 9 ms of GPU work).");
+                    if (!autoSpf_) { Glass::SliderInt("Steps per frame", &stepsPF_, 1, 256, "%d", true); Glass::Tip("Optimiser steps run each frame. More steps learn faster but cost frame time."); }
+                }
+            }
+            if (Glass::Section("PROGRESS", true)) {
+                Demos::Readout("Step", "%lld", (long long)step_);
+                if (RaceOn() && netB_.ok) {
+                    Demos::Readout("PSNR A", "%.2f dB", psnr_[0]);
+                    Demos::Readout("PSNR B", "%.2f dB", psnr_[1]);
+                } else Demos::Readout("PSNR", "%.2f dB", psnr_[0]);
+                Demos::Readout("Loss", "%.2e", lossEma_);
+                DrawSpark(em);
+            }
+        } else if (pane == Glass::kLook) {
+            if (Glass::Section("VIEW", true)) {
+                Glass::SliderFloat("Exposure", &exposure_, -2.0f, 2.0f, "%+.1f EV");
+                Glass::Tip("Brightness of the reconstruction and target, in stops. Useful for judging detail in the shadows.");
+                if (Glass::More(view_ == kError ? 4 : 2)) {
+                    if (view_ == kError) { Glass::SliderFloat("Error gain", &errGain_, 1.0f, 30.0f, "%.0fx", true); Glass::Tip("Amplifies the per-pixel error before colouring it, to reveal small mistakes."); }
+                    if (view_ == kError) { if (Demos::PalettePicker("pal", &palette_, &reversed_, "Colours of the error heat-map.")) palDirty_ = true; }
+                    Glass::ToggleRow("Pixel sampling", &point_, true, "sharp");
+                    Glass::Tip("Show individual pixels instead of smooth interpolation.");
+                    if (engine_ == 0) {
+                        Glass::ToggleRow("First-layer weights", &showW_, true, "picture");
+                        Glass::Tip("Shows the first layer weights as a picture: one column per neuron, one row per input feature, cyan positive and pink negative.");
+                        if (showW_ && wvis_.Srv()) {
+                            const float w = ImGui::GetContentRegionAvail().x;
+                            const NetCfg c = Cfg();
+                            const float cw = (float)(c.width) / 128.0f, rh = (float)MakeLayout(c).F0 / 40.0f;
+                            ImGui::Image((ImTextureID)(intptr_t)wvis_.Srv(), ImVec2(w, std::max(8.0f, w * (float)MakeLayout(c).F0 / (float)c.width)), ImVec2(0, 0), ImVec2(std::min(1.0f, cw), std::min(1.0f, rh)));
+                        }
+                    }
+                }
+            }
+        } else if (pane == Glass::kEngine) {
+            if (Glass::Section("PRECISION", true)) {
+                if (precSel_[0] > 0) {
+                    Glass::ToggleRow("Weights", &qw_, true, "round");
+                    Glass::Tip("Round the stored weights to the chosen format after every update. Tiny updates then round away and learning stalls (unless FP32 masters are kept).");
+                    Glass::ToggleRow("Activations", &qa_, true, "round");
+                    Glass::Tip("Round every layer output (the forward pass) to the chosen format.");
+                    Glass::ToggleRow("Gradients", &qg_, true, "round");
+                    Glass::Tip("Round the back-propagated gradients. FP8 gradients underflow to zero unless you add loss scaling.");
+                    Glass::ToggleRow("FP32 master weights", &master_, qw_, "mixed");
+                    Glass::Tip("Keep a full-precision copy of the weights and round only the copy used for compute. This is how real mixed-precision training avoids stalling.");
+                    if (qg_) { Glass::SliderFloat("Loss scale", &lossScaleLog2_, 0.0f, 14.0f, "2^%.0f"); Glass::Tip("Multiplies the loss gradient before rounding and divides it out in the optimiser, lifting small gradients above the FP8/FP16 underflow limit."); }
+                }
+                Glass::ToggleRow("Race mode", &race_, engine_ == 0, "A vs B");
+                Glass::Tip("Train two identical networks side by side from the same initialisation and the same random pixels, at two different precisions, each with its own PSNR.");
+                if (race_ && engine_ == 0) {
+                    static const char* rn[] = { "FP32", "FP16", "BF16", "FP8" };
+                    Glass::Secondary("Network B precision");
+                    if (Glass::Segmented("precb", &precSel_[1], rn, 4, 0, "Precision of the second (pink) network in the race. Network A uses the setting above.")) {}
+                    if (precSel_[0] == 0) Glass::Secondary("Network A: FP32 reference");
+                }
+            }
+            if (Glass::Section("ENGINE", true)) {
+                if (engine_ == 0) Demos::ApiSelector(c_.gpu12, xc_.G(), &api_);
+                static const char* en[] = { "GPU", "CPU AVX2" };
+                int e = engine_;
+                if (Glass::Segmented("engine", &e, en, 2, 0, "Where the network trains. GPU: compute shaders on Direct3D 11 or 12. CPU AVX2: the same Fourier MLP in FP32, multithreaded with 8-wide FMA on the app's thread pool.")) {
+                    if (e == 1 && !cpuOk_) userMsg_ = "This CPU has no AVX2+FMA.";
+                    else { engine_ = e; needNet_ = true; }
+                }
+                if (engine_ == 1 && model_ == 1) Glass::Secondary("CPU engine trains the Fourier MLP only.");
+                if (!cpuOk_) Glass::Secondary("No AVX2+FMA on this CPU.");
+                else if (Glass::Button("Benchmark CPU", false, ImGui::GetContentRegionAvail().x)) benchReq_ = true;
+                Glass::Tip("Time the multithreaded AVX2 trainer on the current settings for a quarter of a second (the app pauses for that moment) and compare it with the GPU.");
+                if (benchSps_ > 0) Demos::Readout("CPU", "%.0f steps/s (%d thr)", benchSps_, benchThreads_);
+                const double gs = engine_ == 0 ? sps_ : 0;
+                if (benchSps_ > 0 && gs > 0) Demos::Readout("GPU speedup", "%.1fx", gs / benchSps_);
+                if (verify_[0].ran || verify_[1].ran) {
+                    const bool ok0 = verify_[0].ok, ok1 = verify_[1].ok;
+                    char b[128];
+                    std::snprintf(b, sizeof b, "Gradients %s  (%.0e, %.0e)", ok0 && ok1 ? "verified" : "MISMATCH", verify_[0].rel, verify_[1].rel);
+                    Glass::Capsule(b, ok0 && ok1 ? Glass::kGreen : Glass::kOrange);
+                    Glass::Tip("At startup one training step's gradients from the GPU kernels were compared with a scalar double-precision CPU back-propagation of a small network, for both the Fourier and the hash-grid models.");
                 }
             }
         }
-
-        // ---------------------------------------------------------------- stats
-        Glass::Section("PROGRESS");
-        {
-            Demos::Readout("Step", "%lld", (long long)step_);
-            if (RaceOn() && netB_.ok) {
-                Demos::Readout("PSNR A", "%.2f dB", psnr_[0]);
-                Demos::Readout("PSNR B", "%.2f dB", psnr_[1]);
-            } else Demos::Readout("PSNR", "%.2f dB", psnr_[0]);
-            Demos::Readout("Loss", "%.2e", lossEma_);
-            DrawSpark(em);
-        }
     }
+
+// Labels on the picture: drawn every frame, on the background so sheets stay above them.
+void Overlay(const Demos::Rect&) override
+{
+    ImDrawList* bg = ImGui::GetBackgroundDrawList();
+    for (const PanelInfo& p : panels_) Pill(bg, ImVec2(p.x0 + 10, p.y0 + 10), p.label.c_str(), p.col);
+}
 
     void DrawSpark(float em)
     {
@@ -1312,6 +1337,7 @@ private:
     Demos::GpuTimer timer_;
     Demos::GpuLog log_;
     int api_ = 1;   // D3D12 where it works
+    bool redraw_ = true;
     Demos::Tex2D target_, userTex_, cpuImg_, pal_;   // D3D11: target picture, uploads, CPU engine image
     Demos::XTex tgt12_, pal12_;                      // D3D12 copies
     Demos::XOut out_, wvis_;

@@ -27,14 +27,6 @@ namespace fs = std::filesystem;
 namespace {
 constexpr int kTile = 64;
 
-// Must match Palette() in the GPU shader.
-uint32_t Palette(int i)
-{
-    const float t = i * 0.025f;
-    auto ch = [&](float ph) { return (uint32_t)std::lround(255.0f * (0.5f + 0.5f * std::cos(6.2831853f * (t + ph)))); };
-    return ch(0.0f) | (ch(0.15f) << 8) | (ch(0.30f) << 16) | 0xFF000000u;
-}
-
 // Tier priority for "auto" mode, best first.
 const Tier kAutoOrder[] = { Tier::CudaFP64, Tier::HipFP64, Tier::VulkanFP64, Tier::D3D12FP64, Tier::OpenCLFP64, Tier::OpenGLFP64, Tier::D3D11FP64,
                             Tier::CudaFP32, Tier::HipFP32, Tier::VulkanFP32, Tier::D3D12FP32, Tier::OpenCLFP32, Tier::OpenGLFP32, Tier::D3D11FP32,
@@ -104,6 +96,7 @@ bool App::Init(ID3D11Device* dev, ID3D11DeviceContext* ctx, const BadgeFonts& fo
     caps_.fp64[(int)GpuApi::D3D11] = false;
     labResults_.resize(LabTests().size());
     InitHardwareCards();
+    InitFractalOptions();
     vis_.Init(dev, ctx);
     { Demos::Context dc; dc.dev = dev; dc.ctx = ctx; dc.cpu = &cpu_; dc.pool = &pool_; demos_.Init(dc); demos_.RegisterIni(); }
     audio_.Start();
@@ -279,8 +272,11 @@ void App::DrawVisualizerOverlay()
     if (visSpectrum_) {
         // Winamp-style spectrum: mirrored bars with peak glow along the bottom edge.
         const int n = 64;
-        const float W = std::min(winW_ * 0.6f, 1400.0f), H = winH_ * 0.12f;
-        const float x0 = (winW_ - W) * 0.5f, y0 = winH_ - 18.0f, bw = W / n;
+        // Centred, but moved left (and narrowed if it must) so the HUD strip never sits on top of the bars.
+        const float right = uiHidden_ || hudW_ <= 0 ? winW_ : winW_ - hudW_ - Glass::Em() * 1.6f;
+        const float left = uiHidden_ ? 0.0f : SafeArea().x0;
+        const float W = std::max(64.0f, std::min({ winW_ * 0.6f, 1400.0f, right - left - 18.0f })), H = winH_ * 0.12f;
+        const float x0 = std::min((winW_ - W) * 0.5f, right - W), y0 = winH_ - 18.0f, bw = W / n;
         for (int i = 0; i < n; ++i) {
             const float v = std::clamp(bands_.spectrum[i], 0.0f, 1.0f);
             const float h = 3.0f + H * v;
@@ -330,23 +326,54 @@ void App::ApplyArgs(const wchar_t* cmd)
             { L"VULKAN", Tier::VulkanFP32 }, { L"VULKAN-64", Tier::VulkanFP64 }, { L"HIP", Tier::HipFP32 }, { L"HIP-64", Tier::HipFP64 } };
         for (auto& a : aliases) if (v == a.alias) { manualTier_ = a.t; autoTier_ = false; }
     }
+    fxArgs_ = s;   // fractal switches are applied after the ini has loaded (UpdateFractalOptions)
     if (s.find(L"--gpudie") != std::wstring::npos) { gpuCard_.dieView = true; dieArg_ = true; }
     if (const size_t tp = s.find(L"--threads="); tp != std::wstring::npos)
         threads_ = std::clamp(_wtoi(s.c_str() + tp + 10), 1, std::max(1, (int)cpu_.logical.size()));
     if (s.find(L"--nosmt") != std::wstring::npos) smt_ = false;
     if (s.find(L"--tiles") != std::wstring::npos) showTiles_ = true;
     if (s.find(L"--paused") != std::wstring::npos) paused_ = true;
-    if (s.find(L"--gallery") != std::wstring::npos) showGallery_ = true;
-    if (s.find(L"--nowall") != std::wstring::npos) showWall_ = false;
-    if (s.find(L"--bench") != std::wstring::npos) { showBench_ = true; benchPending_ = true; }   // started once the GPU backends are in
-    if (s.find(L"--lab") != std::wstring::npos) { showLab_ = true; labPending_ = true; }
-    if (s.find(L"--lowp") != std::wstring::npos) { showPrec_ = true; precPending_ = true; }
+    if (s.find(L"--gallery") != std::wstring::npos) OpenSheet(Sheet::Info, 1);
+    if (s.find(L"--nowall") != std::wstring::npos) noWall_ = true;
+    if (s.find(L"--bench") != std::wstring::npos) { OpenSheet(Sheet::Bench); benchPending_ = true; }   // started once the GPU backends are in
+    if (const size_t bo = s.find(L"--benchout="); bo != std::wstring::npos) {
+        benchOut_ = s.substr(bo + 11, s.find(L' ', bo) - (bo + 11));
+        OpenSheet(Sheet::Bench); benchPending_ = true; offline_ = true;
+    }
+    if (s.find(L"--lab") != std::wstring::npos) { OpenSheet(Sheet::Labs, 0); labPending_ = true; }
+    if (s.find(L"--lowp") != std::wstring::npos) { OpenSheet(Sheet::Labs, 1); precPending_ = true; }
     if (s.find(L"--capture") != std::wstring::npos || s.find(L"--modeflip") != std::wstring::npos) offline_ = true;
     if (s.find(L"--checkupdates") != std::wstring::npos) { offline_ = false; checkUpdates_ = true; }
-    if (s.find(L"--settings") != std::wstring::npos) showSettings_ = true;
-    if (const size_t st = s.find(L"--settingstab="); st != std::wstring::npos) { showSettings_ = true; settingsTab_ = std::clamp(_wtoi(s.c_str() + st + 14), 0, 3); }
+    if (s.find(L"--settings") != std::wstring::npos) OpenSheet(Sheet::Settings);
+    if (const size_t st = s.find(L"--settingstab="); st != std::wstring::npos) {
+        const int tab = std::clamp(_wtoi(s.c_str() + st + 14), 0, 3);
+        if (tab == 3) OpenSheet(Sheet::Info, 3);   // About lives in the Info sheet
+        else OpenSheet(Sheet::Settings, tab);
+    }
+    // UI switches for screenshots and tests.
+    auto value = [&](const wchar_t* key) {
+        const size_t at = s.find(key);
+        if (at == std::wstring::npos) return std::wstring();
+        const size_t from = at + std::wcslen(key);
+        return s.substr(from, s.find(L' ', from) - from);
+    };
+    if (const std::wstring v = value(L"--uitab="); !v.empty()) {
+        uiTabArg_ = v == L"quick" ? Glass::kQuick : v == L"look" ? Glass::kLook : v == L"engine" ? Glass::kEngine : Glass::kMain;
+    }
+    if (const std::wstring v = value(L"--sheet="); !v.empty()) {
+        static const struct { const wchar_t* name; Sheet sheet; int tab; } sheets[] = {
+            { L"bench", Sheet::Bench, 0 }, { L"ext", Sheet::Labs, 0 }, { L"lowp", Sheet::Labs, 1 }, { L"features", Sheet::Info, 0 },
+            { L"badges", Sheet::Info, 1 }, { L"machine", Sheet::Info, 2 }, { L"about", Sheet::Info, 3 }, { L"general", Sheet::Settings, 0 },
+            { L"performance", Sheet::Settings, 1 }, { L"updates", Sheet::Settings, 2 } };
+        for (const auto& e : sheets) if (v == e.name) OpenSheet(e.sheet, e.tab);
+    }
+    if (s.find(L"--hideui") != std::wstring::npos) { uiHidden_ = true; restoreHintT_ = 600.0f; }
+    if (s.find(L"--picker") != std::wstring::npos) pickerArg_ = true;
+    if (s.find(L"--statscard") != std::wstring::npos) statsArg_ = true;
+    if (s.find(L"--pinwall") != std::wstring::npos) wallArg_ = true;
+    if (s.find(L"--uiexpand") != std::wstring::npos) Glass::expandAll = true;
     if (s.find(L"--modeflip") != std::wstring::npos) {
-        modeFlip_ = true; showWall_ = false; autoZoom_ = false; g_poisonNewTextures = true;
+        modeFlip_ = true; noWall_ = true; autoZoom_ = false; g_poisonNewTextures = true;
         wchar_t buf[MAX_PATH];
         GetModuleFileNameW(nullptr, buf, MAX_PATH);
         std::error_code ec;
@@ -516,9 +543,14 @@ void App::Shutdown()
 
 Tier App::ActiveTier() const
 {
-    if (!autoTier_) return TierSupported(manualTier_, cpu_, caps_) ? manualTier_ : Tier::Scalar;
+    // Fractal mode skips tiers that cannot draw the chosen formula (a manual choice falls back to Auto).
+    const int formula = visMode_ || demoMode_ ? (int)kMandelbrot : fx_.formula;
+    if (!autoTier_) {
+        if (!TierSupported(manualTier_, cpu_, caps_)) return Tier::Scalar;
+        if (!TierFormulaReason(manualTier_, formula)) return manualTier_;
+    }
     for (Tier t : kAutoOrder)
-        if (enabled_[(int)t] && TierSupported(t, cpu_, caps_)) return t;
+        if (enabled_[(int)t] && TierSupported(t, cpu_, caps_) && !TierFormulaReason(t, formula)) return t;
     return Tier::Scalar;
 }
 
@@ -621,17 +653,38 @@ void App::StartJob()
         p.maxIter = maxIter_;
     }
     p.unroll = unroll_;
+    // The benchmark always renders the plain default: Mandelbrot, no extras.
+    jobFx_ = benchRunning_ ? FractalSettings{} : fx_;
+    if (TierSmoothReason(t)) jobFx_.look.smooth = false;   // drawn in bands; the options panel says why
+    const FractalLook& look = jobFx_.look;
+    const float phase = look.offset + (benchRunning_ ? 0.0f : cyclePhase_);
     // Fingerprint of everything that changes the picture or its timing. Paused: render once per change.
     struct { double cx, cy, scale; int w, h, it, unroll, tier, threads, pin; } k{ p.cx, p.cy, p.scale, p.width, p.height, p.maxIter, p.unroll, (int)t, threads_, pinMode_ };
-    const uint64_t key = ShaderCache::Hash64(&k, offsetof(decltype(k), pin) + sizeof(k.pin)) | 1;
+    struct { double jx, jy; float phase, density, r, g, b; int formula, palette, flags; } fk{
+        jobFx_.jx, jobFx_.jy, phase, look.density, look.interior[0], look.interior[1], look.interior[2], jobFx_.formula, look.palette,
+        (look.reverse ? 1 : 0) | (look.histogram ? 2 : 0) | (look.supersample ? 4 : 0) | (look.smooth ? 8 : 0) };
+    uint64_t key = ShaderCache::Hash64(&k, offsetof(decltype(k), pin) + sizeof(k.pin));
+    key = ShaderCache::Hash64(&fk, offsetof(decltype(fk), flags) + sizeof(fk.flags), key) | 1;
     if (paused_ && !benchRunning_ && key == renderedKey_) return;
     const uint64_t startedKey = benchRunning_ ? 0 : key;   // after a benchmark the user's own view is redrawn
     jobTier_ = t;
+    outW_ = p.width; outH_ = p.height;
+    if (look.supersample) {   // 2x2 samples around each pixel centre
+        p.width *= 2; p.height *= 2; p.scale *= 0.5;
+        p.cx -= p.scale * 0.5; p.cy += p.scale * 0.5;
+    }
+    jobSimple_ = !look.supersample && !look.histogram;
     jobParams_ = p;
+    jobVariant_ = { jobFx_.formula, look.smooth ? 1 : 0, jobFx_.jx, jobFx_.jy };
+    const bool plain = IsPlain(jobVariant_);
+    colors_.Build(look, phase, p.maxIter);
     badge_.Trigger(t);
 
     if (TierGpuApi(t) == GpuApi::D3D11) {
-        if (gpu_.Begin(p.cx, p.cy, p.scale, p.width, p.height, p.maxIter, TierIsFp64Gpu(t))) {
+        // The shader colours straight into the texture unless the CPU has to see the counts first.
+        const uint32_t* lut = jobSimple_ ? colors_.Lut() : nullptr;
+        if (plain ? gpu_.Begin(p.cx, p.cy, p.scale, p.width, p.height, p.maxIter, TierIsFp64Gpu(t), lut)
+                  : gpu_.BeginVariant(jobVariant_, p.cx, p.cy, p.scale, p.width, p.height, p.maxIter, TierIsFp64Gpu(t))) {
             job_ = Job::Gpu11;
             jobThreads_ = 0;
             renderedKey_ = startedKey;
@@ -640,7 +693,7 @@ void App::StartJob()
         return;
     }
     if (ComputeBackend* be = BackendFor(t)) {
-        if (be->BeginPrecision(p.cx, p.cy, p.scale, p.width, p.height, p.maxIter, (GpuPrecision)TierGpuPrecision(t))) {
+        if (be->BeginVariant(jobVariant_, p.cx, p.cy, p.scale, p.width, p.height, p.maxIter, (GpuPrecision)TierGpuPrecision(t))) {
             job_ = Job::GpuExt;
             jobThreads_ = 0;
             renderedKey_ = startedKey;
@@ -655,41 +708,82 @@ void App::StartJob()
 void App::PrepareCpuBuffers(const FractalParams& p)
 {
     const size_t px = (size_t)p.width * p.height;
-    if (iters_.size() != px) { iters_.assign(px, 0); rgba_.assign(px, 0); }
+    if (iters_.size() != px) iters_.assign(px, 0);
+    if (rgba_.size() != (size_t)outW_ * outH_) rgba_.assign((size_t)outW_ * outH_, 0);
     tilesX_ = (p.width + kTile - 1) / kTile;
     tilesY_ = (p.height + kTile - 1) / kTile;
     tileOwner_.assign((size_t)tilesX_ * tilesY_, 0);
-    if (lutIter_ != p.maxIter) {
-        lut_.resize(p.maxIter + 1);
-        for (int i = 0; i < p.maxIter; ++i) lut_[i] = Palette(i);
-        lut_[p.maxIter] = 0xFF000000u;
-        lutIter_ = p.maxIter;
-    }
+    srcCounts_ = nullptr;
+    histWorker_.assign(jobFx_.look.histogram ? (size_t)pool_.Threads() : 0, std::vector<uint64_t>((size_t)p.maxIter + 1, 0));
     iterSum_ = 0;
 }
 
-// D3D12 / CUDA hand back raw counts; colour them on the CPU pool.
+// Histogram of escape counts over the finished image, one per worker.
+void App::StartFractalPost(const uint32_t* counts)
+{
+    srcCounts_ = counts;
+    if (!jobFx_.look.histogram) { StartColorPass(); return; }
+    const FractalParams params = jobParams_;
+    pool_.Start(params.height, [this, params](int y, int worker) {
+        std::vector<uint64_t>& h = histWorker_[(size_t)worker];
+        const size_t row = (size_t)y * params.width;
+        for (int x = 0; x < params.width; ++x)
+            ++h[std::min<uint32_t>(SourceCount(row + x) & 0xFFFFu, (uint32_t)params.maxIter)];
+    });
+    job_ = Job::Histogram;
+}
+
+// Colour the output image from the counts (averaging 2x2 samples when supersampling).
+void App::StartColorPass()
+{
+    if (jobFx_.look.histogram) {
+        std::vector<uint64_t> total((size_t)jobParams_.maxIter + 1, 0);
+        for (const auto& h : histWorker_)
+            for (size_t i = 0; i < total.size(); ++i) total[i] += h[i];
+        colors_.Equalise(total);
+    }
+    const FractalParams params = jobParams_;
+    const int ow = outW_, oh = outH_, tx = (ow + kTile - 1) / kTile, ty = (oh + kTile - 1) / kTile;
+    const bool sumHere = jobThreads_ == 0;   // GPU counts: not summed yet (the CPU kernels already did)
+    pool_.Start(tx * ty, [this, params, ow, oh, tx, sumHere](int tile, int) {
+        const int x0 = (tile % tx) * kTile, y0 = (tile / tx) * kTile;
+        const int x1 = std::min(x0 + kTile, ow), y1 = std::min(y0 + kTile, oh);
+        const int s = params.width / ow;          // 1, or 2 when supersampling
+        uint64_t sum = 0;
+        auto count = [&](uint32_t v) { return std::min<uint32_t>(v & 0xFFFFu, (uint32_t)params.maxIter); };
+        for (int y = y0; y < y1; ++y) {
+            uint32_t* out = rgba_.data() + (size_t)y * ow;
+            const size_t row = (size_t)y * s * params.width;
+            if (s == 1) {
+                for (int x = x0; x < x1; ++x) {
+                    const uint32_t v = SourceCount(row + x);
+                    sum += count(v);
+                    out[x] = colors_.Color(v);
+                }
+            } else {
+                for (int x = x0; x < x1; ++x) {
+                    const size_t a = row + (size_t)x * 2, b = a + params.width;
+                    uint32_t r = 2, g = 2, bl = 2;
+                    for (const size_t i : { a, a + 1, b, b + 1 }) {
+                        const uint32_t v = SourceCount(i);
+                        sum += count(v);
+                        const uint32_t c = colors_.Color(v);
+                        r += c & 255; g += (c >> 8) & 255; bl += (c >> 16) & 255;
+                    }
+                    out[x] = (r / 4) | ((g / 4) << 8) | ((bl / 4) << 16) | 0xFF000000u;
+                }
+            }
+        }
+        if (sumHere) iterSum_.fetch_add(sum, std::memory_order_relaxed);
+    });
+    job_ = Job::Colorize;
+}
+
+// Other backends hand back raw counts; colour them on the CPU pool.
 void App::StartColorizeJob(const uint32_t* counts)
 {
     PrepareCpuBuffers(jobParams_);
-    const FractalParams params = jobParams_;
-    pool_.Start(tilesX_ * tilesY_, [this, counts, params](int tile, int worker) {
-        const int tx = tile % tilesX_, ty = tile / tilesX_;
-        const int x0 = tx * kTile, y0 = ty * kTile;
-        const int w = std::min(kTile, params.width - x0), h = std::min(kTile, params.height - y0);
-        uint64_t sum = 0;
-        for (int y = y0; y < y0 + h; ++y) {
-            const size_t row = (size_t)y * params.width;
-            for (int x = x0; x < x0 + w; ++x) {
-                const uint32_t c = counts[row + x];
-                sum += c;
-                rgba_[row + x] = lut_[std::min<uint32_t>(c, (uint32_t)params.maxIter)];
-            }
-        }
-        tileOwner_[tile] = (uint16_t)worker;
-        iterSum_.fetch_add(sum, std::memory_order_relaxed);
-    });
-    job_ = Job::Colorize;
+    StartFractalPost(counts);
 }
 
 void App::StartCpuJob(Tier t, const FractalParams& p)
@@ -699,7 +793,30 @@ void App::StartCpuJob(Tier t, const FractalParams& p)
 
     const KernelFn kernel = GetTier(t).kernel;
     const FractalParams params = p;
-    pool_.Start(tilesX_ * tilesY_, [this, kernel, params](int tile, int worker) {
+    const bool inline_ = jobSimple_;
+    if (!IsPlain(jobVariant_)) {   // other formulas and smooth colouring: separate kernels with 32-bit results
+        const KernelExFn ex = TierKernelEx(t);
+        const FractalVariant v = jobVariant_;
+        raw_.resize((size_t)p.width * p.height);
+        pool_.Start(tilesX_ * tilesY_, [this, ex, v, params, inline_](int tile, int worker) {
+            const int x0 = (tile % tilesX_) * kTile, y0 = (tile / tilesX_) * kTile;
+            const int w = std::min(kTile, params.width - x0), h = std::min(kTile, params.height - y0);
+            ex(params, v, x0, y0, w, h, raw_.data());
+            uint64_t sum = 0;
+            for (int y = y0; y < y0 + h; ++y) {
+                const size_t row = (size_t)y * params.width;
+                for (int x = x0; x < x0 + w; ++x) {
+                    sum += raw_[row + x] & 0xFFFFu;
+                    if (inline_) rgba_[row + x] = colors_.Color(raw_[row + x]);
+                }
+            }
+            tileOwner_[tile] = (uint16_t)worker;
+            iterSum_.fetch_add(sum, std::memory_order_relaxed);
+        });
+        job_ = Job::Cpu;
+        return;
+    }
+    pool_.Start(tilesX_ * tilesY_, [this, kernel, params, inline_](int tile, int worker) {
         const int tx = tile % tilesX_, ty = tile / tilesX_;
         const int x0 = tx * kTile, y0 = ty * kTile;
         const int w = std::min(kTile, params.width - x0), h = std::min(kTile, params.height - y0);
@@ -707,10 +824,14 @@ void App::StartCpuJob(Tier t, const FractalParams& p)
         uint64_t sum = 0;
         for (int y = y0; y < y0 + h; ++y) {
             const size_t row = (size_t)y * params.width;
-            for (int x = x0; x < x0 + w; ++x) {
-                const uint16_t it = iters_[row + x];
-                sum += it;
-                rgba_[row + x] = lut_[std::min<int>(it, params.maxIter)];
+            if (inline_) {
+                for (int x = x0; x < x0 + w; ++x) {
+                    const uint16_t it = iters_[row + x];
+                    sum += it;
+                    rgba_[row + x] = colors_.Color(it);
+                }
+            } else {
+                for (int x = x0; x < x0 + w; ++x) sum += iters_[row + x];
             }
         }
         tileOwner_[tile] = (uint16_t)worker;
@@ -719,9 +840,17 @@ void App::StartCpuJob(Tier t, const FractalParams& p)
     job_ = Job::Cpu;
 }
 
+void App::FinishFractalJob()
+{
+    UploadCpuImage();
+    showingGpu_ = false;
+    job_ = Job::Idle;
+    RecordResult(kernelMs_, iterSum_.load());
+}
+
 void App::UploadCpuImage()
 {
-    const int w = jobParams_.width, h = jobParams_.height;
+    const int w = outW_, h = outH_;
     if ((size_t)w * h != rgba_.size()) return;   // buffers belong to a different job: nothing valid to show
     if (w != cpuTexW_ || h != cpuTexH_ || !cpuTex_) {
         // Build the replacement with the finished image as its initial data and only then retire the
@@ -743,6 +872,7 @@ void App::UploadCpuImage()
         cpuTexW_ = w; cpuTexH_ = h;
         shownTileOwner_ = tileOwner_;
         shownTilesX_ = tilesX_; shownTilesY_ = tilesY_;
+        shownComputeW_ = jobParams_.width; shownComputeH_ = jobParams_.height;
         return;
     }
     D3D11_MAPPED_SUBRESOURCE m;
@@ -753,6 +883,7 @@ void App::UploadCpuImage()
     }
     shownTileOwner_ = tileOwner_;
     shownTilesX_ = tilesX_; shownTilesY_ = tilesY_;
+    shownComputeW_ = jobParams_.width; shownComputeH_ = jobParams_.height;
 }
 
 void App::PollJob()
@@ -761,31 +892,31 @@ void App::PollJob()
     if (job_ != watchedJob_) { watchedJob_ = job_; jobSince_ = std::chrono::steady_clock::now(); }
     const bool jobOverdue = job_ != Job::Idle && std::chrono::steady_clock::now() - jobSince_ > std::chrono::seconds(10);
     if (job_ == Job::Cpu && pool_.Done()) {
-        UploadCpuImage();
         lastWorkers_ = pool_.Stats();
-        showingGpu_ = false;
-        job_ = Job::Idle;
-        RecordResult(pool_.LastJobMs(), iterSum_.load());
+        kernelMs_ = pool_.LastJobMs();
+        if (jobSimple_) FinishFractalJob();
+        else StartFractalPost(IsPlain(jobVariant_) ? nullptr : raw_.data());
     } else if (job_ == Job::GpuExt) {
         const uint32_t* counts = nullptr;
         ComputeBackend* be = BackendFor(jobTier_);
         const bool done = be->Poll(extKernelMs_, counts);
-        if (done && counts) StartColorizeJob(counts);
+        if (done && counts) { kernelMs_ = extKernelMs_; lastWorkers_.clear(); StartColorizeJob(counts); }   // the pool only colours
         // A backend that errored (Poll false but no longer busy, or "done" with no data) or hung would
         // otherwise leave job_ stuck and the display frozen: drop that API and carry on with another mode.
         else if (done || !be->Busy() || jobOverdue) GpuJobFailed(TierGpuApi(jobTier_), jobOverdue ? "timed out" : be->Error());
+    } else if (job_ == Job::Histogram && pool_.Done()) {
+        StartColorPass();
     } else if (job_ == Job::Colorize && pool_.Done()) {
-        UploadCpuImage();
-        lastWorkers_.clear();          // the pool only coloured this frame
-        showingGpu_ = false;
-        job_ = Job::Idle;
-        RecordResult(extKernelMs_, iterSum_.load());
+        FinishFractalJob();
     } else if (job_ == Job::Gpu11) {
-        double ms; uint64_t iters;
-        if (gpu_.Poll(ms, iters)) {
-            showingGpu_ = true;
-            job_ = Job::Idle;
-            RecordResult(ms, iters);
+        double ms; uint64_t iters; const uint32_t* counts = nullptr;
+        if (gpu_.Poll(ms, iters, counts)) {
+            if (counts) { kernelMs_ = ms; lastWorkers_.clear(); StartColorizeJob(counts); }
+            else {
+                showingGpu_ = true;
+                job_ = Job::Idle;
+                RecordResult(ms, iters);
+            }
         } else if (jobOverdue) {
             GpuJobFailed(GpuApi::D3D11, "timed out");
         }
@@ -825,7 +956,7 @@ void App::RecordResult(double ms, uint64_t iterations)
     if (validMs) {
         lastMs_ = ms;
         lastGiter_ = (double)iterations / (ms * 1e6);
-        lastMpix_ = (double)jobParams_.width * jobParams_.height / (ms * 1e3);
+        lastMpix_ = (double)outW_ * outH_ / (ms * 1e3);
         history_[histPos_] = (float)lastGiter_;
         histPos_ = (histPos_ + 1) % (int)history_.size();
     }
@@ -900,6 +1031,16 @@ void App::BenchExport()
     benchStatus_ = out.good() ? ("Saved " + file.string()) : ("Error: failed to write " + file.string());
 }
 
+void App::BenchFinishCli()
+{
+    if (benchOut_.empty() || benchPending_ || benchRunning_ || benchResults_.empty()) return;
+    std::ofstream out{ fs::path(benchOut_) };
+    out << "tier,threads,ms,giter_per_s\n";
+    for (auto& r : benchResults_) out << GetTier(r.tier).name << ',' << r.threads << ',' << r.ms << ',' << r.giter << '\n';
+    benchOut_.clear();
+    PostQuitMessage(0);
+}
+
 void App::BenchImport()
 {
     imported_.clear();
@@ -943,12 +1084,17 @@ void App::Frame()
     if (ImGui::GetFrameCount() == 2) {
         ApplyPerfSettings();
         if (checkUpdates_ && !offline_) Updater::CheckAsync(updateChannel_ ? Updater::Channel::Nightly : Updater::Channel::Stable);
+        // Command-line UI switches win over the saved state.
+        if (uiTabArg_ >= 0) { pane_ = uiTabArg_; inspectorOpen_ = true; }
+        if (statsArg_) statsOpen_ = true;
+        if (wallArg_) pinWall_ = true;
     }
     if (benchPending_ && Startup::Done()) { benchPending_ = false; BenchStart(true); }   // --bench: include every GPU API
     if (restartForUpdate_) {
         restartForUpdate_ = false;
         if (Updater::InstallAndRestart()) PostQuitMessage(0);   // the new exe is already starting
     }
+    if (ImGui::GetFrameCount() >= 2) UpdateFractalOptions(dt);
     HandleInput(dt);
     UpdateHardwareCards(dt);
     UpdateVisualizer(dt);
@@ -956,25 +1102,28 @@ void App::Frame()
     if (autoIter_) maxIter_ = std::clamp((int)(200 + 80 * std::log2(3.5 / span_)), 200, 8000);
 
     PollJob();
+    BenchFinishCli();
     // Labs and the benchmark take turns: a lab waits for the in-flight frame and for a running benchmark.
     if (labPending_ && job_ == Job::Idle && !labRunning_ && !precRunning_ && !benchRunning_) LabStart();
     if (precPending_ && job_ == Job::Idle && !precRunning_ && !labRunning_ && !benchRunning_) PrecLabStart();
     StartJob();
 
     DrawBackground();
-    UiControls();
-    UiStats();
-    if (showWall_) UiFeatureWall();
-    if (showBench_) UiBenchmark();
-    if (showGallery_) UiGallery();
-    if (showLab_) UiLab();
-    if (showPrec_) UiPrecisionLab();
-    if (showSettings_) UiSettings();
-    UiHud();
+    if (!uiHidden_) {
+        UiRail();
+        if (inspectorOpen_) UiInspector();
+        if (pinWall_ && !noWall_) UiPinnedWall();
+        if (sheet_ != Sheet::None) UiSheet();
+        if (statsOpen_) UiStatsCard();
+        UiHud();
+    } else UiRestoreHint();
     Startup::DrawSplash(dt);
 
     const ImGuiViewport* vp = ImGui::GetMainViewport();
-    if (!Startup::SplashActive()) badge_.Draw(ImGui::GetForegroundDrawList(), vp->Pos, vp->Size, dt, time_);
+    if (!Startup::SplashActive() && !uiHidden_) {
+        const Demos::Rect safe = SafeArea();   // the badge lands in the corner of the picture, not on a panel
+        badge_.Draw(ImGui::GetForegroundDrawList(), ImVec2(vp->Pos.x + safe.x0, vp->Pos.y), ImVec2(safe.x1 - safe.x0, safe.y1), dt, time_);
+    }
 }
 
 void App::HandleInput(float dt)
@@ -995,10 +1144,13 @@ void App::HandleInput(float dt)
         if (ImGui::IsKeyPressed(ImGuiKey_A, false)) autoTier_ = true;
         if (ImGui::IsKeyPressed(ImGuiKey_Space, false)) autoZoom_ = !autoZoom_;
         if (ImGui::IsKeyPressed(ImGuiKey_T, false)) showTiles_ = !showTiles_;
-        if (ImGui::IsKeyPressed(ImGuiKey_B, false)) showBench_ = !showBench_;
-        if (ImGui::IsKeyPressed(ImGuiKey_L, false)) showLab_ = !showLab_;
-        if (ImGui::IsKeyPressed(ImGuiKey_Q, false)) showPrec_ = !showPrec_;
-        if (ImGui::IsKeyPressed(ImGuiKey_S, false)) showSettings_ = !showSettings_;
+        if (ImGui::IsKeyPressed(ImGuiKey_B, false)) ToggleSheet(Sheet::Bench);
+        if (ImGui::IsKeyPressed(ImGuiKey_L, false)) ToggleSheet(Sheet::Labs, 0);
+        if (ImGui::IsKeyPressed(ImGuiKey_Q, false)) ToggleSheet(Sheet::Labs, 1);
+        if (ImGui::IsKeyPressed(ImGuiKey_S, false)) ToggleSheet(Sheet::Settings);
+        if (ImGui::IsKeyPressed(ImGuiKey_H, false) && !io.KeyCtrl) { uiHidden_ = !uiHidden_; restoreHintT_ = 3.0f; }
+        // Esc closes the sheet (an open picker or colour popup closes first, on its own).
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) sheet_ = Sheet::None;
         if (ImGui::IsKeyPressed(ImGuiKey_V, false)) { visMode_ = !visMode_; if (visMode_) demoMode_ = false; }
         if (ImGui::IsKeyPressed(ImGuiKey_P, false) || ImGui::IsKeyPressed(ImGuiKey_Pause, false)) paused_ = !paused_;
         if (ImGui::IsKeyPressed(ImGuiKey_D, false)) { demoMode_ = !demoMode_; if (demoMode_) visMode_ = false; }
@@ -1015,6 +1167,7 @@ void App::HandleInput(float dt)
         cx_ = mx + (cx_ - mx) * f; cy_ = my + (cy_ - my) * f;
         span_ = std::clamp(span_ * f, 1e-15, 8.0);
     }
+    FractalMouse();
     if (ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
         cx_ -= io.MouseDelta.x / winW_ * span_;
         cy_ += io.MouseDelta.y / winH_ * span_ * aspect;
@@ -1042,7 +1195,7 @@ void App::DrawBackground()
     if (visMode_ && !benchRunning_) { DrawVisualizerOverlay(); return; }
 
     if (showTiles_ && !IsGpuTier(shownTier_) && shownTilesX_ > 0) {
-        const float tw = winW_ / ((float)cpuTexW_ / kTile), th = winH_ / ((float)cpuTexH_ / kTile);
+        const float tw = winW_ / ((float)shownComputeW_ / kTile), th = winH_ / ((float)shownComputeH_ / kTile);
         const int n = std::max(1, (int)lastWorkers_.size());
         for (int ty = 0; ty < shownTilesY_; ++ty)
             for (int tx = 0; tx < shownTilesX_; ++tx) {

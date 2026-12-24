@@ -448,12 +448,14 @@ public:
     }
 
     // ------------------------------------------------------------------------------------- UI
-    void Ui() override
+    void Ui(Demos::Pane pane) override
     {
-        const float em = Glass::Em();
-        if (scrollY_ >= 0) ImGui::SetScrollY(scrollY_);   // dev: --demoarg=scroll=<px> to screenshot lower parts of the panel
-        Glass::Section("SCENE");
-        {
+        bool ch = false, pd = false, od = false;   // restart the render, redo the post pass, object edited
+        if (pane != Glass::kQuick) {
+            if (scrollY_ >= 0) ImGui::SetScrollY(scrollY_);   // dev: --demoarg=scroll=<px> to screenshot lower parts of the panel
+        }
+        const bool picked = sel_ >= 0 && sel_ < (int)objs_.size();
+        if (pane == Glass::kQuick) {
             const float gap = ImGui::GetStyle().ItemSpacing.x;
             const float bw = (ImGui::GetContentRegionAvail().x - gap) * 0.5f;
             for (int i = 0; i < kSceneCount; ++i) {
@@ -468,136 +470,141 @@ public:
             ImGui::PopTextWrapPos();
             static const char* cl[] = { "Default", "Glass", "Chrome", "Matte", "Gold" };
             if (Glass::Segmented("centre", &centreSeg_, cl, 5, 0, "Quickly swap the material of the scene's hero object. 'Default' keeps the scene's own material.")) ApplyCentre();
+            pd |= Glass::SliderFloat("Exposure", &expo_, -4, 4, "%+.2f EV");
+            Glass::Tip("Brightness in photographic stops. Does not restart the render.");
+            ch |= Glass::SliderFloat("Aperture", &aperture_, 0, 0.6f, "%.3f");
+            Glass::Tip("Thin-lens aperture radius for depth of field. 0 = pinhole (everything sharp); larger = more bokeh.");
+            pd |= Glass::ToggleRow("Denoise", &denoise_, true, "Edge-aware a-trous filter");
+            Glass::Tip("Smooths the noisy early samples using normals, depth and albedo from the first hit. Fades out as samples accumulate. Mirrors, glass and lights are left untouched.");
+            Demos::Readout("Samples", "%d spp", count_);
+            if (picked) {
+                Obj& o = objs_[sel_];
+                Glass::Section("SELECTED OBJECT");
+                ImGui::PushTextWrapPos(0);
+                Glass::Capsule(o.name.c_str(), IM_COL32(100, 210, 255, 255));
+                ImGui::PopTextWrapPos();
+                Glass::Tip("The object you clicked. Edits apply instantly and restart the accumulation.");
+                int ps = -1;
+                const char* gl[kPresetCount]; const char* tp[kPresetCount];
+                for (int i = 0; i < kPresetCount; ++i) { gl[i] = kPresets[i].glyph; tp[i] = kPresets[i].tip; }
+                if (Demos::ToolPalette("presets", &ps, gl, tp, kPresetCount, 5)) { ApplyPreset(o, ps); objDirty_ = true; }
+                bool ob = false;
+                ob |= Demos::ColorRow("Albedo", o.alb, "Surface colour. For glass it is the tint the medium absorbs (Beer's law).");
+                ob |= Glass::SliderFloat("Roughness", &o.rough, 0, 1, "%.2f");
+                Glass::Tip("0 is a perfect mirror/clear glass, 1 is fully diffuse-looking. Drives the GGX microfacet lobe.");
+                ob |= Glass::SliderFloat("Metalness", &o.metal, 0, 1, "%.2f");
+                Glass::Tip("0 = dielectric (diffuse base with a faint reflection), 1 = metal (coloured reflection, no diffuse).");
+                ob |= Glass::SliderFloat("Transmission", &o.trans, 0, 1, "%.2f");
+                Glass::Tip("How much of the surface is a transparent dielectric (glass). Best on spheres and boxes.");
+                if (Glass::More(5)) {
+                    ob |= Glass::SliderFloat("IOR", &o.ior, 1.0f, 3.0f, "%.2f", false, o.trans > 0);
+                    Glass::Tip("Index of refraction: water 1.33, glass 1.5, sapphire 1.77, diamond 2.42. Higher bends light more.");
+                    ob |= Glass::SliderFloat("Absorption", &o.dens, 0, 6, "%.2f", false, o.trans > 0);
+                    Glass::Tip("How strongly the albedo tint is absorbed per metre inside the glass (deeper colour in thicker parts).");
+                    ob |= Glass::SliderFloat("Clearcoat", &o.coat, 0, 1, "%.2f");
+                    Glass::Tip("A thin glossy varnish layer over the base material, like car paint.");
+                    ob |= Demos::ColorRow("Emission colour", o.emit, "Light colour emitted by the object (spheres, quads and discs sample it as an area light).");
+                    ob |= Glass::SliderFloat("Emission", &o.estr, 0, 60, "%.1f", false);
+                    Glass::Tip("Emitted radiance. Above 0 the object becomes a light that illuminates the scene.");
+                }
+                od |= ob;
+                if (Glass::Button("Deselect", false, ImGui::GetContentRegionAvail().x)) sel_ = -1;
+                Glass::Tip("Clear the selection (also: click empty space).");
+            } else {
+                ImGui::PushTextWrapPos(0);
+                Glass::Secondary("Click an object in the view to edit its material. Alt+click sets the focus distance.");
+                ImGui::PopTextWrapPos();
+            }
+        } else if (pane == Glass::kMain) {
+            if (Glass::Section("CAMERA", true)) {
+                ch |= Glass::SliderFloat("Field of view", &fov_, 15, 110, "%.0f deg");
+                Glass::Tip("Vertical field of view. Small = telephoto, large = wide angle.");
+                ch |= Glass::SliderFloat("Focus distance", &focus_, 0.5f, 40, "%.2f", true);
+                Glass::Tip("Distance to the plane that stays sharp. Alt+click an object in the view to focus on it.");
+                if (Glass::Button("Reset camera", false, ImGui::GetContentRegionAvail().x)) { ResetCamera(); ch = true; }
+                Glass::Tip("Return to the scene's default camera. Drag = orbit, right-drag = pan, wheel = zoom.");
+            }
+            if (Glass::Section("LIGHTING", true)) {
+                ch |= Glass::SliderFloat("Light intensity", &lightScale_, 0, 4, "%.2fx");
+                Glass::Tip("Multiplies every emissive object in the scene.");
+                static const char* em_[] = { "Black", "Studio", "Sky" };
+                ch |= Glass::Segmented("env", &envMode_, em_, 3, 0, "Background lighting: nothing, a soft studio gradient, or a procedural sky.");
+                ch |= Glass::ToggleRow("Sun", &sunOn_, true, "A distant disc light with soft shadows");
+                Glass::Tip("A directional sun with adjustable size; sampled directly (next-event estimation) so it stays clean.");
+                if (Glass::More(envMode_ != 0 ? (sunOn_ ? 9 : 4) : (sunOn_ ? 6 : 1))) {
+                    ch |= Demos::ColorRow("Light tint", lightTint_, "Colour multiplier applied to all area lights.");
+                    if (envMode_ != 0) {
+                        ch |= Glass::SliderFloat("Env intensity", &envInt_, 0, 6, "%.2f");
+                        Glass::Tip("Brightness of the environment light.");
+                        ch |= Demos::ColorRow(envMode_ == 2 ? "Sky zenith" : "Top colour", envZen_, "Colour straight up.");
+                        ch |= Demos::ColorRow(envMode_ == 2 ? "Horizon" : "Bottom colour", envHor_, "Colour at and below the horizon.");
+                    }
+                    if (sunOn_) {
+                        ch |= Glass::SliderFloat("Sun intensity", &sunInt_, 0, 30, "%.1f");
+                        Glass::Tip("Sun irradiance on a surface facing it (the disc radiance is derived from this and its size).");
+                        ch |= Glass::SliderFloat("Sun azimuth", &sunAz_, -180, 180, "%.0f deg");
+                        Glass::Tip("Compass direction of the sun.");
+                        ch |= Glass::SliderFloat("Sun elevation", &sunEl_, -5, 90, "%.0f deg");
+                        Glass::Tip("Height of the sun above the horizon.");
+                        ch |= Glass::SliderFloat("Sun size", &sunSize_, 0.2f, 12, "%.1f deg");
+                        Glass::Tip("Angular radius of the sun. Larger = softer shadow edges.");
+                        ch |= Demos::ColorRow("Sun colour", sunCol_, "Tint of the sunlight.");
+                    }
+                }
+            }
+        } else if (pane == Glass::kLook) {
+            if (Glass::Section("POST", true)) {
+                static const char* tn[] = { "ACES", "AgX", "Reinhard", "None" };
+                pd |= Glass::Segmented("tone", &tone_, tn, 4, 0, "Tone mapping: ACES is punchy, AgX keeps saturated lights natural, Reinhard is soft, None just clips.");
+                pd |= Glass::SliderFloat("Saturation", &sat_, 0, 2, "%.2f");
+                Glass::Tip("Colour intensity. 1 = unchanged.");
+                pd |= Glass::SliderFloat("Bloom", &bloom_, 0, 1.5f, "%.2f");
+                Glass::Tip("Glow around bright lights.");
+                pd |= Glass::SliderFloat("Vignette", &vig_, 0, 1, "%.2f");
+                Glass::Tip("Darkens the corners.");
+                if (bloom_ > 0 && Glass::More(1)) {
+                    pd |= Glass::SliderFloat("Bloom radius", &bloomRad_, 0.5f, 4, "%.1f"); Glass::Tip("How far the glow spreads.");
+                }
+            }
+            if (denoise_ && Glass::Section("DENOISE", true)) {
+                pd |= Glass::SliderFloat("Denoise strength", &denoiseStr_, 0, 1, "%.2f");
+                Glass::Tip("Higher removes more noise but can blur fine shading.");
+                pd |= Glass::SliderInt("Denoise passes", &denoiseIter_, 1, 5, "%d");
+                Glass::Tip("Number of a-trous iterations; each doubles the filter footprint.");
+            }
+        } else if (pane == Glass::kEngine) {
+            if (Glass::Section("RENDER", true)) {
+                ch |= Glass::SliderInt("Max bounces", &bounces_, 1, 32, "%d");
+                Glass::Tip("Maximum number of light bounces per path. Glass and mirror rooms need more; diffuse scenes converge by ~6.");
+                Glass::SliderFloat("Resolution", &resScale_, 0.25f, 1.0f, "%.2fx");
+                Glass::Tip("Render resolution relative to the window. Lower is much faster on modest GPUs.");
+                Glass::ToggleRow("Stop at target", &stopAtTarget_, true, "Idle the GPU once converged");
+                Glass::Tip("Stops tracing once the target sample count is reached, so the GPU idles.");
+                if (stopAtTarget_) {
+                    Glass::SliderInt("Target samples", &targetSpp_, 16, 16384, "%d spp", true);
+                    Glass::Tip("Samples per pixel to accumulate before stopping. 1024 is clean for most scenes.");
+                }
+                if (Glass::More(5)) {
+                    ch |= Glass::ToggleRow("Russian roulette", &rr_, true, "Randomly end dim paths early");
+                    Glass::Tip("Terminates low-throughput paths probabilistically (unbiased) to save time on deep bounces.");
+                    ch |= Glass::SliderFloat("Dispersion", &disp_, 0, 2, "%.2f");
+                    Glass::Tip("Wavelength-dependent refraction (rainbow fire in glass). 0 = off. Each glass path samples one wavelength, so it needs more samples.");
+                    ch |= Glass::SliderFloat("Firefly clamp", &clamp_, 2, 1000, "%.0f", true);
+                    Glass::Tip("Limits the brightness of a single sample to suppress fireflies. Lower is cleaner but slightly darkens caustics. 1000 = effectively off.");
+                    Glass::ToggleRow("Auto samples/frame", &autoSpp_, true, "Adapts to keep the UI responsive");
+                    Glass::Tip("Adapts the samples traced per frame to your GPU so the app stays smooth. Turn off to pick a fixed number.");
+                    if (!autoSpp_) {
+                        Glass::SliderInt("Samples/frame", &sppSetting_, 1, 64, "%d", true);
+                        Glass::Tip("Samples per pixel traced each frame. More converges faster but lowers the frame rate.");
+                    }
+                    Glass::ToggleRow("Dynamic resolution", &dynOn_, true, "Shrinks the image if the GPU is too slow");
+                    Glass::Tip("When even one sample per pixel takes too long (heavy fractals on a modest GPU), lowers the internal resolution automatically to keep the app responsive. Turn off for always-full-resolution rendering.");
+                }
+            }
         }
-
-        Glass::Section("SELECTED OBJECT");
-        if (sel_ >= 0 && sel_ < (int)objs_.size()) {
-            Obj& o = objs_[sel_];
-            ImGui::PushTextWrapPos(0);
-            Glass::Capsule(o.name.c_str(), IM_COL32(100, 210, 255, 255));
-            ImGui::PopTextWrapPos();
-            Glass::Tip("The object you clicked. Edits apply instantly and restart the accumulation.");
-            int ps = -1;
-            const char* gl[kPresetCount]; const char* tp[kPresetCount];
-            for (int i = 0; i < kPresetCount; ++i) { gl[i] = kPresets[i].glyph; tp[i] = kPresets[i].tip; }
-            if (Demos::ToolPalette("presets", &ps, gl, tp, kPresetCount, 5)) { ApplyPreset(o, ps); objDirty_ = true; }
-            bool ch = false;
-            ch |= Demos::ColorRow("Albedo", o.alb, "Surface colour. For glass it is the tint the medium absorbs (Beer's law).");
-            ch |= Glass::SliderFloat("Roughness", &o.rough, 0, 1, "%.2f");
-            Glass::Tip("0 is a perfect mirror/clear glass, 1 is fully diffuse-looking. Drives the GGX microfacet lobe.");
-            ch |= Glass::SliderFloat("Metalness", &o.metal, 0, 1, "%.2f");
-            Glass::Tip("0 = dielectric (diffuse base with a faint reflection), 1 = metal (coloured reflection, no diffuse).");
-            ch |= Glass::SliderFloat("Transmission", &o.trans, 0, 1, "%.2f");
-            Glass::Tip("How much of the surface is a transparent dielectric (glass). Best on spheres and boxes.");
-            ch |= Glass::SliderFloat("IOR", &o.ior, 1.0f, 3.0f, "%.2f", false, o.trans > 0);
-            Glass::Tip("Index of refraction: water 1.33, glass 1.5, sapphire 1.77, diamond 2.42. Higher bends light more.");
-            ch |= Glass::SliderFloat("Absorption", &o.dens, 0, 6, "%.2f", false, o.trans > 0);
-            Glass::Tip("How strongly the albedo tint is absorbed per metre inside the glass (deeper colour in thicker parts).");
-            ch |= Glass::SliderFloat("Clearcoat", &o.coat, 0, 1, "%.2f");
-            Glass::Tip("A thin glossy varnish layer over the base material, like car paint.");
-            ch |= Demos::ColorRow("Emission colour", o.emit, "Light colour emitted by the object (spheres, quads and discs sample it as an area light).");
-            ch |= Glass::SliderFloat("Emission", &o.estr, 0, 60, "%.1f", false);
-            Glass::Tip("Emitted radiance. Above 0 the object becomes a light that illuminates the scene.");
-            if (ch) objDirty_ = true;
-            if (Glass::Button("Deselect", false, ImGui::GetContentRegionAvail().x)) sel_ = -1;
-            Glass::Tip("Clear the selection (also: click empty space).");
-        } else {
-            ImGui::PushTextWrapPos(0);
-            Glass::Secondary("Click an object in the view to edit its material. Alt+click sets the focus distance.");
-            ImGui::PopTextWrapPos();
-        }
-
-        Glass::Section("CAMERA");
-        bool ch = false;
-        ch |= Glass::SliderFloat("Field of view", &fov_, 15, 110, "%.0f deg");
-        Glass::Tip("Vertical field of view. Small = telephoto, large = wide angle.");
-        ch |= Glass::SliderFloat("Aperture", &aperture_, 0, 0.6f, "%.3f");
-        Glass::Tip("Thin-lens aperture radius for depth of field. 0 = pinhole (everything sharp); larger = more bokeh.");
-        ch |= Glass::SliderFloat("Focus distance", &focus_, 0.5f, 40, "%.2f", true);
-        Glass::Tip("Distance to the plane that stays sharp. Alt+click an object in the view to focus on it.");
-        if (Glass::Button("Reset camera", false, ImGui::GetContentRegionAvail().x)) { ResetCamera(); ch = true; }
-        Glass::Tip("Return to the scene's default camera. Drag = orbit, right-drag = pan, wheel = zoom.");
         if (ch) Dirty();
-
-        Glass::Section("LIGHTING");
-        ch = false;
-        ch |= Glass::SliderFloat("Light intensity", &lightScale_, 0, 4, "%.2fx");
-        Glass::Tip("Multiplies every emissive object in the scene.");
-        ch |= Demos::ColorRow("Light tint", lightTint_, "Colour multiplier applied to all area lights.");
-        static const char* em_[] = { "Black", "Studio", "Sky" };
-        ch |= Glass::Segmented("env", &envMode_, em_, 3, 0, "Background lighting: nothing, a soft studio gradient, or a procedural sky.");
-        if (envMode_ != 0) {
-            ch |= Glass::SliderFloat("Env intensity", &envInt_, 0, 6, "%.2f");
-            Glass::Tip("Brightness of the environment light.");
-            ch |= Demos::ColorRow(envMode_ == 2 ? "Sky zenith" : "Top colour", envZen_, "Colour straight up.");
-            ch |= Demos::ColorRow(envMode_ == 2 ? "Horizon" : "Bottom colour", envHor_, "Colour at and below the horizon.");
-        }
-        ch |= Glass::ToggleRow("Sun", &sunOn_, true, "A distant disc light with soft shadows");
-        Glass::Tip("A directional sun with adjustable size; sampled directly (next-event estimation) so it stays clean.");
-        if (sunOn_) {
-            ch |= Glass::SliderFloat("Sun intensity", &sunInt_, 0, 30, "%.1f");
-            Glass::Tip("Sun irradiance on a surface facing it (the disc radiance is derived from this and its size).");
-            ch |= Glass::SliderFloat("Sun azimuth", &sunAz_, -180, 180, "%.0f deg");
-            Glass::Tip("Compass direction of the sun.");
-            ch |= Glass::SliderFloat("Sun elevation", &sunEl_, -5, 90, "%.0f deg");
-            Glass::Tip("Height of the sun above the horizon.");
-            ch |= Glass::SliderFloat("Sun size", &sunSize_, 0.2f, 12, "%.1f deg");
-            Glass::Tip("Angular radius of the sun. Larger = softer shadow edges.");
-            ch |= Demos::ColorRow("Sun colour", sunCol_, "Tint of the sunlight.");
-        }
-        if (ch) Dirty();
-
-        Glass::Section("RENDER");
-        ch = false;
-        ch |= Glass::SliderInt("Max bounces", &bounces_, 1, 32, "%d");
-        Glass::Tip("Maximum number of light bounces per path. Glass and mirror rooms need more; diffuse scenes converge by ~6.");
-        ch |= Glass::ToggleRow("Russian roulette", &rr_, true, "Randomly end dim paths early");
-        Glass::Tip("Terminates low-throughput paths probabilistically (unbiased) to save time on deep bounces.");
-        ch |= Glass::SliderFloat("Dispersion", &disp_, 0, 2, "%.2f");
-        Glass::Tip("Wavelength-dependent refraction (rainbow fire in glass). 0 = off. Each glass path samples one wavelength, so it needs more samples.");
-        ch |= Glass::SliderFloat("Firefly clamp", &clamp_, 2, 1000, "%.0f", true);
-        Glass::Tip("Limits the brightness of a single sample to suppress fireflies. Lower is cleaner but slightly darkens caustics. 1000 = effectively off.");
-        if (ch) Dirty();
-        Glass::ToggleRow("Auto samples/frame", &autoSpp_, true, "Adapts to keep the UI responsive");
-        Glass::Tip("Adapts the samples traced per frame to your GPU so the app stays smooth. Turn off to pick a fixed number.");
-        if (!autoSpp_) {
-            Glass::SliderInt("Samples/frame", &sppSetting_, 1, 64, "%d", true);
-            Glass::Tip("Samples per pixel traced each frame. More converges faster but lowers the frame rate.");
-        }
-        Glass::ToggleRow("Dynamic resolution", &dynOn_, true, "Shrinks the image if the GPU is too slow");
-        Glass::Tip("When even one sample per pixel takes too long (heavy fractals on a modest GPU), lowers the internal resolution automatically to keep the app responsive. Turn off for always-full-resolution rendering.");
-        Glass::SliderFloat("Resolution", &resScale_, 0.25f, 1.0f, "%.2fx");
-        Glass::Tip("Render resolution relative to the window. Lower is much faster on modest GPUs.");
-        Glass::ToggleRow("Stop at target", &stopAtTarget_, true, "Idle the GPU once converged");
-        Glass::Tip("Stops tracing once the target sample count is reached, so the GPU idles.");
-        if (stopAtTarget_) {
-            Glass::SliderInt("Target samples", &targetSpp_, 16, 16384, "%d spp", true);
-            Glass::Tip("Samples per pixel to accumulate before stopping. 1024 is clean for most scenes.");
-        }
-
-        Glass::Section("POST");
-        bool pd = false;
-        static const char* tn[] = { "ACES", "AgX", "Reinhard", "None" };
-        pd |= Glass::Segmented("tone", &tone_, tn, 4, 0, "Tone mapping: ACES is punchy, AgX keeps saturated lights natural, Reinhard is soft, None just clips.");
-        pd |= Glass::SliderFloat("Exposure", &expo_, -4, 4, "%+.2f EV");
-        Glass::Tip("Brightness in photographic stops. Does not restart the render.");
-        pd |= Glass::SliderFloat("Saturation", &sat_, 0, 2, "%.2f");
-        Glass::Tip("Colour intensity. 1 = unchanged.");
-        pd |= Glass::SliderFloat("Bloom", &bloom_, 0, 1.5f, "%.2f");
-        Glass::Tip("Glow around bright lights.");
-        if (bloom_ > 0) { pd |= Glass::SliderFloat("Bloom radius", &bloomRad_, 0.5f, 4, "%.1f"); Glass::Tip("How far the glow spreads."); }
-        pd |= Glass::SliderFloat("Vignette", &vig_, 0, 1, "%.2f");
-        Glass::Tip("Darkens the corners.");
-        pd |= Glass::ToggleRow("Denoise", &denoise_, true, "Edge-aware a-trous filter");
-        Glass::Tip("Smooths the noisy early samples using normals, depth and albedo from the first hit. Fades out as samples accumulate. Mirrors, glass and lights are left untouched.");
-        if (denoise_) {
-            pd |= Glass::SliderFloat("Denoise strength", &denoiseStr_, 0, 1, "%.2f");
-            Glass::Tip("Higher removes more noise but can blur fine shading.");
-            pd |= Glass::SliderInt("Denoise passes", &denoiseIter_, 1, 5, "%d");
-            Glass::Tip("Number of a-trous iterations; each doubles the filter footprint.");
-        }
         if (pd) postDirty_ = true;
-        (void)em;
+        if (od) objDirty_ = true;
     }
 
     void Settings(Demos::SettingsIO& io) override

@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -20,6 +21,9 @@ namespace Glass {
 namespace {
 
 Fonts g_fonts;
+std::map<ImGuiID, bool> g_open;   // remembered open state of sections / More expanders
+ImGuiID g_section = 0;            // the section More() belongs to
+int* g_pane = nullptr;
 
 // ---------------------------------------------------------------------------
 // Backdrop blur: downsample x4, separable Gaussian, then a "vibrancy" boost
@@ -187,6 +191,9 @@ ImU32 Alpha(ImU32 c, float a)
 float Em() { return ImGui::GetFontSize(); }
 
 bool tooltipsEnabled = true;
+bool expandAll = false;
+
+float Hit(float height) { return std::max(height, 24.0f * ImGui::GetStyle().FontScaleDpi); }
 
 bool TipBegin()
 {
@@ -212,15 +219,24 @@ void Tip(const char* text)
 
 namespace {
 // "Tooltips" preference stored in the ImGui ini ([Glass][Prefs]).
-void* PrefsReadOpen(ImGuiContext*, ImGuiSettingsHandler*, const char* name) { return std::strcmp(name, "Prefs") == 0 ? (void*)1 : nullptr; }
-void PrefsReadLine(ImGuiContext*, ImGuiSettingsHandler*, void*, const char* line)
+void* PrefsReadOpen(ImGuiContext*, ImGuiSettingsHandler*, const char* name)
+{
+    return std::strcmp(name, "Prefs") == 0 ? (void*)1 : (std::strcmp(name, "Open") == 0 ? (void*)2 : nullptr);
+}
+void PrefsReadLine(ImGuiContext*, ImGuiSettingsHandler*, void* entry, const char* line)
 {
     int v;
-    if (std::sscanf(line, "Tooltips=%d", &v) == 1) tooltipsEnabled = v != 0;
+    unsigned id;
+    if (entry == (void*)1 && sscanf_s(line, "Tooltips=%d", &v) == 1) tooltipsEnabled = v != 0;
+    else if (entry == (void*)2 && sscanf_s(line, "%08X=%d", &id, &v) == 2) g_open[id] = v != 0;
 }
 void PrefsWriteAll(ImGuiContext*, ImGuiSettingsHandler* h, ImGuiTextBuffer* out)
 {
     out->appendf("[%s][Prefs]\nTooltips=%d\n\n", h->TypeName, tooltipsEnabled ? 1 : 0);
+    if (g_open.empty()) return;
+    out->appendf("[%s][Open]\n", h->TypeName);
+    for (const auto& [id, open] : g_open) out->appendf("%08X=%d\n", id, open ? 1 : 0);
+    out->append("\n");
 }
 }
 
@@ -329,7 +345,7 @@ void ApplyStyle(float dpi)
     s.WindowMinSize = ImVec2(120, 60);
     ImVec4* c = s.Colors;
     c[ImGuiCol_Text]                 = ImVec4(1, 1, 1, 0.94f);
-    c[ImGuiCol_TextDisabled]         = ImVec4(1, 1, 1, 0.48f);
+    c[ImGuiCol_TextDisabled]         = ImVec4(1, 1, 1, 0.72f);
     c[ImGuiCol_WindowBg]             = ImVec4(0, 0, 0, 0);
     c[ImGuiCol_ChildBg]              = ImVec4(0, 0, 0, 0);
     c[ImGuiCol_PopupBg]              = ImVec4(0.10f, 0.10f, 0.12f, 0.94f);
@@ -386,8 +402,9 @@ bool Begin(const char* title, bool* open, ImGuiWindowFlags flags, const char* su
                             IM_COL32_WHITE, r);
     }
     else dl->AddRectFilled(a, b, IM_COL32(16, 16, 22, 90), r);   // blur not ready yet: plain translucent fill
-    // Tint, top sheen and a specular rim that fades towards the bottom.
-    dl->AddRectFilled(a, b, IM_COL32(16, 16, 22, 110), r);
+    // Tint, top sheen and a specular rim that fades towards the bottom. The tint is dark enough to keep
+    // secondary text at 4.5:1 or better even over a pure white scene.
+    dl->AddRectFilled(a, b, IM_COL32(16, 16, 22, 184), r);
     int v0 = dl->VtxBuffer.Size;
     dl->AddRectFilled(a, ImVec2(b.x, a.y + std::min(win->Size.y, Em() * 6)), IM_COL32_WHITE, r, ImDrawFlags_RoundCornersTop);
     VerticalShade(dl, v0, a, ImVec2(b.x, a.y + std::min(win->Size.y, Em() * 6)), IM_COL32(255, 255, 255, 22), IM_COL32(255, 255, 255, 0));
@@ -406,10 +423,12 @@ bool Begin(const char* title, bool* open, ImGuiWindowFlags flags, const char* su
         }
     }
 
-    // Header: large bold title, optional subtitle, round close button.
-    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + r * 0.55f);
+    // Header: large bold title, optional subtitle, round close button. A "##name" title has no header.
+    const char* titleEnd = ImGui::FindRenderedTextEnd(title);
+    if (titleEnd == title) return visible;
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + r * 0.3f);
     ImGui::PushFont(g_fonts.bold, ImGui::GetStyle().FontSizeBase * 1.3f);
-    ImGui::TextUnformatted(title);
+    ImGui::TextUnformatted(title, titleEnd);
     ImGui::PopFont();
     if (open) {
         const float bs = Em() * 1.45f;
@@ -427,7 +446,11 @@ bool Begin(const char* title, bool* open, ImGuiWindowFlags flags, const char* su
         ImGui::SetCursorScreenPos(ImVec2(a.x + ImGui::GetStyle().WindowPadding.x, bp.y + bs + 2));
         ImGui::Dummy(ImVec2(0, 0));
     }
-    if (subtitle) Secondary("%s", subtitle);
+    if (subtitle) {
+        ImGui::PushTextWrapPos(0);
+        Secondary("%s", subtitle);
+        ImGui::PopTextWrapPos();
+    }
     ImGui::Spacing();
     return visible;
 }
@@ -438,7 +461,7 @@ void Secondary(const char* fmt, ...)
 {
     va_list args;
     va_start(args, fmt);
-    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 1, 1, 0.55f));
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 1, 1, 0.74f));
     ImGui::TextV(fmt, args);
     ImGui::PopStyleColor();
     va_end(args);
@@ -448,19 +471,80 @@ void Section(const char* title)
 {
     ImGui::Dummy(ImVec2(0, Em() * 0.25f));
     ImGui::PushFont(g_fonts.semibold, ImGui::GetStyle().FontSizeBase * 0.78f);
-    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 1, 1, 0.45f));
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 1, 1, 0.74f));
     ImGui::TextUnformatted(title);
     ImGui::PopStyleColor();
     ImGui::PopFont();
+    g_section = ImGui::GetID(title);
 }
+
+namespace {
+// A full-width clickable header row: chevron + label. Returns the (remembered) open state.
+bool Disclosure(ImGuiID id, const char* label, bool defaultOpen, bool heading)
+{
+    const auto it = g_open.find(id);
+    bool open = it != g_open.end() ? it->second : defaultOpen;
+    const float w = std::max(1.0f, ImGui::GetContentRegionAvail().x), h = Hit(Em() * (heading ? 1.5f : 1.4f));
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    ImGui::PushID((int)id);
+    if (ImGui::InvisibleButton("disc", ImVec2(w, h))) {
+        open = !open;
+        g_open[id] = open;
+        ImGui::MarkIniSettingsDirty();
+    }
+    const bool hov = ImGui::IsItemHovered();
+    ImGui::PopID();
+    open |= expandAll;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    if (hov) dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), IM_COL32(255, 255, 255, 18), Em() * 0.45f);
+    if (heading) dl->AddLine(ImVec2(p.x, p.y), ImVec2(p.x + w, p.y), IM_COL32(255, 255, 255, 26));
+    const ImU32 col = IM_COL32(255, 255, 255, hov ? 255 : (heading ? 220 : 190));
+    const float k = Em() * 0.2f;
+    const ImVec2 c(p.x + Em() * 0.45f, p.y + h * 0.5f);
+    if (open) dl->AddTriangleFilled(ImVec2(c.x - k, c.y - k * 0.6f), ImVec2(c.x + k, c.y - k * 0.6f), ImVec2(c.x, c.y + k * 0.9f), col);
+    else dl->AddTriangleFilled(ImVec2(c.x - k * 0.6f, c.y - k), ImVec2(c.x + k * 0.9f, c.y), ImVec2(c.x - k * 0.6f, c.y + k), col);
+    const float fs = Em() * (heading ? 0.82f : 0.86f);
+    ImFont* f = heading ? g_fonts.semibold : g_fonts.body;
+    dl->AddText(f, fs, ImVec2(p.x + Em() * 1.1f, p.y + (h - fs) * 0.5f), col, label);
+    return open;
+}
+}
+
+bool Section(const char* title, bool defaultOpen)
+{
+    g_section = ImGui::GetID(title);
+    return Disclosure(g_section, title, defaultOpen, true);
+}
+
+bool More(int count)
+{
+    ImGui::PushOverrideID(g_section);
+    const ImGuiID id = ImGui::GetID("##more");
+    ImGui::PopID();
+    char label[32];
+    std::snprintf(label, sizeof(label), "More (%d)", count);
+    return Disclosure(id, label, false, false);
+}
+
+void BeginTabs(const char* id, int* pane)
+{
+    g_pane = pane;
+    static const char* names[] = { "Main", "Look", "Engine" };
+    int sel = *pane - kMain;
+    if (Segmented(id, &sel, names, 3)) { *pane = sel + kMain; ImGui::MarkIniSettingsDirty(); }
+}
+bool Tab(int pane) { return g_pane && *g_pane == pane; }
+void EndTabs() { g_pane = nullptr; }
 
 bool Toggle(const char* id, bool* v, bool enabled)
 {
     const float h = Em() * 1.35f, w = h * 1.72f;
-    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const ImVec2 top = ImGui::GetCursorScreenPos();
+    const float hit = Hit(h);
+    const ImVec2 p(top.x, top.y + (hit - h) * 0.5f);
     ImGui::BeginDisabled(!enabled);
     bool changed = false;
-    if (ImGui::InvisibleButton(id, ImVec2(w, h)) && enabled) { *v = !*v; changed = true; }
+    if (ImGui::InvisibleButton(id, ImVec2(w, hit)) && enabled) { *v = !*v; changed = true; }
     ImGui::EndDisabled();
     const float t = Smooth(ImGui::GetItemID(), *v ? 1.0f : 0.0f);
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -476,7 +560,7 @@ bool Toggle(const char* id, bool* v, bool enabled)
 bool ToggleRow(const char* label, bool* v, bool enabled, const char* hint)
 {
     ImGui::PushID(label);
-    const float h = Em() * 1.35f, w = h * 1.72f;
+    const float h = Hit(Em() * 1.35f), w = Em() * 1.35f * 1.72f;
     const float y = ImGui::GetCursorPosY();
     if (!enabled) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 1, 1, 0.4f));
     ImGui::SetCursorPosY(y + (h - ImGui::GetTextLineHeight()) * 0.5f);
@@ -522,8 +606,9 @@ bool Segmented(const char* id, int* v, const char* const* labels, int count, flo
         ImGui::PopID();
         const ImVec2 ts = ImGui::CalcTextSize(labels[i]);
         const float sel = pillAlpha * (1.0f - std::min(1.0f, std::fabs(x - i)));
-        dl->AddText(ImVec2(p.x + segW * i + (segW - ts.x) * 0.5f, p.y + (h - ts.y) * 0.5f),
-                    IM_COL32(255, 255, 255, (int)(150 + 105 * sel)), labels[i]);
+        const float k = std::min(1.0f, (segW - 6) / std::max(1.0f, ts.x));   // long labels shrink to fit
+        dl->AddText(ImGui::GetFont(), Em() * k, ImVec2(p.x + segW * i + (segW - ts.x * k) * 0.5f, p.y + (h - ts.y * k) * 0.5f),
+                    IM_COL32(255, 255, 255, (int)(195 + 60 * sel)), labels[i]);
     }
     ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + h));
     ImGui::Dummy(ImVec2(w, ImGui::GetStyle().ItemSpacing.y * 0.25f));
@@ -548,11 +633,11 @@ bool SliderCore(const char* label, double* v, double lo, double hi, const char* 
     const ImVec2 vs = ImGui::CalcTextSize(valueText);
     ImGui::SameLine();
     ImGui::SetCursorPosX(ImGui::GetWindowContentRegionMax().x - vs.x);
-    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 1, 1, enabled ? 0.6f : 0.3f));
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 1, 1, enabled ? 0.78f : 0.35f));
     ImGui::TextUnformatted(valueText);
     ImGui::PopStyleColor();
     // Track
-    const float h = Em() * 1.25f;
+    const float h = Hit(Em() * 1.25f);
     const ImVec2 p = ImGui::GetCursorScreenPos();
     ImGui::BeginDisabled(!enabled);
     ImGui::InvisibleButton("track", ImVec2(w, h));
@@ -568,7 +653,7 @@ bool SliderCore(const char* label, double* v, double lo, double hi, const char* 
         if (useLog) return std::exp(std::log(lo) + t * (std::log(hi) - std::log(lo)));
         return lo + t * (hi - lo);
     };
-    const float kr = h * 0.42f;
+    const float kr = Em() * 1.25f * 0.42f;
     const float trackW = std::max(w - 2 * kr, 1.0f);
     if (enabled && ImGui::IsItemActive()) {
         const double t = (ImGui::GetIO().MousePos.x - (p.x + kr)) / trackW;
@@ -631,7 +716,8 @@ bool Button(const char* label, bool primary, float width, ImU32 color)
         dl->AddRectFilled(p, b, IM_COL32(255, 255, 255, act ? 60 : (hov ? 42 : 26)), h * 0.5f);
         dl->AddRect(p, b, IM_COL32(255, 255, 255, 30), h * 0.5f);
     }
-    dl->AddText(ImVec2(p.x + (w - ts.x) * 0.5f, p.y + (h - ts.y) * 0.5f), IM_COL32_WHITE, label, ImGui::FindRenderedTextEnd(label));
+    const float k = std::min(1.0f, (w - 6) / std::max(1.0f, ts.x));
+    dl->AddText(ImGui::GetFont(), Em() * k, ImVec2(p.x + (w - ts.x * k) * 0.5f, p.y + (h - ts.y * k) * 0.5f), IM_COL32_WHITE, label, ImGui::FindRenderedTextEnd(label));
     return pressed;
 }
 
@@ -667,7 +753,7 @@ void StatCard(const char* label, const char* value, const char* unit, ImU32 acce
     dl->AddRectFilled(p, b, IM_COL32(255, 255, 255, 16), Em() * 0.8f);
     dl->AddRect(p, b, IM_COL32(255, 255, 255, 18), Em() * 0.8f);
     dl->AddCircleFilled(ImVec2(p.x + Em() * 0.85f, p.y + Em() * 0.95f), Em() * 0.22f, accent);
-    dl->AddText(g_fonts.semibold, Em() * 0.78f, ImVec2(p.x + Em() * 1.3f, p.y + Em() * 0.5f), IM_COL32(255, 255, 255, 140), label);
+    dl->AddText(g_fonts.semibold, Em() * 0.78f, ImVec2(p.x + Em() * 1.3f, p.y + Em() * 0.5f), IM_COL32(255, 255, 255, 190), label);
     const float big = Em() * 1.65f;
     dl->AddText(g_fonts.bold, big, ImVec2(p.x + Em() * 0.7f, p.y + Em() * 1.45f), IM_COL32_WHITE, value);
     const float vw = g_fonts.bold->CalcTextSizeA(big, FLT_MAX, 0, value).x;
@@ -713,12 +799,27 @@ void AreaChart(const float* values, int count, int offset, float maxValue, ImVec
 
 void Capsule(const char* text, ImU32 color, bool filled)
 {
-    const ImVec2 ts = ImGui::CalcTextSize(text);
+    // A capsule wider than the room left shrinks its text rather than being cut off.
+    const float room = ImGui::GetContentRegionAvail().x - Em();
+    ImVec2 ts = ImGui::CalcTextSize(text);
+    const float fit = room > Em() * 4 && ts.x > room ? std::max(0.72f, room / ts.x) : 1.0f;
+    std::string cut;
+    if (ts.x * fit > room && room > Em() * 4) {
+        cut = text;
+        while (cut.size() > 4 && ImGui::CalcTextSize((cut + "...").c_str()).x * fit > room) cut.pop_back();
+        while (!cut.empty() && (cut.back() & 0xC0) == 0x80) cut.pop_back();   // not mid UTF-8 sequence
+        if (!cut.empty() && (unsigned char)cut.back() >= 0xC0) cut.pop_back();
+        cut += "...";
+        text = cut.c_str();
+        ts = ImGui::CalcTextSize(text);
+    }
+    ts.x *= fit;
     const ImVec2 p = ImGui::GetCursorScreenPos();
     const ImVec2 sz(ts.x + Em() * 1.0f, ts.y + Em() * 0.3f);
     ImDrawList* dl = ImGui::GetWindowDrawList();
     dl->AddRectFilled(p, ImVec2(p.x + sz.x, p.y + sz.y), filled ? color : Alpha(color, 0.18f), sz.y * 0.5f);
-    dl->AddText(ImVec2(p.x + Em() * 0.5f, p.y + Em() * 0.15f), filled ? IM_COL32(10, 10, 12, 255) : Mix(color, IM_COL32_WHITE, 0.35f), text);
+    dl->AddText(ImGui::GetFont(), Em() * fit, ImVec2(p.x + Em() * 0.5f, p.y + Em() * 0.15f + Em() * (1 - fit) * 0.5f),
+                filled ? IM_COL32(10, 10, 12, 255) : Mix(color, IM_COL32_WHITE, 0.45f), text);
     ImGui::Dummy(sz);
 }
 

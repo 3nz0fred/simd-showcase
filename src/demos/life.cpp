@@ -437,6 +437,7 @@ public:
     // ------------------------------------------------------------------ frame
     ID3D11ShaderResourceView* Frame(const Demos::FrameArgs& a) override
     {
+        safe_ = a.safe;   // the minimap stays clear of the HUD and any sheet
         if (!Ready()) return nullptr;
         winW_ = (float)a.width; winH_ = (float)a.height;
         if (!pal_.srv) palDirty_ = true;
@@ -516,90 +517,120 @@ public:
     }
 
     // ------------------------------------------------------------------ UI
-    void Ui() override
+    void Ui(Demos::Pane pane) override
     {
         const float em = Glass::Em();
         const float full = ImGui::GetContentRegionAvail().x;
-
-        Glass::Section("ENGINE");
-        EngineButtons();
-        Demos::Readout("Engine", "%s", kEngineLong[engine_]);
-        Demos::Readout("Threads", "%s", engine_ == kGpu ? "GPU (1 thread per word)" : std::to_string(Threads()).c_str());
-        Glass::ToggleRow("Single thread", &singleThread_, true, "Run the CPU engines on one thread only. Multi-threading is limited by waking every core each generation; one thread isolates the pure SIMD speedup (scalar vs AVX2 vs AVX-512).");
-        Demos::Readout("Rate", "%.1f G cell-updates/s", live_[engine_]);
-        Glass::Tip("Billions of cell updates per second, measured while this engine steps the field. Switch engines to compare.");
-        EngineBars(em);
-        {
-            ImGui::BeginDisabled(bench_.active);
-            if (Glass::Button(bench_.active ? "Benchmarking..." : "Bench all engines", false, full)) StartBench();
-            ImGui::EndDisabled();
-            Glass::Tip("Runs 40 generations of the current rule on a random soup at the current size on every available engine, one after another, and charts the speed-up.");
+        if (pane == Glass::kQuick) {
+            ImGui::SetNextItemWidth(full * 0.68f);
+            if (ImGui::BeginCombo("Rule", kRules[rule_].name)) {
+                const int n = rule_ == kCustomRule ? kRuleCount : kRuleCount - 1;
+                for (int i = 0; i < n; i++) {
+                    if (ImGui::Selectable(kRules[i].name, rule_ == i)) { rule_ = i; ApplyRule(); }
+                    Glass::Tip(kRules[i].tip);
+                }
+                ImGui::EndCombo();
+            }
+            ImGui::SetNextItemWidth(full * 0.68f);
+            if (ImGui::BeginCombo("Seed", kSeeds[seed_].name)) {
+                for (int i = 0; i < kSeedCount; i++) {
+                    if (ImGui::Selectable(kSeeds[i].name, seed_ == i)) { seed_ = i; needSeed_ = true; }
+                    Glass::Tip(kSeeds[i].tip);
+                }
+                ImGui::EndCombo();
+            }
+            Glass::SliderFloat("Speed", &speed_, 0.1f, 64.0f, "%.1f gen/frame", true);
+            Glass::Tip("Generations simulated per displayed frame. The engine stops early if a frame would take more than about 10 ms, so the UI stays smooth on any size.");
+            if (Glass::Button("Step one generation", false, full)) stepReq_ = true;
+            Glass::Tip("Advance exactly one generation (works while paused).");
+            Glass::ToggleRow("Draw mode", &draw_, true, "Left drag paints cells, right drag (or Shift) erases. Pan with the middle mouse button while drawing.");
+            {
+                const float gap = ImGui::GetStyle().ItemSpacing.x, w = (full - gap * 2) / 3;
+                if (Glass::Button("Fit", false, w)) FitView();
+                Glass::Tip("Show the whole field.");
+                ImGui::SameLine();
+                if (Glass::Button("1:1", false, w)) ZoomTo(1.0f / dpiScale());
+                Glass::Tip("One cell per screen pixel.");
+                ImGui::SameLine();
+                if (Glass::Button("Cells", false, w)) ZoomTo(14.0f);
+                Glass::Tip("Zoom in until single cells are visible (14 pixels each).");
+            }
+        } else if (pane == Glass::kMain) {
+            if (Glass::Section("FIELD", true)) {
+                int sz = sizeIdx_;
+                if (Glass::Segmented("size", &sz, kSizeLabels, 4, 0, "Grid width in cells (the height is half): 2048x1024 up to 16384x8192 = 134 million cells = 16 MB of bits. Changing it restarts the field.") && sz != sizeIdx_) { sizeIdx_ = sz; }
+                RuleGrid();
+                Demos::Readout("Rule", "%s", RuleText().c_str());
+            }
+            if (Glass::Section("SEED", true)) {
+                SeedGrid();
+                if (seed_ == kSoup) {
+                    if (Glass::SliderFloat("Density", &density_, 0.05f, 0.6f, "%.2f")) {}
+                    Glass::Tip("Fraction of cells alive in the random soup. Life likes about 0.25 to 0.40; press Reset to apply.");
+                }
+            }
+            if (Glass::Section("DRAW", true)) {
+                static const char* glyphs[] = { "Pen", "Glid", "LWSS", "Gun", "R-pe", "Acorn" };
+                static const char* tips[] = { "Pen: paint single cells (or a square brush).", "Stamp a glider.", "Stamp a lightweight spaceship.", "Stamp a Gosper glider gun.", "Stamp an R-pentomino.", "Stamp an acorn." };
+                Demos::ToolPalette("tool", &tool_, glyphs, tips, 6, 3);
+                Glass::SliderInt("Brush", &brush_, 1, 9, "%d cells");
+                Glass::Tip("Pen size in cells (square brush).");
+                if (tool_ > 0) {
+                    if (Glass::Button("Rotate stamp", false, full)) stampRot_ = (stampRot_ + 1) & 3;
+                    Glass::Tip("Turn the stamp by 90 degrees before placing it.");
+                }
+                if (Glass::Button("Clear field", false, full)) ClearField();
+                Glass::Tip("Kill every cell (the heat trails fade out).");
+            }
+        } else if (pane == Glass::kLook) {
+            if (Glass::Section("LOOK", true)) {
+                if (Demos::PalettePicker("pal", &palette_, &reversed_, "Colour ramp for the fading trails; click the selected one again to reverse it.")) palDirty_ = true;
+                Demos::ColorRow("Live cells", aliveCol_, "Colour of cells that are alive right now.");
+                Glass::SliderFloat("Brightness", &intensity_, 0.4f, 2.0f, "%.2fx");
+                Glass::Tip("Overall exposure of cells and trails.");
+                Glass::SliderFloat("Trail length", &trail_, 0.25f, 4.0f, "%.2fx", true);
+                Glass::Tip("How long dead cells keep fading: the heat map that shows where activity has been.");
+                if (Glass::More(4)) {
+                    Glass::SliderFloat("Glow", &glow_, 0.0f, 2.0f, "%.2f");
+                    Glass::Tip("Soft halo around active regions. 0 turns the blur taps off (a little faster on weak GPUs).");
+                    Glass::ToggleRow("Cell grid lines", &gridLines_, true, "Thin lines between cells when zoomed in far enough.");
+                    Glass::ToggleRow("Minimap", &minimap_, true, "Small whole-field map with a rectangle for the current view (shown when zoomed in).");
+                    Glass::ToggleRow("Under the hood", &hood_, true, "A glass inset showing one 32-cell word of the grid at the view centre, and every stage of the carry-save adder tree that computes its next generation.");
+                }
+            }
+            if (Glass::Section("VIEW", true)) {
+                Demos::Readout("Zoom", "%.2f px/cell", viewS_);
+                Glass::Secondary("Wheel = zoom, drag = pan (middle drag in draw mode).");
+            }
+        } else if (pane == Glass::kEngine) {
+            if (Glass::Section("ENGINE", true)) {
+                EngineButtons();
+                Demos::Readout("Engine", "%s", kEngineLong[engine_]);
+                Demos::Readout("Threads", "%s", engine_ == kGpu ? "GPU (1 thread per word)" : std::to_string(Threads()).c_str());
+                Demos::Readout("Rate", "%.1f G cell-updates/s", live_[engine_]);
+                Glass::Tip("Billions of cell updates per second, measured while this engine steps the field. Switch engines to compare.");
+                EngineBars(em);
+                ImGui::BeginDisabled(bench_.active);
+                if (Glass::Button(bench_.active ? "Benchmarking..." : "Bench all engines", false, full)) StartBench();
+                ImGui::EndDisabled();
+                Glass::Tip("Runs 40 generations of the current rule on a random soup at the current size on every available engine, one after another, and charts the speed-up.");
+                Glass::Secondary("%s", checkText_.c_str());
+                if (Glass::More(1)) {
+                    Glass::ToggleRow("Single thread", &singleThread_, true, "Run the CPU engines on one thread only. Multi-threading is limited by waking every core each generation; one thread isolates the pure SIMD speedup (scalar vs AVX2 vs AVX-512).");
+                }
+            }
+            if (Glass::Section("QUALITY", true)) {
+                Glass::SliderFloat("Render scale", &renderScale_, 0.4f, 1.0f, "%.2fx");
+                Glass::Tip("Resolution of the rendered image relative to the window. Lower is faster on modest GPUs.");
+            }
         }
-        Glass::Secondary("%s", checkText_.c_str());
-
-        Glass::Section("FIELD");
-        int sz = sizeIdx_;
-        if (Glass::Segmented("size", &sz, kSizeLabels, 4, 0, "Grid width in cells (the height is half): 2048x1024 up to 16384x8192 = 134 million cells = 16 MB of bits. Changing it restarts the field.") && sz != sizeIdx_) { sizeIdx_ = sz; }
-        RuleGrid();
-        Demos::Readout("Rule", "%s", RuleText().c_str());
-        Glass::Section("SEED");
-        SeedGrid();
-        if (seed_ == kSoup) {
-            if (Glass::SliderFloat("Density", &density_, 0.05f, 0.6f, "%.2f")) {}
-            Glass::Tip("Fraction of cells alive in the random soup. Life likes about 0.25 to 0.40; press Reset to apply.");
-        }
-        Glass::Section("MOTION");
-        Glass::SliderFloat("Speed", &speed_, 0.1f, 64.0f, "%.1f gen/frame", true);
-        Glass::Tip("Generations simulated per displayed frame. The engine stops early if a frame would take more than about 10 ms, so the UI stays smooth on any size.");
-        if (Glass::Button("Step one generation", false, full)) stepReq_ = true;
-        Glass::Tip("Advance exactly one generation (works while paused).");
-
-        Glass::Section("LOOK");
-        if (Demos::PalettePicker("pal", &palette_, &reversed_, "Colour ramp for the fading trails; click the selected one again to reverse it.")) palDirty_ = true;
-        Demos::ColorRow("Live cells", aliveCol_, "Colour of cells that are alive right now.");
-        Glass::SliderFloat("Glow", &glow_, 0.0f, 2.0f, "%.2f");
-        Glass::Tip("Soft halo around active regions. 0 turns the blur taps off (a little faster on weak GPUs).");
-        Glass::SliderFloat("Brightness", &intensity_, 0.4f, 2.0f, "%.2fx");
-        Glass::Tip("Overall exposure of cells and trails.");
-        Glass::SliderFloat("Trail length", &trail_, 0.25f, 4.0f, "%.2fx", true);
-        Glass::Tip("How long dead cells keep fading: the heat map that shows where activity has been.");
-        Glass::SliderFloat("Render scale", &renderScale_, 0.4f, 1.0f, "%.2fx");
-        Glass::Tip("Resolution of the rendered image relative to the window. Lower is faster on modest GPUs.");
-        Glass::ToggleRow("Cell grid lines", &gridLines_, true, "Thin lines between cells when zoomed in far enough.");
-        Glass::ToggleRow("Minimap", &minimap_, true, "Small whole-field map with a rectangle for the current view (shown when zoomed in).");
-        Glass::ToggleRow("Under the hood", &hood_, true, "A glass inset showing one 32-cell word of the grid at the view centre, and every stage of the carry-save adder tree that computes its next generation.");
-
-        Glass::Section("VIEW");
-        {
-            const float gap = ImGui::GetStyle().ItemSpacing.x, w = (full - gap * 2) / 3;
-            if (Glass::Button("Fit", false, w)) FitView();
-            Glass::Tip("Show the whole field.");
-            ImGui::SameLine();
-            if (Glass::Button("1:1", false, w)) ZoomTo(1.0f / dpiScale());
-            Glass::Tip("One cell per screen pixel.");
-            ImGui::SameLine();
-            if (Glass::Button("Cells", false, w)) ZoomTo(14.0f);
-            Glass::Tip("Zoom in until single cells are visible (14 pixels each).");
-        }
-        Demos::Readout("Zoom", "%.2f px/cell", viewS_);
-        Glass::Secondary("Wheel = zoom, drag = pan (middle drag in draw mode).");
-
-        Glass::Section("DRAW");
-        Glass::ToggleRow("Draw mode", &draw_, true, "Left drag paints cells, right drag (or Shift) erases. Pan with the middle mouse button while drawing.");
-        static const char* glyphs[] = { "Pen", "Glid", "LWSS", "Gun", "R-pe", "Acorn" };
-        static const char* tips[] = { "Pen: paint single cells (or a square brush).", "Stamp a glider.", "Stamp a lightweight spaceship.", "Stamp a Gosper glider gun.", "Stamp an R-pentomino.", "Stamp an acorn." };
-        Demos::ToolPalette("tool", &tool_, glyphs, tips, 6, 3);
-        Glass::SliderInt("Brush", &brush_, 1, 9, "%d cells");
-        Glass::Tip("Pen size in cells (square brush).");
-        if (tool_ > 0) {
-            if (Glass::Button("Rotate stamp", false, full)) stampRot_ = (stampRot_ + 1) & 3;
-            Glass::Tip("Turn the stamp by 90 degrees before placing it.");
-        }
-        if (Glass::Button("Clear field", false, full)) ClearField();
-        Glass::Tip("Kill every cell (the heat trails fade out).");
-
-        DrawHood();
     }
+
+// The "under the hood" inset sits at the top right of the part of the window the UI leaves open.
+void Overlay(const Demos::Rect& safe) override
+{
+    if (safe.x0 > 0) DrawHood(safe);   // x0 is 0 only while the UI is hidden
+}
 
     void Settings(Demos::SettingsIO& io) override
     {
@@ -1057,7 +1088,8 @@ private:
         const bool map = minimap_ && viewS_ > FitScale() * 1.3f;
         p.mapOn = map ? 1.0f : 0.0f;
         const float mw = std::min(winW_ * 0.2f, 360.0f), mh = mw * (float)H_ / (float)W_;
-        p.mapRect[0] = winW_ - mw - 18; p.mapRect[1] = winH_ - mh - 18; p.mapRect[2] = winW_ - 18; p.mapRect[3] = winH_ - 18;
+        const float right = safe_.x1 > 0 ? std::min<float>(safe_.x1, (float)winW_) : (float)winW_, bottom = safe_.y1 > 0 ? std::min<float>(safe_.y1, (float)winH_) : (float)winH_;
+        p.mapRect[0] = right - mw - 18; p.mapRect[1] = bottom - mh - 18; p.mapRect[2] = right - 18; p.mapRect[3] = bottom - 18;
         p.redScale = (float)red_.w / (float)W_;
         p.H = (uint32_t)H_; p.birth = birth_; p.survive = survive_; p.life = life_ ? 1u : 0u; p.heatDec = 8; p.redN = (uint32_t)redN_; p.editN = 0;
         p.redDim[0] = (uint32_t)red_.w; p.redDim[1] = (uint32_t)red_.h;
@@ -1097,16 +1129,14 @@ private:
             stageIdx_ ^= 1;
         }
     }
-    void DrawHood()
+    void DrawHood(const Demos::Rect& safe)
     {
         if (!hood_ || !hoodValid_) return;
         const float em = Glass::Em();
-        ImDrawList* dl = ImGui::GetForegroundDrawList();
-        const ImVec2 wp = ImGui::GetWindowPos(), ws = ImGui::GetWindowSize();
+        ImDrawList* dl = ImGui::GetBackgroundDrawList();
         const float st = em * 0.62f, rh = em * 0.9f, labW = em * 3.4f;
         const float pw = labW + 32 * st + em * 1.0f, ph = rh * 16.5f;
-        ImVec2 p0(ImGui::GetIO().DisplaySize.x - pw - em * 1.2f, em * 1.0f);   // top right, clear of the panels
-        (void)wp; (void)ws;
+        const ImVec2 p0(safe.x1 - pw - em * 1.2f, em * 1.0f);
         const ImVec2 p1(p0.x + pw, p0.y + ph);
         dl->AddRectFilled(p0, p1, IM_COL32(11, 13, 26, 205), em * 0.8f);
         dl->AddRect(p0, p1, IM_COL32(255, 255, 255, 40), em * 0.8f);
@@ -1422,6 +1452,7 @@ private:
     float glow_ = 1.0f, intensity_ = 1.0f, trail_ = 1.0f, renderScale_ = 1.0f;
     bool singleThread_ = false;
     bool gridLines_ = true, minimap_ = true, hood_ = false;
+    Demos::Rect safe_{};
     // view
     float winW_ = 1920, winH_ = 1080;
     double cx_ = 2048, cy_ = 1024; float viewS_ = 0.5f, tgtS_ = 0.5f;

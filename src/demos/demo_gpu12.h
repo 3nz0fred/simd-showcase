@@ -86,6 +86,7 @@ public:
     void Release(Res12& r);
     void Release(Shared12& s);
     bool CreateReadback(Readback12& rb, uint64_t bytes);
+    void Release(Readback12& rb);               // never just drop one: a copy into it may still be in flight
 
     // ---- pipelines (thread-safe). Cached on disk through ShaderCache.
     ID3D12PipelineState* ComputePso(const void* dxil, size_t size);
@@ -135,6 +136,7 @@ private:
     bool Init(ID3D11Device* dev, ID3D11DeviceContext* ctx, std::string* why);
     bool CheckLost();
     bool WaitFence(uint64_t value);
+    void DrainD3D11();   // CPU wait for everything D3D11 has queued (and the D3D12 work it waits for)
     void Collect();
     int Alloc(std::vector<int>& freeList);
     void Retire(Microsoft::WRL::ComPtr<ID3D12Resource> res, std::vector<int> srvUav = {}, std::vector<int> rtv = {}, std::vector<int> dsv = {});
@@ -263,8 +265,9 @@ private:
     bool on_ = GetEnvironmentVariableA("SIMD_GPU_LOG", nullptr, 0) > 0;
 };
 
-// The one "API: D3D11 / D3D12" row of a ported demo's settings (nothing when D3D12 is unavailable).
-void ApiSelector(const Gpu12* gpu12, int* api);
+// The one "API: D3D11 / D3D12" row of a ported demo's Engine tab, with a note whenever D3D11 is running
+// although D3D12 was wanted or does not exist. `active` is the layer the demo is running on (null = D3D11).
+void ApiSelector(const Gpu12* gpu12, const Gpu12* active, int* api);
 // "D3D11 compute" or "D3D12 compute, SM 6.6" for a demo's subtitle.
 const char* ApiName(const Gpu12* active);
 

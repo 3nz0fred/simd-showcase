@@ -15,6 +15,9 @@ struct VAvx512 {
     static Real fma(Real a, Real b, Real c) { return _mm512_fmadd_pd(a, b, c); }
     static Mask le(Real a, Real b) { return _mm512_cmp_pd_mask(a, b, _CMP_LE_OQ); }
     static bool any(Mask m) { return m != 0; }
+    static Real sel(Mask m, Real a, Real b) { return _mm512_mask_mov_pd(b, m, a); }
+    static Real abs(Real a) { return _mm512_abs_pd(a); }
+    static void storeReal(Real a, double* out) { _mm512_storeu_pd(out, a); }
     static Count czero() { return _mm512_setzero_si512(); }
     static Count inc(Count c, Mask m) { return _mm512_mask_add_epi64(c, m, c, _mm512_set1_epi64(1)); }
     static void store(Count c, uint16_t* out) {

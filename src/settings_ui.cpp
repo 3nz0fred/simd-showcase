@@ -222,23 +222,15 @@ void App::ScanShaderCache()
         if (it->is_regular_file(ec)) { cacheBytes_ += it->file_size(ec); ++cacheFiles_; }
 }
 
-void App::UiSettings()
+void App::UiSettingsBody(int tab)
 {
     const float em = Glass::Em();
-    const ImGuiViewport* vp = ImGui::GetMainViewport();
-    ImGui::SetNextWindowPos(ImVec2(vp->Size.x * 0.5f, vp->Size.y * 0.5f), ImGuiCond_FirstUseEver, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(em * 36, std::min(em * 40, vp->Size.y - 40)), ImGuiCond_FirstUseEver);
-    Glass::Begin("Settings", &showSettings_, 0, nullptr, Glass::kBlue);
-
-    static const char* tabs[] = { "General", "Performance", "Updates", "About" };
-    Glass::Segmented("settingsTabs", &settingsTab_, tabs, 4);
-    ImGui::Dummy(ImVec2(0, em * 0.3f));
     const float right = ImGui::GetContentRegionAvail().x;
     auto rightAlign = [&](float w) { ImGui::SameLine(std::max(em * 10.0f, right - w)); };
     bool dirty = false;
 
     // ---------------------------------------------------------------- General
-    if (settingsTab_ == 0) {
+    if (tab == 0) {
         Glass::Section("INTERFACE");
         dirty |= Glass::ToggleRow("Tooltips", &Glass::tooltipsEnabled, true, "Explain each control when you hover over it.");
         RowLabel("GPU card style", "Spinning fans, or the chip's compute units drawn as a die lit by GPU load.");
@@ -248,19 +240,30 @@ void App::UiSettings()
             int s = gpuCard_.dieView ? 1 : 0;
             if (Glass::Segmented("cardStyle", &s, styles, 2, em * 10)) { gpuCard_.dieView = s == 1; dirty = true; }
         }
-        Glass::Section("PANELS ON SCREEN");
-        Glass::ToggleRow("Feature wall", &showWall_);
-        Glass::ToggleRow("Benchmark", &showBench_);
-        Glass::ToggleRow("Badge gallery", &showGallery_);
-        Glass::ToggleRow("Extensions Lab", &showLab_);
-        Glass::ToggleRow("Low-Precision Lab", &showPrec_);
+        Glass::Section("PANELS");
+        if (Glass::ToggleRow("Pin the feature wall", &pinWall_, true, "Feature wall: every CPU instruction-set extension this machine supports, and which ones the current mode uses. Pinning keeps it on screen as a floating card.")) { noWall_ = false; dirty = true; }
+        {
+            const float bw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+            if (Glass::Button("Benchmark", false, bw)) OpenSheet(Sheet::Bench);
+            Glass::Tip("Runs every supported mode on a fixed scene and ranks them against scalar code (B).");
+            ImGui::SameLine();
+            if (Glass::Button("Badge gallery", false, bw)) OpenSheet(Sheet::Info, 1);
+            Glass::Tip("Gallery of a badge per mode. Click a supported one to engage it.");
+            if (Glass::Button("Extensions Lab", false, bw)) OpenSheet(Sheet::Labs, 0);
+            Glass::Tip("Extensions Lab: oddball extensions doing the job they were designed for, against portable C++ (L).");
+            ImGui::SameLine();
+            if (Glass::Button("Low-Precision Lab", false, bw)) OpenSheet(Sheet::Labs, 1);
+            Glass::Tip("Tensor-core matrix multiplies from TF32 down to FP4, and how deep each GPU fractal precision can zoom (Q).");
+        }
 
         Glass::Section("KEYBOARD");
         static const char* keys[][2] = {
             { "1-9, 0", "Pick a mode" }, { "A", "Automatic: fastest enabled mode" }, { "Space", "Auto-zoom on / off" },
             { "Mouse wheel / drag", "Zoom / pan the fractal" }, { "T", "Tile heatmap" }, { "B", "Benchmark" },
             { "L", "Extensions Lab" }, { "Q", "Low-Precision Lab" }, { "V", "Visualizer" }, { "N", "Next visualizer scene" },
-            { "P / Pause", "Pause everything" }, { "S", "Settings" } };
+            { "P / Pause", "Pause the picture (panels keep working)" }, { "S", "Settings" }, { "H", "Hide / show the whole UI" },
+            { "Esc", "Close the open sheet" }, { "D", "Demos" }, { "N (demos)", "Next demo" }, { "R (demos)", "Restart the demo" },
+            { "Ctrl+Z / Ctrl+Y", "Wind tunnel undo / redo" } };
         if (ImGui::BeginTable("keys", 2, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg)) {
             ImGui::TableSetupColumn("k", ImGuiTableColumnFlags_WidthFixed, em * 9);
             ImGui::TableSetupColumn("d", ImGuiTableColumnFlags_WidthStretch);
@@ -279,11 +282,11 @@ void App::UiSettings()
             checkUpdates_ = true; updateChannel_ = 0;
             dirty = true;
         }
-        Glass::Tip("Restores the options in this window. Panel positions are kept.");
+        Glass::Tip("Restores the options in this sheet. Window layout and demo settings are kept.");
     }
 
     // ------------------------------------------------------------ Performance
-    if (settingsTab_ == 1) {
+    if (tab == 1) {
         Glass::Section("DISPLAY");
         dirty |= Glass::ToggleRow("VSync", &vsync_, true,
                                   "Wait for the monitor's refresh before showing each frame. Off lets the UI run as fast as it can, which "
@@ -347,7 +350,7 @@ void App::UiSettings()
     }
 
     // ---------------------------------------------------------------- Updates
-    if (settingsTab_ == 2) {
+    if (tab == 2) {
         const Updater::Status us = Updater::GetStatus();
         Glass::Section("THIS BUILD");
         ImGui::Text("Version %s", SIMD_SHOWCASE_VERSION);
@@ -454,73 +457,75 @@ void App::UiSettings()
         Glass::Tip("Forget the saved token.");
     }
 
-    // ------------------------------------------------------------------ About
-    if (settingsTab_ == 3) {
-        const float logoPx = Glass::Em() * 4.6f;
-        const ImVec2 logoPos = ImGui::GetCursorScreenPos();
-        ImGui::Dummy(ImVec2(logoPx, logoPx));
-        DrawAppLogo(ImGui::GetWindowDrawList(), ImVec2(logoPos.x + logoPx * 0.5f, logoPos.y + logoPx * 0.5f), logoPx,
-                    (float)ImGui::GetTime() + 0.001f, AppLogoDetailForPixels(logoPx));
-        ImGui::SameLine();
-        ImGui::BeginGroup();
-        ImGui::PushFont(Glass::GetFonts().black, ImGui::GetStyle().FontSizeBase * 1.9f);
-        ImGui::TextUnformatted("SIMD Showcase");
-        ImGui::PopFont();
-        Glass::Capsule("v" SIMD_SHOWCASE_VERSION, Glass::kBlue, true); ImGui::SameLine();
-        Glass::Capsule(SIMD_SHOWCASE_GIT_HASH, IM_COL32(200, 200, 210, 255)); ImGui::SameLine();
-        Glass::Capsule("Built " __DATE__, IM_COL32(200, 200, 210, 255));
-        ImGui::EndGroup();
-        Glass::Secondary("14 x86 SIMD paths (MMX to AVX10.2), nine GPU APIs, tensor cores down to FP4, 30 extension microbenchmarks, and an audio-reactive visualizer - all in one exe.");
+    if (dirty) { ImGui::MarkIniSettingsDirty(); ApplyPerfSettings(); }
+}
 
-        Glass::Section("THIS MACHINE");
-        {
-            const std::string info = SystemInfoText();
-            ImGui::PushTextWrapPos(0);
-            Glass::Secondary("%s", info.c_str());
-            ImGui::PopTextWrapPos();
-            const float bw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
-            if (Glass::Button("Copy system info", false, bw)) ImGui::SetClipboardText(info.c_str());
-            Glass::Tip("Copies the build, OS, CPU, GPU, supported modes and release-signing key info, for bug reports.");
-            ImGui::SameLine();
-            if (Glass::Button("Project on GitHub", false, bw)) ShellExecuteA(nullptr, "open", kRepoUrl, nullptr, nullptr, SW_SHOWNORMAL);
-        }
+// About, credits and diagnostics: a tab of the Info sheet.
+void App::UiAboutBody()
+{
+    ImGui::PushTextWrapPos(0);
+    const float logoPx = Glass::Em() * 4.6f;
+    const ImVec2 logoPos = ImGui::GetCursorScreenPos();
+    ImGui::Dummy(ImVec2(logoPx, logoPx));
+    DrawAppLogo(ImGui::GetWindowDrawList(), ImVec2(logoPos.x + logoPx * 0.5f, logoPos.y + logoPx * 0.5f), logoPx,
+                (float)ImGui::GetTime() + 0.001f, AppLogoDetailForPixels(logoPx));
+    ImGui::SameLine();
+    ImGui::BeginGroup();
+    ImGui::PushFont(Glass::GetFonts().black, ImGui::GetStyle().FontSizeBase * 1.9f);
+    ImGui::TextUnformatted("SIMD Showcase");
+    ImGui::PopFont();
+    Glass::Capsule("v" SIMD_SHOWCASE_VERSION, Glass::kBlue, true); ImGui::SameLine();
+    Glass::Capsule(SIMD_SHOWCASE_GIT_HASH, IM_COL32(200, 200, 210, 255)); ImGui::SameLine();
+    Glass::Capsule("Built " __DATE__, IM_COL32(200, 200, 210, 255));
+    ImGui::EndGroup();
+    Glass::Secondary("14 x86 SIMD paths (MMX to AVX10.2), nine GPU APIs, tensor cores down to FP4, 30 extension microbenchmarks, and an audio-reactive visualizer - all in one exe.");
 
-        Glass::Section("DATA");
-        {
-            static const std::string cfg = [] { const std::wstring& w = AppPaths::ConfigDir(); auto u = fs::path(w).u8string(); return std::string(u.begin(), u.end()); }();
-            static const std::string loc = [] { const std::wstring& w = AppPaths::DataRoot(); auto u = fs::path(w).u8string(); return std::string(u.begin(), u.end()); }();
-            if (AppPaths::Portable())
-                Glass::Secondary("Portable mode: everything (settings, shader cache, updater files, results) is kept in %s. Nothing is written to AppData or the registry.", loc.c_str());
-            else
-                Glass::Secondary("Installed mode. Settings: %s. Shader cache and updater files: %s.", cfg.c_str(), loc.c_str());
-            const float bw2 = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
-            if (Glass::Button("Open data folder", false, bw2)) OpenPath(AppPaths::DataRoot());
-            Glass::Tip("Open the folder holding the shader cache and updater files in Explorer.");
-            ImGui::SameLine();
-            if (Glass::Button("Open settings folder", false, bw2)) OpenPath(AppPaths::ConfigDir());
-            Glass::Tip("Open the folder holding the saved window layout and settings in Explorer.");
-        }
-
-        Glass::Section("CREDITS");
-        Credit("Made by", "3nz0fred, with AI pair programming (Claude & Gemini). Open source under the MIT licence.");
-        Credit("Dear ImGui", "Omar Cornut and contributors - the immediate-mode UI under the glass (MIT licence)");
-        Credit("Microsoft", "Direct3D 9-12, DXGI, the HLSL compiler, WIC, WASAPI, WinHTTP, Windows CNG (ECDSA P-256 / SHA-256); Segoe UI, Arial Black and Impact fonts");
-        Credit("Khronos Group", "Vulkan (hand-assembled SPIR-V, device-local + GPU timestamps), OpenGL and OpenCL");
-        Credit("NVIDIA", "CUDA driver API and hand-written PTX (FP64 down to FP4 & tensor-core MMA), JIT-compiled with no toolkit needed");
-        Credit("AMD", "HIP runtime and hipRTC; 3DNow!, SSE4a, XOP and FMA4, remembered fondly");
-        Credit("Intel", "MMX through AVX10.2 and AMX (with Windows XFD opt-in); the Software Development Emulator for testing what this CPU lacks");
-        Credit("Fractal maths", "Benoit Mandelbrot and Gaston Julia; the Mandelbulb (Daniel White, Paul Nylander); "
-                                "the Buddhabrot / Nebulabrot (Melinda Green); fractal flames (Scott Draves)");
-        Credit("Inspiration", "Winamp's visualizer plug-ins, and every CPU box-art badge of the 1990s");
-
-        Glass::Section("LICENCES");
+    Glass::Section("THIS MACHINE");
+    {
+        const std::string info = SystemInfoText();
         ImGui::PushTextWrapPos(0);
-        Glass::Secondary("Dear ImGui is MIT-licensed: Copyright (c) 2014-2026 Omar Cornut. Windows, DirectX and Segoe are trademarks of "
-                         "Microsoft; CUDA and GeForce of NVIDIA; Ryzen, Radeon and 3DNow! of AMD; Intel, Core and AVX-512 of Intel; "
-                         "Vulkan, OpenGL and OpenCL of the Khronos Group and Apple. The badges are original artwork in era-inspired styles; no vendor logos are reproduced.");
+        Glass::Secondary("%s", info.c_str());
         ImGui::PopTextWrapPos();
+        const float bw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+        if (Glass::Button("Copy system info", false, bw)) ImGui::SetClipboardText(info.c_str());
+        Glass::Tip("Copies the build, OS, CPU, GPU, supported modes and release-signing key info, for bug reports.");
+        ImGui::SameLine();
+        if (Glass::Button("Project on GitHub", false, bw)) ShellExecuteA(nullptr, "open", kRepoUrl, nullptr, nullptr, SW_SHOWNORMAL);
     }
 
-    if (dirty) { ImGui::MarkIniSettingsDirty(); ApplyPerfSettings(); }
-    Glass::End();
+    Glass::Section("DATA");
+    {
+        static const std::string cfg = [] { const std::wstring& w = AppPaths::ConfigDir(); auto u = fs::path(w).u8string(); return std::string(u.begin(), u.end()); }();
+        static const std::string loc = [] { const std::wstring& w = AppPaths::DataRoot(); auto u = fs::path(w).u8string(); return std::string(u.begin(), u.end()); }();
+        if (AppPaths::Portable())
+            Glass::Secondary("Portable mode: everything (settings, shader cache, updater files, results) is kept in %s. Nothing is written to AppData or the registry.", loc.c_str());
+        else
+            Glass::Secondary("Installed mode. Settings: %s. Shader cache and updater files: %s.", cfg.c_str(), loc.c_str());
+        const float bw2 = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+        if (Glass::Button("Open data folder", false, bw2)) OpenPath(AppPaths::DataRoot());
+        Glass::Tip("Open the folder holding the shader cache and updater files in Explorer.");
+        ImGui::SameLine();
+        if (Glass::Button("Open settings folder", false, bw2)) OpenPath(AppPaths::ConfigDir());
+        Glass::Tip("Open the folder holding the saved window layout and settings in Explorer.");
+    }
+
+    Glass::Section("CREDITS");
+    Credit("Made by", "3nz0fred, with AI pair programming (Claude & Gemini). Open source under the MIT licence.");
+    Credit("Dear ImGui", "Omar Cornut and contributors - the immediate-mode UI under the glass (MIT licence)");
+    Credit("Microsoft", "Direct3D 9-12, DXGI, the HLSL compiler, WIC, WASAPI, WinHTTP, Windows CNG (ECDSA P-256 / SHA-256); Segoe UI, Arial Black and Impact fonts");
+    Credit("Khronos Group", "Vulkan (hand-assembled SPIR-V, device-local + GPU timestamps), OpenGL and OpenCL");
+    Credit("NVIDIA", "CUDA driver API and hand-written PTX (FP64 down to FP4 & tensor-core MMA), JIT-compiled with no toolkit needed");
+    Credit("AMD", "HIP runtime and hipRTC; 3DNow!, SSE4a, XOP and FMA4, remembered fondly");
+    Credit("Intel", "MMX through AVX10.2 and AMX (with Windows XFD opt-in); the Software Development Emulator for testing what this CPU lacks");
+    Credit("Fractal maths", "Benoit Mandelbrot and Gaston Julia; the Mandelbulb (Daniel White, Paul Nylander); "
+                            "the Buddhabrot / Nebulabrot (Melinda Green); fractal flames (Scott Draves)");
+    Credit("Inspiration", "Winamp's visualizer plug-ins, and every CPU box-art badge of the 1990s");
+
+    Glass::Section("LICENCES");
+    ImGui::PushTextWrapPos(0);
+    Glass::Secondary("Dear ImGui is MIT-licensed: Copyright (c) 2014-2026 Omar Cornut. Windows, DirectX and Segoe are trademarks of "
+                     "Microsoft; CUDA and GeForce of NVIDIA; Ryzen, Radeon and 3DNow! of AMD; Intel, Core and AVX-512 of Intel; "
+                     "Vulkan, OpenGL and OpenCL of the Khronos Group and Apple. The badges are original artwork in era-inspired styles; no vendor logos are reproduced.");
+    ImGui::PopTextWrapPos();
+    ImGui::PopTextWrapPos();
 }
