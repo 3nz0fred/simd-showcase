@@ -40,6 +40,7 @@ Texture2D<float>  presT : register(t5);
 Texture2D<float>  auxT  : register(t6);      // curl, or divergence, depending on the pass
 Texture2D<float4> palT  : register(t7);
 Texture2D<float4> trailT: register(t8);
+Texture2D<float4> coefT : register(t12);     // pressure stencil: open fraction of the L, R, top, bottom faces
 StructuredBuffer<uint> accumS : register(t9);
 Texture2D<float>  refT  : register(t10);     // 1x1: inflow pressure, the Cp reference
 Texture2D<float>  avgT  : register(t11);     // time-averaged Cp
@@ -68,18 +69,27 @@ float M(int2 q)
     q.x = clamp(q.x, 0, gridW - 1);
     return maskT[q];
 }
+// Velocity is staggered (MAC): texel (i, j) holds u on the left face of cell (i, j), at (i, j + 0.5), and
+// v on its top face, at (i + 0.5, j). The textures are one column and one row larger than the grid.
+int Row(int j) { return periodic ? WrapY(j) : clamp(j, 0, gridH - 1); }        // rows that hold u
+float Uf(int i, int j) { return velT[int2(clamp(i, 0, gridW), Row(j))].x; }
+float Vf(int i, int j) { return velT[int2(clamp(i, 0, gridW - 1), periodic ? WrapY(j) : clamp(j, 0, gridH))].y; }
+bool SolidU(int i, int j) { return M(int2(i - 1, j)) > 0.5 || M(int2(i, j)) > 0.5; }
+bool SolidV(int i, int j) { return M(int2(i, j - 1)) > 0.5 || M(int2(i, j)) > 0.5; }
+// Velocity at any point, in cell units, interpolating each component from its own faces.
+float2 Vel(Texture2D<float2> t, float2 p)
+{
+    float2 size = float2(gridW + 1, gridH + 1);
+    float yu = p.y, yv = p.y;
+    if (periodic) { yv = p.y - floor(p.y / gridH) * gridH; yu = yv < 0.5 ? yv + gridH : yv; }
+    return float2(t.SampleLevel(sC, float2(p.x + 0.5, yu) / size, 0).x,
+                  t.SampleLevel(sC, float2(p.x, yv + 0.5) / size, 0).y);
+}
+// cell-centre velocity, zero inside solids
 float2 V(int2 q)
 {
-    if (false) {
-        int2 c = int2(clamp(q.x, 0, gridW - 1), clamp(q.y, 0, gridH - 1));
-        if (maskT[c] > 0.5) return float2(0, 0);
-        float2 w = velT[c];
-        return float2(w.x, -w.y);
-    }
     if (M(q) > 0.5) return float2(0, 0);
-    if (periodic) q.y = WrapY(q.y);
-    q.x = clamp(q.x, 0, gridW - 1);
-    return velT[q];
+    return 0.5 * float2(Uf(q.x, q.y) + Uf(q.x + 1, q.y), Vf(q.x, q.y) + Vf(q.x, q.y + 1));
 }
 float Cv(int2 q)
 {
@@ -87,11 +97,6 @@ float Cv(int2 q)
     if (periodic) q.y = WrapY(q.y);
     q.x = clamp(q.x, 0, gridW - 1);
     return auxT[q];
-}
-float2 SV2(Texture2D<float2> t, float2 cell)
-{
-    float2 uv = cell / float2(gridW, gridH);
-    return periodic ? t.SampleLevel(sY, uv, 0) : t.SampleLevel(sC, uv, 0);
 }
 float4 SD4(Texture2D<float4> t, float2 uv)
 {
@@ -131,9 +136,9 @@ float4 InflowDye(float y01)
 // ---------------------------------------------------------------- initialisation
 [numthreads(8, 8, 1)] void CSInitVel(uint3 id : SV_DispatchThreadID)
 {
-    if (id.x >= (uint)gridW || id.y >= (uint)gridH) return;
+    if (id.x > (uint)gridW || id.y > (uint)gridH) return;
     int2 q = id.xy;
-    outVel[q] = (maskT[q] > 0.5) ? float2(0, 0) : float2(inflow, 0);
+    outVel[q] = float2(SolidU(q.x, Row(q.y)) ? 0.0 : inflow, 0);
 }
 [numthreads(8, 8, 1)] void CSInitDye(uint3 id : SV_DispatchThreadID)
 {
@@ -145,34 +150,41 @@ float4 InflowDye(float y01)
 }
 
 // ---------------------------------------------------------------- velocity advection
+// The two faces stored in a texel sit at different points; each is traced back on its own.
+float2 FaceU(int2 q) { return float2(q.x, Row(q.y) + 0.5); }
+float2 FaceV(int2 q) { return float2(min(q.x, gridW - 1) + 0.5, q.y); }
 [numthreads(8, 8, 1)] void CSAdvVel(uint3 id : SV_DispatchThreadID)
 {
-    if (id.x >= (uint)gridW || id.y >= (uint)gridH) return;
+    if (id.x > (uint)gridW || id.y > (uint)gridH) return;
     int2 q = id.xy;
-    if (maskT[q] > 0.5) { outVel[q] = float2(0, 0); return; }
-    float2 v = velT[q];
-    outVel[q] = SV2(velT, q + 0.5 - v * dt);
+    float2 pu = FaceU(q), pv = FaceV(q);
+    float u = SolidU(q.x, Row(q.y)) ? 0.0 : Vel(velT, pu - Vel(velT, pu) * dt).x;
+    float v = SolidV(min(q.x, gridW - 1), q.y) ? 0.0 : Vel(velT, pv - Vel(velT, pv) * dt).y;
+    outVel[q] = float2(u, v);
+}
+// One component of the MacCormack correction, limited to the values around the departure point.
+float McFace(int2 q, float2 p, int comp)
+{
+    float2 v = Vel(velT, p);
+    float orig = v[comp], fwd = Vel(velT2, p)[comp], back = Vel(velT2, p + v * dt)[comp];
+    float2 g = p - v * dt - (comp == 0 ? float2(0.0, 0.5) : float2(0.5, 0.0));
+    int2 i0 = (int2)floor(g);
+    float mn = 1e9, mx = -1e9;
+    [unroll] for (int j = 0; j < 2; ++j) [unroll] for (int i = 0; i < 2; ++i) {
+        int2 a = i0 + int2(i, j);
+        float s = comp == 0 ? Uf(a.x, a.y) : Vf(a.x, a.y);
+        mn = min(mn, s); mx = max(mx, s);
+    }
+    return clamp(fwd + 0.5 * (orig - back), mn, mx);
 }
 // MacCormack correction: velT = source, velT2 = forward-advected estimate.
 [numthreads(8, 8, 1)] void CSMcVel(uint3 id : SV_DispatchThreadID)
 {
-    if (id.x >= (uint)gridW || id.y >= (uint)gridH) return;
+    if (id.x > (uint)gridW || id.y > (uint)gridH) return;
     int2 q = id.xy;
-    if (maskT[q] > 0.5) { outVel[q] = float2(0, 0); return; }
-    float2 v = velT[q];
-    float2 fwd = velT2[q];
-    float2 back = SV2(velT2, q + 0.5 + v * dt);
-    float2 corr = fwd + 0.5 * (v - back);
-    float2 g = q + 0.5 - v * dt - 0.5;
-    int2 i0 = (int2)floor(g);
-    float2 mn = 1e9, mx = -1e9;
-    [unroll] for (int j = 0; j < 2; ++j) [unroll] for (int i = 0; i < 2; ++i) {
-        int2 p = i0 + int2(i, j);
-        if (periodic) p.y = WrapY(p.y); else p.y = clamp(p.y, 0, gridH - 1);
-        p.x = clamp(p.x, 0, gridW - 1);
-        float2 s = velT[p]; mn = min(mn, s); mx = max(mx, s);
-    }
-    outVel[q] = clamp(corr, mn, mx);
+    float u = SolidU(q.x, Row(q.y)) ? 0.0 : McFace(q, FaceU(q), 0);
+    float v = SolidV(min(q.x, gridW - 1), q.y) ? 0.0 : McFace(q, FaceV(q), 1);
+    outVel[q] = float2(u, v);
 }
 
 // ---------------------------------------------------------------- vorticity, forces
@@ -183,44 +195,56 @@ float4 InflowDye(float y01)
     if (maskT[q] > 0.5) { outF[q] = 0; return; }
     outF[q] = 0.5 * ((V(q + int2(1, 0)).y - V(q - int2(1, 0)).y) - (V(q + int2(0, 1)).x - V(q - int2(0, 1)).x));
 }
-[numthreads(8, 8, 1)] void CSForce(uint3 id : SV_DispatchThreadID)
+// vorticity confinement, at a cell centre
+float2 Confine(int2 q)
 {
-    if (id.x >= (uint)gridW || id.y >= (uint)gridH) return;
-    int2 q = id.xy;
-    if (maskT[q] > 0.5) { outVel[q] = float2(0, 0); return; }
-    float2 v = velT[q];
-    // vorticity confinement
-    float c = auxT[q];
+    if (M(q) > 0.5) return float2(0, 0);
+    float c = Cv(q);
     float cL = abs(Cv(q - int2(1, 0))), cR = abs(Cv(q + int2(1, 0))), cB = abs(Cv(q - int2(0, 1))), cT = abs(Cv(q + int2(0, 1)));
     float2 eta = 0.5 * float2(cR - cL, cT - cB);
     eta /= (length(eta) + 1e-5);
-    v += (dt * 60.0) * vort * c * float2(eta.y, -eta.x);
-    // explicit viscosity
-    float2 lap = V(q + int2(1, 0)) + V(q - int2(1, 0)) + V(q + int2(0, 1)) + V(q - int2(0, 1)) - 4.0 * v;
-    v += viscK * lap;
-    v *= velKeep;
-    // buoyancy from smoke density (screen y points down, so "up" is -y)
-    if (buoy != 0.0) {
-        float a = dyeT.SampleLevel(sC, (q + 0.5) / float2(gridW, gridH), 0).a;
-        v.y -= buoy * min(a, 2.0) * dt;
-    }
-    // fan tool: pull the local velocity towards the drag velocity
+    return (dt * 60.0) * vort * c * float2(eta.y, -eta.x);
+}
+// forces that act on one component at one face: fan drag, inflow, sponge
+float Drive(float val, float2 p, int comp, int column, int row)
+{
+    val *= velKeep;
     if (fanR > 0.0) {
-        float2 d = (q + 0.5) - float2(fanX, fanY);
+        float2 d = p - float2(fanX, fanY);
         float w = exp(-dot(d, d) / (fanR * fanR));
-        v = lerp(v, float2(fanVX, fanVY), saturate(w * fanK));
+        val = lerp(val, comp == 0 ? fanVX : fanVY, saturate(w * fanK));
     }
-    if (q.x < 3) v = InflowVec(q.y);
+    float target = comp == 0 ? inflow : 0.0;
     // outflow sponge: ease the last strip back to the free stream so vortices die out instead of bouncing
     if (spongeRate > 0.0) {
-        float s = saturate((q.x + 1.0 - (gridW - spongeCells)) / spongeCells);
-        v = lerp(v, float2(inflow, 0), 1.0 - exp(-spongeRate * s * s * dt));
-        if (q.x == gridW - 1) v.x = max(v.x, 0.0);   // nothing flows back in through the outlet
+        float s = saturate((p.x - (gridW - spongeCells)) / spongeCells);
+        val = lerp(val, target, 1.0 - exp(-spongeRate * s * s * dt));
+        if (comp == 0 && column == gridW) val = max(val, 0.0);   // nothing flows back in through the outlet
     }
-    float l = length(v);
-    if (l > vmax) v *= vmax / l;
-    if (!periodic && (q.y == 0 || q.y == gridH - 1)) v.y = 0;
-    outVel[q] = v;
+    if (column == 0) val = InflowVec(row)[comp];                 // the inflow boundary
+    return clamp(val, -vmax, vmax);
+}
+[numthreads(8, 8, 1)] void CSForce(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x > (uint)gridW || id.y > (uint)gridH) return;
+    int2 q = id.xy;
+    int ju = Row(q.y), iv = min(q.x, gridW - 1);
+    float u = 0, v = 0;
+    if (!SolidU(q.x, ju)) {
+        float c = Uf(q.x, ju);
+        u = c + viscK * (Uf(q.x + 1, ju) + Uf(q.x - 1, ju) + Uf(q.x, ju + 1) + Uf(q.x, ju - 1) - 4.0 * c);
+        u += 0.5 * (Confine(int2(q.x - 1, ju)).x + Confine(int2(q.x, ju)).x);
+        u = Drive(u, FaceU(q), 0, q.x, ju);
+    }
+    if (!SolidV(iv, q.y)) {
+        float c = Vf(iv, q.y);
+        v = c + viscK * (Vf(iv + 1, q.y) + Vf(iv - 1, q.y) + Vf(iv, q.y + 1) + Vf(iv, q.y - 1) - 4.0 * c);
+        v += 0.5 * (Confine(int2(iv, q.y - 1)).y + Confine(int2(iv, q.y)).y);
+        // buoyancy from smoke density (screen y points down, so "up" is -y)
+        if (buoy != 0.0) v -= buoy * min(dyeT.SampleLevel(sC, FaceV(q) / float2(gridW, gridH), 0).a, 2.0) * dt;
+        v = Drive(v, FaceV(q), 1, iv, q.y);
+    }
+    outVel[q] = float2(u, v);
 }
 
 // ---------------------------------------------------------------- pressure projection
@@ -229,15 +253,22 @@ float4 InflowDye(float y01)
     if (id.x >= (uint)gridW || id.y >= (uint)gridH) return;
     int2 q = id.xy;
     if (maskT[q] > 0.5) { outF[q] = 0; return; }
-    outF[q] = 0.5 * (V(q + int2(1, 0)).x - V(q - int2(1, 0)).x + V(q + int2(0, 1)).y - V(q - int2(0, 1)).y);
+    outF[q] = Uf(q.x + 1, q.y) - Uf(q.x, q.y) + Vf(q.x, q.y + 1) - Vf(q.x, q.y);
 }
-float Pn(int2 q, float c)
+// The stencil, from the obstacle mask: a face is open unless a solid, a wall or the inflow is behind it.
+// The outlet face is open onto p = 0.
+[numthreads(8, 8, 1)] void CSCoef(uint3 id : SV_DispatchThreadID)
 {
-    if (q.x >= gridW) return 0.0;        // outflow: p = 0
-    if (q.x < 0) return c;               // inflow: zero gradient
-    if (M(q) > 0.5) return c;            // solid / wall: zero gradient
-    if (periodic) q.y = WrapY(q.y);
-    return presRW[q];
+    if (id.x >= (uint)gridW || id.y >= (uint)gridH) return;
+    int2 q = id.xy;
+    float4 a = 0;
+    if (maskT[q] <= 0.5) {
+        a.x = (q.x > 0 && M(q - int2(1, 0)) <= 0.5) ? 1.0 : 0.0;
+        a.y = (q.x == gridW - 1 || M(q + int2(1, 0)) <= 0.5) ? 1.0 : 0.0;
+        a.z = M(q - int2(0, 1)) <= 0.5 ? 1.0 : 0.0;
+        a.w = M(q + int2(0, 1)) <= 0.5 ? 1.0 : 0.0;
+    }
+    outDye[q] = a;
 }
 // Red-black Gauss-Seidel with over-relaxation, in place. One thread per cell of one colour.
 void PressPass(uint3 id, int color)
@@ -246,34 +277,34 @@ void PressPass(uint3 id, int color)
     int x = id.x * 2 + ((y + color) & 1);
     if (x >= gridW || y >= gridH) return;
     int2 q = int2(x, y);
-    if (maskT[q] > 0.5) { presRW[q] = 0; return; }
+    float4 a = coefT[q];
+    float diag = a.x + a.y + a.z + a.w;
+    if (diag <= 0.0) { presRW[q] = 0; return; }
+    float s = 0;
+    if (a.x > 0.0) s += a.x * presRW[int2(x - 1, y)];
+    if (a.y > 0.0 && x + 1 < gridW) s += a.y * presRW[int2(x + 1, y)];
+    if (a.z > 0.0) s += a.z * presRW[int2(x, Row(y - 1))];
+    if (a.w > 0.0) s += a.w * presRW[int2(x, Row(y + 1))];
     float c = presRW[q];
-    float s = Pn(q + int2(-1, 0), c) + Pn(q + int2(1, 0), c) + Pn(q + int2(0, -1), c) + Pn(q + int2(0, 1), c);
-    float n = (s - auxT[q]) * 0.25;
-    presRW[q] = c + omega * (n - c);
+    presRW[q] = c + omega * ((s - auxT[q]) / diag - c);
 }
 [numthreads(8, 8, 1)] void CSPressR(uint3 id : SV_DispatchThreadID) { PressPass(id, 0); }
 [numthreads(8, 8, 1)] void CSPressB(uint3 id : SV_DispatchThreadID) { PressPass(id, 1); }
 
-float PnS(int2 q, float c)
-{
-    if (q.x >= gridW) return 0.0;
-    if (q.x < 0) return c;
-    if (M(q) > 0.5) return c;
-    if (periodic) q.y = WrapY(q.y);
-    return presT[q];
-}
 [numthreads(8, 8, 1)] void CSProj(uint3 id : SV_DispatchThreadID)
 {
-    if (id.x >= (uint)gridW || id.y >= (uint)gridH) return;
+    if (id.x > (uint)gridW || id.y > (uint)gridH) return;
     int2 q = id.xy;
-    if (maskT[q] > 0.5) { outVel[q] = float2(0, 0); return; }
-    float c = presT[q];
-    float2 g = 0.5 * float2(PnS(q + int2(1, 0), c) - PnS(q - int2(1, 0), c), PnS(q + int2(0, 1), c) - PnS(q - int2(0, 1), c));
-    float2 nv = velT[q] - g;
-    if (!periodic && (q.y == 0 || q.y == gridH - 1)) nv.y = 0;   // free-slip walls
-    outVel[q] = nv;
+    int ju = Row(q.y), iv = min(q.x, gridW - 1);
+    float u = 0, v = 0;
+    if (!SolidU(q.x, ju)) {
+        u = Uf(q.x, ju);
+        if (q.x > 0) u -= (q.x < gridW ? presT[int2(q.x, ju)] : 0.0) - presT[int2(q.x - 1, ju)];
+    }
+    if (!SolidV(iv, q.y)) v = Vf(iv, q.y) - (presT[int2(iv, Row(q.y))] - presT[int2(iv, Row(q.y - 1))]);
+    outVel[q] = float2(u, v);
 }
+
 // ---------------------------------------------------------------- reference pressure, statistics
 // Mean pressure of the fluid in a column just behind the inflow: the free-stream value Cp is measured from.
 [numthreads(1, 1, 1)] void CSRef(uint3 id : SV_DispatchThreadID)
@@ -301,12 +332,13 @@ float PnS(int2 q, float c)
     [loop] for (int x = 0; x < gridW; ++x) {
         int2 q = int2(x, y);
         if (maskT[q] > 0.5) continue;
-        float2 v = velT[q];
-        vm = max(vm, length(v));
-        float d = 0.5 * (V(q + int2(1, 0)).x - V(q - int2(1, 0)).x + V(q + int2(0, 1)).y - V(q - int2(0, 1)).y);
+        vm = max(vm, length(V(q)));
+        float d = Uf(x + 1, y) - Uf(x, y) + Vf(x, y + 1) - Vf(x, y);
         if (x >= 3) {
             ds += d * d; dm = max(dm, abs(d)); n += 1;
-            float2 lap = 0.25 * (V(q + int2(1, 0)) + V(q - int2(1, 0)) + V(q + int2(0, 1)) + V(q - int2(0, 1))) - v;
+            // grid-scale wiggle of the stored velocity
+            float2 lap = 0.25 * float2(Uf(x + 1, y) + Uf(x - 1, y) + Uf(x, y + 1) + Uf(x, y - 1),
+                                       Vf(x + 1, y) + Vf(x - 1, y) + Vf(x, y + 1) + Vf(x, y - 1)) - float2(Uf(x, y), Vf(x, y));
             if (x < gridW - 1) ns += dot(lap, lap);
         }
         // force on the solid: the pressure of every fluid cell that touches it, pointing into it
@@ -315,7 +347,7 @@ float PnS(int2 q, float c)
         if (x > 0 && maskT[q - int2(1, 0)] > 0.5) fx -= p;
         if (y + 1 < gridH && maskT[q + int2(0, 1)] > 0.5) fy += p;
         if (y > 0 && maskT[q - int2(0, 1)] > 0.5) fy -= p;
-        if (x == gridW - 1) back = max(back, -v.x);
+        if (x == gridW - 1) back = max(back, -Uf(gridW, y));
     }
     rows[y * 3 + 0] = float4(ds, dm, n, vm);
     rows[y * 3 + 1] = float4(fx, fy, ns, back);
@@ -363,7 +395,7 @@ float4 PostDye(float2 uv, float4 d)
 {
     if (id.x >= (uint)dyeW || id.y >= (uint)dyeH) return;
     float2 uv = (id.xy + 0.5) / float2(dyeW, dyeH);
-    float2 v = SV2(velT, uv * float2(gridW, gridH));
+    float2 v = Vel(velT, uv * float2(gridW, gridH));
     float2 buv = uv - v * dt / float2(gridW, gridH);
     float4 d = SD4(dyeT, buv);
     if (!sharp) d = PostDye(uv, d);
@@ -375,7 +407,7 @@ float4 PostDye(float2 uv, float4 d)
     if (id.x >= (uint)dyeW || id.y >= (uint)dyeH) return;
     int2 q = id.xy;
     float2 uv = (q + 0.5) / float2(dyeW, dyeH);
-    float2 v = SV2(velT, uv * float2(gridW, gridH));
+    float2 v = Vel(velT, uv * float2(gridW, gridH));
     float2 duv = v * dt / float2(gridW, gridH);
     float4 s0 = dyeT[q];
     float4 fwd = dyeT2[q];
@@ -424,8 +456,8 @@ void Splat(int2 p, float w, float t)
     if (id.x >= (uint)partCount) return;
     float4 p = parts[id.x];
     float2 pos = p.xy;
-    float2 v = SV2(velT, pos);
-    float2 vm = SV2(velT, pos + 0.5 * v * partDt);
+    float2 v = Vel(velT, pos);
+    float2 vm = Vel(velT, pos + 0.5 * v * partDt);
     pos += vm * partDt;
     p.z -= partDt;
     if (periodic) pos.y = pos.y - floor(pos.y / gridH) * gridH;
@@ -483,7 +515,7 @@ float LIC(float2 p0)
         float2 p = p0;
         float sg = dir == 0 ? 1.0 : -1.0;
         [loop] for (int i = 1; i <= L; ++i) {
-            float2 v = SV2(velT, p);
+            float2 v = Vel(velT, p);
             float l = length(v);
             if (l < 1e-2) break;
             p += sg * v / l * h;
@@ -527,7 +559,7 @@ float3 View(float2 uv, float2 cellp, float3 bg)
             col += tint * (1.0 - exp(-ga * 0.25 * expo)) * glow * 0.3;
         }
     } else if (view == 2) {
-        float2 v = SV2(velT, cellp);
+        float2 v = Vel(velT, cellp);
         float s = length(v) / (inflow + 1e-3);
         float t = saturate(s * 0.5 * expo);
         col = lerp(col, PalS(t).rgb * (0.2 + 0.95 * t), smoothstep(0.0, 0.06, s));
@@ -539,12 +571,7 @@ float3 View(float2 uv, float2 cellp, float3 bg)
         // Pressure coefficient against the inflow, on a symmetric blue / red scale: free stream is the background.
         float cp = 0;
         if (cpAvg != 0) cp = avgT.SampleLevel(sC, uv, 0);
-        else {
-            float2 px2 = 3.0 / float2(outW, outH);
-            float p = presT.SampleLevel(sC, uv, 0) * 0.4 + 0.15 * (presT.SampleLevel(sC, uv + float2(px2.x, 0), 0) + presT.SampleLevel(sC, uv - float2(px2.x, 0), 0)
-                    + presT.SampleLevel(sC, uv + float2(0, px2.y), 0) + presT.SampleLevel(sC, uv - float2(0, px2.y), 0));
-            cp = (p - refT[int2(0, 0)]) * cpScale;
-        }
+        else cp = (presT.SampleLevel(sC, uv, 0) - refT[int2(0, 0)]) * cpScale;
         float k = clamp(cp * expo / max(cpRange, 0.05), -1.0, 1.0);
         float3 cs = float3(0.15, 0.5, 1.0), cp2 = float3(1.0, 0.28, 0.2);
         col += (k < 0 ? cs : cp2) * pow(abs(k), 0.8) * 1.3;
@@ -553,7 +580,7 @@ float3 View(float2 uv, float2 cellp, float3 bg)
         col += tr / (1.0 + 0.5 * tr) * 1.15;
     } else {
         float n = LIC(cellp);
-        float2 v = SV2(velT, cellp);
+        float2 v = Vel(velT, cellp);
         float s = length(v) / (inflow + 1e-3);
         float lum = saturate((n - 0.5) * 3.0 * expo + 0.5);
         float3 c = PalS(saturate(s * 0.5)).rgb;

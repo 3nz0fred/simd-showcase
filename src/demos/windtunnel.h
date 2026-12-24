@@ -74,7 +74,7 @@ struct DispCB {
 static_assert(sizeof(SimCB) % 16 == 0 && sizeof(DispCB) % 16 == 0, "constant buffer layout");
 
 enum Kernel {
-    kInitVel, kInitDye, kAdvVel, kMcVel, kCurl, kForce, kDiv, kPressR, kPressB, kProj, kRef, kRowStats, kSumStats, kAvgCp,
+    kInitVel, kInitDye, kAdvVel, kMcVel, kCurl, kForce, kDiv, kPressR, kPressB, kProj, kCoef, kRef, kRowStats, kSumStats, kAvgCp,
     kAdvDye, kMcDye, kPartInit, kPartStep, kTrail, kDisplay, kKernelCount
 };
 
@@ -109,7 +109,7 @@ private:
     void Readback();
 
     struct Bnd {
-        ID3D11ShaderResourceView* t[12] = {};
+        ID3D11ShaderResourceView* t[16] = {};
         ID3D11UnorderedAccessView* u[8] = {};
         int nt = 0, nu = 0;
         Bnd& T(int s, ID3D11ShaderResourceView* v) { t[s] = v; if (s + 1 > nt) nt = s + 1; return *this; }
@@ -142,7 +142,7 @@ private:
 
     // GPU resources
     Demos::PingPong vel_, dye_, trail_;
-    Demos::Tex2D velTmp_, dyeTmp_, prs_, div_, curl_, maskTex_, pal_, out_, ref_, cpAvg_;
+    Demos::Tex2D velTmp_, dyeTmp_, prs_, div_, curl_, maskTex_, pal_, out_, ref_, cpAvg_, coef_;
     Demos::Buffer parts_, accum_, stat_, rows_;
     Demos::ConstBuf<SimCB> cbSim_;
     Demos::ConstBuf<DispCB> cbDisp_;
@@ -157,7 +157,8 @@ private:
     // obstacle mask
     Canvas mask_;
     std::vector<std::vector<uint8_t>> undo_, redo_;
-    bool maskDirty_ = true, haveScene_ = false;
+    bool maskDirty_ = true, haveScene_ = false, coefDirty_ = true;
+    bool coefWrap_ = false;
     int frontalRows_ = 0;
 
     // interaction

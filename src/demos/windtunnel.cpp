@@ -13,7 +13,7 @@ namespace {
 constexpr ID3D11ShaderResourceView* kNoSrv = nullptr;
 const char* const kKernelNames[kKernelCount] = {
     "CSInitVel", "CSInitDye", "CSAdvVel", "CSMcVel", "CSCurl", "CSForce", "CSDiv", "CSPressR", "CSPressB", "CSProj",
-    "CSRef", "CSRowStats", "CSSumStats", "CSAvgCp", "CSAdvDye", "CSMcDye", "CSPartInit", "CSPartStep", "CSTrail", "CSDisplay" };
+    "CSCoef", "CSRef", "CSRowStats", "CSSumStats", "CSAvgCp", "CSAdvDye", "CSMcDye", "CSPartInit", "CSPartStep", "CSTrail", "CSDisplay" };
 }
 
 const Demos::Info& WindTunnel::GetInfo() const
@@ -63,7 +63,7 @@ void WindTunnel::ReleaseGrid()
 {
     vel_.Release(); dye_.Release();
     velTmp_.Release(); dyeTmp_.Release(); prs_.Release(); div_.Release(); curl_.Release(); maskTex_.Release(); stat_.Release();
-    ref_.Release(); cpAvg_.Release(); rows_.Release();
+    ref_.Release(); cpAvg_.Release(); rows_.Release(); coef_.Release();
     for (Readbk& r : rb_) { Demos::SafeRelease(r.s); r.pending = false; }
 }
 
@@ -106,7 +106,9 @@ bool WindTunnel::BuildGrid(int w, int h)
     }
     gw_ = w; gh_ = h;
     dw_ = w <= 1024 ? w * 2 : w; dh_ = w <= 1024 ? h * 2 : h;
-    bool ok = vel_.Create(c_.dev, w, h, DXGI_FORMAT_R32G32_FLOAT) && velTmp_.Create(c_.dev, w, h, DXGI_FORMAT_R32G32_FLOAT) &&
+    // staggered velocity: one face more than cells in each direction
+    bool ok = vel_.Create(c_.dev, w + 1, h + 1, DXGI_FORMAT_R32G32_FLOAT) && velTmp_.Create(c_.dev, w + 1, h + 1, DXGI_FORMAT_R32G32_FLOAT) &&
+              coef_.Create(c_.dev, w, h, DXGI_FORMAT_R32G32B32A32_FLOAT) &&
               prs_.Create(c_.dev, w, h, DXGI_FORMAT_R32_FLOAT) && div_.Create(c_.dev, w, h, DXGI_FORMAT_R32_FLOAT) &&
               curl_.Create(c_.dev, w, h, DXGI_FORMAT_R32_FLOAT) && maskTex_.Create(c_.dev, w, h, DXGI_FORMAT_R8_UNORM) &&
               dye_.Create(c_.dev, dw_, dh_, DXGI_FORMAT_R16G16B16A16_FLOAT) && dyeTmp_.Create(c_.dev, dw_, dh_, DXGI_FORMAT_R16G16B16A16_FLOAT) &&
@@ -162,6 +164,7 @@ void WindTunnel::UploadMask()
 {
     maskDirty_ = false;
     avgFrames_ = 0;
+    coefDirty_ = true;
     if (!maskTex_.tex || mask_.W != maskTex_.w || mask_.H != maskTex_.h) return;
     c_.ctx->UpdateSubresource(maskTex_.tex, 0, nullptr, mask_.m.data(), (UINT)mask_.W, 0);
     RecountObstacle();
@@ -243,7 +246,7 @@ void WindTunnel::ResetFlow()
     cbSim_.Update(c_.ctx, MakeSimCB(lastDtSub_));
     cbDisp_.Update(c_.ctx, MakeDispCB(1.0f / 60.0f));
     for (int i = 0; i < 2; ++i) {
-        Run(kInitVel, Bnd().T(4, maskTex_.srv).U(0, vel_.t[i].uav), gw_, gh_);
+        Run(kInitVel, Bnd().T(4, maskTex_.srv).U(0, vel_.t[i].uav), gw_ + 1, gh_ + 1);
         Run(kInitDye, Bnd().T(4, maskTex_.srv).T(7, pal_.srv).U(1, dye_.t[i].uav), dw_, dh_);
         trail_.t[i].Clear(c_.ctx);
     }
@@ -259,26 +262,30 @@ void WindTunnel::Step(float dt, const Demos::FrameArgs&)
 {
     cbSim_.Update(c_.ctx, MakeSimCB(dt));
     lastDtSub_ = dt;
+    if (coefDirty_ || coefWrap_ != wrap_) {
+        Run(kCoef, Bnd().T(4, maskTex_.srv).U(1, coef_.uav), gw_, gh_);
+        coefDirty_ = false; coefWrap_ = wrap_;
+    }
     // 1. advect velocity (semi-Lagrangian, optional MacCormack correction)
     if (sharpV_) {
-        Run(kAdvVel, Bnd().T(0, vel_.Src().srv).T(4, maskTex_.srv).U(0, velTmp_.uav), gw_, gh_);
-        Run(kMcVel, Bnd().T(0, vel_.Src().srv).T(1, velTmp_.srv).T(4, maskTex_.srv).U(0, vel_.Dst().uav), gw_, gh_);
+        Run(kAdvVel, Bnd().T(0, vel_.Src().srv).T(4, maskTex_.srv).U(0, velTmp_.uav), gw_ + 1, gh_ + 1);
+        Run(kMcVel, Bnd().T(0, vel_.Src().srv).T(1, velTmp_.srv).T(4, maskTex_.srv).U(0, vel_.Dst().uav), gw_ + 1, gh_ + 1);
     } else {
-        Run(kAdvVel, Bnd().T(0, vel_.Src().srv).T(4, maskTex_.srv).U(0, vel_.Dst().uav), gw_, gh_);
+        Run(kAdvVel, Bnd().T(0, vel_.Src().srv).T(4, maskTex_.srv).U(0, vel_.Dst().uav), gw_ + 1, gh_ + 1);
     }
     vel_.Swap();
     // 2. vorticity confinement, viscosity, buoyancy, fan, inflow
     Run(kCurl, Bnd().T(0, vel_.Src().srv).T(4, maskTex_.srv).U(2, curl_.uav), gw_, gh_);
-    Run(kForce, Bnd().T(0, vel_.Src().srv).T(2, dye_.Src().srv).T(4, maskTex_.srv).T(6, curl_.srv).U(0, vel_.Dst().uav), gw_, gh_);
+    Run(kForce, Bnd().T(0, vel_.Src().srv).T(2, dye_.Src().srv).T(4, maskTex_.srv).T(6, curl_.srv).U(0, vel_.Dst().uav), gw_ + 1, gh_ + 1);
     vel_.Swap();
     // 3. pressure projection (red-black SOR, warm started from the previous step)
     Run(kDiv, Bnd().T(0, vel_.Src().srv).T(4, maskTex_.srv).U(2, div_.uav), gw_, gh_);
     const int hx = (gw_ + 1) / 2;
     for (int i = 0; i < iters_; ++i) {
-        Run(kPressR, Bnd().T(4, maskTex_.srv).T(6, div_.srv).U(3, prs_.uav), hx, gh_);
-        Run(kPressB, Bnd().T(4, maskTex_.srv).T(6, div_.srv).U(3, prs_.uav), hx, gh_);
+        Run(kPressR, Bnd().T(6, div_.srv).T(12, coef_.srv).U(3, prs_.uav), hx, gh_);
+        Run(kPressB, Bnd().T(6, div_.srv).T(12, coef_.srv).U(3, prs_.uav), hx, gh_);
     }
-    Run(kProj, Bnd().T(0, vel_.Src().srv).T(4, maskTex_.srv).T(5, prs_.srv).U(0, vel_.Dst().uav), gw_, gh_);
+    Run(kProj, Bnd().T(0, vel_.Src().srv).T(4, maskTex_.srv).T(5, prs_.srv).U(0, vel_.Dst().uav), gw_ + 1, gh_ + 1);
     vel_.Swap();
     // 4. advect dye / smoke
     if (sharp_) {
