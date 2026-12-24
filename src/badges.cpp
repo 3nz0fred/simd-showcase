@@ -1103,7 +1103,6 @@ void BadgeAnimator::Draw(ImDrawList* dl, ImVec2 vpMin, ImVec2 vpSize, float dt, 
     const float dockS = 0.48f;
     const ImVec2 mid(vpMin.x + vpSize.x * 0.5f, vpMin.y + vpSize.y * 0.42f);
     const ImVec2 dock(vpMin.x + vpSize.x - kBadgeW * dockS * 0.5f - 22, vpMin.y + kBadgeH * dockS * 0.5f + 22);
-    const ImVec2 vpMax(vpMin.x + vpSize.x, vpMin.y + vpSize.y);
 
     const float tIn = 0.65f, tHold = 2.1f, tFly = 2.65f;
     BadgeFx fx;
@@ -1111,7 +1110,7 @@ void BadgeAnimator::Draw(ImDrawList* dl, ImVec2 vpMin, ImVec2 vpSize, float dt, 
     if (t_ < tFly) {
         // Dim the scene, with an accent-coloured bloom behind the hero badge.
         const float d = t_ < tHold ? Clamp01(t_ / 0.25f) : 1 - (t_ - tHold) / (tFly - tHold);
-        dl->AddRectFilled(vpMin, vpMax, Col(0, 0, 0, 0.45f * d));
+        dl->AddRectFilled(ImVec2(0, 0), ImGui::GetIO().DisplaySize, Col(0, 0, 0, 0.45f * d));   // the whole window: vpMin/vpSize only cover the free part
         for (int i = 8; i >= 1; --i)
             dl->AddCircleFilled(mid, kBadgeW * bigS * 0.12f * i, WithAlpha(acc, 0.035f * d), 64);
     }
@@ -1170,7 +1169,7 @@ void BadgeAnimator::Draw(ImDrawList* dl, ImVec2 vpMin, ImVec2 vpSize, float dt, 
         fx.pitch = (1.0f - p) * -0.25f;
         alpha = Clamp01(p * 3);
         fx.glow = p; fx.holo = 1; fx.reflection = true;
-        if (t_ < 0.12f) dl->AddRectFilled(vpMin, vpMax, Col(255, 255, 255, 0.35f * (1 - t_ / 0.12f)));
+        if (t_ < 0.12f) dl->AddRectFilled(ImVec2(0, 0), ImGui::GetIO().DisplaySize, Col(255, 255, 255, 0.35f * (1 - t_ / 0.12f)));
     } else if (t_ < tHold) {
         const float h = t_ - tIn;
         pos = mid; sc = bigS;

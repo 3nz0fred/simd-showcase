@@ -16,6 +16,7 @@
 #include "glass_ui.h"
 #include "cpu_features.h"
 #include "ext_lab.h"
+#include "fractal_state.h"
 #include "gpu_backend.h"
 #include "gpu_fractal.h"
 #include "hw_stats.h"
@@ -41,7 +42,7 @@ public:
     int FpsCap() const { return fpsCap_; }
 
 private:
-    enum class Job { Idle, Cpu, Gpu11, GpuExt, Colorize };
+    enum class Job { Idle, Cpu, Gpu11, GpuExt, Histogram, Colorize };
     struct BenchItem { Tier tier; int threads; };
     struct BenchResult { Tier tier; int threads; int unroll; double ms; double giter; };
 
@@ -50,7 +51,32 @@ private:
     void StartJob();
     void StartCpuJob(Tier t, const FractalParams& p);
     void PrepareCpuBuffers(const FractalParams& p);
-    void StartColorizeJob(const uint32_t* counts);
+    void StartColorizeJob(const uint32_t* counts);   // counts == nullptr: colour iters_ (CPU kernels)
+    void StartColorPass();
+    void StartFractalPost(const uint32_t* counts);    // histogram (if wanted), then colour
+    void FinishFractalJob();
+    uint32_t SourceCount(size_t i) const { return srcCounts_ ? srcCounts_[i] : iters_[i]; }
+
+    // Fractal mode options (src/fractal_ui.cpp)
+    void UiFractalOptions(int pane);                  // 0 Quick, 1 Main, 2 Look, 3 Engine
+    void SetFractalFormula(int formula);              // also moves to that formula's home view
+    void ResetFractalView();
+    void ApplyFractalPreset(int index);
+    void FractalMouse();                              // right button: the Julia constant
+    void InitFractalOptions();
+    void UpdateFractalOptions(float dt);              // command-line switches, palette cycling
+    FractalSettings fx_, jobFx_;                      // live settings; snapshot for the job in flight
+    FractalColorizer colors_;
+    std::wstring fxArgs_;
+    float cyclePhase_ = 0;
+    int outW_ = 0, outH_ = 0;                         // displayed size (the kernels compute 2x when supersampling)
+    bool jobSimple_ = true;                           // one pass: the CPU kernels colour their own tiles
+    const uint32_t* srcCounts_ = nullptr;
+    std::vector<uint32_t> raw_;                       // CPU results of the other formulas / smooth (count | fraction)
+    FractalVariant jobVariant_{};
+    double kernelMs_ = 0;
+    std::vector<std::vector<uint64_t>> histWorker_;
+    int shownComputeW_ = 0, shownComputeH_ = 0;
     ComputeBackend* BackendFor(Tier t) const;
     void UploadCpuImage();
     void ModeFlipStep();                              // --modeflip repro: switch modes every few frames
@@ -88,7 +114,6 @@ private:
     void HandleInput(float dt);
     void DrawBackground();
     void UiFractalControls(int pane);
-    void UiFractalOptions(int pane);          // src/fractal_ui.cpp: formulas, colouring, presets
     void UiStatsBody();
     void UiFeatureWallBody();
     void UiBenchmarkBody();
@@ -122,6 +147,8 @@ private:
     void BenchStart(bool includeDisabled = false);
     void BenchExport();
     void BenchImport();
+    void BenchFinishCli();   // --benchout=: write the CSV and quit once the run is over
+    std::wstring benchOut_;
 
     ID3D11Device* dev_ = nullptr;
     ID3D11DeviceContext* ctx_ = nullptr;
@@ -218,8 +245,6 @@ private:
     std::vector<uint16_t> iters_;
     std::vector<uint32_t> rgba_;
     std::vector<uint16_t> tileOwner_, shownTileOwner_;
-    std::vector<uint32_t> lut_;
-    int lutIter_ = -1;
     int tilesX_ = 0, tilesY_ = 0, shownTilesX_ = 0, shownTilesY_ = 0;
     ThreadPool pool_;
     ID3D11Texture2D* cpuTex_ = nullptr;

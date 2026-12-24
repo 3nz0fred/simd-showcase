@@ -131,14 +131,16 @@ Press `Q` for tensor-core matrix multiplies in every format the GPU supports: TF
 | `Q` | Low-Precision Lab |
 | `V` | Visualizer on / off |
 | `N` | Next visualizer scene |
-| `P` / `Pause` | Pause everything |
+| `P` / `Pause` | Pause the picture; panels, benchmark and labs keep working |
 | `S` | Settings |
+| `H` | Hide / show the whole interface |
+| `Esc` | Close the open sheet |
 
-The mouse wheel zooms and dragging pans. Hover over any control for an explanation.
+The mouse wheel zooms and dragging pans. Right-click the Mandelbrot set to see that point's Julia set, and right-drag a Julia set to change its constant. Hover over any control for an explanation.
 
 ## Settings and updates
 
-The gear beside the version (or `S`) opens **Settings**: VSync, a frame-rate cap, process priority, the shader cache, a background self-test, and About with credits and a "Copy system info" button for bug reports.
+**Settings** at the bottom of the left rail (or `S`) has VSync, a frame-rate cap, process priority, the shader cache and a background self-test. **Info > About** has the credits and a "Copy system info" button for bug reports.
 
 The app can update itself from this repository's releases. It checks at start-up (you can turn that off), shows an **Update available** chip, then downloads the release zip, verifies its SHA-256, swaps the files in and restarts. The old files are kept as `.old` until the next launch. Choose **Stable** for tagged releases or **Nightly** for the latest build of `main`.
 

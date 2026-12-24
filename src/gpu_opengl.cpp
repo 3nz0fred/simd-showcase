@@ -5,10 +5,12 @@
 // at the start of every entry point. All GL entry points are loaded manually.
 #include "gpu_backend.h"
 #include "shader_cache.h"
+#include "fractal_shader.h"
 #include "startup.h"
 
 #include <windows.h>
 #include <cstring>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -183,6 +185,24 @@ void main()
 }
 )";
 
+// The other formulas (results: count | fraction << 16).
+std::string VariantSource(const FractalVariant& v, bool fp64)
+{
+    const std::string real = fp64 ? "double" : "float";
+    return "#version 430\nlayout(local_size_x = 16, local_size_y = 16) in;\n"
+           "layout(std430, binding = 0) writeonly buffer Out { uint counts[]; };\n"
+           "#define TOF(x) float(x)\n#define TOU(x) uint(x)\n"
+           "uniform " + real + " uCx;\nuniform " + real + " uCy;\nuniform " + real + " uScale;\n"
+           "uniform " + real + " uJx;\nuniform " + real + " uJy;\n"
+           "uniform uint uWidth;\nuniform uint uHeight;\nuniform uint uMaxIter;\n"
+           "void main()\n{\nuint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;\n"
+           "if (x >= uWidth || y >= uHeight) return;\n" +
+           real + " px = fma(" + real + "(x) - " + real + "(uWidth) / 2, uScale, uCx);\n" +
+           real + " py = fma(" + real + "(uHeight) / 2 - " + real + "(y), uScale, uCy);\n" +
+           real + " jx = uJx, jy = uJy;\nuint maxIter = uMaxIter;\n" +
+           FractalLoopSrc(v.formula, v.smooth != 0, real) + "counts[y * uWidth + x] = v;\n}\n";
+}
+
 // ---- Backend ---------------------------------------------------------------
 
 class OpenGLBackend final : public ComputeBackend {
@@ -202,6 +222,7 @@ public:
             if (api_.glDeleteQueries && query_) api_.glDeleteQueries(1, &query_);
             if (api_.glDeleteBuffers && ssbo_) api_.glDeleteBuffers(1, &ssbo_);
             if (api_.glDeleteProgram) {
+                for (auto& [key, vp] : variants_) if (vp.prog) api_.glDeleteProgram(vp.prog);
                 if (progF32_) api_.glDeleteProgram(progF32_);
                 if (progF64_) api_.glDeleteProgram(progF64_);
             }
@@ -221,6 +242,17 @@ public:
     bool Busy() const override { return busy_; }
 
     bool Begin(double cx, double cy, double scale, int w, int h, int maxIter, bool fp64) override
+    {
+        return Submit({}, cx, cy, scale, w, h, maxIter, fp64);
+    }
+
+    bool BeginVariant(const FractalVariant& v, double cx, double cy, double scale, int w, int h, int maxIter, GpuPrecision p) override
+    {
+        if (p != GpuPrecision::FP32 && p != GpuPrecision::FP64) return false;
+        return Submit(v, cx, cy, scale, w, h, maxIter, p == GpuPrecision::FP64);
+    }
+
+    bool Submit(const FractalVariant& v, double cx, double cy, double scale, int w, int h, int maxIter, bool fp64)
     {
         if (!ok_ || busy_) return false;
         if (w <= 0 || h <= 0) { error_ = "Invalid size"; return false; }
@@ -243,8 +275,20 @@ public:
         }
         api_.glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, ssbo_);
 
-        const GLuint prog = fp64 ? progF64_ : progF32_;
-        const Uniforms& u = fp64 ? uniD_ : uniF_;
+        GLuint prog = fp64 ? progF64_ : progF32_;
+        Uniforms u = fp64 ? uniD_ : uniF_;
+        if (!IsPlain(v)) {
+            Variant& vp = variants_[FractalVariantKey(v, fp64)];
+            if (!vp.prog) {
+                const std::string src = VariantSource(v, fp64);
+                std::string log;
+                vp.prog = BuildProgram(src.c_str(), log);
+                if (!vp.prog) { error_ = "OpenGL variant shader failed: " + log; OutputDebugStringA(error_.c_str()); return false; }
+                GetUniforms(vp.prog, vp.uni);
+            }
+            prog = vp.prog;
+            u = vp.uni;
+        }
         api_.glUseProgram(prog);
         if (fp64) {
             api_.glUniform1d(u.cx, cx);
@@ -254,6 +298,10 @@ public:
             api_.glUniform1f(u.cx, (float)cx);
             api_.glUniform1f(u.cy, (float)cy);
             api_.glUniform1f(u.scale, (float)scale);
+        }
+        if (!IsPlain(v)) {
+            if (fp64) { api_.glUniform1d(u.jx, v.jx); api_.glUniform1d(u.jy, v.jy); }
+            else { api_.glUniform1f(u.jx, (float)v.jx); api_.glUniform1f(u.jy, (float)v.jy); }
         }
         api_.glUniform1ui(u.width, (GLuint)w);
         api_.glUniform1ui(u.height, (GLuint)h);
@@ -311,7 +359,8 @@ public:
     }
 
 private:
-    struct Uniforms { GLint cx = -1, cy = -1, scale = -1, width = -1, height = -1, maxIter = -1; };
+    struct Uniforms { GLint cx = -1, cy = -1, scale = -1, width = -1, height = -1, maxIter = -1, jx = -1, jy = -1; };
+    struct Variant { GLuint prog = 0; Uniforms uni; };
     static constexpr const wchar_t* kClassName = L"SimdShowcaseGLHidden";
 
     bool MakeCurrent()
@@ -404,6 +453,8 @@ private:
     void GetUniforms(GLuint prog, Uniforms& u)
     {
         u.cx = api_.glGetUniformLocation(prog, "uCx");
+        u.jx = api_.glGetUniformLocation(prog, "uJx");
+        u.jy = api_.glGetUniformLocation(prog, "uJy");
         u.cy = api_.glGetUniformLocation(prog, "uCy");
         u.scale = api_.glGetUniformLocation(prog, "uScale");
         u.width = api_.glGetUniformLocation(prog, "uWidth");
@@ -503,6 +554,7 @@ private:
     std::string name_, error_, driverId_;
     GLuint progF32_ = 0, progF64_ = 0, ssbo_ = 0, query_ = 0, vao_ = 0;
     Uniforms uniF_, uniD_;
+    std::map<int, Variant> variants_;   // compiled on first use
     GLsync fence_ = nullptr;
     size_t capacity_ = 0, bytes_ = 0;
     std::vector<uint32_t> host_;

@@ -3,12 +3,14 @@
 // a fence, timestamp queries and a readback heap.
 #include "gpu_backend.h"
 #include "shader_cache.h"
+#include "fractal_shader.h"
 
 #include <d3d12.h>
 #include <d3dcompiler.h>
 #include <dxgi1_6.h>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -62,6 +64,7 @@ struct RootConsts {
     float cxF, cyF, scF;
 };
 constexpr UINT kNumConsts = sizeof(RootConsts) / 4;
+constexpr UINT kRootConsts = sizeof(FractalShaderParams) / 4;   // room for the variants' larger block
 
 template <class T> void Rel(T*& p) { if (p) { p->Release(); p = nullptr; } }
 
@@ -72,6 +75,7 @@ public:
     {
         if (busy_) WaitIdle();
         Rel(out_); Rel(readback_); Rel(tsReadback_); Rel(queryHeap_);
+        for (auto& [key, pso] : variants_) Rel(pso);
         Rel(psoF_); Rel(psoD_); Rel(rootSig_); Rel(lib_); Rel(device1_);
         Rel(list_); Rel(alloc_); Rel(fence_); Rel(queue_); Rel(device_);
         if (event_) CloseHandle(event_);
@@ -93,10 +97,39 @@ public:
         rc.width = w; rc.height = h; rc.maxIter = maxIter;
         rc.cxF = (float)cx; rc.cyF = (float)cy; rc.scF = (float)scale;
 
+        return Submit(fp64 ? psoD_ : psoF_, &rc, kNumConsts, w, h);
+    }
+
+    bool BeginVariant(const FractalVariant& v, double cx, double cy, double scale, int w, int h, int maxIter, GpuPrecision p) override
+    {
+        const bool fp64 = p == GpuPrecision::FP64;
+        if (IsPlain(v)) return Begin(cx, cy, scale, w, h, maxIter, fp64);
+        if (!ok_ || busy_ || w <= 0 || h <= 0 || (fp64 && !psoD_) || !EnsureBuffers(w, h)) return false;
+        ID3D12PipelineState*& pso = variants_[FractalVariantKey(v, fp64)];
+        if (!pso) {
+            const std::string src = FractalHlsl(v.formula, v.smooth != 0, fp64);
+            ID3DBlob* cs = nullptr; ID3DBlob* err = nullptr;
+            const HRESULT hr = ShaderCache::CompileHlsl(src.c_str(), src.size(), "fractal12.hlsl", "CSMain", "cs_5_0",
+                fp64 ? (D3DCOMPILE_IEEE_STRICTNESS | D3DCOMPILE_SKIP_OPTIMIZATION) : D3DCOMPILE_OPTIMIZATION_LEVEL3, &cs, &err);
+            if (err) { OutputDebugStringA((const char*)err->GetBufferPointer()); err->Release(); }
+            if (FAILED(hr)) return Fail("Fractal variant shader compile failed");
+            D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {};
+            pd.pRootSignature = rootSig_;
+            pd.CS = { cs->GetBufferPointer(), cs->GetBufferSize() };
+            device_->CreateComputePipelineState(&pd, IID_PPV_ARGS(&pso));
+            cs->Release();
+            if (!pso) return Fail("Fractal variant pipeline failed");
+        }
+        const FractalShaderParams fp = MakeFractalShaderParams(v, cx, cy, scale, w, h, maxIter);
+        return Submit(pso, &fp, kRootConsts, w, h);
+    }
+
+    bool Submit(ID3D12PipelineState* pso, const void* consts, UINT numConsts, int w, int h)
+    {
         if (FAILED(alloc_->Reset())) { error_ = "CommandAllocator Reset failed"; return false; }
-        if (FAILED(list_->Reset(alloc_, fp64 ? psoD_ : psoF_))) { error_ = "CommandList Reset failed"; return false; }
+        if (FAILED(list_->Reset(alloc_, pso))) { error_ = "CommandList Reset failed"; return false; }
         list_->SetComputeRootSignature(rootSig_);
-        list_->SetComputeRoot32BitConstants(0, kNumConsts, &rc, 0);
+        list_->SetComputeRoot32BitConstants(0, numConsts, consts, 0);
         list_->SetComputeRootUnorderedAccessView(1, out_->GetGPUVirtualAddress());
         list_->EndQuery(queryHeap_, D3D12_QUERY_TYPE_TIMESTAMP, 0);
         list_->Dispatch((w + 15) / 16, (h + 15) / 16, 1);
@@ -202,7 +235,7 @@ private:
         // Root signature: b0 = root constants, u0 = root UAV
         D3D12_ROOT_PARAMETER params[2] = {};
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        params[0].Constants.Num32BitValues = kNumConsts;
+        params[0].Constants.Num32BitValues = kRootConsts;
         params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
         params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
@@ -376,6 +409,7 @@ private:
     bool libDirty_ = false;
     ID3D12PipelineState* psoF_ = nullptr;
     ID3D12PipelineState* psoD_ = nullptr;
+    std::map<int, ID3D12PipelineState*> variants_;   // compiled on first use
     ID3D12QueryHeap* queryHeap_ = nullptr;
     ID3D12Resource* tsReadback_ = nullptr;
     ID3D12Resource* out_ = nullptr;

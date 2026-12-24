@@ -261,7 +261,7 @@ void App::UiSettingsBody(int tab)
             { "1-9, 0", "Pick a mode" }, { "A", "Automatic: fastest enabled mode" }, { "Space", "Auto-zoom on / off" },
             { "Mouse wheel / drag", "Zoom / pan the fractal" }, { "T", "Tile heatmap" }, { "B", "Benchmark" },
             { "L", "Extensions Lab" }, { "Q", "Low-Precision Lab" }, { "V", "Visualizer" }, { "N", "Next visualizer scene" },
-            { "P / Pause", "Pause everything" }, { "S", "Settings" }, { "H", "Hide / show the whole UI" },
+            { "P / Pause", "Pause the picture (panels keep working)" }, { "S", "Settings" }, { "H", "Hide / show the whole UI" },
             { "Esc", "Close the open sheet" }, { "D", "Demos" }, { "N (demos)", "Next demo" }, { "R (demos)", "Restart the demo" },
             { "Ctrl+Z / Ctrl+Y", "Wind tunnel undo / redo" } };
         if (ImGui::BeginTable("keys", 2, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg)) {

@@ -27,6 +27,7 @@ mmx_mandel_pair PROC
     movq    mm2, qword ptr [rcx+8]        ; ci (Q.24) for both pixels
     mov     edx, dword ptr [rcx+16]       ; maxIter
     pxor    mm0, mm0                      ; z = 0
+mmx_start::                               ; Julia joins here with z = pixel
     pcmpeqd mm3, mm3                      ; active mask = all ones
     pxor    mm4, mm4                      ; counts = 0
     test    edx, edx
@@ -77,5 +78,14 @@ done:
     emms                                  ; hand the FPU registers back to x87
     ret
 mmx_mandel_pair ENDP
+
+; void mmx_julia_pair(MmxPair* p): the same loop, started at z = p->z0 (+32) with c constant.
+mmx_julia_pair PROC
+    movq    mm1, qword ptr [rcx]
+    movq    mm2, qword ptr [rcx+8]
+    mov     edx, dword ptr [rcx+16]
+    movq    mm0, qword ptr [rcx+32]
+    jmp     mmx_start
+mmx_julia_pair ENDP
 
 END

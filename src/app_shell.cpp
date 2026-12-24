@@ -154,7 +154,7 @@ Demos::Rect App::SafeArea() const
 {
     if (uiHidden_) return { 0, 0, winW_, winH_ };
     const Layout l = ComputeLayout();
-    Demos::Rect r{ inspectorOpen_ ? l.inspX + l.inspW : l.m + l.railW, 0, winW_, winH_ - l.hudH };
+    Demos::Rect r{ inspectorOpen_ ? l.inspX + l.inspW : l.m + l.railW, 0, winW_, winH_ - l.hudH - l.m };
     if (sheet_ != Sheet::None) r.x1 = l.sheetX;
     else if (pinWall_ && !noWall_) r.x1 = winW_ - l.m - l.inspW;
     if (r.x1 - r.x0 < winW_ * 0.2f) r.x1 = winW_;   // a sheet that covers nearly everything: ignore it
@@ -208,7 +208,7 @@ void App::ResetSubject()
     else if (visMode_) {
         visPreset_ = 0; for (float& w : visWeight_) w = 1;
         visQuality_ = 0.6f; visRes_ = 0.75f; visIntensity_ = 1.0f;
-    } else { cx_ = -0.743643887037151; cy_ = 0.131825904205330; span_ = 3.5; }
+    } else ResetFractalView();
 }
 
 // ---------------------------------------------------------------------------
@@ -756,11 +756,12 @@ void App::UiHud()
     Glass::End();
     ImGui::PopStyleVar(3);
 
-    if (paused_ || benchRunning_) {                               // status banner, top centre
+    if (paused_ || benchRunning_) {                               // status banner, bottom centre of the free picture area
         ImDrawList* fg = ImGui::GetForegroundDrawList();
         const char* t = benchRunning_ ? "BENCHMARK RUNNING  \xC2\xB7  everything else is paused" : "PAUSED  \xC2\xB7  press P or the button to resume";
         const ImVec2 s2 = ImGui::CalcTextSize(t);
-        const ImVec2 a(winW_ * 0.5f - s2.x * 0.5f - em, 14.0f);
+        const Demos::Rect safe = SafeArea();
+        const ImVec2 a((safe.x0 + safe.x1) * 0.5f - s2.x * 0.5f - em, safe.y1 - s2.y - em * 1.4f);
         const ImVec2 b(a.x + s2.x + em * 2, a.y + s2.y + em * 0.7f);
         fg->AddRectFilled(a, b, Glass::Alpha(benchRunning_ ? Glass::kOrange : Glass::kGreen, 0.92f), (b.y - a.y) * 0.5f);
         fg->AddText(ImVec2(a.x + em, a.y + em * 0.35f), IM_COL32(10, 20, 12, 255), t);

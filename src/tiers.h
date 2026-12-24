@@ -41,6 +41,10 @@ const TierInfo& GetTier(Tier t);
 bool TierSupported(Tier t, const CpuFeatures& f, const GpuCaps& g);
 GpuApi TierGpuApi(Tier t);
 bool TierIsFp64Gpu(Tier t);
-int TierGpuPrecision(Tier t);   // a GpuPrecision value (see gpu_backend.h)
+int TierGpuPrecision(Tier t);
+// Why a tier cannot draw a formula / cannot do smooth colouring (nullptr when it can).
+const char* TierFormulaReason(Tier t, int formula);
+const char* TierSmoothReason(Tier t);
+KernelExFn TierKernelEx(Tier t);   // CPU tiers: the kernel for anything but the plain Mandelbrot   // a GpuPrecision value (see gpu_backend.h)
 const char* GpuApiName(GpuApi a);
 inline bool IsGpuTier(Tier t) { return TierGpuApi(t) != GpuApi::None; }

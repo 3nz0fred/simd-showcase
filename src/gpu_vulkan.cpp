@@ -9,6 +9,7 @@
 #include <windows.h>
 #include <cstring>
 #include <initializer_list>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -64,7 +65,9 @@ enum : uint32_t {
     opVariable = 59, opLoad = 61, opStore = 62, opAccessChain = 65, opDecorate = 71, opMemberDecorate = 72,
     opCompositeExtract = 81, opConvertUToF = 112, opIAdd = 128, opFAdd = 129, opFSub = 131, opIMul = 132,
     opFMul = 133, opLogicalAnd = 167, opULessThan = 176, opFOrdGreaterThan = 186, opLoopMerge = 246,
-    opSelectionMerge = 247, opLabel = 248, opBranch = 249, opBranchConditional = 250, opReturn = 253
+    opSelectionMerge = 247, opLabel = 248, opBranch = 249, opBranchConditional = 250, opReturn = 253,
+    opExtInstImport = 11, opExtInst = 12, opConvertFToU = 109, opFConvert = 115, opSelect = 169,
+    opShiftLeftLogical = 196, opBitwiseOr = 197
 };
 enum : uint32_t { scInput = 1, scUniform = 2, scFunction = 7, scPushConstant = 9 };
 
@@ -73,14 +76,21 @@ enum : uint32_t { scInput = 1, scUniform = 2, scFunction = 7, scPushConstant = 9
 //   layout(set=0, binding=0) buffer B { uint out[]; };
 //   layout(push_constant) uniform P { F cx, cy, scale; uint width, height, maxIter; };
 // following the kernel contract in gpu_backend.h / the PTX in gpu_cuda.cpp.
-std::vector<uint32_t> BuildMandelSpirv(bool fp64, uint32_t& pushSize)
+// A variant (another formula, Julia, smooth) adds the Julia constant to the push constants; with no
+// variant the module produced is exactly the plain Mandelbrot one.
+std::vector<uint32_t> BuildMandelSpirv(bool fp64, uint32_t& pushSize, const FractalVariant* var = nullptr)
 {
+    const int formula = var ? var->formula : kMandelbrot;
+    const bool smooth = var && var->smooth;
+    const bool julia = formula == kJulia;
     Spv s;
     auto T = [&](uint32_t op, std::initializer_list<uint32_t> w) { Spv::Op(s.types, op, w); };
     auto C = [&](uint32_t op, std::initializer_list<uint32_t> w) { Spv::Op(s.code, op, w); };
 
     Spv::Op(s.caps, opCapability, { 1 });                 // Shader
     if (fp64) Spv::Op(s.caps, opCapability, { 10 });      // Float64
+    const Id glsl = var ? s.NewId() : 0;
+    if (var) Spv::OpStr(s.mem, opExtInstImport, { glsl }, "GLSL.std.450", {});
     Spv::Op(s.mem, opMemoryModel, { 0, 1 });              // Logical, GLSL450
 
     // ---- types
@@ -96,7 +106,8 @@ std::vector<uint32_t> BuildMandelSpirv(bool fp64, uint32_t& pushSize)
     T(opTypeVector, { tUvec3, tUint, 3 });
     T(opTypeRuntimeArray, { tRA, tUint });
     T(opTypeStruct, { tBuf, tRA });
-    T(opTypeStruct, { tPush, tF, tF, tF, tUint, tUint, tUint });
+    if (var) T(opTypeStruct, { tPush, tF, tF, tF, tUint, tUint, tUint, tF, tF });
+    else T(opTypeStruct, { tPush, tF, tF, tF, tUint, tUint, tUint });
     T(opTypePointer, { pBuf, scUniform, tBuf });
     T(opTypePointer, { pBufElem, scUniform, tUint });
     T(opTypePointer, { pPush, scPushConstant, tPush });
@@ -107,8 +118,8 @@ std::vector<uint32_t> BuildMandelSpirv(bool fp64, uint32_t& pushSize)
     T(opTypePointer, { pFnU, scFunction, tUint });
 
     // ---- constants
-    Id u[6];
-    for (uint32_t i = 0; i < 6; ++i) { u[i] = s.NewId(); T(opConstant, { tUint, u[i], i }); }
+    Id u[8] = {};
+    for (uint32_t i = 0; i < (var ? 8u : 6u); ++i) { u[i] = s.NewId(); T(opConstant, { tUint, u[i], i }); }
     const Id cF0 = s.NewId(), cFhalf = s.NewId(), cF4 = s.NewId();
     auto fconst = [&](Id id, double d, float f) {
         if (fp64) {
@@ -119,7 +130,19 @@ std::vector<uint32_t> BuildMandelSpirv(bool fp64, uint32_t& pushSize)
             T(opConstant, { tF, id, b });
         }
     };
-    fconst(cF0, 0.0, 0.0f); fconst(cFhalf, 0.5, 0.5f); fconst(cF4, 4.0, 4.0f);
+    fconst(cF0, 0.0, 0.0f); fconst(cFhalf, 0.5, 0.5f);
+    if (smooth) fconst(cF4, 65536.0, 65536.0f); else fconst(cF4, 4.0, 4.0f);   // the bailout
+
+    // Smooth fraction constants are float32 even in the FP64 module (GLSL.std.450 Log2 has no double).
+    Id tF32 = tF, cSixteenth = 0, cOne = 0, cZero32 = 0, cInv = 0, cScale = 0, cRound = 0, cShift = 0;
+    if (smooth) {
+        if (fp64) { tF32 = s.NewId(); T(opTypeFloat, { tF32, 32u }); }
+        auto f32 = [&](float f) { uint32_t b; memcpy(&b, &f, 4); const Id id = s.NewId(); T(opConstant, { tF32, id, b }); return id; };
+        cSixteenth = f32(0.0625f); cOne = f32(1.0f); cZero32 = f32(0.0f);
+        cInv = f32(formula == kMultibrot3 ? 0.63092975f : (formula == kMultibrot4 ? 0.5f : 1.0f));
+        cScale = f32(65535.0f); cRound = f32(0.5f);
+        cShift = s.NewId(); T(opConstant, { tUint, cShift, 16u });
+    }
 
     // ---- global variables
     const Id vBuf = s.NewId(), vPush = s.NewId(), vGid = s.NewId();
@@ -139,6 +162,12 @@ std::vector<uint32_t> BuildMandelSpirv(bool fp64, uint32_t& pushSize)
     const uint32_t offs[6] = { 0, fsz, 2 * fsz, 3 * fsz, 3 * fsz + 4, 3 * fsz + 8 };
     for (uint32_t i = 0; i < 6; ++i) Spv::Op(s.deco, opMemberDecorate, { tPush, i, 35, offs[i] });
     pushSize = (offs[5] + 4 + 7) & ~7u;
+    if (var) {
+        const uint32_t jx = (offs[5] + 4 + fsz - 1) / fsz * fsz;
+        Spv::Op(s.deco, opMemberDecorate, { tPush, 6, 35, jx });
+        Spv::Op(s.deco, opMemberDecorate, { tPush, 7, 35, jx + fsz });
+        pushSize = (jx + 2 * fsz + 7) & ~7u;
+    }
 
     // ---- entry point / execution mode
     const Id fMain = s.NewId();
@@ -156,6 +185,8 @@ std::vector<uint32_t> BuildMandelSpirv(bool fp64, uint32_t& pushSize)
     C(opVariable, { pFnF, vZr, scFunction });
     C(opVariable, { pFnF, vZi, scFunction });
     C(opVariable, { pFnU, vI, scFunction });
+    const Id vMag = smooth ? s.NewId() : 0;
+    if (smooth) C(opVariable, { pFnF, vMag, scFunction });
 
     auto id = [&] { return s.NewId(); };
     const Id gid = id(); C(opLoad, { tUvec3, gid, vGid });
@@ -188,9 +219,12 @@ std::vector<uint32_t> BuildMandelSpirv(bool fp64, uint32_t& pushSize)
     const Id sy = id(); C(opFMul, { tF, sy, dy, scale });
     const Id cr = id(); C(opFAdd, { tF, cr, sx, cx });
     const Id ci = id(); C(opFAdd, { tF, ci, sy, cy });
-    C(opStore, { vZr, cF0 });
-    C(opStore, { vZi, cF0 });
+    // Julia: z starts at the pixel and c is the constant.
+    const Id kr = julia ? loadPush(pPushF, tF, 6) : cr, ki = julia ? loadPush(pPushF, tF, 7) : ci;
+    C(opStore, { vZr, julia ? cr : cF0 });
+    C(opStore, { vZi, julia ? ci : cF0 });
     C(opStore, { vI, u[0] });
+    if (smooth) C(opStore, { vMag, cF0 });
     C(opBranch, { lHead });
 
     // loop header
@@ -219,15 +253,37 @@ std::vector<uint32_t> BuildMandelSpirv(bool fp64, uint32_t& pushSize)
     C(opSelectionMerge, { lTest, 0 });
     C(opBranchConditional, { esc, lEsc, lTest });
     C(opLabel, { lEsc });
+    if (smooth) C(opStore, { vMag, mag });
     C(opBranch, { lMerge });
 
-    // z = z^2 + c
+    // z = step(z) + c
     C(opLabel, { lTest });
-    const Id twoZr = id(); C(opFAdd, { tF, twoZr, zr, zr });
-    const Id t1 = id(); C(opFMul, { tF, t1, twoZr, zi });
-    const Id nzi = id(); C(opFAdd, { tF, nzi, t1, ci });
-    const Id d = id(); C(opFSub, { tF, d, zr2, zi2 });
-    const Id nzr = id(); C(opFAdd, { tF, nzr, d, cr });
+    // Variants forbid fused contraction (NoContraction) so chaotic orbits such as the Burning Ship's
+    // round the same way as the other backends'. The plain module is left as it was.
+    auto bin = [&](uint32_t op, Id a, Id b) { const Id r = id(); C(op, { tF, r, a, b }); if (var) Spv::Op(s.deco, opDecorate, { r, 42 }); return r; };
+    auto add = [&](Id a, Id b) { return bin(opFAdd, a, b); };
+    auto sub = [&](Id a, Id b) { return bin(opFSub, a, b); };
+    auto mul = [&](Id a, Id b) { return bin(opFMul, a, b); };
+    Id nzr, nzi;
+    if (formula == kMultibrot3) {
+        nzr = add(mul(zr, sub(zr2, add(add(zi2, zi2), zi2))), kr);
+        nzi = add(mul(zi, sub(add(add(zr2, zr2), zr2), zi2)), ki);
+    } else if (formula == kMultibrot4) {
+        const Id a = sub(zr2, zi2), b = mul(add(zr, zr), zi);
+        nzr = add(sub(mul(a, a), mul(b, b)), kr);
+        nzi = add(mul(add(a, a), b), ki);
+    } else {
+        if (formula == kBurningShip) {
+            const Id t = mul(zr, zi), at = id();
+            C(opExtInst, { tF, at, glsl, 4u /* FAbs */, t });
+            nzi = sub(ki, add(at, at));
+        } else if (formula == kTricorn) {
+            nzi = sub(ki, mul(add(zr, zr), zi));
+        } else {
+            nzi = add(mul(add(zr, zr), zi), ki);
+        }
+        nzr = add(sub(zr2, zi2), kr);
+    }
     C(opStore, { vZi, nzi });
     C(opStore, { vZr, nzr });
     C(opBranch, { lStep });
@@ -247,7 +303,23 @@ std::vector<uint32_t> BuildMandelSpirv(bool fp64, uint32_t& pushSize)
     const Id row = id(); C(opIMul, { tUint, row, y, w });
     const Id idx = id(); C(opIAdd, { tUint, idx, row, x });
     const Id dst = id(); C(opAccessChain, { pBufElem, dst, vBuf, u[0], idx });
-    C(opStore, { dst, iFin });
+    Id result = iFin;
+    if (smooth) {
+        auto f32 = [&](uint32_t op, Id a, Id b) { const Id r = id(); C(op, { tF32, r, a, b }); return r; };
+        auto ext = [&](uint32_t inst, Id a) { const Id r = id(); C(opExtInst, { tF32, r, glsl, inst, a }); return r; };
+        Id m = id(); C(opLoad, { tF, m, vMag });
+        if (fp64) { const Id c = id(); C(opFConvert, { tF32, c, m }); m = c; }
+        const Id l = ext(30u /* Log2 */, f32(opFMul, ext(30u, m), cSixteenth));
+        const Id frac = f32(opFSub, cOne, f32(opFMul, l, cInv));
+        const Id clamped = id(); C(opExtInst, { tF32, clamped, glsl, 43u /* FClamp */, frac, cZero32, cOne });
+        const Id scaled = f32(opFAdd, f32(opFMul, clamped, cScale), cRound);
+        const Id q = id(); C(opConvertFToU, { tUint, q, scaled });
+        const Id hi = id(); C(opShiftLeftLogical, { tUint, hi, q, cShift });
+        const Id both = id(); C(opBitwiseOr, { tUint, both, iFin, hi });
+        const Id escaped = id(); C(opULessThan, { tBool, escaped, iFin, maxIter });
+        result = id(); C(opSelect, { tUint, result, escaped, both, iFin });
+    }
+    C(opStore, { dst, result });
     C(opBranch, { lEnd });
 
     C(opLabel, { lEnd });
@@ -489,23 +561,48 @@ public:
 
     bool Begin(double cx, double cy, double scale, int w, int h, int maxIter, bool fp64) override
     {
+        return Submit({}, cx, cy, scale, w, h, maxIter, fp64);
+    }
+
+    bool BeginVariant(const FractalVariant& v, double cx, double cy, double scale, int w, int h, int maxIter, GpuPrecision p) override
+    {
+        if (p != GpuPrecision::FP32 && p != GpuPrecision::FP64) return false;
+        return Submit(v, cx, cy, scale, w, h, maxIter, p == GpuPrecision::FP64);
+    }
+
+    bool Submit(const FractalVariant& v, double cx, double cy, double scale, int w, int h, int maxIter, bool fp64)
+    {
         if (!ok_ || busy_) return false;
         if (fp64 && !pipeD_) { error_ = "Vulkan FP64 unavailable"; return false; }
         if (w <= 0 || h <= 0) return false;
         const size_t bytes = (size_t)w * h * 4;
         if (bytes > capacity_ && !AllocBuffer(bytes)) return false;
 
-        struct PushF { float cx, cy, scale; uint32_t w, h, maxIter; } pf = { (float)cx, (float)cy, (float)scale, (uint32_t)w, (uint32_t)h, (uint32_t)maxIter };
-        struct PushD { double cx, cy, scale; uint32_t w, h, maxIter; uint32_t pad; } pd = { cx, cy, scale, (uint32_t)w, (uint32_t)h, (uint32_t)maxIter, 0 };
+        // Plain pipelines take only the leading members (their push constant range ends before the Julia constant).
+        struct PushF { float cx, cy, scale; uint32_t w, h, maxIter; float jx, jy; }
+            pf = { (float)cx, (float)cy, (float)scale, (uint32_t)w, (uint32_t)h, (uint32_t)maxIter, (float)v.jx, (float)v.jy };
+        struct PushD { double cx, cy, scale; uint32_t w, h, maxIter; uint32_t pad; double jx, jy; }
+            pd = { cx, cy, scale, (uint32_t)w, (uint32_t)h, (uint32_t)maxIter, 0, v.jx, v.jy };
+
+        VkPipeline pipe = fp64 ? pipeD_ : pipeF_;
+        VkPipelineLayout layout = fp64 ? layoutD_ : layoutF_;
+        uint32_t pushSize = fp64 ? pushSizeD_ : pushSizeF_;
+        if (!IsPlain(v)) {
+            Variant& vk = variants_[v.formula * 4 + (v.smooth ? 2 : 0) + (fp64 ? 1 : 0)];
+            if (!vk.pipe) {
+                const std::vector<uint32_t> spv = BuildMandelSpirv(fp64, vk.pushSize, &v);
+                if (!MakePipeline(fp64, spv, vk.pushSize, vk.layout, vk.pipe)) return false;
+            }
+            pipe = vk.pipe; layout = vk.layout; pushSize = vk.pushSize;
+        }
 
         if (fn_.vkResetCommandBuffer(cb_, 0) != VK_SUCCESS) return Fail("vkResetCommandBuffer failed");
         VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr };
         if (fn_.vkBeginCommandBuffer(cb_, &bi) != VK_SUCCESS) return Fail("vkBeginCommandBuffer failed");
         fn_.vkCmdResetQueryPool(cb_, qp_, 0, 2);
-        fn_.vkCmdBindPipeline(cb_, VK_PIPELINE_BIND_POINT_COMPUTE, fp64 ? pipeD_ : pipeF_);
-        fn_.vkCmdBindDescriptorSets(cb_, VK_PIPELINE_BIND_POINT_COMPUTE, fp64 ? layoutD_ : layoutF_, 0, 1, &set_, 0, nullptr);
-        if (fp64) fn_.vkCmdPushConstants(cb_, layoutD_, VK_SHADER_STAGE_COMPUTE_BIT, 0, pushSizeD_, &pd);
-        else      fn_.vkCmdPushConstants(cb_, layoutF_, VK_SHADER_STAGE_COMPUTE_BIT, 0, pushSizeF_, &pf);
+        fn_.vkCmdBindPipeline(cb_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+        fn_.vkCmdBindDescriptorSets(cb_, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set_, 0, nullptr);
+        fn_.vkCmdPushConstants(cb_, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, pushSize, fp64 ? (const void*)&pd : (const void*)&pf);
 
         fn_.vkCmdWriteTimestamp(cb_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qp_, 0);
         fn_.vkCmdDispatch(cb_, (uint32_t)(w + 15) / 16, (uint32_t)(h + 15) / 16, 1);
@@ -830,6 +927,10 @@ private:
             if (fence_ && fn_.vkDestroyFence) fn_.vkDestroyFence(device_, fence_, nullptr);
             if (qp_ && fn_.vkDestroyQueryPool) fn_.vkDestroyQueryPool(device_, qp_, nullptr);
             if (cpool_ && fn_.vkDestroyCommandPool) fn_.vkDestroyCommandPool(device_, cpool_, nullptr);
+            for (auto& [key, vk] : variants_) {
+                if (vk.pipe && fn_.vkDestroyPipeline) fn_.vkDestroyPipeline(device_, vk.pipe, nullptr);
+                if (vk.layout && fn_.vkDestroyPipelineLayout) fn_.vkDestroyPipelineLayout(device_, vk.layout, nullptr);
+            }
             if (pipeF_ && fn_.vkDestroyPipeline) fn_.vkDestroyPipeline(device_, pipeF_, nullptr);
             if (pipeD_ && fn_.vkDestroyPipeline) fn_.vkDestroyPipeline(device_, pipeD_, nullptr);
             if (pcache_ && fn_.vkDestroyPipelineCache) fn_.vkDestroyPipelineCache(device_, pcache_, nullptr);
@@ -863,6 +964,8 @@ private:
     VkPipelineLayout layoutF_ = 0, layoutD_ = 0; VkPipeline pipeF_ = 0, pipeD_ = 0;
     VkPipelineCache pcache_ = 0; std::string cacheKey_; std::vector<char> cacheId_;
     uint32_t pushSizeF_ = 0, pushSizeD_ = 0;
+    struct Variant { VkPipeline pipe = 0; VkPipelineLayout layout = 0; uint32_t pushSize = 0; };
+    std::map<int, Variant> variants_;   // built on first use
     VkCommandPool cpool_ = 0; VkCommandBuffer cb_ = nullptr; VkQueryPool qp_ = 0; VkFence fence_ = 0;
     VkBuffer devBuf_ = 0, stageBuf_ = 0;
     VkDeviceMemory devMem_ = 0, stageMem_ = 0;

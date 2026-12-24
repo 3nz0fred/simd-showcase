@@ -246,6 +246,7 @@ void App::UiVisualizerControls(int pane)
 // ---------------------------------------------------------------------------
 void App::UiFractalControls(int pane)
 {
+    if (pane == Glass::kMain) UiFractalOptions(pane);   // formula and presets come first
     if (pane == Glass::kQuick) {
         Glass::ToggleRow("Automatic: best enabled", &autoTier_, true, "Picks the fastest mode you've left switched on (A). Switch it off to pin a mode: pick one from the list above to compare paths.");
         Glass::ToggleRow("Auto zoom", &autoZoom_, true, "Keeps zooming into the set. Eventually the precision limit of the chosen mode shows up as blocky pixels (Space).");
@@ -255,7 +256,7 @@ void App::UiFractalControls(int pane)
         Glass::Tip("Render size relative to the window. Lower is faster but softer; work scales with pixel count.");
         Glass::ToggleRow("Tile heatmap", &showTiles_, true, "Colours each tile by the thread that rendered it, showing how work is shared across cores (T).");
         if (Glass::Button("Reset view", false, ImGui::GetContentRegionAvail().x)) ResetSubject();
-        Glass::Tip("Jump back to the starting view of the Mandelbrot set.");
+        Glass::Tip("Jump back to the starting view of the current formula.");
     } else if (pane == Glass::kMain) {
         if (Glass::Section("ITERATIONS", true)) {
             Glass::ToggleRow("Auto iterations", &autoIter_, true, "Raises the iteration cap as you zoom in, since deeper views need more iterations to resolve detail.");
@@ -293,7 +294,7 @@ void App::UiFractalControls(int pane)
             }
         }
     }
-    UiFractalOptions(pane);
+    if (pane == Glass::kLook || pane == Glass::kEngine) UiFractalOptions(pane);
 }
 
 // ---------------------------------------------------------------------------

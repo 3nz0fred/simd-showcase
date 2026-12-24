@@ -10,7 +10,18 @@ self-tests the exe, and publishes the release with this section as its notes.
 
 ## [Unreleased]
 
+### Added
+- **Fractal options**, on every CPU and GPU mode that can do them:
+  - **Formulas:** Julia, Burning Ship, Tricorn and Multibrot 3/4 beside Mandelbrot. Right-click the Mandelbrot set to see that point's Julia set; choose the Julia constant on a pad or by right-dragging. MMX and 3DNow! draw Mandelbrot and Julia only, and Auto skips them for the rest.
+  - **Colour:** 11 palettes with offset, density, reverse and cycling, smooth colouring, histogram equalisation, interior colour and 2x2 supersampling.
+  - **Presets:** eleven locations and looks.
+  - The benchmark still renders the plain Mandelbrot scene, so results stay comparable.
+- Command-line switches for the fractal options (`--formula`, `--julia`, `--preset`, `--palette`, ...), the interface (`--uitab`, `--sheet`, `--hideui`, ...) and `--benchout=<file>`, which runs the benchmark, writes a CSV and quits.
+- The self-test checks every formula on every supported mode against scalar code.
+
 ### Changed
+- **Compact interface.** A slim rail on the left picks the mode; one panel shows a few everyday controls and three tabs (Main, Look, Engine), with rarely used settings under "More". Live numbers moved to a small strip that expands to the full Throughput card. Benchmark, Labs, Info and Settings open one at a time on the right (`Esc` closes). `H` hides the whole interface.
+- The hardware cards, badges and feature wall are now under Info. The feature wall is off by default and can be pinned.
 - **Pause** (`P`) now stops only the picture and its compute load. Panels, settings, the benchmark and the labs keep working, and changing the view, a setting, the scene or the demo while paused redraws it once. `--paused` starts the app paused.
 - **Benchmark** runs even when the app is paused, and pauses the visualizer, demos and auto-zoom while it runs. The labs and the benchmark now take turns.
 

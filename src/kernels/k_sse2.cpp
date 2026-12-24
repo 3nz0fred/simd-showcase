@@ -16,6 +16,9 @@ struct VSse2 {
     static Real fma(Real a, Real b, Real c) { return _mm_add_pd(_mm_mul_pd(a, b), c); }
     static Mask le(Real a, Real b) { return _mm_cmple_pd(a, b); }
     static bool any(Mask m) { return _mm_movemask_pd(m) != 0; }
+    static Real sel(Mask m, Real a, Real b) { return _mm_or_pd(_mm_and_pd(m, a), _mm_andnot_pd(m, b)); }
+    static Real abs(Real a) { return _mm_andnot_pd(_mm_set1_pd(-0.0), a); }
+    static void storeReal(Real a, double* out) { _mm_storeu_pd(out, a); }
     static Count czero() { return _mm_setzero_si128(); }
     // Mask lanes are all-ones (-1): subtracting them adds 1.
     static Count inc(Count c, Mask m) { return _mm_sub_epi64(c, _mm_castpd_si128(m)); }
@@ -29,4 +32,9 @@ struct VSse2 {
 void kernel_sse2(const FractalParams& p, int x0, int y0, int w, int h, uint16_t* it)
 {
     mandel_dispatch<VSse2>(p, x0, y0, w, h, it);
+}
+
+void kernel_sse2_ex(const FractalParams& p, const FractalVariant& v, int x0, int y0, int w, int h, uint32_t* out)
+{
+    fractal_dispatch<VSse2>(p, v, x0, y0, w, h, out);
 }
