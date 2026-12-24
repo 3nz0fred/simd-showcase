@@ -63,7 +63,7 @@ bool PalettePicker(const char* id, int* palette, bool* reversed, const char* tip
     bool changed = false;
     const float avail = ImGui::GetContentRegionAvail().x;
     const int perRow = 5;
-    const float gap = em * 0.35f, w = (avail - gap * (perRow - 1)) / perRow, h = em * 1.25f;
+    const float gap = em * 0.35f, w = (avail - gap * (perRow - 1)) / perRow, h = Glass::Hit(em * 1.25f);
     ImDrawList* dl = ImGui::GetWindowDrawList();
     for (int i = 0; i < kPaletteCount; ++i) {
         if (i % perRow) ImGui::SameLine(0, gap);

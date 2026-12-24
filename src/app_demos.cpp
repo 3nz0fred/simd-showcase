@@ -1,4 +1,4 @@
-// Demos mode inside App: input routing, simulation/render, the picker + settings panel content,
+// Demos mode inside App: input routing, simulation/render, the inspector panes,
 // the Throughput cards and the "not ready" overlay. The demos themselves live in src/demos/.
 #include "app.h"
 
@@ -20,6 +20,7 @@ void App::UpdateDemos(float dt)
     Demos::FrameArgs a;
     a.dt = dt; a.time = time_;
     a.width = std::max(1, (int)winW_); a.height = std::max(1, (int)winH_);
+    a.safe = SafeArea();
     a.audio = bands_;
 
     Demos::Input& in = a.input;
@@ -62,49 +63,34 @@ void App::UpdateDemos(float dt)
 void App::DrawDemoOverlay()
 {
     Demos::Demo* d = demos_.Cur();
-    if (!d || d->Ready()) return;
+    if (!d) return;
+    if (d->Ready()) {
+        ImGui::PushID(d->GetInfo().id);
+        d->Overlay(SafeArea());
+        ImGui::PopID();
+        return;
+    }
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
     const char* msg = d->Status();
     const ImVec2 ts = ImGui::CalcTextSize(msg);
     dl->AddText(ImVec2((winW_ - ts.x) * 0.5f, winH_ * 0.5f - ts.y * 0.5f), Glass::Alpha(IM_COL32_WHITE, 0.65f), msg);
 }
 
-void App::UiDemoControls()
+void App::UiDemoControls(int pane)
 {
-    const float em = Glass::Em();
-    Glass::Section("DEMO");
-    // Picker: two tiles per row, each a glyph + name in the demo's accent colour.
-    const float gap = ImGui::GetStyle().ItemSpacing.x;
-    const float tw = (ImGui::GetContentRegionAvail().x - gap) * 0.5f;
-    int shown = 0;
-    for (int i = 0; i < demos_.Count(); ++i) {
-        if (!demos_.Visible(i) && i != demos_.Current()) continue;
-        const Demos::Info& inf = demos_.InfoAt(i);
-        bool on = i == demos_.Current();
-        if (shown++ % 2) ImGui::SameLine(0, gap);
-        ImGui::PushID(i);
-        if (Glass::Tile(inf.name, inf.glyph, &on, ImVec2(tw, em * 2.4f), inf.accent) || (on && i != demos_.Current())) demos_.Select(i);
-        Glass::Tip(inf.blurb);
-        ImGui::PopID();
-    }
     Demos::Demo* d = demos_.Cur();
     if (!d) return;
-    const Demos::Info& inf = d->GetInfo();
-    ImGui::Dummy(ImVec2(0, em * 0.2f));
-    ImGui::PushTextWrapPos(0);
-    Glass::Secondary("%s", inf.blurb);
-    ImGui::PopTextWrapPos();
-    if (Glass::Button("Reset", false, ImGui::GetContentRegionAvail().x)) d->Reset();
-    Glass::Tip("Restart this demo from its initial state (R). Your settings are kept.");
-    if (!d->Ready()) { Glass::Secondary("%s", d->Status()); return; }
-    ImGui::PushID(inf.id);
-    d->Ui();
+    if (!d->Ready()) { if (pane != Glass::kQuick) Glass::Secondary("%s", d->Status()); return; }
+    ImGui::PushID(d->GetInfo().id);
+    ImGui::PushID(pane);
+    d->Ui((Demos::Pane)pane);
+    ImGui::PopID();
     ImGui::PopID();
 }
 
 void App::UiDemoStats()
 {
-    // Called from UiStats() inside the Throughput window when demoMode_ is on.
+    // Called from UiStatsBody() inside the Throughput card when demoMode_ is on.
     const float em = Glass::Em();
     const float cw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
     Demos::Demo* d = demos_.Cur();

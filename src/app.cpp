@@ -336,17 +336,43 @@ void App::ApplyArgs(const wchar_t* cmd)
     if (s.find(L"--nosmt") != std::wstring::npos) smt_ = false;
     if (s.find(L"--tiles") != std::wstring::npos) showTiles_ = true;
     if (s.find(L"--paused") != std::wstring::npos) paused_ = true;
-    if (s.find(L"--gallery") != std::wstring::npos) showGallery_ = true;
-    if (s.find(L"--nowall") != std::wstring::npos) showWall_ = false;
-    if (s.find(L"--bench") != std::wstring::npos) { showBench_ = true; benchPending_ = true; }   // started once the GPU backends are in
-    if (s.find(L"--lab") != std::wstring::npos) { showLab_ = true; labPending_ = true; }
-    if (s.find(L"--lowp") != std::wstring::npos) { showPrec_ = true; precPending_ = true; }
+    if (s.find(L"--gallery") != std::wstring::npos) OpenSheet(Sheet::Info, 1);
+    if (s.find(L"--nowall") != std::wstring::npos) noWall_ = true;
+    if (s.find(L"--bench") != std::wstring::npos) { OpenSheet(Sheet::Bench); benchPending_ = true; }   // started once the GPU backends are in
+    if (s.find(L"--lab") != std::wstring::npos) { OpenSheet(Sheet::Labs, 0); labPending_ = true; }
+    if (s.find(L"--lowp") != std::wstring::npos) { OpenSheet(Sheet::Labs, 1); precPending_ = true; }
     if (s.find(L"--capture") != std::wstring::npos || s.find(L"--modeflip") != std::wstring::npos) offline_ = true;
     if (s.find(L"--checkupdates") != std::wstring::npos) { offline_ = false; checkUpdates_ = true; }
-    if (s.find(L"--settings") != std::wstring::npos) showSettings_ = true;
-    if (const size_t st = s.find(L"--settingstab="); st != std::wstring::npos) { showSettings_ = true; settingsTab_ = std::clamp(_wtoi(s.c_str() + st + 14), 0, 3); }
+    if (s.find(L"--settings") != std::wstring::npos) OpenSheet(Sheet::Settings);
+    if (const size_t st = s.find(L"--settingstab="); st != std::wstring::npos) {
+        const int tab = std::clamp(_wtoi(s.c_str() + st + 14), 0, 3);
+        if (tab == 3) OpenSheet(Sheet::Info, 3);   // About lives in the Info sheet
+        else OpenSheet(Sheet::Settings, tab);
+    }
+    // UI switches for screenshots and tests.
+    auto value = [&](const wchar_t* key) {
+        const size_t at = s.find(key);
+        if (at == std::wstring::npos) return std::wstring();
+        const size_t from = at + std::wcslen(key);
+        return s.substr(from, s.find(L' ', from) - from);
+    };
+    if (const std::wstring v = value(L"--uitab="); !v.empty()) {
+        uiTabArg_ = v == L"quick" ? Glass::kQuick : v == L"look" ? Glass::kLook : v == L"engine" ? Glass::kEngine : Glass::kMain;
+    }
+    if (const std::wstring v = value(L"--sheet="); !v.empty()) {
+        static const struct { const wchar_t* name; Sheet sheet; int tab; } sheets[] = {
+            { L"bench", Sheet::Bench, 0 }, { L"ext", Sheet::Labs, 0 }, { L"lowp", Sheet::Labs, 1 }, { L"features", Sheet::Info, 0 },
+            { L"badges", Sheet::Info, 1 }, { L"machine", Sheet::Info, 2 }, { L"about", Sheet::Info, 3 }, { L"general", Sheet::Settings, 0 },
+            { L"performance", Sheet::Settings, 1 }, { L"updates", Sheet::Settings, 2 } };
+        for (const auto& e : sheets) if (v == e.name) OpenSheet(e.sheet, e.tab);
+    }
+    if (s.find(L"--hideui") != std::wstring::npos) uiHidden_ = true;
+    if (s.find(L"--picker") != std::wstring::npos) pickerArg_ = true;
+    if (s.find(L"--statscard") != std::wstring::npos) statsArg_ = true;
+    if (s.find(L"--pinwall") != std::wstring::npos) wallArg_ = true;
+    if (s.find(L"--uiexpand") != std::wstring::npos) Glass::expandAll = true;
     if (s.find(L"--modeflip") != std::wstring::npos) {
-        modeFlip_ = true; showWall_ = false; autoZoom_ = false; g_poisonNewTextures = true;
+        modeFlip_ = true; noWall_ = true; autoZoom_ = false; g_poisonNewTextures = true;
         wchar_t buf[MAX_PATH];
         GetModuleFileNameW(nullptr, buf, MAX_PATH);
         std::error_code ec;
@@ -943,6 +969,10 @@ void App::Frame()
     if (ImGui::GetFrameCount() == 2) {
         ApplyPerfSettings();
         if (checkUpdates_ && !offline_) Updater::CheckAsync(updateChannel_ ? Updater::Channel::Nightly : Updater::Channel::Stable);
+        // Command-line UI switches win over the saved state.
+        if (uiTabArg_ >= 0) { pane_ = uiTabArg_; inspectorOpen_ = true; }
+        if (statsArg_) statsOpen_ = true;
+        if (wallArg_) pinWall_ = true;
     }
     if (benchPending_ && Startup::Done()) { benchPending_ = false; BenchStart(true); }   // --bench: include every GPU API
     if (restartForUpdate_) {
@@ -962,19 +992,21 @@ void App::Frame()
     StartJob();
 
     DrawBackground();
-    UiControls();
-    UiStats();
-    if (showWall_) UiFeatureWall();
-    if (showBench_) UiBenchmark();
-    if (showGallery_) UiGallery();
-    if (showLab_) UiLab();
-    if (showPrec_) UiPrecisionLab();
-    if (showSettings_) UiSettings();
-    UiHud();
+    if (!uiHidden_) {
+        UiRail();
+        if (inspectorOpen_) UiInspector();
+        if (pinWall_ && !noWall_) UiPinnedWall();
+        if (sheet_ != Sheet::None) UiSheet();
+        if (statsOpen_) UiStatsCard();
+        UiHud();
+    } else UiRestoreHint();
     Startup::DrawSplash(dt);
 
     const ImGuiViewport* vp = ImGui::GetMainViewport();
-    if (!Startup::SplashActive()) badge_.Draw(ImGui::GetForegroundDrawList(), vp->Pos, vp->Size, dt, time_);
+    if (!Startup::SplashActive() && !uiHidden_) {
+        const Demos::Rect safe = SafeArea();   // the badge lands in the corner of the picture, not on a panel
+        badge_.Draw(ImGui::GetForegroundDrawList(), ImVec2(vp->Pos.x + safe.x0, vp->Pos.y), ImVec2(safe.x1 - safe.x0, safe.y1), dt, time_);
+    }
 }
 
 void App::HandleInput(float dt)
@@ -995,10 +1027,13 @@ void App::HandleInput(float dt)
         if (ImGui::IsKeyPressed(ImGuiKey_A, false)) autoTier_ = true;
         if (ImGui::IsKeyPressed(ImGuiKey_Space, false)) autoZoom_ = !autoZoom_;
         if (ImGui::IsKeyPressed(ImGuiKey_T, false)) showTiles_ = !showTiles_;
-        if (ImGui::IsKeyPressed(ImGuiKey_B, false)) showBench_ = !showBench_;
-        if (ImGui::IsKeyPressed(ImGuiKey_L, false)) showLab_ = !showLab_;
-        if (ImGui::IsKeyPressed(ImGuiKey_Q, false)) showPrec_ = !showPrec_;
-        if (ImGui::IsKeyPressed(ImGuiKey_S, false)) showSettings_ = !showSettings_;
+        if (ImGui::IsKeyPressed(ImGuiKey_B, false)) ToggleSheet(Sheet::Bench);
+        if (ImGui::IsKeyPressed(ImGuiKey_L, false)) ToggleSheet(Sheet::Labs, 0);
+        if (ImGui::IsKeyPressed(ImGuiKey_Q, false)) ToggleSheet(Sheet::Labs, 1);
+        if (ImGui::IsKeyPressed(ImGuiKey_S, false)) ToggleSheet(Sheet::Settings);
+        if (ImGui::IsKeyPressed(ImGuiKey_H, false) && !io.KeyCtrl) { uiHidden_ = !uiHidden_; restoreHintT_ = 3.0f; }
+        // Esc closes the sheet (an open picker or colour popup closes first, on its own).
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) sheet_ = Sheet::None;
         if (ImGui::IsKeyPressed(ImGuiKey_V, false)) { visMode_ = !visMode_; if (visMode_) demoMode_ = false; }
         if (ImGui::IsKeyPressed(ImGuiKey_P, false) || ImGui::IsKeyPressed(ImGuiKey_Pause, false)) paused_ = !paused_;
         if (ImGui::IsKeyPressed(ImGuiKey_D, false)) { demoMode_ = !demoMode_; if (demoMode_) visMode_ = false; }

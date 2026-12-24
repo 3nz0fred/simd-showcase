@@ -13,6 +13,7 @@
 #include "badges.h"
 #include "visualizer.h"
 #include "demos/demo_host.h"
+#include "glass_ui.h"
 #include "cpu_features.h"
 #include "ext_lab.h"
 #include "gpu_backend.h"
@@ -59,29 +60,55 @@ private:
     void ApplyThreadSettings();
     const std::vector<int>& AllowedCpus() const;
     bool IsCpuAllowed(int idx) const;
+    // UI. The shell (app_shell.cpp) owns all layout: a labelled rail, one inspector for the current subject,
+    // a HUD strip with the expandable Throughput card, and at most one sheet (tools, info, settings).
+    enum class Sheet { None, Bench, Labs, Info, Settings };
+    struct Layout { float m, railW, inspX, inspW, sheetX, sheetW, sheetH, hudH; };
+    Layout ComputeLayout() const;
+    Demos::Rect SafeArea() const;             // the part of the window the UI leaves uncovered
+    void OpenSheet(Sheet s, int tab = -1);
+    void ToggleSheet(Sheet s, int tab = -1);
+    bool SheetIs(Sheet s, int tab) const;
     void UiHud();
+    void UiRail();
+    void UiInspector();
+    void UiSubjectHeader();
+    void UiPicker();
+    void UiTierPicker(const ImGuiTextFilter& filter);
+    void UiScenePicker(const ImGuiTextFilter& filter);
+    void UiDemoPicker(const ImGuiTextFilter& filter);
+    void UiSheet();
+    void UiStatsCard();
+    void UiPinnedWall();
+    void UiRestoreHint();
+    void StepSubject(int dir);
+    void ResetSubject();
 
-    // UI
+    // Panes: kQuick, kMain, kLook or kEngine (Glass::Pane)
     void HandleInput(float dt);
     void DrawBackground();
-    void UiControls();
-    void UiStats();
-    void UiFeatureWall();
-    void UiBenchmark();
-    void UiGallery();
-    void UiLab();
+    void UiFractalControls(int pane);
+    void UiFractalOptions(int pane);          // src/fractal_ui.cpp: formulas, colouring, presets
+    void UiStatsBody();
+    void UiFeatureWallBody();
+    void UiBenchmarkBody();
+    void UiGalleryBody();
+    void UiLabBody();
     void LabStart();
-    void UiPrecisionLab();
+    void UiPrecisionLabBody();
     void PrecLabStart();
-    void UiSettings();
+    void UiSettingsBody(int tab);
+    void UiAboutBody();
+    void UiThisMachineBody();
     void ApplyPerfSettings();
     void SelfTestStart();
     void ScanShaderCache();
     std::string SystemInfoText() const;
-    void UiVisualizerControls();
+    void UiVisualizerControls(int pane);
+    void AudioDeviceCombo();
     void UpdateVisualizer(float dt);
     void UpdateDemos(float dt);         // Demos mode: input, simulate, render (src/app_demos.cpp)
-    void UiDemoControls();
+    void UiDemoControls(int pane);
     void UiDemoStats();
     void DrawDemoOverlay();
     void DrawVisualizerOverlay();
@@ -149,7 +176,19 @@ private:
     bool autoZoom_ = true;
     float zoomSpeed_ = 0.35f;
     bool showTiles_ = false;
-    bool showWall_ = true, showBench_ = false, showGallery_ = false, showLab_ = false;
+    // UI state. The first four persist in the ini as [SimdShowcase][UI].
+    bool inspectorOpen_ = true, statsOpen_ = false, pinWall_ = false;
+    int pane_ = Glass::kMain;          // selected tab
+    Sheet sheet_ = Sheet::None;
+    int labTab_ = 0;                   // Extensions, Low precision
+    int infoTab_ = 0;                  // Features, Badges, This machine, About
+    bool uiHidden_ = false;
+    bool noWall_ = false;              // --nowall: don't show the pinned feature wall this run
+    int uiTabArg_ = -1;                // --uitab=
+    bool statsArg_ = false, wallArg_ = false;   // --statscard, --pinwall
+    bool pickerArg_ = false;           // --picker: open the subject picker (screenshots)
+    float restoreHintT_ = 0;           // seconds the "show UI" hint stays after the mouse moved
+    float hudW_ = 0;                   // measured width of the HUD strip
     int appliedThreads_ = -1, appliedPin_ = -1;
     int coreSel_ = 0, appliedCoreSel_ = -1;   // 0 all cores, 1 big (P) only, 2 small (E) only
     bool smt_ = true, appliedSmt_ = true;      // SMT / Hyper-Threading on or off
@@ -225,11 +264,8 @@ private:
     bool labPending_ = false;
 
     // low-precision lab (tensor-core mma; runs on its own thread, GPU fractal jobs pause meanwhile)
-    bool showPrec_ = false;
-
-    // settings window (persisted in the ini as [SimdShowcase][Settings])
-    bool showSettings_ = false;
-    int settingsTab_ = 0;          // General, Performance, Updates, About
+    // settings (persisted in the ini as [SimdShowcase][Settings])
+    int settingsTab_ = 0;          // General, Performance, Updates
     bool vsync_ = true;
     int fpsCap_ = 0;               // 0 = no cap
     int priority_ = 0;             // Normal, Above normal, High
