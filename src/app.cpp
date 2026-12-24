@@ -279,8 +279,11 @@ void App::DrawVisualizerOverlay()
     if (visSpectrum_) {
         // Winamp-style spectrum: mirrored bars with peak glow along the bottom edge.
         const int n = 64;
-        const float W = std::min(winW_ * 0.6f, 1400.0f), H = winH_ * 0.12f;
-        const float x0 = (winW_ - W) * 0.5f, y0 = winH_ - 18.0f, bw = W / n;
+        // Centred, but moved left (and narrowed if it must) so the HUD strip never sits on top of the bars.
+        const float right = uiHidden_ || hudW_ <= 0 ? winW_ : winW_ - hudW_ - Glass::Em() * 1.6f;
+        const float left = uiHidden_ ? 0.0f : SafeArea().x0;
+        const float W = std::max(64.0f, std::min({ winW_ * 0.6f, 1400.0f, right - left - 18.0f })), H = winH_ * 0.12f;
+        const float x0 = std::min((winW_ - W) * 0.5f, right - W), y0 = winH_ - 18.0f, bw = W / n;
         for (int i = 0; i < n; ++i) {
             const float v = std::clamp(bands_.spectrum[i], 0.0f, 1.0f);
             const float h = 3.0f + H * v;
@@ -366,7 +369,7 @@ void App::ApplyArgs(const wchar_t* cmd)
             { L"performance", Sheet::Settings, 1 }, { L"updates", Sheet::Settings, 2 } };
         for (const auto& e : sheets) if (v == e.name) OpenSheet(e.sheet, e.tab);
     }
-    if (s.find(L"--hideui") != std::wstring::npos) uiHidden_ = true;
+    if (s.find(L"--hideui") != std::wstring::npos) { uiHidden_ = true; restoreHintT_ = 600.0f; }
     if (s.find(L"--picker") != std::wstring::npos) pickerArg_ = true;
     if (s.find(L"--statscard") != std::wstring::npos) statsArg_ = true;
     if (s.find(L"--pinwall") != std::wstring::npos) wallArg_ = true;

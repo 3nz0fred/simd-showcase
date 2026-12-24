@@ -401,8 +401,8 @@ void App::UiPicker()
     const float top = l.m + em * 4.2f;
     ImGui::SetNextWindowPos(ImVec2(l.inspX + em * 0.4f, top));
     ImGui::SetNextWindowSizeConstraints(ImVec2(l.inspW - em * 0.8f, 0), ImVec2(l.inspW - em * 0.8f, winH_ - top - l.m));
-    // Nearly opaque: the list sits on top of the inspector's own text.
-    ImGui::PushStyleColor(ImGuiCol_PopupBg, IM_COL32(24, 25, 31, 250));
+    // Opaque: the list sits on top of the inspector's own text.
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, IM_COL32(24, 25, 31, 255));
     const bool shown = ImGui::BeginPopup("##picker", ImGuiWindowFlags_AlwaysAutoResize);
     ImGui::PopStyleColor();
     if (!shown) return;
@@ -660,6 +660,19 @@ void App::UiHud()
     const float gap = em * 0.8f, row = ImGui::GetCursorPosY();
     ImFont* bold = Glass::GetFonts().bold;
 
+    // A status chip with a click target as tall as the strip.
+    auto chip = [&](const char* text, ImU32 color, const char* tip) {
+        ImGui::SetCursorPosY(row + (d - em * 1.3f) * 0.5f);
+        Glass::Capsule(text, color, true);
+        const ImVec2 a = ImGui::GetItemRectMin(), size = ImGui::GetItemRectSize();
+        ImGui::SetCursorScreenPos(ImVec2(a.x, a.y - (d - size.y) * 0.5f));
+        const bool pressed = ImGui::InvisibleButton(text, ImVec2(size.x, d));
+        Glass::Tip(tip);
+        ImGui::SameLine(0, gap);
+        ImGui::SetCursorPosY(row);
+        return pressed;
+    };
+
     // "Update available" chip: opens Settings > Updates.
     {
         const Updater::Status us = Updater::GetStatus();
@@ -667,22 +680,10 @@ void App::UiHud()
             char t[64];
             std::snprintf(t, sizeof(t), us.state == Updater::State::Ready ? "Restart to update" : "Update %s",
                           us.latest.tag == "latest" ? "available" : us.latest.tag.c_str());
-            ImGui::SetCursorPosY(row + (d - em * 1.3f) * 0.5f);
-            Glass::Capsule(t, Glass::kBlue, true);
-            if (ImGui::IsItemClicked()) OpenSheet(Sheet::Settings, 2);
-            Glass::Tip("A newer build is on GitHub. Click to see what's new and install it.");
-            ImGui::SameLine(0, gap);
-            ImGui::SetCursorPosY(row);
+            if (chip(t, Glass::kBlue, "A newer build is on GitHub. Click to see what's new and install it.")) OpenSheet(Sheet::Settings, 2);
         }
     }
-    if (!gpuFault_.empty()) {
-        ImGui::SetCursorPosY(row + (d - em * 1.3f) * 0.5f);
-        Glass::Capsule("GPU fault", Glass::kRed, true);
-        if (ImGui::IsItemClicked()) statsOpen_ = true;
-        Glass::Tip(gpuFault_.c_str());
-        ImGui::SameLine(0, gap);
-        ImGui::SetCursorPosY(row);
-    }
+    if (!gpuFault_.empty() && chip("GPU fault", Glass::kRed, gpuFault_.c_str())) statsOpen_ = true;
 
     // Two headline numbers for the current subject.
     auto stat = [&](const char* label, const char* value, const char* unit, const char* tip) {
@@ -751,6 +752,7 @@ void App::UiHud()
         statsOpen_ = !statsOpen_;
         ImGui::MarkIniSettingsDirty();
     }
+    hudW_ = ImGui::GetWindowWidth();   // the spectrum bars keep clear of it
     Glass::End();
     ImGui::PopStyleVar(3);
 
