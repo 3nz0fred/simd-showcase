@@ -4,12 +4,15 @@
 // and read back as raw iteration counts. FP32 only (SM4 has no doubles).
 #include "gpu_backend.h"
 #include "shader_cache.h"
+#include "fractal_shader.h"
 
 #include <windows.h>
 #include <d3d10.h>
 #include <d3dcompiler.h>
 #include <dxgi1_6.h>
 #include <cstring>
+#include <map>
+#include <string>
 #include <vector>
 
 #pragma comment(lib, "d3d10.lib")
@@ -21,6 +24,7 @@ const char* kShader10 = R"(
 cbuffer P : register(b0) {
     float cx; float cy; float sc; float pad0;
     int width; int height; int maxIter; int pad1;
+    float jx; float jy; float2 pad2;
 };
 
 float4 VSMain(uint id : SV_VertexID) : SV_Position {
@@ -48,7 +52,20 @@ uint PSMain(float4 pos : SV_Position) : SV_Target {
 struct Consts {
     float cx, cy, sc, pad0;
     int width, height, maxIter, pad1;
+    float jx, jy, pad2[2];
 };
+
+std::string VariantShader(const FractalVariant& v)
+{
+    return std::string("#define TOF(x) ((float)(x))\n#define TOU(x) ((uint)(x))\n"
+                       "cbuffer P : register(b0) { float cx; float cy; float sc; float pad0; int width; int height; int maxIterI; int pad1;"
+                       " float jx; float jy; float2 pad2; };\n"
+                       "uint PSMain(float4 pos : SV_Position) : SV_Target {\n"
+                       "float x = floor(pos.x), y = floor(pos.y);\n"
+                       "float px = cx + (x - width * 0.5) * sc, py = cy - (y - height * 0.5) * sc;\n"
+                       "uint maxIter = (uint)maxIterI;\n") +
+           FractalLoopSrc(v.formula, v.smooth != 0, "float") + "return v;\n}\n";
+}
 
 template <class T> void Rel(T*& p) { if (p) { p->Release(); p = nullptr; } }
 
@@ -62,6 +79,7 @@ public:
             ctx_->Flush();
         }
         ReleaseTargets();
+        for (auto& [key, ps] : variants_) Rel(ps);
         Rel(qDisjoint_); Rel(qStart_); Rel(qEnd_);
         Rel(cb_); Rel(rs_); Rel(ps_); Rel(vs_);
         Rel(ctx_);
@@ -75,10 +93,33 @@ public:
 
     bool Begin(double cx, double cy, double scale, int w, int h, int maxIter, bool fp64) override
     {
-        if (!ok_ || busy_ || fp64 || w <= 0 || h <= 0) return false;
+        if (fp64) return false;
+        return Submit(ps_, {}, cx, cy, scale, w, h, maxIter);
+    }
+
+    bool BeginVariant(const FractalVariant& v, double cx, double cy, double scale, int w, int h, int maxIter, GpuPrecision p) override
+    {
+        if (p != GpuPrecision::FP32 || !ok_) return false;
+        if (IsPlain(v)) return Submit(ps_, {}, cx, cy, scale, w, h, maxIter);
+        ID3D10PixelShader*& ps = variants_[FractalVariantKey(v, false)];
+        if (!ps) {
+            const std::string src = VariantShader(v);
+            ID3DBlob* code = Compile("PSMain", "ps_4_0", src.c_str());
+            if (!code) return false;
+            ctx_->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), &ps);
+            code->Release();
+            if (!ps) return Fail("CreatePixelShader (variant)");
+        }
+        return Submit(ps, v, cx, cy, scale, w, h, maxIter);
+    }
+
+    bool Submit(ID3D10PixelShader* ps, const FractalVariant& v, double cx, double cy, double scale, int w, int h, int maxIter)
+    {
+        if (!ok_ || busy_ || w <= 0 || h <= 0) return false;
         if (!EnsureTargets(w, h)) return false;
 
         Consts c = {};
+        c.jx = (float)v.jx; c.jy = (float)v.jy;
         c.cx = (float)cx; c.cy = (float)cy; c.sc = (float)scale;
         c.width = w; c.height = h; c.maxIter = maxIter;
         ctx_->UpdateSubresource(cb_, 0, nullptr, &c, 0, 0);
@@ -90,7 +131,7 @@ public:
         ctx_->IASetInputLayout(nullptr);
         ctx_->IASetPrimitiveTopology(D3D10_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         ctx_->VSSetShader(vs_);
-        ctx_->PSSetShader(ps_);
+        ctx_->PSSetShader(ps);
         ctx_->PSSetConstantBuffers(0, 1, &cb_);
 
         qDisjoint_->Begin();
@@ -214,10 +255,10 @@ private:
         return true;
     }
 
-    ID3DBlob* Compile(const char* entry, const char* profile)
+    ID3DBlob* Compile(const char* entry, const char* profile, const char* source = kShader10)
     {
         ID3DBlob* code = nullptr; ID3DBlob* err = nullptr;
-        if (FAILED(ShaderCache::CompileHlsl(kShader10, std::strlen(kShader10), "mandel10.hlsl", entry, profile,
+        if (FAILED(ShaderCache::CompileHlsl(source, std::strlen(source), "mandel10.hlsl", entry, profile,
                               D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_IEEE_STRICTNESS, &code, &err))) {
             if (err) { error_ = (const char*)err->GetBufferPointer(); OutputDebugStringA(error_.c_str()); err->Release(); }
             return nullptr;
@@ -253,6 +294,7 @@ private:
     ID3D10Device* ctx_ = nullptr;
     ID3D10VertexShader* vs_ = nullptr;
     ID3D10PixelShader* ps_ = nullptr;
+    std::map<int, ID3D10PixelShader*> variants_;   // compiled on first use
     ID3D10Buffer* cb_ = nullptr;
     ID3D10RasterizerState* rs_ = nullptr;
     ID3D10Texture2D* target_ = nullptr;

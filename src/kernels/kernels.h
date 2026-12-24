@@ -15,6 +15,38 @@ struct FractalParams {
 // z = 0 with c from the pixel.
 enum FractalFormula { kMandelbrot, kJulia, kBurningShip, kTricorn, kMultibrot3, kMultibrot4, kFormulaCount };
 
+// A fractal other than the plain escape-time Mandelbrot the KernelFn loops compute. These run through
+// separate kernels so the benchmarked loops are untouched.
+struct FractalVariant {
+    int formula;        // FractalFormula
+    int smooth;         // 1: bailout 256 and a smooth fraction in the high 16 bits of each result
+    double jx, jy;      // Julia constant
+};
+inline bool IsPlain(const FractalVariant& v) { return v.formula == kMandelbrot && !v.smooth; }
+
+// Like KernelFn but with 32-bit results: count | (fraction * 65535) << 16.
+using KernelExFn = void (*)(const FractalParams& p, const FractalVariant& v, int x0, int y0, int w, int h, uint32_t* out);
+
+void kernel_scalar_ex  (const FractalParams&, const FractalVariant&, int, int, int, int, uint32_t*);
+void kernel_mmx_ex     (const FractalParams&, const FractalVariant&, int, int, int, int, uint32_t*);   // Julia only
+void kernel_3dnow_ex   (const FractalParams&, const FractalVariant&, int, int, int, int, uint32_t*);   // Julia only
+void kernel_3dnow_logic_check_ex(const FractalParams&, const FractalVariant&, int, int, int, int, uint32_t*);
+void kernel_sse_ex     (const FractalParams&, const FractalVariant&, int, int, int, int, uint32_t*);
+void kernel_sse2_ex    (const FractalParams&, const FractalVariant&, int, int, int, int, uint32_t*);
+void kernel_sse3_ex    (const FractalParams&, const FractalVariant&, int, int, int, int, uint32_t*);
+void kernel_sse41_ex   (const FractalParams&, const FractalVariant&, int, int, int, int, uint32_t*);
+void kernel_avx_ex     (const FractalParams&, const FractalVariant&, int, int, int, int, uint32_t*);
+void kernel_fma4_ex    (const FractalParams&, const FractalVariant&, int, int, int, int, uint32_t*);
+void kernel_avx2_ex    (const FractalParams&, const FractalVariant&, int, int, int, int, uint32_t*);
+void kernel_avx512vl_ex(const FractalParams&, const FractalVariant&, int, int, int, int, uint32_t*);
+void kernel_avx512_ex  (const FractalParams&, const FractalVariant&, int, int, int, int, uint32_t*);
+void kernel_avx10_1_ex (const FractalParams&, const FractalVariant&, int, int, int, int, uint32_t*);
+void kernel_avx10_2_ex (const FractalParams&, const FractalVariant&, int, int, int, int, uint32_t*);
+
+// Packs a smooth result from the |z|^2 an escaped lane stopped at. Defined in the baseline-ISA
+// translation unit so no kernel needs its own copy of log().
+uint32_t fractal_pack_smooth(uint32_t count, double mag2, int formula);
+
 // Computes iteration counts for the rectangle [x0, x0+w) x [y0, y0+h) into
 // `iters`, which is the full image (row stride = params.width).
 using KernelFn = void (*)(const FractalParams& p, int x0, int y0, int w, int h, uint16_t* iters);

@@ -7,11 +7,13 @@
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <vector>
 
 #include "demos/demo_ui.h"
 #include "glass_ui.h"
 #include "imgui.h"
 #include "imgui_internal.h"
+#include "tiers.h"
 
 namespace {
 
@@ -40,6 +42,77 @@ std::string Squash(const char* s)
     for (; *s; ++s)
         if (std::isalnum((unsigned char)*s)) r += (char)std::tolower((unsigned char)*s);
     return r;
+}
+
+const char* const kFormulaName[kFormulaCount] = { "Mandelbrot", "Julia", "Burning Ship", "Tricorn", "Multibrot 3", "Multibrot 4" };
+const char* const kFormulaText[kFormulaCount] = {
+    "z = z^2 + c, where c is the pixel.", "z = z^2 + c from z = pixel, with one constant c for the whole picture.",
+    "z = (|Re z| + i |Im z|)^2 + c. Drawn with the imaginary axis down, as is usual.", "z = conj(z)^2 + c.",
+    "z = z^3 + c.", "z = z^4 + c." };
+
+// Centre and the extent that has to be visible.
+struct Home { double cx, cy, w, h; };
+const Home kHome[kFormulaCount] = {
+    { -0.743643887037151, 0.131825904205330, 3.5, 0 },   // the bench's own start: Auto zoom dives from here
+    { 0.0, 0.0, 3.4, 2.4 }, { -0.45, 0.5, 3.3, 2.3 }, { -0.3, 0.0, 3.8, 3.6 }, { 0.0, 0.0, 3.0, 2.8 }, { -0.15, 0.0, 3.0, 2.5 } };
+
+// A small Mandelbrot set to pick the Julia constant on: c inside it gives a connected set.
+bool JuliaPad(double* jx, double* jy)
+{
+    constexpr int W = 84, H = 64;
+    constexpr double x0 = -2.05, x1 = 0.75, y1 = 1.2, y0 = -1.2;
+    static std::vector<uint16_t> counts;
+    if (counts.empty()) {
+        counts.resize(W * H);
+        FractalParams p{};
+        p.width = W; p.height = H; p.scale = (x1 - x0) / W; p.cx = (x0 + x1) * 0.5; p.cy = 0; p.maxIter = 64; p.unroll = 1;
+        kernel_scalar(p, 0, 0, W, H, counts.data());
+    }
+    const float width = ImGui::GetContentRegionAvail().x;
+    const float height = width * (float)((y1 - y0) / (x1 - x0));
+    const ImVec2 at = ImGui::GetCursorScreenPos();
+    ImGui::InvisibleButton("juliapad", ImVec2(width, height));
+    bool changed = false;
+    if (ImGui::IsItemActive()) {
+        const ImVec2 m = ImGui::GetIO().MousePos;
+        const double u = std::clamp((m.x - at.x) / width, 0.0f, 1.0f), v = std::clamp((m.y - at.y) / height, 0.0f, 1.0f);
+        const double nx = x0 + u * (x1 - x0), ny = y1 - v * (y1 - y0);
+        changed = nx != *jx || ny != *jy;
+        *jx = nx; *jy = ny;
+    }
+    Glass::Tip("Drag to choose the constant c. Inside the dark shape the Julia set is connected; outside it breaks into dust.");
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float cw = width / W, ch = height / H;
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W;) {
+            auto shade = [&](int i) { const int n = counts[(size_t)y * W + i]; return n >= 64 ? -1 : std::min(n, 12); };
+            const int s = shade(x);
+            int e = x + 1;
+            while (e < W && shade(e) == s) ++e;
+            const ImU32 col = s < 0 ? IM_COL32(8, 8, 14, 255) : IM_COL32(30 + s * 7, 40 + s * 10, 80 + s * 14, 255);
+            dl->AddRectFilled(ImVec2(at.x + x * cw, at.y + y * ch), ImVec2(at.x + e * cw, at.y + (y + 1) * ch), col);
+            x = e;
+        }
+    const ImVec2 c(at.x + (float)((*jx - x0) / (x1 - x0)) * width, at.y + (float)((y1 - *jy) / (y1 - y0)) * height);
+    if (c.x >= at.x && c.x <= at.x + width && c.y >= at.y && c.y <= at.y + height) {
+        dl->AddLine(ImVec2(c.x, at.y), ImVec2(c.x, at.y + height), IM_COL32(255, 255, 255, 60));
+        dl->AddLine(ImVec2(at.x, c.y), ImVec2(at.x + width, c.y), IM_COL32(255, 255, 255, 60));
+        dl->AddCircle(c, Glass::Em() * 0.3f, IM_COL32_WHITE, 16, 2.0f);
+    }
+    return changed;
+}
+
+// Buttons for the six formulas, three per row.
+int FormulaPicker(int current)
+{
+    int picked = -1;
+    const float gap = Glass::Em() * 0.35f, w = (ImGui::GetContentRegionAvail().x - gap * 2) / 3;
+    for (int i = 0; i < kFormulaCount; ++i) {
+        if (i % 3) ImGui::SameLine(0, gap);
+        if (Glass::Button(kFormulaName[i], i == current, w)) picked = i;
+        Glass::Tip(kFormulaText[i]);
+    }
+    return picked;
 }
 
 // Settings live in the ini as [SimdShowcaseFractal][Options].
@@ -117,13 +190,59 @@ void App::InitFractalOptions()
     ImGui::AddSettingsHandler(&h);
 }
 
+void App::ResetFractalView()
+{
+    const Home& h = kHome[std::clamp(fx_.formula, 0, kFormulaCount - 1)];
+    const double aspect = winW_ > 0 && winH_ > 0 ? (double)winH_ / winW_ : 9.0 / 16.0;
+    cx_ = h.cx; cy_ = h.cy;
+    span_ = std::min(8.0, std::max(h.w, h.h / aspect));
+}
+
+void App::SetFractalFormula(int formula)
+{
+    if (formula == fx_.formula) return;
+    fx_.formula = formula;
+    autoZoom_ = false;
+    ResetFractalView();
+    ImGui::MarkIniSettingsDirty();
+}
+
+// Right button: on the Mandelbrot set, show the Julia set of the point under the cursor; on a Julia
+// set, drag to change its constant. (Called only when the mouse is not over a panel.)
+void App::FractalMouse()
+{
+    const ImGuiIO& io = ImGui::GetIO();
+    if (fx_.formula == kMandelbrot && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+        const double aspect = (double)winH_ / winW_;
+        fx_.jx = std::clamp(cx_ + (io.MousePos.x / winW_ - 0.5) * span_, -2.0, 2.0);
+        fx_.jy = std::clamp(cy_ - (io.MousePos.y / winH_ - 0.5) * span_ * aspect, -2.0, 2.0);
+        SetFractalFormula(kJulia);
+    } else if (fx_.formula == kJulia && ImGui::IsMouseDragging(ImGuiMouseButton_Right) &&
+               (io.MouseDelta.x != 0 || io.MouseDelta.y != 0)) {
+        fx_.jx = std::clamp(fx_.jx + io.MouseDelta.x / winW_ * 0.8, -2.0, 2.0);
+        fx_.jy = std::clamp(fx_.jy - io.MouseDelta.y / winW_ * 0.8, -2.0, 2.0);
+        ImGui::MarkIniSettingsDirty();
+    }
+}
+
 // Called once a frame after the ini has loaded, so command-line switches win over saved settings.
 void App::UpdateFractalOptions(float dt)
 {
-    if (!fxArgs_.empty()) {
+    if (!fxArgs_.empty()) {   // the whole command line, so never empty until consumed
         const std::wstring cmd = std::move(fxArgs_);
         fxArgs_.clear();
         FractalLook& l = fx_.look;
+        if (const std::string v = Arg(cmd, L"--formula="); !v.empty()) {
+            if (std::isdigit((unsigned char)v[0])) fx_.formula = std::clamp(std::atoi(v.c_str()), 0, kFormulaCount - 1);
+            else
+                for (int i = 0; i < kFormulaCount; ++i)
+                    if (Squash(kFormulaName[i]).find(Squash(v.c_str())) != std::string::npos) fx_.formula = i;
+        }
+        if (const std::string v = Arg(cmd, L"--julia="); !v.empty()) {
+            double x, y;
+            if (sscanf_s(v.c_str(), "%lf,%lf", &x, &y) == 2) { fx_.jx = std::clamp(x, -2.0, 2.0); fx_.jy = std::clamp(y, -2.0, 2.0); }
+        }
+        if (fx_.formula != kMandelbrot) { autoZoom_ = false; ResetFractalView(); }   // also for a formula saved in the ini
         if (const std::string v = Arg(cmd, L"--palette="); !v.empty()) {
             if (std::isdigit((unsigned char)v[0])) l.palette = std::clamp(std::atoi(v.c_str()), 0, kFractalPalettes - 1);
             else
@@ -153,7 +272,33 @@ void App::UiFractalOptions(int pane)
 {
     FractalLook& l = fx_.look;
     bool dirty = false;
-    if (pane != 2) return;
+
+    if (pane == 0 || pane == 1) {
+        Glass::Section("FORMULA");
+        if (const int f = FormulaPicker(fx_.formula); f >= 0) SetFractalFormula(f);
+    }
+    if (pane == 1) {
+        if (fx_.formula == kJulia) {
+            dirty |= JuliaPad(&fx_.jx, &fx_.jy);
+            Glass::Secondary("c = %+.4f %+.4fi  (right-drag the picture to fine-tune)", fx_.jx, fx_.jy);
+        } else if (fx_.formula == kMandelbrot) {
+            Glass::Secondary("Right-click a point to see its Julia set.");
+        }
+    }
+    if (pane == 3) {   // which tiers can do what is chosen, and what happens otherwise
+        const Tier active = ActiveTier();
+        ImGui::PushTextWrapPos(0);
+        if (!autoTier_ && TierSupported(manualTier_, cpu_, caps_)) {
+            if (const char* why = TierFormulaReason(manualTier_, fx_.formula))
+                Glass::Secondary("%s cannot draw %s: %s. Showing %s instead.", GetTier(manualTier_).name, kFormulaName[fx_.formula], why, GetTier(active).name);
+        } else if (fx_.formula != kMandelbrot && fx_.formula != kJulia)
+            Glass::Secondary("Auto skips MMX and 3DNow!: their hand-written MASM loops only implement z^2 + c.");
+        if (l.smooth)
+            if (const char* why = TierSmoothReason(active)) Glass::Secondary("No smooth colouring on %s: %s.", GetTier(active).name, why);
+        ImGui::PopTextWrapPos();
+        return;
+    }
+    if (pane != 2) { if (dirty) ImGui::MarkIniSettingsDirty(); return; }
 
     Glass::Section("COLOUR");
     dirty |= PaletteSwatches(&l.palette, l.reverse);
@@ -165,6 +310,8 @@ void App::UiFractalOptions(int pane)
     dirty |= Glass::ToggleRow("Reverse palette", &l.reverse, true);
     dirty |= Glass::ToggleRow("Palette cycling", &l.cycle, true, "Rotates the colours over time. Stops while paused.");
     if (l.cycle) dirty |= Glass::SliderFloat("Cycling speed", &l.cycleSpeed, 0.01f, 2.0f, "%.2f /s", true);
+    dirty |= Glass::ToggleRow("Smooth colouring", &l.smooth, true,
+                              "Blends between iteration bands using how far each point overshot. Not on MMX, 3DNow! or the low-precision CUDA formats.");
     dirty |= Glass::ToggleRow("Histogram equalisation", &l.histogram, true,
                               "Colours pixels by rank rather than iteration count, so every part of the palette covers the same area. Works on every tier.");
     dirty |= Glass::ToggleRow("2x2 supersampling", &l.supersample, true,

@@ -20,6 +20,12 @@ struct VSse {
     static Real fma(Real a, Real b, Real c) { return _mm_add_ps(_mm_mul_ps(a, b), c); }
     static Mask le(Real a, Real b) { return _mm_cmple_ps(a, b); }
     static bool any(Mask m) { return _mm_movemask_ps(m) != 0; }
+    static Real sel(Mask m, Real a, Real b) { return _mm_or_ps(_mm_and_ps(m, a), _mm_andnot_ps(m, b)); }
+    static Real abs(Real a) { return _mm_andnot_ps(_mm_set1_ps(-0.0f), a); }
+    static void storeReal(Real a, double* out) {
+        alignas(16) float f[4]; _mm_store_ps(f, a);
+        for (int k = 0; k < 4; ++k) out[k] = f[k];
+    }
     static Count czero() { return _mm_setzero_ps(); }
     static Count inc(Count c, Mask m) { return _mm_add_ps(c, _mm_and_ps(m, _mm_set1_ps(1.0f))); }
     static void store(Count c, uint16_t* out) {
@@ -32,4 +38,9 @@ struct VSse {
 void kernel_sse(const FractalParams& p, int x0, int y0, int w, int h, uint16_t* it)
 {
     mandel_dispatch<VSse>(p, x0, y0, w, h, it);
+}
+
+void kernel_sse_ex(const FractalParams& p, const FractalVariant& v, int x0, int y0, int w, int h, uint32_t* out)
+{
+    fractal_dispatch<VSse>(p, v, x0, y0, w, h, out);
 }

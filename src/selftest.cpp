@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cmath>
+#include <functional>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -16,6 +18,7 @@
 #include "cpu_features.h"
 #include "ext_lab.h"
 #include "gpu_backend.h"
+#include "gpu_fractal.h"
 #include "tensor_lab.h"
 #include "startup.h"
 #include "tiers.h"
@@ -27,6 +30,247 @@ static void Out(const char* fmt, ...)
 {
     va_list a; va_start(a, fmt); std::vprintf(fmt, a); va_end(a);
     if (g_log) { va_start(a, fmt); std::vfprintf(g_log, fmt, a); va_end(a); }
+}
+
+// ---- Other formulas, Julia and smooth colouring ----
+static const char* const kFormulaTag[kFormulaCount] = { "Mandel", "Julia", "Ship", "Tricorn", "Multi3", "Multi4" };
+
+static FractalParams VariantView(int formula)
+{
+    FractalParams p{};
+    p.width = 320; p.height = 180; p.maxIter = 256; p.unroll = 1;
+    p.cx = formula == kBurningShip ? -0.4 : (formula == kMandelbrot ? -0.65 : 0.0);
+    p.cy = formula == kBurningShip ? 0.5 : 0.0;
+    p.scale = 3.4 / p.width;
+    return p;
+}
+
+// An independent statement of each formula, so the scalar kernel has something to be checked against.
+static uint32_t ReferenceCount(int formula, double px, double py, double jx, double jy, int maxIter)
+{
+    double zr = formula == kJulia ? px : 0, zi = formula == kJulia ? py : 0;
+    const double cr = formula == kJulia ? jx : px, ci = formula == kJulia ? jy : py;
+    int n = 0;
+    for (; n < maxIter && zr * zr + zi * zi <= 4.0; ++n) {
+        double r = zr, i = zi;
+        if (formula == kBurningShip) { r = fabs(zr); i = -fabs(zi); }
+        if (formula == kTricorn) i = -zi;
+        const int power = formula == kMultibrot3 ? 3 : (formula == kMultibrot4 ? 4 : 2);
+        double a = r, b = i;
+        for (int k = 1; k < power; ++k) { const double t = a * r - b * i; b = a * i + b * r; a = t; }
+        zr = a + cr; zi = b + ci;
+    }
+    return (uint32_t)n;
+}
+
+struct VariantDiff { double countPct, valuePct; };   // pixels with a different count / a smooth value off by > 0.05
+static VariantDiff Compare(const uint32_t* got, const std::vector<uint32_t>& ref, int maxIter)
+{
+    size_t count = 0, value = 0, same = 0;
+    for (size_t k = 0; k < ref.size(); ++k) {
+        if ((got[k] & 0xFFFF) != (ref[k] & 0xFFFF)) { ++count; continue; }
+        if ((int)(ref[k] & 0xFFFF) >= maxIter) continue;
+        ++same;
+        if (fabs((double)(got[k] >> 16) - (double)(ref[k] >> 16)) > 0.05 * 65535) ++value;
+    }
+    return { 100.0 * count / ref.size(), same ? 100.0 * value / same : 0.0 };
+}
+
+static std::vector<uint32_t> RenderEx(KernelExFn fn, const FractalParams& p, const FractalVariant& v)
+{
+    std::vector<uint32_t> out((size_t)p.width * p.height, 0xFFFFFFFFu);
+    for (int y = 0; y < p.height; y += 37)
+        for (int x = 0; x < p.width; x += 61)
+            fn(p, v, x, y, std::min(61, p.width - x), std::min(37, p.height - y), out.data());
+    return out;
+}
+
+static bool Collect(ComputeBackend& be, const uint32_t*& counts)
+{
+    double ms = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    counts = nullptr;
+    while (!be.Poll(ms, counts)) {
+        if (!be.Busy() || std::chrono::steady_clock::now() - t0 > std::chrono::seconds(20)) return false;
+        Sleep(1);
+    }
+    return counts != nullptr;
+}
+
+static int TestVariants(const CpuFeatures& cpu, const std::function<bool(const char*)>& wanted, bool all)
+{
+    int failures = 0;
+    std::vector<uint32_t> ref[kFormulaCount][2], refF[kFormulaCount][2];
+    Out("\nFractal formulas and smooth colouring (%% of pixels whose count differs from scalar)\n");
+    for (int f = 0; f < kFormulaCount; ++f)
+        for (int s = 0; s < 2; ++s) {
+            const FractalParams p = VariantView(f);
+            const FractalVariant v{ f, s, -0.8, 0.156 };
+            ref[f][s] = RenderEx(kernel_scalar_ex, p, v);
+            refF[f][s] = RenderEx(kernel_sse_ex, p, v);
+        }
+    // The scalar kernel against the independent statement of each formula.
+    Out("%-11s", "reference");
+    for (int f = 0; f < kFormulaCount; ++f) {
+        const FractalParams p = VariantView(f);
+        size_t diff = 0, inside = 0, smoothMismatch = 0;
+        for (int y = 0; y < p.height; ++y)
+            for (int x = 0; x < p.width; ++x) {
+                const size_t k = (size_t)y * p.width + x;
+                const uint32_t n = ReferenceCount(f, p.cx + (x - p.width * 0.5) * p.scale, p.cy - (y - p.height * 0.5) * p.scale,
+                                                  -0.8, 0.156, p.maxIter);
+                if (n != ref[f][0][k]) ++diff;
+                if (n >= (uint32_t)p.maxIter) ++inside;
+                // With the larger smooth bailout the count can only go up, by a few steps.
+                const int up = (int)(ref[f][1][k] & 0xFFFF) - (int)ref[f][0][k];
+                if (up < 0 || (up > 6 && ref[f][0][k] < 64)) ++smoothMismatch;
+            }
+        const double pct = 100.0 * diff / ref[f][0].size();
+        const bool ok = pct <= 0.5 && inside > 0 && inside < ref[f][0].size() && smoothMismatch * 100 < ref[f][0].size();
+        if (!ok) ++failures;
+        Out("  %s %.3f%s", kFormulaTag[f], pct, ok ? "" : " FAIL");
+    }
+    Out("\n");
+
+    // CPU tiers: every formula, plain and smooth, every unroll factor.
+    for (int i = 0; i < kTierCount && all; ++i) {
+        const Tier t = (Tier)i;
+        const TierInfo& ti = GetTier(t);
+        KernelExFn fn = TierKernelEx(t);
+        if (!fn) continue;
+        const bool standIn = t == Tier::AMD3DNow;
+        if (!standIn && !TierSupported(t, cpu, GpuCaps{})) { Out("%-11s  skipped (not supported on this CPU: compiled, not run)\n", ti.name); continue; }
+        if (standIn) fn = kernel_3dnow_logic_check_ex;
+        const bool fp32 = t == Tier::SSE || standIn;
+        Out("%-11s", standIn ? "3DNow!(SSE)" : ti.name);
+        for (int f = 0; f < kFormulaCount; ++f) {
+            if (TierFormulaReason(t, f)) continue;
+            for (int s = 0; s < 2; ++s) {
+                if (s && TierSmoothReason(t)) continue;
+                if (f == kMandelbrot && !s && (t == Tier::MMX || standIn)) continue;   // their ex path is Julia only
+                double worstCount = 0, worstValue = 0;
+                for (int u : { 1, 2, 4 }) {
+                    FractalParams p = VariantView(f);
+                    p.unroll = u;
+                    const auto out = RenderEx(fn, p, { f, s, -0.8, 0.156 });
+                    const VariantDiff d = Compare(out.data(), fp32 ? refF[f][s] : ref[f][s], p.maxIter);
+                    worstCount = std::max(worstCount, d.countPct);
+                    worstValue = std::max(worstValue, d.valuePct);
+                }
+                const double allowed = t == Tier::MMX ? 50.0 : 1.0;
+                const bool ok = worstCount <= allowed && worstValue <= 1.0;
+                if (!ok) ++failures;
+                Out("  %s%s %.3f%s", kFormulaTag[f], s ? "~" : "", worstCount, ok ? "" : " FAIL");
+                if (!ok) Out(" (smooth %.2f)", worstValue);
+            }
+        }
+        Out("\n");
+    }
+
+    // GPU backends.
+    struct { const char* name; ComputeBackend* (*make)(); Tier f32, f64; } backends[] = {
+        { "D3D9", CreateD3D9Backend, Tier::D3D9FP32, Tier::D3D9FP32 }, { "D3D10", CreateD3D10Backend, Tier::D3D10FP32, Tier::D3D10FP32 },
+        { "D3D12", CreateD3D12Backend, Tier::D3D12FP32, Tier::D3D12FP64 }, { "OpenGL", CreateOpenGLBackend, Tier::OpenGLFP32, Tier::OpenGLFP64 },
+        { "OpenCL", CreateOpenCLBackend, Tier::OpenCLFP32, Tier::OpenCLFP64 }, { "Vulkan", CreateVulkanBackend, Tier::VulkanFP32, Tier::VulkanFP64 },
+        { "CUDA", CreateCudaBackend, Tier::CudaFP32, Tier::CudaFP64 }, { "HIP", CreateHipBackend, Tier::HipFP32, Tier::HipFP64 } };
+    for (auto& b : backends) {
+        if (!wanted(b.name)) continue;
+        std::unique_ptr<ComputeBackend> be(b.make());
+        if (!be->Ok()) { Out("%-11s  skipped (%s)\n", b.name, be->Error().c_str()); continue; }
+        for (bool fp64 : { false, true }) {
+            if (fp64 && !be->SupportsFp64()) continue;
+            Out("%-6s %s", b.name, fp64 ? "FP64" : "FP32");
+            for (int f = 0; f < kFormulaCount; ++f)
+                for (int s = 0; s < 2; ++s) {
+                    if (f == kMandelbrot && !s) continue;   // the plain kernels are tested above
+                    const FractalParams p = VariantView(f);
+                    const uint32_t* counts = nullptr;
+                    if (!be->BeginVariant({ f, s, -0.8, 0.156 }, p.cx, p.cy, p.scale, p.width, p.height, p.maxIter,
+                                          fp64 ? GpuPrecision::FP64 : GpuPrecision::FP32) || !Collect(*be, counts)) {
+                        Out("  %s%s FAIL (%s)", kFormulaTag[f], s ? "~" : "", be->Error().substr(0, 600).c_str());
+                        ++failures;
+                        continue;
+                    }
+                    const VariantDiff d = Compare(counts, fp64 ? ref[f][s] : refF[f][s], p.maxIter);
+                    const bool ok = d.countPct <= (fp64 ? 1.0 : 10.0) && d.valuePct <= (fp64 ? 1.0 : 5.0);
+                    if (!ok) ++failures;
+                    Out("  %s%s %.3f%s", kFormulaTag[f], s ? "~" : "", d.countPct, ok ? "" : " FAIL");
+                    if (!ok) Out(" (smooth %.2f)", d.valuePct);
+                }
+            Out("\n");
+        }
+        // Low-precision formats: counts only; check each formula runs and stays recognisable.
+        static const char* kPrecNames[] = { "FP64", "FP32", "FP16", "BF16", "FP8", "FP6", "FP4" };
+        for (int pi = 2; pi < kGpuPrecisionCount; ++pi) {
+            if (!be->SupportsPrecision((GpuPrecision)pi)) continue;
+            Out("%-6s %-4s", b.name, kPrecNames[pi]);
+            for (int f = 1; f < kFormulaCount; ++f) {
+                const FractalParams p = VariantView(f);
+                const uint32_t* counts = nullptr;
+                if (!be->BeginVariant({ f, 0, -0.8, 0.156 }, p.cx, p.cy, p.scale, p.width, p.height, p.maxIter, (GpuPrecision)pi) ||
+                    !Collect(*be, counts)) {
+                    Out("  %s FAIL (%s)", kFormulaTag[f], be->Error().substr(0, 600).c_str());
+                    ++failures;
+                    continue;
+                }
+                size_t inside = 0, refInside = 0, unwritten = 0;
+                for (size_t k = 0; k < refF[f][0].size(); ++k) {
+                    if (counts[k] == 0xFFFFFFFFu) ++unwritten;
+                    else if (counts[k] >= (uint32_t)p.maxIter) ++inside;
+                    if (refF[f][0][k] >= (uint32_t)p.maxIter) ++refInside;
+                }
+                const double pct = Compare(counts, refF[f][0], p.maxIter).countPct;
+                const double ratio = refInside ? (double)inside / refInside : 0.0;
+                // The area of a thin Julia set, and of anything in FP8/6/4, moves a lot with rounding; only the
+                // 16-bit formats are held to the reference's set area.
+                const bool ok = unwritten == 0 && pct < 90.0 && inside < refF[f][0].size() &&
+                                (pi > 3 || f == kJulia || (ratio > 0.5 && ratio < 2.0));
+                if (!ok) ++failures;
+                Out("  %s %.1f/x%.2f%s", kFormulaTag[f], pct, ratio, ok ? "" : " FAIL");
+            }
+            Out("\n");
+        }
+    }
+
+    // D3D11 has its own renderer (gpu_fractal.cpp). Without the splash it compiles inline.
+    if (wanted("D3D11")) {
+        ID3D11Device* dev = nullptr;
+        ID3D11DeviceContext* ctx = nullptr;
+        if (SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &dev, nullptr, &ctx))) {
+            {
+                GpuFractal gpu;
+                gpu.Init(dev, ctx);
+                for (bool fp64 : { false, true }) {
+                    if (!gpu.Ok() || (fp64 && !gpu.SupportsDoubles())) continue;
+                    Out("%-6s %s", "D3D11", fp64 ? "FP64" : "FP32");
+                    for (int f = 0; f < kFormulaCount; ++f)
+                        for (int s = 0; s < 2; ++s) {
+                            const FractalParams p = VariantView(f);
+                            const bool plain = f == kMandelbrot && !s;
+                            bool begun = plain ? gpu.Begin(p.cx, p.cy, p.scale, p.width, p.height, p.maxIter, fp64, nullptr)
+                                               : gpu.BeginVariant({ f, s, -0.8, 0.156 }, p.cx, p.cy, p.scale, p.width, p.height, p.maxIter, fp64);
+                            const uint32_t* counts = nullptr;
+                            double ms = 0; uint64_t iters = 0;
+                            ctx->Flush();
+                            const auto t0 = std::chrono::steady_clock::now();
+                            while (begun && !gpu.Poll(ms, iters, counts)) {
+                                if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(20)) break;
+                                Sleep(1);
+                            }
+                            if (!counts) { Out("  %s%s FAIL", kFormulaTag[f], s ? "~" : ""); ++failures; continue; }
+                            const VariantDiff d = Compare(counts, fp64 ? ref[f][s] : refF[f][s], p.maxIter);
+                            const bool ok = d.countPct <= (fp64 ? 1.0 : 10.0) && d.valuePct <= (fp64 ? 1.0 : 5.0);
+                            if (!ok) ++failures;
+                            Out("  %s%s %.3f%s", kFormulaTag[f], s ? "~" : "", d.countPct, ok ? "" : " FAIL");
+                        }
+                    Out("\n");
+                }
+            }
+            ctx->Release();
+            dev->Release();
+        } else Out("%-11s  skipped (no D3D11 device)\n", "D3D11");
+    }
+    return failures;
 }
 
 int RunSelfTest()
@@ -223,6 +467,8 @@ int RunSelfTest()
             lowPrecision(q, refQ, " 641x363");
         }
     }
+
+    failures += TestVariants(cpu, wanted, only.empty());
 
     // Low-Precision Lab (tensor cores): every format the GPU supports must match its CPU reference,
     // including the per-block scales of MXFP4/NVFP4. Unsupported formats are skipped, not failed.

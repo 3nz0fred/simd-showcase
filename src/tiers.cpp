@@ -152,6 +152,42 @@ int TierGpuPrecision(Tier t)
     }
 }
 
+const char* TierFormulaReason(Tier t, int formula)
+{
+    if ((t == Tier::MMX || t == Tier::AMD3DNow) && formula != kMandelbrot && formula != kJulia)
+        return "its hand-written MASM loop only implements z^2 + c (Mandelbrot and Julia)";
+    return nullptr;
+}
+
+const char* TierSmoothReason(Tier t)
+{
+    if (t == Tier::MMX) return "Q3.12 fixed point cannot hold the large bailout smooth colouring needs";
+    if (t == Tier::AMD3DNow) return "its MASM loop returns iteration counts only";
+    if (TierGpuPrecision(t) >= 2 && IsGpuTier(t)) return "the low-precision kernels return counts only: the bailout of 256 does not fit these formats";
+    return nullptr;
+}
+
+KernelExFn TierKernelEx(Tier t)
+{
+    switch (t) {
+    case Tier::Scalar:   return kernel_scalar_ex;
+    case Tier::MMX:      return kernel_mmx_ex;
+    case Tier::AMD3DNow: return kernel_3dnow_ex;
+    case Tier::SSE:      return kernel_sse_ex;
+    case Tier::SSE2:     return kernel_sse2_ex;
+    case Tier::SSE3:     return kernel_sse3_ex;
+    case Tier::SSE41:    return kernel_sse41_ex;
+    case Tier::AVX:      return kernel_avx_ex;
+    case Tier::FMA4:     return kernel_fma4_ex;
+    case Tier::AVX2:     return kernel_avx2_ex;
+    case Tier::AVX512VL: return kernel_avx512vl_ex;
+    case Tier::AVX512:   return kernel_avx512_ex;
+    case Tier::AVX10_1:  return kernel_avx10_1_ex;
+    case Tier::AVX10_2:  return kernel_avx10_2_ex;
+    default:             return nullptr;
+    }
+}
+
 const char* GpuApiName(GpuApi a)
 {
     switch (a) {

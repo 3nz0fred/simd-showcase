@@ -77,3 +77,112 @@ static void mandel_dispatch(const FractalParams& p, int x0, int y0, int w, int h
     default: mandel_run<V, 1>(p, x0, y0, w, h, iters); break;
     }
 }
+
+// ---------------------------------------------------------------------------
+// Other formulas, Julia sets and smooth colouring. A separate loop, so the benchmarked one above
+// keeps exactly the code it had. Escaped lanes are frozen here (V::sel), which both preserves the
+// escaping z for smooth colouring and makes the escape test sticky (needed for Julia sets with |c| > 2).
+// V additionally provides: sel(mask, a, b) -> mask ? a : b, abs(Real), storeReal(Real, double*).
+// ---------------------------------------------------------------------------
+template <class V, int U, int F, bool Smooth>
+static void fractal_run(const FractalParams& p, const FractalVariant& fv, int x0, int y0, int w, int h, uint32_t* out)
+{
+    constexpr int STEP = V::N * U;
+    using Real = typename V::Real;
+    const Real bail = V::set1(Smooth ? 65536.0 : 4.0);
+    const double halfW = p.width * 0.5, halfH = p.height * 0.5;
+    const bool julia = fv.formula == kJulia;
+
+    for (int y = y0; y < y0 + h; ++y) {
+        const Real py = V::set1(p.cy - (y - halfH) * p.scale);
+        uint32_t* row = out + (size_t)y * (size_t)p.width;
+
+        for (int x = x0; x < x0 + w; x += STEP) {
+            Real cr[U], ci[U], zr[U], zi[U];
+            typename V::Count cnt[U];
+            for (int u = 0; u < U; ++u) {
+                const Real px = V::ramp(p.cx + (x + u * V::N - halfW) * p.scale, p.scale);
+                zr[u] = julia ? px : V::set1(0.0);
+                zi[u] = julia ? py : V::set1(0.0);
+                cr[u] = julia ? V::set1(fv.jx) : px;
+                ci[u] = julia ? V::set1(fv.jy) : py;
+                cnt[u] = V::czero();
+            }
+
+            for (int i = 0; i < p.maxIter; ++i) {
+                bool active = false;
+                for (int u = 0; u < U; ++u) {
+                    const Real zr2 = V::mul(zr[u], zr[u]);
+                    const Real zi2 = V::mul(zi[u], zi[u]);
+                    const typename V::Mask m = V::le(V::add(zr2, zi2), bail);
+                    cnt[u] = V::inc(cnt[u], m);
+                    active |= V::any(m);
+                    Real nr, ni;
+                    if constexpr (F == kMultibrot3) {          // z^3
+                        const Real zr23 = V::add(V::add(zr2, zr2), zr2), zi23 = V::add(V::add(zi2, zi2), zi2);
+                        nr = V::fma(zr[u], V::sub(zr2, zi23), cr[u]);
+                        ni = V::fma(zi[u], V::sub(zr23, zi2), ci[u]);
+                    } else if constexpr (F == kMultibrot4) {   // (z^2)^2
+                        const Real a = V::sub(zr2, zi2), b = V::mul(V::add(zr[u], zr[u]), zi[u]);
+                        nr = V::add(V::sub(V::mul(a, a), V::mul(b, b)), cr[u]);
+                        ni = V::fma(V::add(a, a), b, ci[u]);
+                    } else {
+                        nr = V::add(V::sub(zr2, zi2), cr[u]);
+                        if constexpr (F == kBurningShip) {     // drawn with the imaginary axis down, as is usual
+                            const Real t = V::abs(V::mul(zr[u], zi[u]));
+                            ni = V::sub(ci[u], V::add(t, t));
+                        } else if constexpr (F == kTricorn) {  // conj(z)^2
+                            ni = V::sub(ci[u], V::mul(V::add(zr[u], zr[u]), zi[u]));
+                        } else {
+                            ni = V::fma(V::add(zr[u], zr[u]), zi[u], ci[u]);
+                        }
+                    }
+                    zr[u] = V::sel(m, nr, zr[u]);
+                    zi[u] = V::sel(m, ni, zi[u]);
+                }
+                if (!active) break;
+            }
+
+            uint16_t n16[STEP];
+            double mag[STEP];
+            for (int u = 0; u < U; ++u) {
+                V::store(cnt[u], n16 + u * V::N);
+                if constexpr (Smooth) V::storeReal(V::add(V::mul(zr[u], zr[u]), V::mul(zi[u], zi[u])), mag + u * V::N);
+            }
+            const int n = x0 + w - x < STEP ? x0 + w - x : STEP;
+            for (int k = 0; k < n; ++k) {
+                if constexpr (Smooth) row[x + k] = n16[k] >= p.maxIter ? n16[k] : fractal_pack_smooth(n16[k], mag[k], fv.formula);
+                else row[x + k] = n16[k];
+            }
+        }
+    }
+}
+
+template <class V, int F, bool Smooth>
+static void fractal_unroll(const FractalParams& p, const FractalVariant& v, int x0, int y0, int w, int h, uint32_t* out)
+{
+    switch (p.unroll) {
+    case 4:  fractal_run<V, 4, F, Smooth>(p, v, x0, y0, w, h, out); break;
+    case 2:  fractal_run<V, 2, F, Smooth>(p, v, x0, y0, w, h, out); break;
+    default: fractal_run<V, 1, F, Smooth>(p, v, x0, y0, w, h, out); break;
+    }
+}
+
+template <class V, int F>
+static void fractal_smooth(const FractalParams& p, const FractalVariant& v, int x0, int y0, int w, int h, uint32_t* out)
+{
+    if (v.smooth) fractal_unroll<V, F, true>(p, v, x0, y0, w, h, out);
+    else fractal_unroll<V, F, false>(p, v, x0, y0, w, h, out);
+}
+
+template <class V>
+static void fractal_dispatch(const FractalParams& p, const FractalVariant& v, int x0, int y0, int w, int h, uint32_t* out)
+{
+    switch (v.formula) {
+    case kBurningShip: fractal_smooth<V, kBurningShip>(p, v, x0, y0, w, h, out); break;
+    case kTricorn:     fractal_smooth<V, kTricorn>(p, v, x0, y0, w, h, out); break;
+    case kMultibrot3:  fractal_smooth<V, kMultibrot3>(p, v, x0, y0, w, h, out); break;
+    case kMultibrot4:  fractal_smooth<V, kMultibrot4>(p, v, x0, y0, w, h, out); break;
+    default:           fractal_smooth<V, kMandelbrot>(p, v, x0, y0, w, h, out); break;   // Mandelbrot and Julia
+    }
+}

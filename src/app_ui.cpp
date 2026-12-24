@@ -496,6 +496,7 @@ void App::UiControls()
 
     UiFractalOptions(1);
     UiFractalOptions(2);
+    UiFractalOptions(3);
 
     Glass::Section("VIEW");
     Glass::ToggleRow("Auto iterations", &autoIter_, true, "Raises the iteration cap as you zoom in, since deeper views need more iterations to resolve detail.");
@@ -507,8 +508,8 @@ void App::UiControls()
     Glass::SliderFloat("Zoom speed", &zoomSpeed_, 0.05f, 1.5f, "%.2f", false, autoZoom_);
     Glass::Tip("How fast Auto zoom dives. Available when Auto zoom is on.");
     Glass::ToggleRow("Tile heatmap", &showTiles_, true, "Colours each tile by the thread that rendered it, showing how work is shared across cores (T).");
-    if (Glass::Button("Reset view", false, ImGui::GetContentRegionAvail().x)) { cx_ = -0.743643887037151; cy_ = 0.131825904205330; span_ = 3.5; }
-    Glass::Tip("Jump back to the starting view of the Mandelbrot set.");
+    if (Glass::Button("Reset view", false, ImGui::GetContentRegionAvail().x)) ResetFractalView();
+    Glass::Tip("Jump back to the starting view of the current formula.");
     }   // fractal-bench controls
 
     Glass::Section("PANELS");

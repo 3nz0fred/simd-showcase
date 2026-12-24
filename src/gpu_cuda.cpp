@@ -8,6 +8,7 @@
 #include <windows.h>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -391,15 +392,18 @@ void ReplaceAll(std::string& s, const std::string& from, const std::string& to)
     for (size_t p = 0; (p = s.find(from, p)) != std::string::npos; p += to.size()) s.replace(p, from.size(), to);
 }
 
+std::string VariantLowPrecisionBody(const FractalVariant& v, bool packed);   // below
+
 // A way to build one precision's PTX: version/target to try, in order.
 struct PtxTarget { const char* version; const char* target; };
 
-std::string BuildLowPrecisionPtx(GpuPrecision p, const PtxTarget& t)
+std::string BuildLowPrecisionPtx(GpuPrecision p, const PtxTarget& t, const FractalVariant* v = nullptr)
 {
     std::string head = std::string(".version ") + t.version + "\n.target " + t.target + "\n.address_size 64\n";
     if (p == GpuPrecision::FP16 || p == GpuPrecision::BF16) {
         const bool bf = p == GpuPrecision::BF16;
-        std::string body = ExpandMacros(kPackedBody, bf, "");
+        std::string body = v ? VariantLowPrecisionBody(*v, true) : std::string(kPackedBody);
+        body = ExpandMacros(body, bf, "");
         if (bf) {
             ReplaceAll(body, "PACKCOORDS",
                 "cvt.rn.bf16x2.f32 %cr, %f10, %f6;\n    cvt.rn.bf16x2.f32 %ci, %f7, %f7;");
@@ -430,7 +434,185 @@ std::string BuildLowPrecisionPtx(GpuPrecision p, const PtxTarget& t)
     else
         rnd = "    cvt.rn.satfinite.e2m1x2.f32 %q8, %f20, $;\n    cvt.rn.f16x2.e2m1x2 %q32, %q8;\n"
               "    mov.b32 {%qh,%qg}, %q32;\n    cvt.f32.f16 $, %qh;\n";
-    return head + ExpandMacros(kEmuBody, false, rnd);
+    return head + ExpandMacros(v ? VariantLowPrecisionBody(*v, false) : std::string(kEmuBody), false, rnd);
+}
+
+// ---- Other formulas, Julia and smooth colouring. Built as PTX text on first use; the kernels above
+// stay exactly as they are. Parameters are those of mandel_* plus the Julia constant.
+std::string VariantParams(const char* t)
+{
+    const std::string f = std::string("    .param .") + t + " p_";
+    return std::string("    .param .u64 p_out,\n") + f + "cx,\n" + f + "cy,\n" + f + "scale,\n"
+           "    .param .u32 p_width, .param .u32 p_height, .param .u32 p_maxIter,\n" + f + "jx,\n" + f + "jy)\n{\n";
+}
+
+// FP32 / FP64. Results are count | (smooth fraction << 16).
+std::string BuildVariantPtx(const FractalVariant& v, bool fp64)
+{
+    const std::string t = fp64 ? "f64" : "f32";
+    const std::string zero = fp64 ? "0d0000000000000000" : "0f00000000";
+    const std::string half = fp64 ? "0d3FE0000000000000" : "0f3F000000";
+    const std::string bail = v.smooth ? (fp64 ? "0d40F0000000000000" : "0f47800000") : (fp64 ? "0d4010000000000000" : "0f40800000");
+    std::string s = ".version 7.0\n.target sm_52\n.address_size 64\n\n.visible .entry mandel_var(\n" + VariantParams(t.c_str()) +
+        "    .reg .pred  %p<6>;\n    .reg .b32   %r<16>;\n    .reg ." + t + "   %v<32>;\n    .reg .f32   %f<8>;\n    .reg .b64   %rd<4>;\n";
+    auto op = [&](const char* m, const std::string& args) { s += std::string("    ") + m + "." + t + " " + args + ";\n"; };
+    auto rn = [&](const char* m, const std::string& args) { op((std::string(m) + ".rn").c_str(), args); };
+    s += "    ld.param.u64 %rd1, [p_out];\n    cvta.to.global.u64 %rd1, %rd1;\n";
+    op("ld.param", "%v1, [p_cx]"); op("ld.param", "%v2, [p_cy]"); op("ld.param", "%v3, [p_scale]");
+    s += "    ld.param.u32 %r1, [p_width];\n    ld.param.u32 %r2, [p_height];\n    ld.param.u32 %r3, [p_maxIter];\n"
+         "    mov.u32 %r4, %ctaid.x;\n    mov.u32 %r5, %ntid.x;\n    mov.u32 %r6, %tid.x;\n    mad.lo.u32 %r7, %r4, %r5, %r6;\n"
+         "    mov.u32 %r4, %ctaid.y;\n    mov.u32 %r5, %ntid.y;\n    mov.u32 %r6, %tid.y;\n    mad.lo.u32 %r8, %r4, %r5, %r6;\n"
+         "    setp.ge.u32 %p1, %r7, %r1;\n    setp.ge.u32 %p2, %r8, %r2;\n    or.pred %p1, %p1, %p2;\n    @%p1 bra $V_EXIT;\n";
+    s += "    cvt.rn." + t + ".u32 %v4, %r7;\n    cvt.rn." + t + ".u32 %v5, %r1;\n";
+    rn("mul", "%v5, %v5, " + half); rn("sub", "%v4, %v4, %v5"); rn("fma", "%v6, %v4, %v3, %v1");
+    s += "    cvt.rn." + t + ".u32 %v4, %r8;\n    cvt.rn." + t + ".u32 %v5, %r2;\n";
+    rn("mul", "%v5, %v5, " + half); rn("sub", "%v4, %v5, %v4"); rn("fma", "%v7, %v4, %v3, %v2");
+    if (v.formula == kJulia) {
+        op("mov", "%v8, %v6"); op("mov", "%v9, %v7");
+        op("ld.param", "%v20, [p_jx]"); op("ld.param", "%v21, [p_jy]");
+    } else {
+        op("mov", "%v8, " + zero); op("mov", "%v9, " + zero);
+        op("mov", "%v20, %v6"); op("mov", "%v21, %v7");
+    }
+    op("mov", "%v12, " + zero);
+    s += "    mov.u32 %r9, 0;\n$V_LOOP:\n    setp.ge.u32 %p3, %r9, %r3;\n    @%p3 bra $V_DONE;\n";
+    rn("mul", "%v10, %v8, %v8"); rn("mul", "%v11, %v9, %v9"); rn("add", "%v12, %v10, %v11");
+    op("setp.gt", "%p3, %v12, " + bail);
+    s += "    @%p3 bra $V_DONE;\n";
+    switch (v.formula) {
+    case kBurningShip:
+        rn("mul", "%v13, %v8, %v9"); op("abs", "%v13, %v13"); rn("add", "%v13, %v13, %v13"); rn("sub", "%v9, %v21, %v13");
+        rn("sub", "%v14, %v10, %v11"); rn("add", "%v8, %v14, %v20");
+        break;
+    case kTricorn:
+        rn("add", "%v13, %v8, %v8"); rn("mul", "%v13, %v13, %v9"); rn("sub", "%v9, %v21, %v13");
+        rn("sub", "%v14, %v10, %v11"); rn("add", "%v8, %v14, %v20");
+        break;
+    case kMultibrot3:
+        rn("add", "%v13, %v11, %v11"); rn("add", "%v13, %v13, %v11"); rn("sub", "%v13, %v10, %v13");
+        rn("fma", "%v15, %v8, %v13, %v20");
+        rn("add", "%v13, %v10, %v10"); rn("add", "%v13, %v13, %v10"); rn("sub", "%v13, %v13, %v11");
+        rn("fma", "%v9, %v9, %v13, %v21");
+        op("mov", "%v8, %v15");
+        break;
+    case kMultibrot4:
+        rn("sub", "%v13, %v10, %v11");                                  // a
+        rn("add", "%v14, %v8, %v8"); rn("mul", "%v14, %v14, %v9");      // b
+        rn("mul", "%v15, %v13, %v13"); rn("mul", "%v16, %v14, %v14"); rn("sub", "%v15, %v15, %v16");
+        rn("add", "%v8, %v15, %v20");
+        rn("add", "%v13, %v13, %v13"); rn("fma", "%v9, %v13, %v14, %v21");
+        break;
+    default:   // Mandelbrot and Julia
+        rn("add", "%v13, %v8, %v8"); rn("fma", "%v9, %v13, %v9, %v21");
+        rn("sub", "%v14, %v10, %v11"); rn("add", "%v8, %v14, %v20");
+        break;
+    }
+    s += "    add.u32 %r9, %r9, 1;\n    bra $V_LOOP;\n$V_DONE:\n";
+    if (v.smooth) {
+        const char* inv = v.formula == kMultibrot3 ? "0f3F2184AF" : (v.formula == kMultibrot4 ? "0f3F000000" : "0f3F800000");   // 1 / log2(power)
+        s += "    setp.ge.u32 %p3, %r9, %r3;\n    @%p3 bra $V_STORE;\n";
+        s += fp64 ? "    cvt.rn.f32.f64 %f1, %v12;\n" : "    mov.f32 %f1, %v12;\n";
+        s += "    lg2.approx.f32 %f1, %f1;\n    mul.rn.f32 %f1, %f1, 0f3D800000;\n    lg2.approx.f32 %f1, %f1;\n";   // log2(log2(m2) / 16)
+        s += std::string("    mul.rn.f32 %f1, %f1, ") + inv + ";\n    sub.rn.f32 %f1, 0f3F800000, %f1;\n"
+             "    max.f32 %f1, %f1, 0f00000000;\n    min.f32 %f1, %f1, 0f3F800000;\n"
+             "    mul.rn.f32 %f1, %f1, 0f477FFF00;\n    add.rn.f32 %f1, %f1, 0f3F000000;\n"
+             "    cvt.rzi.u32.f32 %r11, %f1;\n    shl.b32 %r11, %r11, 16;\n    or.b32 %r9, %r9, %r11;\n$V_STORE:\n";
+    }
+    s += "    mad.lo.u32 %r10, %r8, %r1, %r7;\n    mul.wide.u32 %rd2, %r10, 4;\n    add.s64 %rd3, %rd1, %rd2;\n"
+         "    st.global.u32 [%rd3], %r9;\n$V_EXIT:\n    ret;\n}\n";
+    return s;
+}
+
+// z <- step(z) for the low-precision kernels, written with the ADD/SUB/MUL/FMA macros. r/i are the
+// names of z's parts, r2/i2 of their squares, t0..t3 scratch; `absMask` clears the sign bits.
+template <class Emit>
+void LowPrecisionStep(int formula, const Emit& e)
+{
+    switch (formula) {
+    case kBurningShip:
+        e("MUL", "t0", "zr", "zi"); e("ABS", "t0", "t0"); e("ADD", "t0", "t0", "t0"); e("SUB", "zi", "ci", "t0");
+        e("SUB", "t1", "zr2", "zi2"); e("ADD", "zr", "t1", "cr");
+        break;
+    case kTricorn:
+        e("ADD", "t0", "zr", "zr"); e("MUL", "t0", "t0", "zi"); e("SUB", "zi", "ci", "t0");
+        e("SUB", "t1", "zr2", "zi2"); e("ADD", "zr", "t1", "cr");
+        break;
+    case kMultibrot3:
+        e("ADD", "t0", "zi2", "zi2"); e("ADD", "t0", "t0", "zi2"); e("SUB", "t0", "zr2", "t0");
+        e("MUL", "t2", "zr", "t0"); e("ADD", "t2", "t2", "cr");
+        e("ADD", "t0", "zr2", "zr2"); e("ADD", "t0", "t0", "zr2"); e("SUB", "t0", "t0", "zi2");
+        e("MUL", "t1", "zi", "t0"); e("ADD", "zi", "t1", "ci");
+        e("MOV", "zr", "t2");
+        break;
+    case kMultibrot4:
+        e("SUB", "t0", "zr2", "zi2"); e("ADD", "t1", "zr", "zr"); e("MUL", "t1", "t1", "zi");
+        e("MUL", "t2", "t0", "t0"); e("MUL", "t3", "t1", "t1"); e("SUB", "t2", "t2", "t3"); e("ADD", "zr", "t2", "cr");
+        e("ADD", "t0", "t0", "t0"); e("FMA", "zi", "t0", "t1", "ci");
+        break;
+    default:
+        e("ADD", "t0", "zr", "zr"); e("FMA", "zi", "t0", "zi", "ci");
+        e("SUB", "t1", "zr2", "zi2"); e("ADD", "zr", "t1", "cr");
+        break;
+    }
+}
+
+// Rewrites one of the low-precision bodies above for another formula: new loop step, Julia start.
+std::string VariantLowPrecisionBody(const FractalVariant& v, bool packed)
+{
+    std::string body = packed ? kPackedBody : kEmuBody;
+    ReplaceAll(body, ".param .u32 p_maxIter)", ".param .u32 p_maxIter, .param .f32 p_jx, .param .f32 p_jy)");
+
+    if (v.formula == kJulia) {
+        if (packed)
+            ReplaceAll(body, "    mov.b32         %zr, 0;\n    mov.b32         %zi, 0;\n",
+                       "    mov.b32         %zr, %cr;\n    mov.b32         %zi, %ci;\n"
+                       "    ld.param.f32    %f6, [p_jx];\n    mov.f32         %f10, %f6;\n    ld.param.f32    %f7, [p_jy];\n    PACKCOORDS\n");
+        else
+            ReplaceAll(body, "    mov.f32         %f8, 0f00000000;             // zr\n    mov.f32         %f9, 0f00000000;             // zi\n",
+                       "    mov.f32         %f8, %f6;\n    mov.f32         %f9, %f7;\n"
+                       "    ld.param.f32    %f6, [p_jx];\n    ld.param.f32    %f7, [p_jy];\n    RND(%f6)\n    RND(%f7)\n");
+    }
+
+    std::string step;
+    if (packed) {
+        ReplaceAll(body, "%one, %nzero, %mone;", "%one, %nzero, %mone, %t0, %t3;");
+        auto name = [](const char* n) { return std::string("%") + n; };
+        auto emit = [&](const char* op, const char* d, const char* a, const char* b = nullptr, const char* c = nullptr) {
+            if (!strcmp(op, "ABS")) { step += "    and.b32 " + name(d) + ", " + name(a) + ", 0x7FFF7FFF;\n"; return; }
+            if (!strcmp(op, "MOV")) { step += "    mov.b32 " + name(d) + ", " + name(a) + ";\n"; return; }
+            step += std::string("    ") + op + "(" + name(d) + ", " + name(a) + ", " + name(b) + (c ? ", " + name(c) : std::string()) + ")\n";
+        };
+        LowPrecisionStep(v.formula, emit);
+    } else {
+        auto reg = [](const char* n) -> std::string {
+            static const struct { const char* name; const char* r; } map[] = {
+                { "zr", "%f8" }, { "zi", "%f9" }, { "zr2", "%f10" }, { "zi2", "%f11" }, { "cr", "%f6" }, { "ci", "%f7" },
+                { "t0", "%f13" }, { "t1", "%f14" }, { "t2", "%f15" }, { "t3", "%f16" } };
+            for (const auto& m : map) if (!strcmp(m.name, n)) return m.r;
+            return n;
+        };
+        // Every result is rounded to the format, as in the plain kernel.
+        auto line = [&](const std::string& op, const std::string& d, const std::string& args) {
+            step += "    " + op + " " + d + ", " + args + ";\n    RND(" + d + ")\n";
+        };
+        auto emit = [&](const char* op, const char* d, const char* a, const char* b = nullptr, const char* c = nullptr) {
+            if (!strcmp(op, "ABS")) { step += "    abs.f32 " + reg(d) + ", " + reg(a) + ";\n"; return; }
+            if (!strcmp(op, "MOV")) { step += "    mov.f32 " + reg(d) + ", " + reg(a) + ";\n"; return; }
+            if (!strcmp(op, "FMA")) {
+                line("mul.rn.f32", "%f17", reg(a) + ", " + reg(b));
+                line("add.rn.f32", reg(d), "%f17, " + reg(c));
+                return;
+            }
+            line(!strcmp(op, "ADD") ? "add.rn.f32" : (!strcmp(op, "SUB") ? "sub.rn.f32" : "mul.rn.f32"), reg(d), reg(a) + ", " + reg(b));
+        };
+        LowPrecisionStep(v.formula, emit);
+    }
+    // The step sits between "count this iteration" and the loop counter increment.
+    const std::string from = packed ? "    ADD(%t1, %zr, %zr)\n" : "    add.rn.f32      %f13, %f8, %f8;\n";
+    const std::string to = "    add.u32         %r9, %r9, 1;\n";
+    const size_t a = body.find(from), b = body.find(to, a);
+    if (a != std::string::npos && b != std::string::npos) body.replace(a, b - a, step);
+    return body;
 }
 
 // Targets to try per precision, minimal first.
@@ -499,6 +681,7 @@ public:
             if (stream_) api_.cuStreamDestroy(stream_);
             if (module_) api_.cuModuleUnload(module_);
             for (CUmodule m : lpMod_) if (m) api_.cuModuleUnload(m);
+            for (auto& [key, vk] : variants_) if (vk.module) api_.cuModuleUnload(vk.module);
             api_.cuCtxSetCurrent(nullptr);
             api_.cuDevicePrimaryCtxRelease(dev_);
         }
@@ -523,6 +706,28 @@ public:
         if (!SupportsPrecision(p)) return false;
         return BeginImpl(cx, cy, scale, w, h, maxIter, false, p);
     }
+    bool BeginVariant(const FractalVariant& v, double cx, double cy, double scale, int w, int h, int maxIter, GpuPrecision p) override
+    {
+        if (IsPlain(v)) return BeginPrecision(cx, cy, scale, w, h, maxIter, p);
+        const bool low = p >= GpuPrecision::FP16;
+        if (!ok_ || busy_ || !SupportsPrecision(p) || (low && v.smooth)) return false;
+        api_.cuCtxSetCurrent(ctx_);
+        Variant& vk = variants_[((int)p) * 16 + v.formula * 2 + (v.smooth ? 1 : 0)];
+        if (!vk.fn) {
+            const std::string ptx = low ? BuildLowPrecisionPtx(p, lpTarget_[(int)p], &v) : BuildVariantPtx(v, p == GpuPrecision::FP64);
+            char log[4096] = {};
+            if (cache_.Load(ptx, (void**)&vk.module, log, sizeof(log)) != CUDA_SUCCESS) {
+                vk.module = nullptr;
+                error_ = std::string("PTX JIT failed (variant): ") + log;
+                OutputDebugStringA(error_.c_str());
+                return false;
+            }
+            if (api_.cuModuleGetFunction(&vk.fn, vk.module, low ? "mandel_lp" : "mandel_var") != CUDA_SUCCESS) {
+                vk.fn = nullptr; error_ = "Kernel not found"; return false;
+            }
+        }
+        return BeginImpl(cx, cy, scale, w, h, maxIter, p == GpuPrecision::FP64, p, vk.fn, v.jx, v.jy);
+    }
     // JIT log / accepted target per low-precision format, for diagnostics.
     const std::string& PrecisionLog(GpuPrecision p) const { return lpLog_[(int)p]; }
 
@@ -531,7 +736,8 @@ public:
         return BeginImpl(cx, cy, scale, w, h, maxIter, fp64, fp64 ? GpuPrecision::FP64 : GpuPrecision::FP32);
     }
 
-    bool BeginImpl(double cx, double cy, double scale, int w, int h, int maxIter, bool fp64, GpuPrecision lp)
+    bool BeginImpl(double cx, double cy, double scale, int w, int h, int maxIter, bool fp64, GpuPrecision lp,
+                   CUfunction variant = nullptr, double jx = 0, double jy = 0)
     {
         if (!ok_ || busy_ || w <= 0 || h <= 0) return false;
         api_.cuCtxSetCurrent(ctx_);
@@ -555,8 +761,9 @@ public:
         }
         unsigned uw = w, uh = h, ui = maxIter;
         float fx = (float)cx, fy = (float)cy, fs = (float)scale;
-        void* argsF[] = { &dOut_, &fx, &fy, &fs, &uw, &uh, &ui };
-        void* argsD[] = { &dOut_, &cx, &cy, &scale, &uw, &uh, &ui };
+        float fjx = (float)jx, fjy = (float)jy;
+        void* argsF[] = { &dOut_, &fx, &fy, &fs, &uw, &uh, &ui, &fjx, &fjy };   // the plain kernels take the first seven
+        void* argsD[] = { &dOut_, &cx, &cy, &scale, &uw, &uh, &ui, &jx, &jy };
         CUfunction fn = fp64 ? fnD_ : fnF_;
         unsigned gridX = (w + 15) / 16;
         const bool isLowPrec = lp >= GpuPrecision::FP16;
@@ -566,6 +773,7 @@ public:
             // Sentinel fill for low-precision kernels: any pixel never written (e.g. an odd-width tail) reads back as 0xFFFFFFFF.
             api_.cuMemsetD32Async(dOut_, 0xFFFFFFFFu, (size_t)w * h, stream_);
         }
+        if (variant) fn = variant;
         api_.cuEventRecord(evStart_, stream_);
         const CUresult r = api_.cuLaunchKernel(fn, gridX, (h + 15) / 16, 1, 16, 16, 1, 0, stream_,
                                                fp64 ? argsD : argsF, nullptr);
@@ -669,7 +877,7 @@ private:
                 CUfunction f = nullptr;
                 if (cache_.Load(ptx, (void**)&m, log, sizeof(log)) == CUDA_SUCCESS &&
                     api_.cuModuleGetFunction(&f, m, "mandel_lp") == CUDA_SUCCESS) {
-                    lpMod_[i] = m; lpFn_[i] = f;
+                    lpMod_[i] = m; lpFn_[i] = f; lpTarget_[i] = t;
                     all = std::string("OK ") + t.target + " ptx " + t.version;
                     break;
                 }
@@ -695,6 +903,9 @@ private:
     CUmodule lpMod_[kGpuPrecisionCount] = {};
     CUfunction lpFn_[kGpuPrecisionCount] = {};
     std::string lpLog_[kGpuPrecisionCount];
+    PtxTarget lpTarget_[kGpuPrecisionCount] = {};
+    struct Variant { CUmodule module = nullptr; CUfunction fn = nullptr; };
+    std::map<int, Variant> variants_;   // compiled on first use
     CUstream stream_ = nullptr;
     CUevent evStart_ = nullptr, evStop_ = nullptr, evDone_ = nullptr;
     CUdeviceptr dOut_ = 0;

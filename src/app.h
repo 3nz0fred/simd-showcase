@@ -58,6 +58,9 @@ private:
 
     // Fractal mode options (src/fractal_ui.cpp)
     void UiFractalOptions(int pane);                  // 0 Quick, 1 Main, 2 Look, 3 Engine
+    void SetFractalFormula(int formula);              // also moves to that formula's home view
+    void ResetFractalView();
+    void FractalMouse();                              // right button: the Julia constant
     void InitFractalOptions();
     void UpdateFractalOptions(float dt);              // command-line switches, palette cycling
     FractalSettings fx_, jobFx_;                      // live settings; snapshot for the job in flight
@@ -67,6 +70,8 @@ private:
     int outW_ = 0, outH_ = 0;                         // displayed size (the kernels compute 2x when supersampling)
     bool jobSimple_ = true;                           // one pass: the CPU kernels colour their own tiles
     const uint32_t* srcCounts_ = nullptr;
+    std::vector<uint32_t> raw_;                       // CPU results of the other formulas / smooth (count | fraction)
+    FractalVariant jobVariant_{};
     double kernelMs_ = 0;
     std::vector<std::vector<uint64_t>> histWorker_;
     int shownComputeW_ = 0, shownComputeH_ = 0;

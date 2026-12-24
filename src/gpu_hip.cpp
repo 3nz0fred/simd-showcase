@@ -5,10 +5,12 @@
 // runtime is present the tier simply reports unsupported.
 #include "gpu_backend.h"
 #include "shader_cache.h"
+#include "fractal_shader.h"
 
 #include <windows.h>
 #include <algorithm>
 #include <cstring>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -61,6 +63,21 @@ extern "C" __global__ void mandel_f64(unsigned* out, double cx, double cy, doubl
     out[y * width + x] = i;
 }
 )";
+
+// Kernel "fractal" for the other formulas (results: count | fraction << 16).
+std::string VariantSource(const FractalVariant& v, bool fp64)
+{
+    const std::string real = fp64 ? "double" : "float", fma = fp64 ? "__builtin_fma" : "__builtin_fmaf";
+    return "#define uint unsigned\n#define TOF(x) ((float)(x))\n#define TOU(x) ((unsigned)(x))\n"
+           "#define log2(x) __builtin_log2f(x)\n#define clamp(x, a, b) __builtin_fminf(__builtin_fmaxf((x), (a)), (b))\n"
+           "extern \"C\" __global__ void fractal(unsigned* out, " + real + " cx, " + real + " cy, " + real + " scale,\n"
+           "    unsigned width, unsigned height, unsigned maxIter, " + real + " jx, " + real + " jy)\n{\n"
+           "unsigned x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;\n"
+           "if (x >= width || y >= height) return;\n" +
+           real + " px = " + fma + "((" + real + ")x - (" + real + ")width / 2, scale, cx);\n" +
+           real + " py = " + fma + "((" + real + ")height / 2 - (" + real + ")y, scale, cy);\n" +
+           FractalLoopSrc(v.formula, v.smooth != 0, real) + "out[y * width + x] = v;\n}\n";
+}
 
 // Minimal slice of the HIP runtime / hipRTC APIs, resolved at runtime.
 using hipError_t = int;
@@ -171,8 +188,35 @@ public:
 
     bool Begin(double cx, double cy, double scale, int w, int h, int maxIter, bool fp64) override
     {
-        if (!ok_ || busy_ || w <= 0 || h <= 0) return false;
-        if (fp64 && !fnD_) return false;
+        return Submit({}, fp64 ? fnD_ : fnF_, cx, cy, scale, w, h, maxIter, fp64);
+    }
+
+    bool BeginVariant(const FractalVariant& v, double cx, double cy, double scale, int w, int h, int maxIter, GpuPrecision p) override
+    {
+        if (p != GpuPrecision::FP32 && p != GpuPrecision::FP64) return false;
+        const bool fp64 = p == GpuPrecision::FP64;
+        if (IsPlain(v)) return Begin(cx, cy, scale, w, h, maxIter, fp64);
+        if (!ok_ || busy_ || (fp64 && !fnD_)) return false;
+        api_.hipSetDevice(devIndex_);
+        Variant& hv = variants_[FractalVariantKey(v, fp64)];
+        if (!hv.fn) {
+            const std::string src = VariantSource(v, fp64);
+            const std::string key = ShaderCache::MakeKey({ src, name_, rtcId_ });
+            std::vector<uint8_t> cached;
+            if (ShaderCache::Load("hip", key, cached) && !cached.empty()) hv.code.assign(cached.begin(), cached.end());
+            if (hv.code.empty() || api_.hipModuleLoadData(&hv.module, hv.code.data()) != hipSuccess) {
+                if (!Compile(src.c_str(), hv.code)) return false;
+                ShaderCache::Store("hip", key, hv.code.data(), hv.code.size());
+                if (api_.hipModuleLoadData(&hv.module, hv.code.data()) != hipSuccess) { hv.module = nullptr; error_ = "hipModuleLoadData failed"; return false; }
+            }
+            if (api_.hipModuleGetFunction(&hv.fn, hv.module, "fractal") != hipSuccess) { hv.fn = nullptr; error_ = "Kernel not found"; return false; }
+        }
+        return Submit(v, hv.fn, cx, cy, scale, w, h, maxIter, fp64);
+    }
+
+    bool Submit(const FractalVariant& v, hipFunction_t fn, double cx, double cy, double scale, int w, int h, int maxIter, bool fp64)
+    {
+        if (!ok_ || busy_ || w <= 0 || h <= 0 || !fn) return false;
         api_.hipSetDevice(devIndex_);
         const size_t bytes = (size_t)w * h * 4;
         if (bytes > capacity_) {
@@ -194,10 +238,12 @@ public:
         }
         unsigned uw = w, uh = h, ui = maxIter;
         float fx = (float)cx, fy = (float)cy, fs = (float)scale;
-        void* argsF[] = { &dOut_, &fx, &fy, &fs, &uw, &uh, &ui };
-        void* argsD[] = { &dOut_, &cx, &cy, &scale, &uw, &uh, &ui };
+        float fjx = (float)v.jx, fjy = (float)v.jy;
+        double djx = v.jx, djy = v.jy;
+        void* argsF[] = { &dOut_, &fx, &fy, &fs, &uw, &uh, &ui, &fjx, &fjy };   // the plain kernels ignore the last two
+        void* argsD[] = { &dOut_, &cx, &cy, &scale, &uw, &uh, &ui, &djx, &djy };
         api_.hipEventRecord(evStart_, stream_);
-        const hipError_t r = api_.hipModuleLaunchKernel(fp64 ? fnD_ : fnF_, (w + 15) / 16, (h + 15) / 16, 1, 16, 16, 1, 0,
+        const hipError_t r = api_.hipModuleLaunchKernel(fn, (w + 15) / 16, (h + 15) / 16, 1, 16, 16, 1, 0,
                                                         stream_, fp64 ? argsD : argsF, nullptr);
         if (r != hipSuccess) { error_ = "hipModuleLaunchKernel failed (" + std::to_string(r) + ")"; return false; }
         api_.hipEventRecord(evStop_, stream_);
@@ -286,10 +332,10 @@ private:
     }
 
     // Compiles kHipSource with hipRTC; fills code_ on success.
-    bool Compile()
+    bool Compile(const char* source, std::vector<char>& out)
     {
         hiprtcProgram prog = nullptr;
-        if (rtc_.hiprtcCreateProgram(&prog, kHipSource, "mandel.hip", 0, nullptr, nullptr) != HIPRTC_SUCCESS) {
+        if (rtc_.hiprtcCreateProgram(&prog, source, "mandel.hip", 0, nullptr, nullptr) != HIPRTC_SUCCESS) {
             error_ = "hiprtcCreateProgram failed";
             return false;
         }
@@ -300,7 +346,7 @@ private:
         if (r != HIPRTC_SUCCESS) {
             rtc_.hiprtcDestroyProgram(&prog);
             prog = nullptr;
-            if (rtc_.hiprtcCreateProgram(&prog, kHipSource, "mandel.hip", 0, nullptr, nullptr) != HIPRTC_SUCCESS) {
+            if (rtc_.hiprtcCreateProgram(&prog, source, "mandel.hip", 0, nullptr, nullptr) != HIPRTC_SUCCESS) {
                 error_ = "hiprtcCreateProgram failed";
                 return false;
             }
@@ -325,8 +371,8 @@ private:
             rtc_.hiprtcDestroyProgram(&prog);
             return false;
         }
-        code_.assign(sz, '\0');
-        const bool got = rtc_.hiprtcGetCode(prog, code_.data()) == HIPRTC_SUCCESS;
+        out.assign(sz, '\0');
+        const bool got = rtc_.hiprtcGetCode(prog, out.data()) == HIPRTC_SUCCESS;
         rtc_.hiprtcDestroyProgram(&prog);
         if (!got) { error_ = "hiprtcGetCode failed"; return false; }
         return true;
@@ -394,7 +440,7 @@ private:
             else module_ = nullptr;
         }
         if (!fromCache) {
-            if (!Compile()) return false;
+            if (!Compile(kHipSource, code_)) return false;
             ShaderCache::Store("hip", cacheKey, code_.data(), code_.size());
         }
         if (!module_ && api_.hipModuleLoadData(&module_, code_.data()) != hipSuccess) {
@@ -414,6 +460,8 @@ private:
         return true;
     }
 
+    struct Variant { hipModule_t module = nullptr; hipFunction_t fn = nullptr; std::vector<char> code; };
+    std::map<int, Variant> variants_;   // compiled on first use; modules live as long as the process
     HMODULE lib_ = nullptr, rtcLib_ = nullptr;
     HipApi api_ = {};
     RtcApi rtc_ = {};

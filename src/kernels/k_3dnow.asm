@@ -27,6 +27,7 @@ amd3dnow_mandel_pair PROC
     mov     edx, dword ptr [rcx+16]       ; maxIter
     pxor    mm0, mm0                      ; zr = 0
     pxor    mm1, mm1                      ; zi = 0
+amd_start::                               ; Julia joins here with z = pixel
     pxor    mm4, mm4                      ; counts = 0
     pcmpeqd mm5, mm5                      ; active = all ones
     test    edx, edx
@@ -69,6 +70,17 @@ done:
     ret
 amd3dnow_mandel_pair ENDP
 
+; void amd3dnow_julia_pair(AmdPair* p): the same loop, started at z = (zr0 +32, zi0 +40).
+amd3dnow_julia_pair PROC
+    femms
+    movq    mm2, qword ptr [rcx]
+    movq    mm3, qword ptr [rcx+8]
+    mov     edx, dword ptr [rcx+16]
+    movq    mm0, qword ptr [rcx+32]
+    movq    mm1, qword ptr [rcx+40]
+    jmp     amd_start
+amd3dnow_julia_pair ENDP
+
 ; ---------------------------------------------------------------------------
 ; Self-test stand-in: the exact same instruction sequence, translated 1:1 to
 ; SSE on the low 64 bits of XMM registers (pfmul->mulps, pfadd->addps,
@@ -88,6 +100,7 @@ amd3dnow_logic_check_pair PROC FRAME
     mov     edx, dword ptr [rcx+16]
     pxor    xmm0, xmm0
     pxor    xmm1, xmm1
+chk_start::
     pxor    xmm4, xmm4
     pcmpeqd xmm5, xmm5
     psrldq  xmm5, 8                       ; only the low two lanes are "pixels"
@@ -123,6 +136,23 @@ chk_done:
     add     rsp, 40
     ret
 amd3dnow_logic_check_pair ENDP
+
+; The stand-in for amd3dnow_julia_pair: identical frame, joins the loop above.
+amd3dnow_julia_logic_check_pair PROC FRAME
+    sub     rsp, 40
+    .allocstack 40
+    movdqa  xmmword ptr [rsp], xmm6
+    .savexmm128 xmm6, 0
+    movdqa  xmmword ptr [rsp+16], xmm7
+    .savexmm128 xmm7, 16
+    .endprolog
+    movq    xmm2, qword ptr [rcx]
+    movq    xmm3, qword ptr [rcx+8]
+    mov     edx, dword ptr [rcx+16]
+    movq    xmm0, qword ptr [rcx+32]
+    movq    xmm1, qword ptr [rcx+40]
+    jmp     chk_start
+amd3dnow_julia_logic_check_pair ENDP
 
 .const
 ALIGN 16

@@ -1,4 +1,5 @@
 #include "gpu_fractal.h"
+#include "fractal_shader.h"
 #include "shader_cache.h"
 #include "startup.h"
 #include <d3dcompiler.h>
@@ -111,7 +112,7 @@ bool GpuFractal::Init(ID3D11Device* dev, ID3D11DeviceContext* ctx)
         doubles_ = d.DoublePrecisionFloatShaderOps != FALSE;
 
     D3D11_BUFFER_DESC bd = {};
-    bd.ByteWidth = sizeof(GpuParams);
+    bd.ByteWidth = sizeof(FractalShaderParams);   // the larger of the two layouts
     bd.Usage = D3D11_USAGE_DYNAMIC;
     bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -140,6 +141,8 @@ void GpuFractal::Shutdown()
     SafeRelease(csF_); SafeRelease(csD_); SafeRelease(cb_);
     SafeRelease(countsF_); SafeRelease(countsD_); SafeRelease(lutBuf_); SafeRelease(lutSrv_);
     SafeRelease(countsUav_); SafeRelease(countsBuf_); SafeRelease(countsStaging_); countsCap_ = 0;
+    for (auto& [key, cs] : variants_) SafeRelease(cs);
+    variants_.clear();
     SafeRelease(srv_); SafeRelease(uav_); SafeRelease(tex_);
     SafeRelease(oldSrv_); SafeRelease(oldTex_);
     SafeRelease(sumsUav_); SafeRelease(sums_); SafeRelease(sumsStaging_);
@@ -202,12 +205,8 @@ bool GpuFractal::Resize(int w, int h)
     return true;
 }
 
-// The counts path is only needed by some colouring options, so it is built on first use.
-bool GpuFractal::EnsureCounts(int width, int height, bool fp64)
+bool GpuFractal::EnsureCounts(int width, int height)
 {
-    ID3D11ComputeShader*& cs = fp64 ? countsD_ : countsF_;
-    if (!cs) cs = Compile(dev_, fp64 ? "CSMainD" : "CSMainF", true);
-    if (!cs) return false;
     const size_t px = (size_t)width * height;
     if (px <= countsCap_) return true;
     SafeRelease(countsUav_); SafeRelease(countsBuf_); SafeRelease(countsStaging_); countsCap_ = 0;
@@ -239,31 +238,63 @@ bool GpuFractal::EnsureLut()
 
 bool GpuFractal::Begin(double cx, double cy, double scale, int width, int height, int maxIter, bool fp64, const uint32_t* lut)
 {
-    if (busy_ || !Ok() || !cb_ || !disjoint_ || !tsBegin_ || !tsEnd_ || width <= 0 || height <= 0 || (fp64 && !csD_)) return false;
+    if (busy_ || !Ok() || (fp64 && !csD_)) return false;
+    ID3D11ComputeShader* cs = fp64 ? csD_ : csF_;
+    if (!lut) {   // the counts build is only needed by some colouring options, so it is made on first use
+        ID3D11ComputeShader*& counts = fp64 ? countsD_ : countsF_;
+        if (!counts) counts = Compile(dev_, fp64 ? "CSMainD" : "CSMainF", true);
+        cs = counts;
+    }
+    GpuParams p = {};
+    std::memcpy(p.cx, &cx, 8); std::memcpy(p.cy, &cy, 8); std::memcpy(p.sc, &scale, 8);
+    p.width = width; p.height = height; p.maxIter = maxIter; p.groupsX = (width + 15) / 16;
+    p.scF = (float)scale; p.cxF = (float)cx; p.cyF = (float)cy;
+    return BeginImpl(cs, &p, sizeof(p), width, height, lut, maxIter);
+}
+
+bool GpuFractal::BeginVariant(const FractalVariant& v, double cx, double cy, double scale, int width, int height, int maxIter, bool fp64)
+{
+    if (busy_ || !Ok() || (fp64 && !csD_)) return false;
+    ID3D11ComputeShader*& cs = variants_[FractalVariantKey(v, fp64)];
+    if (!cs) {
+        const std::string src = FractalHlsl(v.formula, v.smooth != 0, fp64);
+        ID3DBlob* blob = nullptr; ID3DBlob* err = nullptr;
+        const HRESULT hr = ShaderCache::CompileHlsl(src.c_str(), src.size(), "fractal.hlsl", "CSMain", "cs_5_0",
+            fp64 ? (D3DCOMPILE_IEEE_STRICTNESS | D3DCOMPILE_SKIP_OPTIMIZATION) : D3DCOMPILE_OPTIMIZATION_LEVEL3, &blob, &err);
+        if (err) { OutputDebugStringA((const char*)err->GetBufferPointer()); err->Release(); }
+        if (FAILED(hr)) return false;
+        dev_->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &cs);
+        blob->Release();
+    }
+    const FractalShaderParams p = MakeFractalShaderParams(v, cx, cy, scale, width, height, maxIter);
+    return BeginImpl(cs, &p, sizeof(p), width, height, nullptr, maxIter);
+}
+
+bool GpuFractal::BeginImpl(ID3D11ComputeShader* cs, const void* constants, size_t bytes, int width, int height, const uint32_t* lut, int maxIter)
+{
+    if (!cs || !cb_ || !disjoint_ || !tsBegin_ || !tsEnd_ || width <= 0 || height <= 0) return false;
     countsMode_ = lut == nullptr;
-    if (countsMode_) { if (!EnsureCounts(width, height, fp64)) return false; }
-    else if (maxIter > 65535 || !Resize(width, height) || !EnsureLut()) return false;
-    if (!countsMode_) {
+    if (countsMode_) { if (!EnsureCounts(width, height)) return false; }
+    else {
+        if (maxIter > 65535 || !Resize(width, height) || !EnsureLut()) return false;
         D3D11_MAPPED_SUBRESOURCE lm;
         if (FAILED(ctx_->Map(lutBuf_, 0, D3D11_MAP_WRITE_DISCARD, 0, &lm))) return false;
         std::memcpy(lm.pData, lut, (size_t)(maxIter + 1) * 4);
         ctx_->Unmap(lutBuf_, 0);
     }
-
-    GpuParams p = {};
-    std::memcpy(p.cx, &cx, 8); std::memcpy(p.cy, &cy, 8); std::memcpy(p.sc, &scale, 8);
-    p.width = width; p.height = height; p.maxIter = maxIter; p.groupsX = (width + 15) / 16;
-    p.scF = (float)scale; p.cxF = (float)cx; p.cyF = (float)cy;
     D3D11_MAPPED_SUBRESOURCE m;
     if (FAILED(ctx_->Map(cb_, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) return false;
-    std::memcpy(m.pData, &p, sizeof(p));
+    std::memcpy(m.pData, constants, bytes);
     ctx_->Unmap(cb_, 0);
 
     ctx_->Begin(disjoint_);
     ctx_->End(tsBegin_);
-    ctx_->CSSetShader(countsMode_ ? (fp64 ? countsD_ : countsF_) : (fp64 ? csD_ : csF_), nullptr, 0);
+    ctx_->CSSetShader(cs, nullptr, 0);
     ctx_->CSSetConstantBuffers(0, 1, &cb_);
-    ID3D11UnorderedAccessView* uavs[3] = { countsMode_ ? nullptr : uav_, countsMode_ ? nullptr : sumsUav_, countsMode_ ? countsUav_ : nullptr };
+    // Variant shaders write their counts to u0; the Mandelbrot shader's counts build uses u2.
+    const bool variant = cs != csF_ && cs != csD_ && cs != countsF_ && cs != countsD_;
+    ID3D11UnorderedAccessView* uavs[3] = { variant ? countsUav_ : (countsMode_ ? nullptr : uav_), countsMode_ ? nullptr : sumsUav_,
+                                           countsMode_ && !variant ? countsUav_ : nullptr };
     ctx_->CSSetUnorderedAccessViews(0, 3, uavs, nullptr);
     if (!countsMode_) ctx_->CSSetShaderResources(0, 1, &lutSrv_);
     ctx_->Dispatch((width + 15) / 16, (height + 15) / 16, 1);

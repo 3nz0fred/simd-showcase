@@ -14,3 +14,9 @@ void kernel_avx10_1(const FractalParams& p, int x0, int y0, int w, int h, uint16
     mandel_dispatch<VAvx512>(p, x0, y0, w, h, it);
     _mm256_zeroupper();
 }
+
+void kernel_avx10_1_ex(const FractalParams& p, const FractalVariant& v, int x0, int y0, int w, int h, uint32_t* out)
+{
+    fractal_dispatch<VAvx512>(p, v, x0, y0, w, h, out);
+    _mm256_zeroupper();
+}
