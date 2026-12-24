@@ -95,6 +95,8 @@ private:
     void BenchStart(bool includeDisabled = false);
     void BenchExport();
     void BenchImport();
+    void BenchFinishCli();   // --benchout=: write the CSV and quit once the run is over
+    std::wstring benchOut_;
 
     ID3D11Device* dev_ = nullptr;
     ID3D11DeviceContext* ctx_ = nullptr;

@@ -339,6 +339,10 @@ void App::ApplyArgs(const wchar_t* cmd)
     if (s.find(L"--gallery") != std::wstring::npos) showGallery_ = true;
     if (s.find(L"--nowall") != std::wstring::npos) showWall_ = false;
     if (s.find(L"--bench") != std::wstring::npos) { showBench_ = true; benchPending_ = true; }   // started once the GPU backends are in
+    if (const size_t bo = s.find(L"--benchout="); bo != std::wstring::npos) {
+        benchOut_ = s.substr(bo + 11, s.find(L' ', bo) - (bo + 11));
+        showBench_ = true; benchPending_ = true; offline_ = true;
+    }
     if (s.find(L"--lab") != std::wstring::npos) { showLab_ = true; labPending_ = true; }
     if (s.find(L"--lowp") != std::wstring::npos) { showPrec_ = true; precPending_ = true; }
     if (s.find(L"--capture") != std::wstring::npos || s.find(L"--modeflip") != std::wstring::npos) offline_ = true;
@@ -900,6 +904,16 @@ void App::BenchExport()
     benchStatus_ = out.good() ? ("Saved " + file.string()) : ("Error: failed to write " + file.string());
 }
 
+void App::BenchFinishCli()
+{
+    if (benchOut_.empty() || benchPending_ || benchRunning_ || benchResults_.empty()) return;
+    std::ofstream out{ fs::path(benchOut_) };
+    out << "tier,threads,ms,giter_per_s\n";
+    for (auto& r : benchResults_) out << GetTier(r.tier).name << ',' << r.threads << ',' << r.ms << ',' << r.giter << '\n';
+    benchOut_.clear();
+    PostQuitMessage(0);
+}
+
 void App::BenchImport()
 {
     imported_.clear();
@@ -956,6 +970,7 @@ void App::Frame()
     if (autoIter_) maxIter_ = std::clamp((int)(200 + 80 * std::log2(3.5 / span_)), 200, 8000);
 
     PollJob();
+    BenchFinishCli();
     // Labs and the benchmark take turns: a lab waits for the in-flight frame and for a running benchmark.
     if (labPending_ && job_ == Job::Idle && !labRunning_ && !precRunning_ && !benchRunning_) LabStart();
     if (precPending_ && job_ == Job::Idle && !precRunning_ && !labRunning_ && !benchRunning_) PrecLabStart();
