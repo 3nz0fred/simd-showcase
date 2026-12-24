@@ -125,6 +125,7 @@ void WindTunnel::ProcessArgs()
         else if (KeyVal(kv, "overlay", v)) overlay_ = std::atoi(v.c_str()) != 0;
         else if (KeyVal(kv, "colors", v)) { static const char* n[] = { "lanes", "rainbow", "single" }; const int i = Lookup(v, n, 3); if (i >= 0) colorMode_ = i; }
         else if (KeyVal(kv, "probe", v) && Floats(v, f, 2)) { ptrU_ = f[0]; ptrV_ = f[1]; }
+        else if (KeyVal(kv, "sponge", v)) sponge_ = std::clamp((float)std::atof(v.c_str()), 0.0f, 0.3f);
         else if (KeyVal(kv, "cpavg", v)) cpAverage_ = std::atoi(v.c_str()) != 0;
         else if (KeyVal(kv, "cprange", v)) cpRange_ = std::clamp((float)std::atof(v.c_str()), 0.25f, 4.0f);
         else if (KeyVal(kv, "log", v)) {   // per-frame statistics as CSV, for verification
@@ -143,7 +144,7 @@ void WindTunnel::Settings(Demos::SettingsIO& io)
     io.Float("aoa", aoa_); io.Float("thick", thick_); io.Float("camber", camber_);
     io.Float("speed", speed_); io.Float("wobble", wobble_); io.Float("visc", visc_); io.Float("vort", vort_);
     io.Float("damp", damp_); io.Float("fade", fade_); io.Float("buoy", buoy_); io.Float("fan", fanStr_); io.Float("tscale", tscale_);
-    io.Bool("wrap", wrap_);
+    io.Bool("wrap", wrap_); io.Float("sponge", sponge_);
     io.Int("quality", quality_); io.Int("subs", subs_); io.Int("iters", iters_); io.Float("omega", omega_);
     io.Bool("sharp", sharp_); io.Bool("sharpv", sharpV_);
     io.Int("view", view_); io.Int("palette", palette_); io.Bool("rev", reversed_);
@@ -163,6 +164,7 @@ void WindTunnel::Settings(Demos::SettingsIO& io)
         colorMode_ = std::clamp(colorMode_, 0, 2); pcol_ = std::clamp(pcol_, 0, 2);
         pcount_ = std::clamp(pcount_, 0, kMaxParticles); lanes_ = std::clamp(lanes_, 2, 48);
         cpRange_ = std::clamp(cpRange_, 0.25f, 4.0f); cpTau_ = std::clamp(cpTau_, 0.5f, 20.0f);
+        sponge_ = std::clamp(sponge_, 0.0f, 0.3f);
         speed_ = std::clamp(speed_, 0.05f, 0.6f); omega_ = std::clamp(omega_, 1.0f, 1.98f);
         for (float& e : exps_) e = std::clamp(e, 0.2f, 4.0f);
         palDirty_ = true; presetPending_ = true;
@@ -260,7 +262,9 @@ void WindTunnel::Ui(Demos::Pane pane)
             Tip("Thickens the fluid. High viscosity gives smooth, syrupy, laminar flow with no vortex shedding.");
             ToggleRow("Wrap top / bottom", &wrap_, true, "periodic");
             Tip("Off: solid walls above and below, like a real tunnel. On: the top and bottom edges connect, so the flow is an endless channel.");
-            if (More(5)) {
+            if (More(6)) {
+                SliderFloat("Outflow sponge", &sponge_, 0.0f, 0.3f, "%.2f w");
+                Tip("Width of the calming zone at the right edge, as a fraction of the window. Vortices fade out there instead of reflecting back. 0 turns it off.");
                 SliderFloat("Vorticity", &vort_, 0.0f, 1.0f, "%.2f");
                 Tip("Vorticity confinement: puts back the small swirls that numerical damping would smear out. More means crisper, livelier eddies.");
                 SliderFloat("Buoyancy", &buoy_, -1.0f, 1.0f, "%+.2f");

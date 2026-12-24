@@ -204,6 +204,8 @@ SimCB WindTunnel::MakeSimCB(float dt) const
     c.probeCellY = std::clamp((int)(ptrV_ * gh_), 0, std::max(0, gh_ - 1));
     c.cpScale = 1.0f / std::max(1e-6f, 0.5f * U * U * dt);   // projection pressure is dt-scaled
     c.frontal = (float)std::max(frontalRows_, 1);
+    c.spongeCells = sponge_ * (float)gw_;
+    c.spongeRate = c.spongeCells >= 1.0f ? 8.0f * U / c.spongeCells : 0.0f;   // about e^-3 of a disturbance survives the crossing
     return c;
 }
 

@@ -19,6 +19,7 @@ cbuffer S : register(b0)
     float dyeR, dyeG, dyeB, lanePhase;
     float smokeIn, partDt; int sharpV; float avgAlpha;
     int probeCellX, probeCellY; float cpScale, frontal;
+    float spongeCells, spongeRate, pad5, pad6;
 };
 cbuffer D : register(b1)
 {
@@ -210,6 +211,12 @@ float4 InflowDye(float y01)
         v = lerp(v, float2(fanVX, fanVY), saturate(w * fanK));
     }
     if (q.x < 3) v = InflowVec(q.y);
+    // outflow sponge: ease the last strip back to the free stream so vortices die out instead of bouncing
+    if (spongeRate > 0.0) {
+        float s = saturate((q.x + 1.0 - (gridW - spongeCells)) / spongeCells);
+        v = lerp(v, float2(inflow, 0), 1.0 - exp(-spongeRate * s * s * dt));
+        if (q.x == gridW - 1) v.x = max(v.x, 0.0);   // nothing flows back in through the outlet
+    }
     float l = length(v);
     if (l > vmax) v *= vmax / l;
     if (!periodic && (q.y == 0 || q.y == gridH - 1)) v.y = 0;

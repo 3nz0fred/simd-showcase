@@ -61,6 +61,7 @@ struct SimCB {
     float dyeR, dyeG, dyeB, lanePhase;
     float smokeIn, partDt; int sharpV; float avgAlpha;
     int probeCellX, probeCellY; float cpScale, frontal;
+    float spongeCells, spongeRate, pad5, pad6;
 };
 struct DispCB {
     int view, partOverlay, partCount, partColorMode;
@@ -181,6 +182,7 @@ private:
     float speed_ = 0.20f, wobble_ = 0.15f, visc_ = 0.0f, vort_ = 0.30f, damp_ = 0.0f, fade_ = 0.15f;
     float buoy_ = 0.0f, fanStr_ = 1.0f, tscale_ = 1.0f;
     bool wrap_ = false;
+    float sponge_ = 0.08f;                 // outflow damping zone, fraction of the width (0 = off)
     // solver
     int quality_ = 3, subs_ = 2, iters_ = 40;
     float omega_ = 1.85f;
