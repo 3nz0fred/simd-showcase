@@ -7,7 +7,7 @@ namespace GalaxyIC {
 
 struct F4 { float x, y, z, w; };
 
-enum Scenario { Collision, Minor, Triple, Spiral, Cluster, Solar, kScenarioCount };
+enum Scenario { Collision, Minor, Triple, Spiral, Cluster, Solar, Antennae, Mice, kScenarioCount };
 
 struct Preset {
     const char* key;      // --demoarg=scenario=<key>
@@ -40,6 +40,7 @@ struct Result {
     uint32_t cores[4] = {};           // index of each galaxy's core body
     float haloV2[4] = {};             // halo v0^2 per galaxy
     float haloRc2[4] = {};            // halo core radius^2 per galaxy
+    float haloRt2[4] = {};            // halo truncation radius^2 per galaxy
     float galT[4] = {};               // palette position per galaxy for "population" colouring
     float massRef = 1.0f;             // 1 / mean star mass (massive stars), for brightness scaling
     float viewRadius = 4.0f;

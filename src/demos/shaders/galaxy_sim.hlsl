@@ -1,7 +1,7 @@
 cbuffer SimCB : register(b0) {
     uint N; uint M; float dt; float eps2;
     uint quant; uint nCores; uint p0; uint p1;
-    uint4 cores; float4 haloV2; float4 haloRc2;
+    uint4 cores; float4 haloV2; float4 haloRc2; float4 haloRt2;
 };
 UAV(RWStructuredBuffer<float4>, pos, 0);
 UAV(RWStructuredBuffer<float4>, vel, 1);
@@ -69,10 +69,12 @@ void CSAcc(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)   // a(x) from all m
         GroupMemoryBarrierWithGroupSync();
     }
 #endif
-    // Logarithmic dark-matter halo centred on each galaxy's core body: a = -v0^2 d / (d^2 + rc^2)
+    // Logarithmic dark-matter halo centred on each galaxy's core body: a = -v0^2 d / (d^2 + rc^2) out to the
+    // truncation radius rt, and beyond it the pull of the mass inside rt (falls off as 1 / d^2).
     [loop] for (uint g = 0; g < nCores; ++g) {
         float3 d = pos[cores[g]].xyz - pi;
-        a += d * (haloV2[g] / (dot(d, d) + haloRc2[g]));
+        float r2 = dot(d, d), k = min(1.0, haloRt2[g] / max(r2, 1e-12));
+        a += d * (haloV2[g] / (min(r2, haloRt2[g]) + haloRc2[g]) * k * sqrt(k));
     }
     if (live) {
         float4 v = vel[i];

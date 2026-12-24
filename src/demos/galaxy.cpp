@@ -27,7 +27,7 @@ namespace {
 constexpr float kFrameK = 1.9f;
 constexpr float kKpc = 5.0f, kMyr = 30.0f, kBaseDt = 0.010f;
 
-struct SimCB { uint32_t N, M; float dt, eps2; uint32_t quant, nCores, p0, p1; uint32_t cores[4]; float haloV2[4]; float haloRc2[4]; };
+struct SimCB { uint32_t N, M; float dt, eps2; uint32_t quant, nCores, p0, p1; uint32_t cores[4]; float haloV2[4]; float haloRc2[4]; float haloRt2[4]; };
 struct StatCB { uint32_t M, N, S, stride; };
 struct SplatCB {
     float vp[16]; uint32_t N, accW, x0, vw; uint32_t vh, mode; float sigma, bright; float speedScale, massRef; uint32_t nGal; float shiftX; float galT[4];
@@ -167,7 +167,7 @@ public:
                 Glass::Tip(p.blurb);
             }
             if (Glass::Button("Restart with new geometry", false, ImGui::GetContentRegionAvail().x)) { seed_ = (seed_ * 1664525u + 1013904223u) ^ (uint32_t)(ImGui::GetTime() * 1000); RequestRegen(0); }
-            Glass::Tip("Throws a fresh random draw of the same scenario: different tilts, spins and impact parameters, so every collision plays out differently.");
+            Glass::Tip("Throws a fresh random draw of the same scenario: different tilts, spins and impact parameters, so every collision plays out differently. The Antennae and the Mice keep their published geometry and only redraw the stars.");
             if (Glass::SliderInt("Tracer stars", &tracers_, 1000, 4000000, "%d", true)) RequestRegen(clock_ + 0.45f);
             Glass::Tip("Massless test-particle stars that only feel the massive bodies. They cost the same per star as massive bodies' force pass but add the beauty: millions of them trace the tidal tails.");
             Glass::SliderFloat("Time step", &speed_, 0.1f, 3.0f, "%.2fx");
@@ -185,7 +185,7 @@ public:
             }
             if (Glass::Section("PHYSICS", true)) {
                 if (Glass::SliderFloat("Dark halo", &halo_, 0.0f, 1.5f, "%.2f")) RequestRegen(clock_ + 0.45f);
-                Glass::Tip("Strength of an invisible dark-matter halo around each galaxy (a logarithmic potential). It flattens the rotation curve and keeps discs stable; the galaxies are re-seeded to match.");
+                Glass::Tip("Strength of an invisible dark-matter halo around each galaxy (a logarithmic potential, cut off just outside the disc). It flattens the rotation curve and keeps discs stable; the galaxies are re-seeded to match. The Antennae, the Mice, the cluster and the solar system have none.");
                 if (Glass::More(2)) {
                     Glass::SliderFloat("Softening", &eps_, 0.005f, 0.3f, "%.3f", true);
                     Glass::Tip("Plummer softening length (5 kpc units). Smaller = sharper close encounters but needs a smaller time step; larger = smoother, collisionless galaxies.");
@@ -506,7 +506,7 @@ private:
         cb.N = (uint32_t)ic_.N; cb.M = (uint32_t)ic_.M; cb.dt = dt; cb.eps2 = simEps_ * simEps_;
         cb.quant = (cmpActive_ ? u == 1 : precision_ == 1) ? 1u : 0u;
         cb.nCores = (uint32_t)ic_.nCores;
-        for (int g = 0; g < 4; ++g) { cb.cores[g] = ic_.cores[g]; cb.haloV2[g] = ic_.haloV2[g]; cb.haloRc2[g] = ic_.haloRc2[g]; }
+        for (int g = 0; g < 4; ++g) { cb.cores[g] = ic_.cores[g]; cb.haloV2[g] = ic_.haloV2[g]; cb.haloRc2[g] = ic_.haloRc2[g]; cb.haloRt2[g] = ic_.haloRt2[g]; }
     }
     void RunSim(int u, float dt, bool withKick)
     {
@@ -756,7 +756,7 @@ private:
     int argSteps_ = 0, preRun_ = 0;
 
     // sim state
-    float t_ = 0, simEps_ = 0.06f;
+    float t_ = 0, simEps_ = 0.07f;
     double rate_ = 0;
     float drift_ = 0;
     float com_[3] = {}, core_[2][3] = {};
@@ -771,7 +771,7 @@ private:
 
     // settings
     int scenario_ = 0, massIdx_ = 2, tracers_ = 500000, subs_ = 2, precision_ = 0, palette_ = 0, colorMode_ = 0, bg_ = 1, follow_ = 0;
-    float halo_ = 0.8f, eps_ = 0.06f, speed_ = 1.0f, bright_ = 1.0f, size_ = 1.0f, glow_ = 0.3f, exposure_ = 1.1f, trail_ = 0.0f, autoOrbit_ = 0.5f, res_ = 1.0f;
+    float halo_ = 0.8f, eps_ = 0.07f, speed_ = 1.0f, bright_ = 1.0f, size_ = 1.0f, glow_ = 0.3f, exposure_ = 1.1f, trail_ = 0.0f, autoOrbit_ = 0.5f, res_ = 1.0f;
     bool autoFrame_ = true, compare_ = false, reversed_ = false, palDirty_ = true, freeze_ = false;
 };
 
