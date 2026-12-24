@@ -125,6 +125,16 @@ void WindTunnel::ProcessArgs()
         else if (KeyVal(kv, "overlay", v)) overlay_ = std::atoi(v.c_str()) != 0;
         else if (KeyVal(kv, "colors", v)) { static const char* n[] = { "lanes", "rainbow", "single" }; const int i = Lookup(v, n, 3); if (i >= 0) colorMode_ = i; }
         else if (KeyVal(kv, "probe", v) && Floats(v, f, 2)) { ptrU_ = f[0]; ptrV_ = f[1]; }
+        else if (KeyVal(kv, "sponge", v)) sponge_ = std::clamp((float)std::atof(v.c_str()), 0.0f, 0.3f);
+        else if (KeyVal(kv, "solver", v)) { static const char* n[] = { "mg", "sor" }; const int i = Lookup(v, n, 2); if (i >= 0) solver_ = i; }
+        else if (KeyVal(kv, "cycles", v)) cycles_ = std::clamp(std::atoi(v.c_str()), 1, 6);
+        else if (KeyVal(kv, "cpavg", v)) cpAverage_ = std::atoi(v.c_str()) != 0;
+        else if (KeyVal(kv, "cprange", v)) cpRange_ = std::clamp((float)std::atof(v.c_str()), 0.25f, 4.0f);
+        else if (KeyVal(kv, "log", v)) {   // per-frame statistics as CSV, for verification
+            if (log_) std::fclose(log_);
+            log_ = nullptr;
+            if (fopen_s(&log_, v.c_str(), "w") == 0 && log_) std::fprintf(log_, "t,cd,cl,divrms,divmax,noise,backflow,wakev,gpums\n");
+        }
     }
 }
 
@@ -136,14 +146,16 @@ void WindTunnel::Settings(Demos::SettingsIO& io)
     io.Float("aoa", aoa_); io.Float("thick", thick_); io.Float("camber", camber_);
     io.Float("speed", speed_); io.Float("wobble", wobble_); io.Float("visc", visc_); io.Float("vort", vort_);
     io.Float("damp", damp_); io.Float("fade", fade_); io.Float("buoy", buoy_); io.Float("fan", fanStr_); io.Float("tscale", tscale_);
-    io.Bool("wrap", wrap_);
+    io.Bool("wrap", wrap_); io.Float("sponge", sponge_);
     io.Int("quality", quality_); io.Int("subs", subs_); io.Int("iters", iters_); io.Float("omega", omega_);
+    io.Int("psolver", solver_); io.Int("cycles", cycles_);
     io.Bool("sharp", sharp_); io.Bool("sharpv", sharpV_);
     io.Int("view", view_); io.Int("palette", palette_); io.Bool("rev", reversed_);
     io.Int("cmode", colorMode_); io.Int("lanes", lanes_); io.Float("duty", duty_);
     io.Bool("overlay", overlay_); io.Bool("probe", probeOn_);
     static const char* ek[kViewCount] = { "exp0", "exp1", "exp2", "exp3", "exp4", "exp5", "exp6" };
     for (int i = 0; i < kViewCount; ++i) io.Float(ek[i], exps_[i]);
+    io.Bool("cpavg", cpAverage_); io.Float("cprange", cpRange_); io.Float("cptau", cpTau_);
     io.Float("glow", glow_); io.Float("rim", rim_); io.Float("smokein", smokeIn_);
     io.Color("bg", bg_); io.Color("dyecol", dyeCol_);
     io.Int("pcount", pcount_); io.Int("pcol", pcol_);
@@ -154,6 +166,9 @@ void WindTunnel::Settings(Demos::SettingsIO& io)
         quality_ = std::clamp(quality_, 0, kQualityCount - 1); subs_ = std::clamp(subs_, 1, 8); iters_ = std::clamp(iters_, 2, 200);
         colorMode_ = std::clamp(colorMode_, 0, 2); pcol_ = std::clamp(pcol_, 0, 2);
         pcount_ = std::clamp(pcount_, 0, kMaxParticles); lanes_ = std::clamp(lanes_, 2, 48);
+        cpRange_ = std::clamp(cpRange_, 0.25f, 4.0f); cpTau_ = std::clamp(cpTau_, 0.5f, 20.0f);
+        sponge_ = std::clamp(sponge_, 0.0f, 0.3f);
+        solver_ = std::clamp(solver_, 0, 1); cycles_ = std::clamp(cycles_, 1, 6);
         speed_ = std::clamp(speed_, 0.05f, 0.6f); omega_ = std::clamp(omega_, 1.0f, 1.98f);
         for (float& e : exps_) e = std::clamp(e, 0.2f, 4.0f);
         palDirty_ = true; presetPending_ = true;
@@ -168,8 +183,13 @@ void WindTunnel::GetStats(Demos::Stats& s) const
     std::snprintf(b, sizeof b, "%.2f", ms);
     s.cards[0] = { "GPU TIME", b, "ms", "GPU time for one frame: all solver substeps, the pressure solve, particles and the final render." };
     s.cards[1] = { "GRID", std::to_string(gw_) + "x" + std::to_string(gh_), "", "Simulation grid. Dye is carried on a finer grid (2x) up to 1024 wide." };
-    std::snprintf(b, sizeof b, "%.1f", itersPerSec_ / 1000.0f);
-    s.cards[2] = { "SOLVER", b, "k it/s", "Pressure solver iterations per second (red-black Gauss-Seidel with over-relaxation)." };
+    if (solver_ == kMultigrid) {
+        std::snprintf(b, sizeof b, "%.0f", itersPerSec_);
+        s.cards[2] = { "SOLVER", b, "V/s", "Multigrid V-cycles per second in the pressure solve." };
+    } else {
+        std::snprintf(b, sizeof b, "%.1f", itersPerSec_ / 1000.0f);
+        s.cards[2] = { "SOLVER", b, "k it/s", "Pressure solver iterations per second (red-black Gauss-Seidel with over-relaxation)." };
+    }
     const float U = speed_ * (float)std::max(gw_, 1) * lastDtSub_;
     const float D = (float)std::max(frontalRows_, 1);
     const float nuNum = 0.12f * (sharp_ ? 0.45f : 1.0f) * (sharpV_ ? 0.5f : 1.0f) * U;
@@ -251,7 +271,9 @@ void WindTunnel::Ui(Demos::Pane pane)
             Tip("Thickens the fluid. High viscosity gives smooth, syrupy, laminar flow with no vortex shedding.");
             ToggleRow("Wrap top / bottom", &wrap_, true, "periodic");
             Tip("Off: solid walls above and below, like a real tunnel. On: the top and bottom edges connect, so the flow is an endless channel.");
-            if (More(5)) {
+            if (More(6)) {
+                SliderFloat("Outflow sponge", &sponge_, 0.0f, 0.3f, "%.2f w");
+                Tip("Width of the calming zone at the right edge, as a fraction of the window. Vortices fade out there instead of reflecting back. 0 turns it off.");
                 SliderFloat("Vorticity", &vort_, 0.0f, 1.0f, "%.2f");
                 Tip("Vorticity confinement: puts back the small swirls that numerical damping would smear out. More means crisper, livelier eddies.");
                 SliderFloat("Buoyancy", &buoy_, -1.0f, 1.0f, "%+.2f");
@@ -271,6 +293,16 @@ void WindTunnel::Ui(Demos::Pane pane)
                 float& e = exps_[std::clamp(view_, 0, kViewCount - 1)];
                 SliderFloat("Intensity", &e, 0.2f, 4.0f, "%.2f", true);
                 Tip("Exposure for the current view. Each view remembers its own setting.");
+            }
+            if (view_ == kVPress) {
+                SliderFloat("Cp range", &cpRange_, 0.25f, 4.0f, "+/- %.2f");
+                Tip("Pressure coefficient at full colour, the same both ways. Free-stream pressure (Cp 0, measured at the inflow) stays neutral.");
+                ToggleRow("Time-averaged Cp", &cpAverage_, true, "mean flow");
+                Tip("Shows the mean pressure instead of the instantaneous one, so the steady loading stands out from the passing vortices.");
+                if (cpAverage_ && More(1)) {
+                    SliderFloat("Averaging time", &cpTau_, 0.5f, 20.0f, "%.1f s");
+                    Tip("How much simulated time the average remembers.");
+                }
             }
             Demos::ColorRow("Background", bg_, "Colour of the empty tunnel.");
             ToggleRow("Particles overlay", &overlay_, true, "on any view");
@@ -321,13 +353,22 @@ void WindTunnel::Ui(Demos::Pane pane)
         if (Section("SOLVER", true)) {
             static const char* q[] = { "256", "512", "768", "1K", "1.5K", "2K" };
             Segmented("quality", &quality_, q, kQualityCount, 0, "Grid width in cells. Doubling it quadruples the work but resolves much smaller eddies. Changing it keeps your obstacles but restarts the flow.");
-            if (More(3)) {
+            static const char* s[] = { "Multigrid", "Gauss-Seidel" };
+            if (Segmented("psolver", &solver_, s, 2, 0, "Pressure solver. Multigrid solves on coarser and coarser grids, so pressure spreads across the whole tunnel every step. Gauss-Seidel moves it one cell per iteration.")) itersPerSec_ = 0;
+            Demos::Readout("Residual divergence", "%.1e", divRms_);
+            Tip("RMS velocity divergence left after the pressure solve, in units of U per cell. Zero would be perfectly incompressible.");
+            if (More(solver_ == kMultigrid ? 2 : 3)) {
                 SliderInt("Substeps", &subs_, 1, 8, "%d");
                 Tip("Simulation steps per frame. More steps mean a smaller timestep: better accuracy and stability, higher cost.");
-                SliderInt("Pressure iterations", &iters_, 4, 160, "%d");
-                Tip("Pressure solver iterations per step. Too few leaves the flow slightly compressible: fluid squeezes through walls and speeds look wrong.");
-                SliderFloat("Over-relaxation", &omega_, 1.0f, 1.98f, "%.2f");
-                Tip("SOR factor. 1.0 is plain Gauss-Seidel; values near 1.9 converge several times faster. If the flow gets noisy, back it off.");
+                if (solver_ == kMultigrid) {
+                    SliderInt("V-cycles", &cycles_, 1, 6, "%d");
+                    Tip("Multigrid cycles per step. One is already very close to incompressible; more drives the leftover divergence lower still.");
+                } else {
+                    SliderInt("Pressure iterations", &iters_, 4, 160, "%d");
+                    Tip("Pressure solver iterations per step. Too few leaves the flow slightly compressible: fluid squeezes through walls and speeds look wrong.");
+                    SliderFloat("Over-relaxation", &omega_, 1.0f, 1.98f, "%.2f");
+                    Tip("SOR factor. 1.0 is plain Gauss-Seidel; values near 1.9 converge several times faster. If the flow gets noisy, back it off.");
+                }
             }
         }
         if (Section("PROBE", true)) {
@@ -335,6 +376,10 @@ void WindTunnel::Ui(Demos::Pane pane)
             Demos::Readout("Pressure Cp", "%+.2f", probeCp_);
             Demos::Readout("Max speed", "%.2f x U", maxSpeedRel_);
             Demos::Readout("Obstacle", "%d cells", obsCells_);
+            Demos::Readout("Drag Cd", "%+.2f", cdMean_);
+            Tip("Pressure drag on all obstacles over the free-stream dynamic pressure and their frontal height (smoothed).");
+            Demos::Readout("Lift Cl", "%+.2f", clMean_);
+            Tip("Pressure lift, same scaling; positive is up (smoothed).");
         }
     }
 }

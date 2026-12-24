@@ -242,6 +242,9 @@ void LoadPreset(Canvas& c, int preset, float aoaDeg)
         const float len = H * 0.66f;
         const float ground = H * 0.9f;
         StampRect(c, W * 0.5f, ground + H * 0.05f + 1, W * 0.5f, H * 0.05f + 1, 0, false);
+        // carry the road through the inflow columns, or the air entering below road level hits a dead end
+        for (int y = 0; y < c.H; ++y)
+            for (int x = 0; x < kInflowCols; ++x) c.m[(size_t)y * c.W + x] = c.m[(size_t)y * c.W + kInflowCols];
         StampCar(c, W * 0.58f, ground - kCarGround * len, len, 0, false);
         break;
     }

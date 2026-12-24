@@ -5,6 +5,7 @@
 //   windtunnel_scene.cpp  - CPU obstacle mask: shape rasterisers, presets, undo
 //   windtunnel_hlsl.cpp   - the compute shaders
 #include <cstdint>
+#include <cstdio>
 #include <string>
 #include <vector>
 
@@ -22,6 +23,8 @@ enum Preset { kPKarman, kPWing, kPCity, kPPorous, kPNozzle, kPPins, kPCar, kPEmp
 constexpr int kInflowCols = 5;     // columns at the left edge that stay fluid (the inflow)
 constexpr int kMaxParticles = 1000000;
 constexpr int kQualityCount = 6;
+constexpr int kMaxLevels = 12;       // multigrid pressure levels (2048 wide needs 9)
+enum Solver { kMultigrid, kGaussSeidel };
 constexpr int kQualityWidth[kQualityCount] = { 256, 512, 768, 1024, 1536, 2048 };
 
 // ---- the obstacle mask (CPU copy; 0..255 coverage, > 127 is solid) -------------------------------
@@ -58,20 +61,26 @@ struct SimCB {
     float fanVX, fanVY, fanR, fanK;
     float smokeX, smokeY, smokeR, smokeAmt;
     float dyeR, dyeG, dyeB, lanePhase;
-    float smokeIn, partDt; int sharpV, pad2;
+    float smokeIn, partDt; int sharpV; float avgAlpha;
+    int probeCellX, probeCellY; float cpScale, frontal;
+    float spongeCells, spongeRate, pad5, pad6;
 };
 struct DispCB {
     int view, partOverlay, partCount, partColorMode;
     float expo, glow, trailDecay, partGain;
     float bgR, bgG, bgB, rimGlow;
     float pressScale, vortScale, licLen, licWave;
-    float probeX, probeY, partLife, frameNo;
+    float cpRange; int cpAvg; float partLife, frameNo;
     float partSigma, partSeed, pad3, pad4;
 };
-static_assert(sizeof(SimCB) % 16 == 0 && sizeof(DispCB) % 16 == 0, "constant buffer layout");
+struct MgCB {
+    int lw, lh, cw, ch;
+    float smoothW, outFine, outCoarse, pad;
+};
+static_assert(sizeof(MgCB) % 16 == 0 && sizeof(SimCB) % 16 == 0 && sizeof(DispCB) % 16 == 0, "constant buffer layout");
 
 enum Kernel {
-    kInitVel, kInitDye, kAdvVel, kMcVel, kCurl, kForce, kDiv, kPressR, kPressB, kProj, kMaxSpeed,
+    kInitVel, kInitDye, kAdvVel, kMcVel, kCurl, kForce, kDiv, kPressR, kPressB, kProj, kCoef, kCoarsen, kResidual, kRestrict, kProlong, kRef, kRowStats, kSumStats, kAvgCp,
     kAdvDye, kMcDye, kPartInit, kPartStep, kTrail, kDisplay, kKernelCount
 };
 
@@ -103,10 +112,13 @@ private:
     void Step(float dt, const Demos::FrameArgs& a);
     void StepParticles(float dtFrame);
     void Display(const Demos::FrameArgs& a);
+    void SetLevel(int l, float smoothW);
+    void Smooth(int l, int sweeps);
+    void SolvePressure();
     void Readback();
 
     struct Bnd {
-        ID3D11ShaderResourceView* t[12] = {};
+        ID3D11ShaderResourceView* t[16] = {};
         ID3D11UnorderedAccessView* u[8] = {};
         int nt = 0, nu = 0;
         Bnd& T(int s, ID3D11ShaderResourceView* v) { t[s] = v; if (s + 1 > nt) nt = s + 1; return *this; }
@@ -139,12 +151,16 @@ private:
 
     // GPU resources
     Demos::PingPong vel_, dye_, trail_;
-    Demos::Tex2D velTmp_, dyeTmp_, prs_, div_, curl_, maskTex_, pal_, out_;
-    Demos::Buffer parts_, accum_, stat_;
+    Demos::Tex2D velTmp_, dyeTmp_, prs_, div_, curl_, maskTex_, pal_, out_, ref_, cpAvg_, coef_;
+    Demos::Buffer parts_, accum_, stat_, rows_;
     Demos::ConstBuf<SimCB> cbSim_;
     Demos::ConstBuf<DispCB> cbDisp_;
+    // multigrid: level 0 is the simulation grid (prs_, div_, coef_), each further one half as fine
+    struct Level { int w = 0, h = 0; Demos::Tex2D p, rhs, coef, res; Demos::ConstBuf<MgCB> cb; float omega = 0; };
+    Level lv_[kMaxLevels];
+    int levels_ = 0, curLevel_ = 0;
     Demos::GpuTimer timer_;
-    struct Readbk { ID3D11Texture2D* v = nullptr; ID3D11Texture2D* p = nullptr; ID3D11Buffer* s = nullptr; bool pending = false; };
+    struct Readbk { ID3D11Buffer* s = nullptr; bool pending = false; };
     Readbk rb_[3];
     int rbIdx_ = 0;
     int gw_ = 0, gh_ = 0, dw_ = 0, dh_ = 0, ow_ = 0, oh_ = 0;
@@ -154,7 +170,8 @@ private:
     // obstacle mask
     Canvas mask_;
     std::vector<std::vector<uint8_t>> undo_, redo_;
-    bool maskDirty_ = true, haveScene_ = false;
+    bool maskDirty_ = true, haveScene_ = false, coefDirty_ = true;
+    bool coefWrap_ = false;
     int frontalRows_ = 0;
 
     // interaction
@@ -179,10 +196,14 @@ private:
     float speed_ = 0.20f, wobble_ = 0.15f, visc_ = 0.0f, vort_ = 0.30f, damp_ = 0.0f, fade_ = 0.15f;
     float buoy_ = 0.0f, fanStr_ = 1.0f, tscale_ = 1.0f;
     bool wrap_ = false;
+    float sponge_ = 0.08f;                 // outflow damping zone, fraction of the width (0 = off)
     // solver
     int quality_ = 3, subs_ = 2, iters_ = 40;
+    int solver_ = kMultigrid, cycles_ = 1;
     float omega_ = 1.85f;
     bool sharp_ = true, sharpV_ = false;
+    bool cpAverage_ = false;
+    float cpRange_ = 1.5f, cpTau_ = 4.0f;
     // look
     int view_ = kVDye, palette_ = 0, colorMode_ = 0, lanes_ = 20;
     bool reversed_ = false, palDirty_ = true, overlay_ = false, probeOn_ = true;
@@ -197,9 +218,11 @@ private:
 
     // stats / probe (written during Frame, read by GetStats / Ui)
     float stepCellsPerStep_ = 0, lastDtSub_ = 1.0f / 120.0f;
-    float itersPerSec_ = 0, maxSpeedRel_ = 0, probeSpeed_ = 0, probeCp_ = 0, probeVx_ = 0, probeVy_ = 0;
+    float itersPerSec_ = 0, maxSpeedRel_ = 0, probeSpeed_ = 0, probeCp_ = 0, probeCpAvg_ = 0;
+    float divRms_ = 0, divMax_ = 0, cd_ = 0, cl_ = 0, cdMean_ = 0, clMean_ = 0, noise_ = 0, backflow_ = 0;
+    int avgFrames_ = 0;
+    std::FILE* log_ = nullptr;
     bool probeValid_ = false;
-    float pRef_ = 0, pL_ = 0, pR_ = 0;
     int obsCells_ = 0;
     double frameDtEma_ = 0.016;
 };

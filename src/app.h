@@ -180,6 +180,7 @@ private:
     Demos::Host demos_;
     ID3D11ShaderResourceView* demoSrv_ = nullptr;
     Demos::Stats demoStats_;
+    float demoU_ = 0, demoV_ = 0;        // last valid pointer position over the demo, 0..1
     bool demoBtn_[3] = {};               // mouse button went down over the demo canvas
     float demoHistT_ = 0;
     VisScene scene_ = VisScene::Julia;
