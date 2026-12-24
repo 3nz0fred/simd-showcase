@@ -16,6 +16,7 @@
 
 #include "demo.h"
 #include "demo_gpu.h"
+#include "demo_gpu12.h"
 #include "demo_shaders.h"
 #include "demo_ui.h"
 #include "galaxy_ic.h"
@@ -52,23 +53,28 @@ public:
         return i;
     }
 
+    bool WantsGpu12() const override { return true; }
+
     void Init(const Demos::Context& c) override
     {
         c_ = c;
-        bool ok = cbSim_.Create(c.dev) && cbStat_.Create(c.dev) && cbSplat_.Create(c.dev) && cbRes_.Create(c.dev) && cbBlur_.Create(c.dev) && cbTone_.Create(c.dev);
-        ok = ok && timer_.Create(c.dev) && partial_.Create(c.dev, 16, 256);
-        D3D11_BUFFER_DESC d = {};
-        d.ByteWidth = 128 * 32 + 4 * 16; d.Usage = D3D11_USAGE_STAGING; d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        d.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED; d.StructureByteStride = 16;
+        xc_.Init(c);
+        const bool ok = timerSim_.Create(c.dev) && timerGfx_.Create(c.dev);
         regenPending_ = true;
-        ok = ok && SUCCEEDED(c.dev->CreateBuffer(&d, nullptr, &staging_));
         if (!ok) failed_ = true;
         D3D11_FEATURE_DATA_DOUBLES fd = {};
         hasDoubles_ = SUCCEEDED(c.dev->CheckFeatureSupport(D3D11_FEATURE_DOUBLES, &fd, sizeof fd)) && fd.DoublePrecisionFloatShaderOps;
-        shSim_.Start(c.dev, Demos::Shaders::Source("galaxy_sim"), "galaxy_sim.hlsl", { { "CSKick", &csKick_ }, { "CSAcc", &csAcc_ } });
-        shStat_.Start(c.dev, Demos::Shaders::Source("galaxy_stat"), "galaxy_stat.hlsl", { { "CSStat", &csStat_ } });
-        shRender_.Start(c.dev, Demos::Shaders::Source("galaxy_render"), "galaxy_render.hlsl", { { "CSSplat", &csSplat_ }, { "CSResolve", &csResolve_ } });
-        shPost_.Start(c.dev, Demos::Shaders::Source("galaxy_post"), "galaxy_post.hlsl", { { "CSDown", &csDown_ }, { "CSBlur", &csBlur_ }, { "CSTone", &csTone_ } });
+        std::vector<Demos::XShaders::Entry> sim{ { "CSKick", &kKick_ }, { "CSAcc", &kAcc_[0] } };
+        if (c.gpu12) {   // other forms of the force kernel (D3D12 only)
+            const Demos::Caps12& caps = c.gpu12->Caps();
+            if (caps.waveOps) sim.push_back({ "CSAcc", &kAcc_[1], "wave" });
+            if (caps.fp16) sim.push_back({ "CSAcc", &kAcc_[2], "fp16" });
+            if (caps.fp16 && caps.waveOps) sim.push_back({ "CSAcc", &kAcc_[3], "fp16wave" });
+        }
+        shSim_.Start(c.dev, c.gpu12, "galaxy_sim", std::move(sim));
+        shStat_.Start(c.dev, c.gpu12, "galaxy_stat", { { "CSStat", &kStat_ } });
+        shRender_.Start(c.dev, c.gpu12, "galaxy_render", { { "CSSplat", &kSplat_ }, { "CSResolve", &kResolve_ } });
+        shPost_.Start(c.dev, c.gpu12, "galaxy_post", { { "CSDown", &kDown_ }, { "CSBlur", &kBlur_ }, { "CSTone", &kTone_ } });
         regenAt_ = 0;
     }
 
@@ -76,20 +82,27 @@ public:
     {
         if (gen_.joinable()) gen_.join();
         shSim_.Join(); shStat_.Join(); shRender_.Join(); shPost_.Join();
-        for (ID3D11ComputeShader** s : { &csKick_, &csAcc_, &csStat_, &csSplat_, &csResolve_, &csDown_, &csBlur_, &csTone_ }) Demos::SafeRelease(*s);
-        ReleaseUnis();
-        ReleaseTargets();
-        pal_.Release(); partial_.Release();
-        cbSim_.Release(); cbStat_.Release(); cbSplat_.Release(); cbRes_.Release(); cbBlur_.Release(); cbTone_.Release();
-        timer_.Release();
-        Demos::SafeRelease(staging_);
+        FlushLog();
+        ReleaseResources();
+        for (Demos::XKernel* k : { &kKick_, &kAcc_[0], &kAcc_[1], &kAcc_[2], &kAcc_[3], &kStat_, &kSplat_, &kResolve_, &kDown_, &kBlur_, &kTone_ })
+            Demos::XShaders::Release(*k);
+        xc_.Shutdown();
+        timerSim_.Release(); timerGfx_.Release();
     }
 
-    bool Ready() const override { return !failed_ && shSim_.Ready() && shStat_.Ready() && shRender_.Ready() && shPost_.Ready(); }
+    bool Ready() const override
+    {
+        if (failed_) return false;
+        if (Want12()) {
+            if (!(shSim_.Done12() && shStat_.Done12() && shRender_.Done12() && shPost_.Done12())) return false;
+            if (Ready12()) return true;
+        }
+        return shSim_.Ready11() && shStat_.Ready11() && shRender_.Ready11() && shPost_.Ready11();
+    }
     const char* Status() const override
     {
         if (failed_) return "GPU resource creation failed";
-        if (shSim_.Failed() || shStat_.Failed() || shRender_.Failed() || shPost_.Failed()) return "Shader compile failed";
+        if (shSim_.Failed11() || shStat_.Failed11() || shRender_.Failed11() || shPost_.Failed11()) return "Shader compile failed";
         return "Compiling shaders...";
     }
 
@@ -97,20 +110,24 @@ public:
     ID3D11ShaderResourceView* Frame(const Demos::FrameArgs& a) override
     {
         if (!Ready()) return nullptr;
+        Demos::Gpu12* want = Want12() && Ready12() ? c_.gpu12 : nullptr;
+        if (want != xc_.G()) SwitchApi(want);
         clock_ += a.dt;
         const int W = std::max(64, (int)(a.width * res_)), H = std::max(64, (int)(a.height * res_));
-        if (!EnsureTargets(W, H)) return out_.srv;
-        if (palDirty_) { Demos::PaletteTexture(c_.dev, c_.ctx, pal_, palette_, reversed_); palDirty_ = false; }
+        if (!xc_.Begin()) return out_.Srv();   // device lost: the next frame runs on D3D11
+        struct Submit { Demos::XCompute& x; ~Submit() { x.End(); } } submit{ xc_ };   // on every way out
+        if (!EnsureTargets(W, H)) return out_.Srv();
+        if (palDirty_) { MakePalette(); palDirty_ = false; }
 
         PollGeneration(a);
-        if (reupload_ && !Upload()) return out_.srv;
-        if (!uni_[0].pos.buf) return out_.srv;     // first generation still running
+        if (reupload_ && !Upload()) return out_.Srv();
+        if (!uni_[0].pos.count) return out_.Srv();     // first generation still running
 
         UpdateCamera(a);
         const bool cmp = cmpActive_;
         const int nUni = cmp ? 2 : 1;
 
-        timer_.Begin(c_.ctx);
+        xc_.TimerBegin(0, timerSim_);
         // ---- simulate
         int steps = 0;
         if (!a.paused) {
@@ -122,12 +139,16 @@ public:
             const double inst = a.dt > 0 ? work / a.dt : 0;
             rate_ = rate_ <= 0 ? inst : rate_ + (inst - rate_) * 0.1;
         }
+        xc_.TimerEnd(0, timerSim_);
         // ---- render
+        xc_.TimerBegin(1, timerGfx_);
         Render(a, cmp, W, H);
-        timer_.End(c_.ctx);
+        xc_.TimerEnd(1, timerGfx_);
+        if (steps > 0) { log_.Add(xc_.TimerMs(0, timerSim_) / steps); }
+        logGfx_.Add(xc_.TimerMs(1, timerGfx_));
 
         Readback(cmp);
-        return out_.srv;
+        return out_.Srv();
     }
 
     // ------------------------------------------------------------------ UI
@@ -159,6 +180,7 @@ public:
         }
 
         Glass::Section("PHYSICS");
+        Demos::ApiSelector(c_.gpu12, &api_);
         Glass::SliderFloat("Softening", &eps_, 0.005f, 0.3f, "%.3f", true);
         Glass::Tip("Plummer softening length (5 kpc units). Smaller = sharper close encounters but needs a smaller time step; larger = smoother, collisionless galaxies.");
         Glass::SliderFloat("Time step", &speed_, 0.1f, 3.0f, "%.2fx");
@@ -230,14 +252,14 @@ public:
 
     void Settings(Demos::SettingsIO& io) override
     {
-        io.Int("scenario", scenario_); io.Int("massive", massIdx_); io.Int("tracers", tracers_);
+        io.Int("api", api_); io.Int("scenario", scenario_); io.Int("massive", massIdx_); io.Int("tracers", tracers_);
         io.Float("halo", halo_); io.Float("eps", eps_); io.Float("speed", speed_); io.Int("subs", subs_);
         io.Int("precision", precision_); io.Bool("compare", compare_);
         io.Int("palette", palette_); io.Bool("reversed", reversed_); io.Int("colorby", colorMode_); io.Int("bg", bg_);
         io.Float("bright", bright_); io.Float("size", size_); io.Float("glow", glow_); io.Float("exposure", exposure_); io.Float("trails", trail_);
         io.Bool("autoframe", autoFrame_); io.Float("autoorbit", autoOrbit_); io.Int("follow", follow_); io.Float("res", res_);
         if (io.Loading()) {
-            scenario_ = std::clamp(scenario_, 0, GalaxyIC::kScenarioCount - 1); massIdx_ = std::clamp(massIdx_, 0, 4);
+            api_ = std::clamp(api_, 0, 1); scenario_ = std::clamp(scenario_, 0, GalaxyIC::kScenarioCount - 1); massIdx_ = std::clamp(massIdx_, 0, 4);
             tracers_ = std::clamp(tracers_, 1000, 4000000); palette_ = std::clamp(palette_, 0, Demos::kPaletteCount - 1);
             colorMode_ = std::clamp(colorMode_, 0, 2); bg_ = std::clamp(bg_, 0, 2); follow_ = std::clamp(follow_, 0, 3);
             precision_ = std::clamp(precision_, 0, 1); subs_ = std::clamp(subs_, 1, 8);
@@ -251,7 +273,7 @@ public:
     void GetStats(Demos::Stats& s) const override
     {
         char b[48];
-        const double ms = timer_.Ms();
+        const double ms = xc_.TimerMs(0, timerSim_) + xc_.TimerMs(1, timerGfx_);
         std::snprintf(b, sizeof b, "%.2f", ms); s.cards[0] = { "GPU TIME", b, "ms", "GPU time for one frame: gravity steps, star splatting, glow and tone mapping." };
         std::snprintf(b, sizeof b, "%.1f", rate_ * 1e-9); s.cards[1] = { "INTERACTIONS", b, "G/s", "Pairwise gravitational interactions evaluated per second (tracers x massive bodies x steps, both universes in compare mode)." };
         std::snprintf(b, sizeof b, "%.0f", t_ * kMyr); s.cards[2] = { "SIM TIME", b, "Myr", "Simulated time since the scenario started (1 time unit = 30 Myr)." };
@@ -265,7 +287,8 @@ public:
         char cap[160];
         std::snprintf(cap, sizeof cap, "%s  -  %s  -  %d massive", GalaxyIC::GetPreset(scenario_).name, cmpActive_ ? "FP32 vs FP16" : (precision_ ? "FP16" : "FP32"), ic_.M ? ic_.M : MassiveCount());
         s.capsule = genBusy_.load() ? "Generating initial conditions..." : cap;
-        s.subtitle = "Galaxy Collider  \xC2\xB7  D3D11 compute  \xC2\xB7  tiled all-pairs gravity";
+        s.subtitle = std::string("Galaxy Collider  \xC2\xB7  ") + Demos::ApiName(xc_.G()) + " compute  \xC2\xB7  " +
+                     (xc_.D3D12() && (Kernel() & 1) ? "wave-op" : "tiled") + " all-pairs gravity" + (xc_.D3D12() && (Kernel() & 2) ? ", FP16 pairs" : "");
     }
 
     void Reset() override { reupload_ = true; }
@@ -276,7 +299,9 @@ public:
         if (eq == std::string::npos) return;
         const std::string k = kv.substr(0, eq), v = kv.substr(eq + 1);
         const float f = (float)std::atof(v.c_str());
-        if (k == "scenario") { int i = GalaxyIC::FindPreset(v.c_str()); if (i < 0 && !v.empty() && std::isdigit((unsigned char)v[0])) i = std::clamp(std::atoi(v.c_str()), 0, GalaxyIC::kScenarioCount - 1); if (i >= 0) SelectScenario(i, false); }
+        if (k == "api") { api_ = v == "12" || v == "d3d12" ? 1 : 0; }
+        else if (k == "kernel") { kernelArg_ = v == "tiled" ? 0 : v == "wave" ? 1 : v == "fp16" ? 2 : v == "fp16wave" ? 3 : -1; }
+        else if (k == "scenario") { int i = GalaxyIC::FindPreset(v.c_str()); if (i < 0 && !v.empty() && std::isdigit((unsigned char)v[0])) i = std::clamp(std::atoi(v.c_str()), 0, GalaxyIC::kScenarioCount - 1); if (i >= 0) SelectScenario(i, false); }
         else if (k == "bodies") {
             const int n = std::max(2048, std::atoi(v.c_str()));
             int mi = 0; while (mi < 4 && kMassiveChoices[mi + 1] <= n / 16) ++mi;
@@ -314,7 +339,61 @@ public:
 
 private:
     // ------------------------------------------------------------------ state helpers
-    struct Uni { Demos::Buffer pos, vel, acc; };
+    struct Uni { Demos::XBuf pos, vel, acc; };
+
+    bool Want12() const { return api_ == 1 && c_.gpu12 && !c_.gpu12->Lost(); }
+    bool Ready12() const { return shSim_.Ready12() && shStat_.Ready12() && shRender_.Ready12() && shPost_.Ready12(); }
+    // Form of the force kernel: bit 0 = wave ops, bit 1 = FP16 pair maths. D3D11 has only the tiled FP32 one.
+    int Kernel() const
+    {
+        if (!xc_.D3D12()) return 0;
+        const int k = kernelArg_ >= 0 ? kernelArg_ : kDefaultKernel;
+        return kAcc_[k].pso ? k : 0;
+    }
+    void FlushLog()
+    {
+        const std::string api = std::string(Demos::ApiName(xc_.G())) + " kernel" + std::to_string(Kernel());
+        log_.Flush("galaxy_step", api.c_str()); logGfx_.Flush("galaxy_render", api.c_str());
+    }
+    void SwitchApi(Demos::Gpu12* g)
+    {
+        FlushLog();
+        ReleaseResources();   // on the API that made them
+        xc_.Use(g);
+        palDirty_ = true;
+        reupload_ = haveIc_;  // back to the initial conditions
+        readPending_ = false;
+    }
+    void ReleaseResources()
+    {
+        ReleaseUnis(); ReleaseTargets();
+        xc_.Release(pal12_); pal_.Release(); xc_.Release(partial_);
+        Demos::SafeRelease(staging_); rb12_ = {};
+    }
+    void MakePalette()
+    {
+        if (!xc_.D3D12()) { Demos::PaletteTexture(c_.dev, c_.ctx, pal_, palette_, reversed_); return; }
+        uint32_t px[256];
+        for (int x = 0; x < 256; ++x) {
+            float c[3]; Demos::PaletteColor(palette_, (reversed_ ? 255 - x : x) / 255.0f, c);
+            const auto u8 = [](float v) { return (uint32_t)std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f); };
+            px[x] = u8(c[0]) | (u8(c[1]) << 8) | (u8(c[2]) << 16) | 0xFF000000u;
+        }
+        if (!pal12_.w && !xc_.Create(pal12_, 256, 1, DXGI_FORMAT_R8G8B8A8_UNORM)) return;
+        xc_.UploadTexture(pal12_, px, sizeof(px));
+    }
+    Demos::XRef Pal() { Demos::XRef x; x.srv = pal_.srv; x.r = &pal12_.b; return x; }
+    bool EnsureReadback()
+    {
+        if (!partial_.count && !xc_.Create(partial_, 16, 256)) return false;
+        const UINT bytes = 128 * 32 + 4 * 16;
+        if (xc_.D3D12()) return rb12_.bytes || xc_.G()->CreateReadback(rb12_, bytes);
+        if (staging_) return true;
+        D3D11_BUFFER_DESC d = {};
+        d.ByteWidth = bytes; d.Usage = D3D11_USAGE_STAGING; d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        d.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED; d.StructureByteStride = 16;
+        return SUCCEEDED(c_.dev->CreateBuffer(&d, nullptr, &staging_));
+    }
 
     int MassiveCount() const { return kMassiveChoices[std::clamp(massIdx_, 0, 4)]; }
 
@@ -330,26 +409,33 @@ private:
     }
     void RequestRegen(double at) { regenAt_ = at; regenPending_ = true; }
 
-    void ReleaseUnis() { for (Uni& u : uni_) { u.pos.Release(); u.vel.Release(); u.acc.Release(); } }
+    void ReleaseUnis() { for (Uni& u : uni_) { xc_.Release(u.pos); xc_.Release(u.vel); xc_.Release(u.acc); } }
     void ReleaseTargets()
     {
-        hdr_.Release(); g1_.Release(); g2_.Release(); s1_.Release(); s2_.Release(); out_.Release(); accum_.Release(); tW_ = tH_ = 0;
+        for (Demos::XTex* t : { &hdr_[0], &hdr_[1], &g1_, &g2_, &s1_, &s2_ }) xc_.Release(*t);
+        xc_.Release(out_); xc_.Release(accum_); tW_ = tH_ = 0;
     }
 
     bool EnsureTargets(int W, int H)
     {
-        if (W == tW_ && H == tH_ && out_.tex) return true;
+        if (W == tW_ && H == tH_ && out_.w) return true;
         ReleaseTargets();
         const int w1 = std::max(8, W / 4), h1 = std::max(8, H / 4), w2 = std::max(4, W / 16), h2 = std::max(4, H / 16);
-        const bool ok = hdr_.Create(c_.dev, W, H, DXGI_FORMAT_R16G16B16A16_FLOAT) && g1_.Create(c_.dev, w1, h1, DXGI_FORMAT_R16G16B16A16_FLOAT)
-                     && g2_.Create(c_.dev, w2, h2, DXGI_FORMAT_R16G16B16A16_FLOAT) && out_.Create(c_.dev, W, H, DXGI_FORMAT_R8G8B8A8_UNORM)
-                     && accum_.Create(c_.dev, 16, (UINT)W * (UINT)H, nullptr, true);
+        const DXGI_FORMAT fmt = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        const bool ok = xc_.Create(hdr_[0], W, H, fmt) && xc_.Create(hdr_[1], W, H, fmt) && xc_.Create(g1_, w1, h1, fmt)
+                     && xc_.Create(g2_, w2, h2, fmt) && xc_.Create(out_, W, H, DXGI_FORMAT_R8G8B8A8_UNORM)
+                     && xc_.Create(accum_, 16, (UINT)W * (UINT)H, nullptr, true);
         // The blur chain ping-pongs g1/g2 through their own pair: allocate the partners lazily below.
-        if (!ok) { failed_ = true; ReleaseTargets(); return false; }
-        hdr_.Src().Clear(c_.ctx); hdr_.Dst().Clear(c_.ctx);
+        if (!ok) {
+            if (xc_.D3D12()) api_ = 0; else failed_ = true;   // D3D12 falls back to D3D11
+            ReleaseTargets(); return false;
+        }
+        ClearHistory();
         tW_ = W; tH_ = H;
         return true;
     }
+
+    void ClearHistory() { xc_.Clear(hdr_[0]); xc_.Clear(hdr_[1]); }
 
     // ------------------------------------------------------------------ generation / upload
     void PollGeneration(const Demos::FrameArgs&)
@@ -382,15 +468,19 @@ private:
         cmpActive_ = compare_;
         const int nUni = cmpActive_ ? 2 : 1;
         for (int u = 0; u < nUni; ++u) {
-            if (!uni_[u].pos.Create(c_.dev, 16, (UINT)ic_.N, ic_.pos.data()) || !uni_[u].vel.Create(c_.dev, 16, (UINT)ic_.N, ic_.vel.data())
-                || !uni_[u].acc.Create(c_.dev, 16, (UINT)ic_.N)) { failed_ = true; ReleaseUnis(); return false; }
+            if (!xc_.Create(uni_[u].pos, 16, (UINT)ic_.N, ic_.pos.data()) || !xc_.Create(uni_[u].vel, 16, (UINT)ic_.N, ic_.vel.data())
+                || !xc_.Create(uni_[u].acc, 16, (UINT)ic_.N)) {
+                if (xc_.D3D12()) api_ = 0; else failed_ = true;
+                ReleaseUnis(); return false;
+            }
         }
         t_ = 0; drift_ = 0; rate_ = 0;
         simEps_ = eps_;
         // a(x0) for the first kick: run CSAcc with dt = 0.
         for (int u = 0; u < nUni; ++u) RunSim(u, 0.0f, false);
+        CheckKernel();
         preRun_ = argSteps_; argSteps_ = 0;
-        hdr_.Src().Clear(c_.ctx); hdr_.Dst().Clear(c_.ctx);
+        ClearHistory();
         drift_ = 0; haveCom_ = false; readPending_ = false;
         if (follow_ == 0 || true) { comTarget_[0] = comTarget_[1] = comTarget_[2] = 0; }
         return true;
@@ -409,11 +499,42 @@ private:
     void RunSim(int u, float dt, bool withKick)
     {
         SimCB cb; FillSim(cb, u, dt, withKick);
-        cbSim_.Update(c_.ctx, cb);
         Uni& s = uni_[u];
-        const Demos::Bind b{ {}, { s.pos.uav, s.vel.uav, s.acc.uav }, { cbSim_.buf }, {} };
-        if (withKick) Demos::Dispatch(c_.ctx, csKick_, b, (UINT)ic_.N, 1, 1, 256, 1, 1);
-        Demos::Dispatch(c_.ctx, csAcc_, b, (UINT)ic_.N, 1, 1, 256, 1, 1);
+        const UINT groups = ((UINT)ic_.N + 255) / 256;
+        if (withKick) xc_.Run(kKick_, {}, { s.pos, s.vel, s.acc }, &cb, sizeof cb, groups);
+        xc_.Run(kAcc_[Kernel()], {}, { s.pos, s.vel, s.acc }, &cb, sizeof cb, groups);
+    }
+    // Measurement log only (SIMD_GPU_LOG): how far the chosen force kernel's accelerations are from the tiled
+    // FP32 kernel's, on the same initial positions.
+    void CheckKernel()
+    {
+        char path[MAX_PATH] = {};
+        if (Kernel() == 0 || !GetEnvironmentVariableA("SIMD_GPU_LOG", path, MAX_PATH)) return;
+        const int chosen = Kernel(), keep = kernelArg_;
+        const UINT n = (UINT)std::min(ic_.N, 1 << 16);
+        std::vector<float> a((size_t)n * 4), b((size_t)n * 4);
+        const auto read = [&](std::vector<float>& out) {
+            xc_.End();
+            const bool ok = xc_.G()->ReadNow(uni_[0].acc.b, out.data(), (uint64_t)n * 16);
+            return xc_.Begin() && ok;
+        };
+        const bool got = read(a);
+        kernelArg_ = 0; RunSim(0, 0.0f, false);
+        const bool ref = read(b);
+        kernelArg_ = keep;
+        if (!got || !ref) return;
+        double sum = 0, worst = 0;
+        for (UINT i = 0; i < n; ++i) {
+            const float* x = &a[i * 4], *y = &b[i * 4];
+            const double len = std::sqrt((double)y[0] * y[0] + (double)y[1] * y[1] + (double)y[2] * y[2]) + 1e-12;
+            const double e = std::sqrt((double)(x[0] - y[0]) * (x[0] - y[0]) + (double)(x[1] - y[1]) * (x[1] - y[1]) + (double)(x[2] - y[2]) * (x[2] - y[2])) / len;
+            sum += e; worst = std::max(worst, e);
+        }
+        FILE* f = nullptr;
+        if (!fopen_s(&f, path, "a") && f) {
+            std::fprintf(f, "galaxy_force_error,kernel%d,mean=%.2e,max=%.2e,n=%u\n", chosen, sum / n, worst, n);
+            std::fclose(f);
+        }
     }
     void StepSim(float dt)
     {
@@ -491,7 +612,6 @@ private:
     }
     void Render(const Demos::FrameArgs& a, bool cmp, int W, int H)
     {
-        ID3D11DeviceContext* ctx = c_.ctx;
         const int nUni = cmp ? 2 : 1;
         const float nvis = (float)std::max(1, ic_.N);
         const float bright = bright_ * ic_.brightMul * 2.2f * std::min(3.0f, std::pow(32768.0f / nvis, 0.6f));
@@ -505,43 +625,39 @@ private:
             cb.speedScale = 1.6f; cb.massRef = ic_.massRef; cb.nGal = (uint32_t)ic_.nGal;
             if (cmp && u == 0) cb.shiftX = CompareShift(a, W);
             for (int g = 0; g < 4; ++g) cb.galT[g] = ic_.galT[g];
-            cbSplat_.Update(ctx, cb);
-            Demos::Dispatch(ctx, csSplat_, { { uni_[u].pos.srv, uni_[u].vel.srv, pal_.srv }, { accum_.uav }, { cbSplat_.buf }, {} }, (UINT)ic_.N, 1, 1, 256, 1, 1);
+            xc_.Run(kSplat_, { uni_[u].pos, uni_[u].vel, Pal() }, { accum_ }, &cb, sizeof cb, ((UINT)ic_.N + 255) / 256);
         }
         // accumulation -> HDR with persistence
         const ResCB rc = { (uint32_t)W, (uint32_t)H, (uint32_t)colorMode_, trail_ > 0 ? std::pow(trail_, std::max(0.2f, a.dt * 60.0f)) : 0.0f, 4096.0f, 60.0f, 0, 0 };
-        cbRes_.Update(ctx, rc);
-        Demos::Dispatch(ctx, csResolve_, { { hdr_.Src().srv, pal_.srv }, { hdr_.Dst().uav, accum_.uav }, { cbRes_.buf }, {} }, (UINT)W, (UINT)H);
-        hdr_.Swap();
+        xc_.Run(kResolve_, { hdr_[cur_], Pal() }, { hdr_[cur_ ^ 1], accum_ }, &rc, sizeof rc, (W + 7) / 8, (H + 7) / 8);
+        cur_ ^= 1;
         // glow: 1/4 and 1/16 resolution chains
-        auto pass = [&](ID3D11ComputeShader* cs, ID3D11ShaderResourceView* src, Demos::Tex2D& dst, float dx, float dy, float tx, float ty) {
+        ID3D11SamplerState* lin = Demos::LinearClamp(c_.dev);
+        auto pass = [&](const Demos::XKernel& k, const Demos::XTex& src, const Demos::XTex& dst, float dx, float dy, float tx, float ty) {
             BlurCB b = { (uint32_t)dst.w, (uint32_t)dst.h, dx, dy, tx, ty, 0, 0 };
-            cbBlur_.Update(ctx, b);
-            Demos::Dispatch(ctx, cs, { { src }, { dst.uav }, { cbBlur_.buf }, { Demos::LinearClamp(c_.dev) } }, (UINT)dst.w, (UINT)dst.h);
+            xc_.Run(k, { src }, { dst }, &b, sizeof b, (dst.w + 7) / 8, (dst.h + 7) / 8, 1, { lin });
         };
         // temp textures for the separable blur: reuse out_ is wrong size, so keep two scratch images
         if (!EnsureScratch()) return;
-        pass(csDown_, hdr_.Src().srv, g1_, 0, 0, 1.0f / W, 1.0f / H);
-        pass(csBlur_, g1_.srv, s1_, 1.0f, 0, 0, 0);
-        pass(csBlur_, s1_.srv, g1_, 0, 1.0f, 0, 0);
-        pass(csDown_, g1_.srv, g2_, 0, 0, 1.0f / g1_.w, 1.0f / g1_.h);
-        pass(csBlur_, g2_.srv, s2_, 1.0f, 0, 0, 0);
-        pass(csBlur_, s2_.srv, g2_, 0, 1.0f, 0, 0);
+        pass(kDown_, hdr_[cur_], g1_, 0, 0, 1.0f / W, 1.0f / H);
+        pass(kBlur_, g1_, s1_, 1.0f, 0, 0, 0);
+        pass(kBlur_, s1_, g1_, 0, 1.0f, 0, 0);
+        pass(kDown_, g1_, g2_, 0, 0, 1.0f / g1_.w, 1.0f / g1_.h);
+        pass(kBlur_, g2_, s2_, 1.0f, 0, 0, 0);
+        pass(kBlur_, s2_, g2_, 0, 1.0f, 0, 0);
         // tone map
         ToneCB tc = {};
         tc.W = (uint32_t)W; tc.H = (uint32_t)H; tc.bg = (uint32_t)bg_; tc.split = cmp ? 1u : 0u;
         tc.exposure = exposure_; tc.glow = glow_ * 0.7f; tc.yaw = yaw_; tc.gmix = 0.2f;
         float c1[3], c2[3]; Demos::PaletteColor(palette_, reversed_ ? 0.75f : 0.25f, c1); Demos::PaletteColor(palette_, reversed_ ? 0.25f : 0.8f, c2);
         for (int i = 0; i < 3; ++i) { tc.neb1[i] = c1[i] * 0.22f; tc.neb2[i] = c2[i] * 0.22f; }
-        cbTone_.Update(ctx, tc);
-        Demos::Dispatch(ctx, csTone_, { { hdr_.Src().srv, g1_.srv, g2_.srv }, { out_.uav }, { cbTone_.buf }, { Demos::LinearClamp(c_.dev) } }, (UINT)W, (UINT)H);
+        xc_.Run(kTone_, { hdr_[cur_], g1_, g2_ }, { out_ }, &tc, sizeof tc, (W + 7) / 8, (H + 7) / 8, 1, { lin });
     }
 
     bool EnsureScratch()
     {
-        if (s1_.tex && s1_.w == g1_.w && s1_.h == g1_.h && s2_.w == g2_.w && s2_.h == g2_.h) return true;
-        s1_.Release(); s2_.Release();
-        if (!s1_.Create(c_.dev, g1_.w, g1_.h, DXGI_FORMAT_R16G16B16A16_FLOAT) || !s2_.Create(c_.dev, g2_.w, g2_.h, DXGI_FORMAT_R16G16B16A16_FLOAT)) { failed_ = true; return false; }
+        if (s1_.w && s1_.w == g1_.w && s1_.h == g1_.h && s2_.w == g2_.w && s2_.h == g2_.h) return true;
+        if (!xc_.Create(s1_, g1_.w, g1_.h, DXGI_FORMAT_R16G16B16A16_FLOAT) || !xc_.Create(s2_, g2_.w, g2_.h, DXGI_FORMAT_R16G16B16A16_FLOAT)) { failed_ = true; return false; }
         return true;
     }
 
@@ -549,10 +665,14 @@ private:
     void Readback(bool cmp)
     {
         ID3D11DeviceContext* ctx = c_.ctx;
+        if (!EnsureReadback()) return;
         if (readPending_) {
-            D3D11_MAPPED_SUBRESOURCE m;
-            const HRESULT hr = ctx->Map(staging_, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
-            if (SUCCEEDED(hr)) {
+            D3D11_MAPPED_SUBRESOURCE m = {};
+            float copy[(128 * 32 + 4 * 16) / 4];
+            bool got = false;
+            if (xc_.D3D12()) { got = xc_.G()->Poll(rb12_, copy); m.pData = copy; }
+            else got = SUCCEEDED(ctx->Map(staging_, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m));
+            if (got) {
                 const float* f = (const float*)m.pData;
                 double cm[4] = {}, d2 = 0, r2 = 0;
                 for (int g = 0; g < readGroups_; ++g) {
@@ -565,7 +685,7 @@ private:
                 const int denom = std::max(1, readN_);
                 drift_ = (float)std::sqrt(d2 / denom);
                 rmsR_ = (float)std::sqrt(r2 / std::max(1, ic_.M)); haveCom_ = true;
-                ctx->Unmap(staging_, 0);
+                if (!xc_.D3D12()) ctx->Unmap(staging_, 0);
                 readPending_ = false;
             }
         }
@@ -576,35 +696,40 @@ private:
         const int T = M + S, groups = (T + 255) / 256;
         if (groups > 128) return;
         StatCB sc = { (uint32_t)M, (uint32_t)ic_.N, (uint32_t)S, (uint32_t)stride };
-        cbStat_.Update(ctx, sc);
         Uni& B = uni_[cmp ? 1 : 0];
-        Demos::Dispatch(ctx, csStat_, { { uni_[0].pos.srv, B.pos.srv }, { partial_.uav }, { cbStat_.buf }, {} }, (UINT)T, 1, 1, 256, 1, 1);
-        D3D11_BOX box = { 0, 0, 0, (UINT)groups * 32, 1, 1 };
-        ctx->CopySubresourceRegion(staging_, 0, 0, 0, 0, partial_.buf, 0, &box);
+        xc_.Run(kStat_, { uni_[0].pos, B.pos }, { partial_ }, &sc, sizeof sc, ((UINT)T + 255) / 256);
+        // copy a range of one of our buffers into the readback buffer
+        const auto copy = [&](Demos::XBuf& src, UINT from, UINT to, UINT bytes) {
+            if (xc_.D3D12()) { xc_.G()->Copy(rb12_, src.b, from, to, bytes); return; }
+            D3D11_BOX box = { from, 0, 0, from + bytes, 1, 1 };
+            ctx->CopySubresourceRegion(staging_, 0, to, 0, 0, src.a.buf, 0, &box);
+        };
+        copy(partial_, 0, 0, (UINT)groups * 32);
         for (int g = 0; g < 2; ++g) {
             const uint32_t ci = ic_.cores[std::min(g, std::max(0, ic_.nGal - 1))];
-            D3D11_BOX cb = { ci * 16u, 0, 0, ci * 16u + 16u, 1, 1 };
-            ctx->CopySubresourceRegion(staging_, 0, 128 * 32 + g * 16, 0, 0, uni_[0].pos.buf, 0, &cb);
+            copy(uni_[0].pos, ci * 16u, 128 * 32 + g * 16, 16);
         }
+        if (xc_.D3D12()) xc_.G()->Issue(rb12_);
         readGroups_ = groups; readN_ = T; readPending_ = true;
     }
 
     // ------------------------------------------------------------------ members
     Demos::Context c_;
-    Demos::AsyncShaders shSim_, shStat_, shRender_, shPost_;
-    ID3D11ComputeShader *csKick_ = nullptr, *csAcc_ = nullptr, *csStat_ = nullptr, *csSplat_ = nullptr, *csResolve_ = nullptr, *csDown_ = nullptr, *csBlur_ = nullptr, *csTone_ = nullptr;
-    Demos::ConstBuf<SimCB> cbSim_;
-    Demos::ConstBuf<StatCB> cbStat_;
-    Demos::ConstBuf<SplatCB> cbSplat_;
-    Demos::ConstBuf<ResCB> cbRes_;
-    Demos::ConstBuf<BlurCB> cbBlur_;
-    Demos::ConstBuf<ToneCB> cbTone_;
-    Demos::GpuTimer timer_;
+    Demos::XCompute xc_;
+    Demos::XShaders shSim_, shStat_, shRender_, shPost_;
+    Demos::XKernel kKick_, kAcc_[4], kStat_, kSplat_, kResolve_, kDown_, kBlur_, kTone_;
+    static constexpr int kDefaultKernel = 0;
+    int api_ = 1, kernelArg_ = -1;   // D3D12 where it works
+    Demos::GpuTimer timerSim_, timerGfx_;
+    Demos::GpuLog log_, logGfx_;
     Uni uni_[2];
-    Demos::PingPong hdr_;
-    Demos::Tex2D g1_, g2_, s1_, s2_, out_, pal_;
-    Demos::Buffer accum_, partial_;
+    Demos::XTex hdr_[2], g1_, g2_, s1_, s2_, pal12_;
+    int cur_ = 0;
+    Demos::XOut out_;
+    Demos::Tex2D pal_;
+    Demos::XBuf accum_, partial_;
     ID3D11Buffer* staging_ = nullptr;
+    Demos::Readback12 rb12_;
     int tW_ = 0, tH_ = 0;
     bool failed_ = false, hasDoubles_ = false;
 

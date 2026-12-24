@@ -21,13 +21,24 @@ void CSKick(uint3 id : SV_DispatchThreadID)             // half kick + full drif
     vel[i] = v; pos[i] = p;
 }
 
+#ifndef WAVE
 groupshared float4 sh[256];
+#endif
 void Pull(float4 q, float3 pi, inout float3 a)
 {
+#ifdef REAL16
+    // Pair maths in 16-bit: the offset is formed in FP32 (positions need it), then distance and direction are
+    // FP16. mass / r^2 stays FP32: it underflows binary16 for distant light bodies.
+    float16_t3 d = float16_t3(q.xyz - pi);
+    float16_t ri = rsqrt(dot(d, d) + (float16_t)eps2);
+    float r = ri;
+    a += float3(d * ri) * (q.w * r * r);
+#else
     float3 d = q.xyz - pi;
     float r2 = dot(d, d) + eps2;
     float ri = rsqrt(r2);
     a += d * (q.w * ri * ri * ri);
+#endif
 }
 
 [numthreads(256, 1, 1)]
@@ -37,6 +48,17 @@ void CSAcc(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)   // a(x) from all m
     bool live = i < N;
     float3 pi = live ? pos[i].xyz : float3(0, 0, 0);
     float3 a = float3(0, 0, 0);
+#ifdef WAVE
+    // No groupshared tile and no barriers: each lane loads one body and the whole wave reads it.
+    const uint lanes = WaveGetLaneCount(), lane = WaveGetLaneIndex();
+    [loop] for (uint t = 0; t < M; t += lanes) {
+        const float4 mine = pos[t + lane];
+        [loop] for (uint j = 0; j < lanes; j += 4) {
+            Pull(WaveReadLaneAt(mine, j), pi, a); Pull(WaveReadLaneAt(mine, j + 1), pi, a);
+            Pull(WaveReadLaneAt(mine, j + 2), pi, a); Pull(WaveReadLaneAt(mine, j + 3), pi, a);
+        }
+    }
+#else
     [loop] for (uint t = 0; t < M; t += 256) {
         sh[gi] = pos[t + gi];
         GroupMemoryBarrierWithGroupSync();
@@ -46,6 +68,7 @@ void CSAcc(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)   // a(x) from all m
         }
         GroupMemoryBarrierWithGroupSync();
     }
+#endif
     // Logarithmic dark-matter halo centred on each galaxy's core body: a = -v0^2 d / (d^2 + rc^2)
     [loop] for (uint g = 0; g < nCores; ++g) {
         float3 d = pos[cores[g]].xyz - pi;
