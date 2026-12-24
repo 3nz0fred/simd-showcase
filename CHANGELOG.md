@@ -20,12 +20,15 @@ self-tests the exe, and publishes the release with this section as its notes.
 - The self-test checks every formula on every supported mode against scalar code.
 
 ### Changed
+- **Wind Tunnel:** a new solver on a staggered grid with a multigrid pressure solve removes the grid-scale noise, most visibly under the car. Gauss-Seidel is still available, and the remaining divergence is shown. An outflow sponge lets vortices leave without bouncing back. It costs about 0.7 ms more per frame at the default quality on an RTX 5090.
+- **Wind Tunnel:** pressure is measured from the inflow on a symmetric colour scale with an adjustable range and an optional time average. Drag and lift are shown under Engine.
 - **Compact interface.** A slim rail on the left picks the mode; one panel shows a few everyday controls and three tabs (Main, Look, Engine), with rarely used settings under "More". Live numbers moved to a small strip that expands to the full Throughput card. Benchmark, Labs, Info and Settings open one at a time on the right (`Esc` closes). `H` hides the whole interface.
 - The hardware cards, badges and feature wall are now under Info. The feature wall is off by default and can be pinned.
 - **Pause** (`P`) now stops only the picture and its compute load. Panels, settings, the benchmark and the labs keep working, and changing the view, a setting, the scene or the demo while paused redraws it once. `--paused` starts the app paused.
 - **Benchmark** runs even when the app is paused, and pauses the visualizer, demos and auto-zoom while it runs. The labs and the benchmark now take turns.
 
 ### Fixed
+- Demos: if the pointer was lost in the middle of a stroke, the brush drew a wall to the top-left corner.
 - OpenGL modes did not start in the app (`wglMakeCurrent failed`), which also left the benchmark stuck on OpenGL forever.
 - A GPU API that refuses to start is now switched off with a message after a second, and the benchmark skips its modes.
 - Settings were saved from freed memory when the app closed, which occasionally crashed it on exit.

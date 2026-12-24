@@ -26,10 +26,12 @@ void App::UpdateDemos(float dt)
     Demos::Input& in = a.input;
     const bool overUi = io.WantCaptureMouse;
     in.aspect = winW_ / std::max(1.0f, winH_);
-    if (ImGui::IsMousePosValid()) {
-        in.u = io.MousePos.x / std::max(1.0f, winW_); in.v = io.MousePos.y / std::max(1.0f, winH_);
+    const bool mouseValid = ImGui::IsMousePosValid();
+    if (mouseValid) {
+        demoU_ = io.MousePos.x / std::max(1.0f, winW_); demoV_ = io.MousePos.y / std::max(1.0f, winH_);
         in.du = io.MouseDelta.x / std::max(1.0f, winW_); in.dv = io.MouseDelta.y / std::max(1.0f, winH_);
     }
+    in.u = demoU_; in.v = demoV_;   // the pointer left the window: stay at its last place, so a stroke doesn't jump to the corner
     // A press counts for the demo only if it started over the canvas; it keeps "down" while dragging
     // over panels until released (so a stroke doesn't stop when it brushes the UI).
     for (int b = 0; b < 3; ++b) {
@@ -37,7 +39,7 @@ void App::UpdateDemos(float dt)
         if (!ImGui::IsMouseDown(b)) { if (demoBtn_[b]) in.released[b] = true; demoBtn_[b] = false; }
         in.down[b] = demoBtn_[b];
     }
-    in.hover = !overUi || demoBtn_[0] || demoBtn_[1] || demoBtn_[2];
+    in.hover = (!overUi && mouseValid) || demoBtn_[0] || demoBtn_[1] || demoBtn_[2];
     in.wheel = overUi ? 0.0f : io.MouseWheel;
     in.shift = io.KeyShift; in.ctrl = io.KeyCtrl; in.alt = io.KeyAlt;
 
