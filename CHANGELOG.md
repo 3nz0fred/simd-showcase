@@ -11,6 +11,7 @@ self-tests the exe, and publishes the release with this section as its notes.
 ## [Unreleased]
 
 ### Added
+- **Galaxy Collider:** two new scenarios, The Antennae and The Mice, set up after Toomre & Toomre (1972), with long tidal tails.
 - **Direct3D 12 for the demos:** Ocean, Neural Paint and Galaxy Collider can run on Direct3D 12 with Shader Model 6.6 (Engine tab, "Compute API"), and fall back to Direct3D 11 if it is missing or the device is lost. On an RTX 5090 Neural Paint trains 12-20% faster per step; Ocean takes about the same time; Galaxy is no faster, so it stays on Direct3D 11 by default.
 - **Fractal options**, on every CPU and GPU mode that can do them:
   - **Formulas:** Julia, Burning Ship, Tricorn and Multibrot 3/4 beside Mandelbrot. Right-click the Mandelbrot set to see that point's Julia set; choose the Julia constant on a pad or by right-dragging. MMX and 3DNow! draw Mandelbrot and Julia only, and Auto skips them for the rest.
@@ -21,6 +22,7 @@ self-tests the exe, and publishes the release with this section as its notes.
 - The self-test checks every formula on every supported mode against scalar code.
 
 ### Changed
+- **Galaxy Collider:** discs are colder and thinner and rotate according to their own gravity, so they stay crisp and show spiral structure. Dark halos end just outside the disc, the main collision makes a wider first pass, faint tails are easier to see, and the view is centred in the space the panels leave open.
 - Neural Paint and Galaxy Collider do no demo work on the GPU while paused and unchanged. Galaxy's automatic rotation stops too.
 - **Wind Tunnel:** a new solver on a staggered grid with a multigrid pressure solve removes the grid-scale noise, most visibly under the car. Gauss-Seidel is still available, and the remaining divergence is shown. An outflow sponge lets vortices leave without bouncing back. It costs about 0.7 ms more per frame at the default quality on an RTX 5090.
 - **Wind Tunnel:** pressure is measured from the inflow on a symmetric colour scale with an adjustable range and an optional time average. Drag and lift are shown under Engine.
@@ -30,6 +32,7 @@ self-tests the exe, and publishes the release with this section as its notes.
 - **Benchmark** runs even when the app is paused, and pauses the visualizer, demos and auto-zoom while it runs. The labs and the benchmark now take turns.
 
 ### Fixed
+- Galaxy Collider ran faster on faster displays (four times too fast at 240 Hz). It now runs at the same speed at any frame rate from 60 up.
 - Demos: if the pointer was lost in the middle of a stroke, the brush drew a wall to the top-left corner.
 - OpenGL modes did not start in the app (`wglMakeCurrent failed`), which also left the benchmark stuck on OpenGL forever.
 - A GPU API that refuses to start is now switched off with a message after a second, and the benchmark skips its modes.

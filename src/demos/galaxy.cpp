@@ -132,19 +132,28 @@ public:
         const bool cmp = cmpActive_;
         const int nUni = cmp ? 2 : 1;
 
-        xc_.TimerBegin(0, timerSim_);
-        // ---- simulate
+        // ---- simulate: subs_ steps per 1/60 s whatever the display rate, but never more than subs_ in one frame,
+        // so a GPU that cannot keep up runs the encounter slower instead of piling up work.
         int steps = 0;
         if (!a.paused) {
-            steps = preRun_ > 0 ? std::clamp((int)(4.0e9 / ((double)ic_.N * ic_.M * nUni)), 1, std::min(preRun_, 48)) : (freeze_ ? 0 : subs_);
+            if (preRun_ > 0) steps = std::clamp((int)(4.0e9 / ((double)ic_.N * ic_.M * nUni)), 1, std::min(preRun_, 48));
+            else if (!freeze_) {
+                stepAcc_ = std::min(stepAcc_ + a.dt * 60.0f * (float)subs_, (float)subs_ + 0.999f);
+                steps = std::min((int)stepAcc_, subs_);
+                stepAcc_ -= (float)steps;
+            }
             preRun_ = std::max(0, preRun_ - steps);
+        }
+        if (steps > 0) xc_.TimerBegin(0, timerSim_);
+        if (!a.paused) {
             const float dt = kBaseDt * speed_;
             for (int s = 0; s < steps; ++s) { StepSim(dt); t_ += dt; }
             const double work = (double)steps * ic_.N * ic_.M * nUni;
             const double inst = a.dt > 0 ? work / a.dt : 0;
-            rate_ = rate_ <= 0 ? inst : rate_ + (inst - rate_) * 0.1;
+            rate_ = rate_ <= 0 ? inst : rate_ + (inst - rate_) * 0.03;
+            simMs_ += ((steps > 0 ? xc_.TimerMs(0, timerSim_) : 0.0) - simMs_) * 0.03;   // most frames at a high frame rate have no step
         }
-        xc_.TimerEnd(0, timerSim_);
+        if (steps > 0) xc_.TimerEnd(0, timerSim_);
         // ---- render
         xc_.TimerBegin(1, timerGfx_);
         Render(a, cmp, W, H);
@@ -190,8 +199,8 @@ public:
                 if (Glass::More(2)) {
                     Glass::SliderFloat("Softening", &eps_, 0.005f, 0.3f, "%.3f", true);
                     Glass::Tip("Plummer softening length (5 kpc units). Smaller = sharper close encounters but needs a smaller time step; larger = smoother, collisionless galaxies.");
-                    Glass::SliderInt("Steps per frame", &subs_, 1, 8, "%d");
-                    Glass::Tip("How many integration steps run each frame. Raises the simulated speed and the GPU load linearly.");
+                    Glass::SliderInt("Steps per 1/60 s", &subs_, 1, 8, "%d");
+                    Glass::Tip("How many integration steps run every 1/60 of a second, whatever the frame rate. Raises the simulated speed and the GPU load linearly.");
                 }
             }
         } else if (pane == Glass::kLook) {
@@ -286,7 +295,7 @@ public:
     void GetStats(Demos::Stats& s) const override
     {
         char b[48];
-        const double ms = xc_.TimerMs(0, timerSim_) + xc_.TimerMs(1, timerGfx_);
+        const double ms = simMs_ + xc_.TimerMs(1, timerGfx_);
         std::snprintf(b, sizeof b, "%.2f", ms); s.cards[0] = { "GPU TIME", b, "ms", "GPU time for one frame: gravity steps, star splatting, glow and tone mapping." };
         std::snprintf(b, sizeof b, "%.1f", rate_ * 1e-9); s.cards[1] = { "INTERACTIONS", b, "G/s", "Pairwise gravitational interactions evaluated per second (tracers x massive bodies x steps, both universes in compare mode)." };
         std::snprintf(b, sizeof b, "%.0f", t_ * kMyr); s.cards[2] = { "SIM TIME", b, "Myr", "Simulated time since the scenario started (1 time unit = 30 Myr)." };
@@ -774,7 +783,8 @@ private:
 
     // sim state
     float t_ = 0, simEps_ = 0.07f;
-    double rate_ = 0;
+    double rate_ = 0, simMs_ = 0;
+    float stepAcc_ = 0;      // integration steps owed
     float drift_ = 0;
     float com_[3] = {}, core_[2][3] = {};
     bool haveCom_ = false, readPending_ = false;
