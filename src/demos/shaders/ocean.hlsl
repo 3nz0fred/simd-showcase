@@ -1,10 +1,3 @@
-// Ocean: the HLSL (one source, many entry points: compute for the FFT sea + post, VS/PS for the sky and the
-// projected-grid water). Split into chunks because one MSVC string literal is limited to ~16 KB.
-#include <string>
-
-std::string OceanHlslSource();
-
-static const char* const kChunk0 = R"HLSL(
 #define PI 3.14159265359
 #define GRAV 9.81
 cbuffer P : register(b0)
@@ -80,7 +73,7 @@ float2 H0(int2 n)
     return xi * 0.5 * sig * ampScale;
 }
 
-RWTexture2D<float2> fftOut : register(u0);
+UAV(RWTexture2D<float2>, fftOut, 0);
 
 [numthreads(8, 8, 1)]
 void CSSpectrum(uint3 id : SV_DispatchThreadID)
@@ -110,7 +103,7 @@ void CSSpectrum(uint3 id : SV_DispatchThreadID)
 }
 
 // ------------------------------------------------------------------ FFT (radix-2 Stockham in groupshared)
-Texture2D<float2> fftIn : register(t0);
+SRV(Texture2D<float2>, fftIn, 0);
 groupshared float2 shA[512];
 groupshared float2 shB[512];
 
@@ -166,9 +159,9 @@ void CSFFTV(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID)
 }
 
 // ------------------------------------------------------------------ displacement / slope / foam
-Texture2D<float4> prevB : register(t1);
-RWTexture2D<float4> dispOut : register(u0);
-RWTexture2D<float4> slopeOut : register(u1);
+SRV(Texture2D<float4>, prevB, 1);
+UAV(RWTexture2D<float4>, dispOut, 0);
+UAV(RWTexture2D<float4>, slopeOut, 1);
 
 [numthreads(8, 8, 1)]
 void CSFinalize(uint3 id : SV_DispatchThreadID)
@@ -190,9 +183,7 @@ void CSFinalize(uint3 id : SV_DispatchThreadID)
     dispOut[id.xy] = float4(lam * Dx, h, lam * Dz, J);
     slopeOut[id.xy] = float4(slope, foam, 0);
 }
-)HLSL";
 
-static const char* const kChunk1 = R"HLSL(
 // ------------------------------------------------------------------ noise + sky
 float hash21(float2 p) { float3 p3 = frac(float3(p.xyx) * 0.1031); p3 += dot(p3, p3.yzx + 33.33); return frac((p3.x + p3.y) * p3.z); }
 float hash31(float3 p3) { p3 = frac(p3 * 0.1031); p3 += dot(p3, p3.zyx + 31.32); return frac((p3.x + p3.y) * p3.z); }
@@ -294,16 +285,14 @@ float3 SkyFull(float3 d, bool disc, int oct)
     }
     return c;
 }
-)HLSL";
 
-static const char* const kChunk2 = R"HLSL(
 // ------------------------------------------------------------------ graphics
-Texture2D<float4> tA0 : register(t0);
-Texture2D<float4> tA1 : register(t1);
-Texture2D<float4> tA2 : register(t2);
-Texture2D<float4> tB0 : register(t3);
-Texture2D<float4> tB1 : register(t4);
-Texture2D<float4> tB2 : register(t5);
+SRV(Texture2D<float4>, tA0, 0);
+SRV(Texture2D<float4>, tA1, 1);
+SRV(Texture2D<float4>, tA2, 2);
+SRV(Texture2D<float4>, tB0, 3);
+SRV(Texture2D<float4>, tB1, 4);
+SRV(Texture2D<float4>, tB2, 5);
 
 struct VSOut { float4 pos : SV_Position; float3 wpos : TEXCOORD0; float2 xz0 : TEXCOORD1; float dist : TEXCOORD2; };
 
@@ -424,14 +413,12 @@ float4 PSSky(SkyOut i) : SV_Target
     if (d.y < 0.0) d = normalize(float3(d.x, 0.004, d.z));
     return float4(SkyFull(d, true, 5), 1);
 }
-)HLSL";
 
-static const char* const kChunk3 = R"HLSL(
 // ------------------------------------------------------------------ bloom + tonemap
-Texture2D<float4> srcTex : register(t0);
-Texture2D<float4> bloomQ : register(t1);
-Texture2D<float4> bloomS : register(t2);
-RWTexture2D<float4> dstTex : register(u0);
+SRV(Texture2D<float4>, srcTex, 0);
+SRV(Texture2D<float4>, bloomQ, 1);
+SRV(Texture2D<float4>, bloomS, 2);
+UAV(RWTexture2D<float4>, dstTex, 0);
 
 [numthreads(8, 8, 1)]
 void CSDown(uint3 id : SV_DispatchThreadID)
@@ -506,10 +493,4 @@ void CSPost(uint3 id : SV_DispatchThreadID)
     float n = frac(sin(dot(float2(id.xy), float2(12.9898, 78.233))) * 43758.5453);
     c += (n - 0.5) / 255.0;
     dstTex[id.xy] = float4(saturate(c), 1);
-}
-)HLSL";
-
-std::string OceanHlslSource()
-{
-    return std::string(kChunk0) + kChunk1 + kChunk2 + kChunk3;
 }

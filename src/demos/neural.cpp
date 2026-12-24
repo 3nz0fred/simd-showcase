@@ -20,7 +20,7 @@
 #include "demo_gpu.h"
 #include "demo_ui.h"
 #include "neural_cpu.h"
-#include "neural_shaders.h"
+#include "demo_shaders.h"
 #include "../glass_ui.h"
 #include "../thread_pool.h"
 
@@ -483,19 +483,16 @@ public:
     {
         c_ = c;
         cb_.Create(c.dev); timer_.Create(c.dev);
-        struct Src { const char* name; const char* body; const char* entry; ID3D11ComputeShader** out; };
+        struct Src { const char* name; const char* entry; ID3D11ComputeShader** out; };
         const Src srcs[] = {
-            { "gen", NeuralHlsl::kGen, "CSGen", &k_.gen }, { "fwd", NeuralHlsl::kFwd, "CSFwd", &k_.fwd },
-            { "bwd", NeuralHlsl::kBwdData, "CSBwdData", &k_.bwd }, { "wgrad", NeuralHlsl::kWGrad, "CSWGrad", &k_.wgrad },
-            { "loss", NeuralHlsl::kLoss, "CSLoss", &k_.loss }, { "eval", NeuralHlsl::kEval, "CSEval", &k_.eval },
-            { "reduce", NeuralHlsl::kReduce, "CSReduce", &k_.reduce }, { "hash", NeuralHlsl::kHashBwd, "CSHashBwd", &k_.hash },
-            { "adam", NeuralHlsl::kAdam, "CSAdam", &k_.adam }, { "wvis", NeuralHlsl::kWVis, "CSWVis", &k_.wvis },
-            { "target", NeuralHlsl::kTarget, "CSTarget", &k_.target }, { "compose", NeuralHlsl::kCompose, "CSCompose", &k_.compose },
+            { "gen", "CSGen", &k_.gen }, { "fwd", "CSFwd", &k_.fwd }, { "bwddata", "CSBwdData", &k_.bwd }, { "wgrad", "CSWGrad", &k_.wgrad },
+            { "loss", "CSLoss", &k_.loss }, { "eval", "CSEval", &k_.eval }, { "reduce", "CSReduce", &k_.reduce }, { "hashbwd", "CSHashBwd", &k_.hash },
+            { "adam", "CSAdam", &k_.adam }, { "wvis", "CSWVis", &k_.wvis }, { "target", "CSTarget", &k_.target }, { "compose", "CSCompose", &k_.compose },
         };
         for (const Src& s : srcs) {
             auto a = std::make_unique<Demos::AsyncShaders>();
-            const std::string full = std::string(NeuralHlsl::kPre) + s.body;
-            a->Start(c.dev, full, std::string("neural_") + s.name + ".hlsl", { { s.entry, s.out } });
+            const std::string prog = std::string("neural_") + s.name;
+            a->Start(c.dev, Demos::Shaders::Source(prog.c_str()), prog + ".hlsl", { { s.entry, s.out } });
             shaders_.push_back(std::move(a));
         }
         cpuOk_ = NeuralCpu::CpuHasAvx2Fma();

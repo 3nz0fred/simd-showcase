@@ -19,11 +19,10 @@
 
 #include "demo.h"
 #include "demo_gpu.h"
+#include "demo_shaders.h"
 #include "demo_ui.h"
 #include "../glass_ui.h"
 #include "../shader_cache.h"
-
-std::string OceanHlslSource();
 
 namespace {
 
@@ -166,7 +165,7 @@ public:
         c_ = c;
         ok_ = cb_.Create(c.dev);
         timerSim_.Create(c.dev); timerGfx_.Create(c.dev);
-        const std::string src = OceanHlslSource();
+        const std::string src = Demos::Shaders::Source("ocean");
         cs_.Start(c.dev, src, "ocean.hlsl", {
             { "CSSpectrum", &csSpectrum_ }, { "CSFFTH", &csFftH_ }, { "CSFFTV", &csFftV_ }, { "CSFinalize", &csFinal_ },
             { "CSDown", &csDown_ }, { "CSBlur", &csBlur_ }, { "CSPost", &csPost_ } });

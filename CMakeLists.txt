@@ -90,6 +90,27 @@ set_source_files_properties(src/demos/life_avx2.cpp PROPERTIES COMPILE_OPTIONS "
 set_source_files_properties(src/demos/neural_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
 set_source_files_properties(src/demos/life_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
 
+# Demo shaders: HLSL text for the D3D11 path and, when dxc.exe is available, DXIL for the D3D12 path.
+include(cmake/demo_shaders.cmake)
+simd_shader(gpu12 FILES bind.hlsli gpu12.hlsl ENTRIES CSMip:cs CSTest:cs)
+simd_shader(ocean FILES bind.hlsli ocean.hlsl ENTRIES CSSpectrum:cs CSFFTH:cs CSFFTV:cs CSFinalize:cs CSDown:cs CSBlur:cs CSPost:cs
+            VSWater:vs PSWater:ps VSSky:vs PSSky:ps)
+foreach(k gen:CSGen fwd:CSFwd bwddata:CSBwdData wgrad:CSWGrad loss:CSLoss eval:CSEval reduce:CSReduce hashbwd:CSHashBwd adam:CSAdam wvis:CSWVis target:CSTarget compose:CSCompose)
+  string(REPLACE ":" ";" kv "${k}")
+  list(GET kv 0 name)
+  list(GET kv 1 entry)
+  set(entries ${entry}:cs)
+  if(name MATCHES "^(gen|fwd|bwddata|wgrad|adam|wvis)$")
+    list(APPEND entries ${entry}:cs:fp16)
+  endif()
+  simd_shader(neural_${name} FILES bind.hlsli neural_pre.hlsl neural_${name}.hlsl ENTRIES ${entries})
+endforeach()
+simd_shader(galaxy_sim FILES bind.hlsli galaxy_sim.hlsl ENTRIES CSKick:cs CSAcc:cs CSAcc:cs:wave CSAcc:cs:fp16 CSAcc:cs:fp16wave)
+simd_shader(galaxy_stat FILES bind.hlsli galaxy_stat.hlsl ENTRIES CSStat:cs)
+simd_shader(galaxy_render FILES bind.hlsli galaxy_render.hlsl ENTRIES CSSplat:cs CSResolve:cs)
+simd_shader(galaxy_post FILES bind.hlsli galaxy_post.hlsl ENTRIES CSDown:cs CSBlur:cs CSTone:cs)
+simd_shader_table(simd_showcase)
+
 target_include_directories(simd_showcase PRIVATE src ${CMAKE_BINARY_DIR}/generated ${IMGUI_DIR} ${IMGUI_DIR}/backends)
 target_compile_definitions(simd_showcase PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(simd_showcase PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W3 /utf-8 /permissive- /EHsc>)
