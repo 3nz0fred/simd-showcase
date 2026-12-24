@@ -752,7 +752,7 @@ void Gpu12::Submit()
     touched_.clear();
     Frame& f = frames_[cur_];
     cur_ = (cur_ + 1) % kFrames;
-    if (FAILED(list_->Close())) { lost_ = true; return; }
+    if (FAILED(list_->Close()) || lost_) { lost_ = true; return; }   // e.g. no memory for constants: never run a half-built list
 
     // Everything D3D11 queued so far (including last frame's draw of our texture) finishes first.
     ctx11_->Signal(fenceIn11_.Get(), ++inValue_);

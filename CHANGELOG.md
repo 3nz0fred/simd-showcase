@@ -11,6 +11,7 @@ self-tests the exe, and publishes the release with this section as its notes.
 ## [Unreleased]
 
 ### Added
+- **Direct3D 12 for the demos:** Ocean, Neural Paint and Galaxy Collider can run on Direct3D 12 with Shader Model 6.6 (Engine tab, "Compute API"), and fall back to Direct3D 11 if it is missing or the device is lost. On an RTX 5090 Neural Paint trains 12-20% faster per step; Ocean takes about the same time; Galaxy is no faster, so it stays on Direct3D 11 by default.
 - **Fractal options**, on every CPU and GPU mode that can do them:
   - **Formulas:** Julia, Burning Ship, Tricorn and Multibrot 3/4 beside Mandelbrot. Right-click the Mandelbrot set to see that point's Julia set; choose the Julia constant on a pad or by right-dragging. MMX and 3DNow! draw Mandelbrot and Julia only, and Auto skips them for the rest.
   - **Colour:** 11 palettes with offset, density, reverse and cycling, smooth colouring, histogram equalisation, interior colour and 2x2 supersampling.
@@ -20,6 +21,7 @@ self-tests the exe, and publishes the release with this section as its notes.
 - The self-test checks every formula on every supported mode against scalar code.
 
 ### Changed
+- Neural Paint and Galaxy Collider do no demo work on the GPU while paused and unchanged. Galaxy's automatic rotation stops too.
 - **Wind Tunnel:** a new solver on a staggered grid with a multigrid pressure solve removes the grid-scale noise, most visibly under the car. Gauss-Seidel is still available, and the remaining divergence is shown. An outflow sponge lets vortices leave without bouncing back. It costs about 0.7 ms more per frame at the default quality on an RTX 5090.
 - **Wind Tunnel:** pressure is measured from the inflow on a symmetric colour scale with an adjustable range and an optional time average. Drag and lift are shown under Engine.
 - **Compact interface.** A slim rail on the left picks the mode; one panel shows a few everyday controls and three tabs (Main, Look, Engine), with rarely used settings under "More". Live numbers moved to a small strip that expands to the full Throughput card. Benchmark, Labs, Info and Settings open one at a time on the right (`Esc` closes). `H` hides the whole interface.

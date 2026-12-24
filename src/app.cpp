@@ -533,6 +533,7 @@ void App::Shutdown()
         b.reset();
     }
     audio_.Stop();
+    demoSrv_.Reset();
     demos_.Shutdown();
     vis_.Shutdown();
     gpu_.Shutdown();
@@ -1185,7 +1186,7 @@ void App::DrawBackground()
     // to the last visualizer frame rather than showing nothing or an uninitialised texture.
     ID3D11ShaderResourceView* srv = showingGpu_ ? gpu_.Srv() : cpuSrv_;
     if (!srv) srv = showingGpu_ ? cpuSrv_ : gpu_.Srv();
-    if (demoMode_ && !benchRunning_ && demoSrv_) srv = demoSrv_;
+    if (demoMode_ && !benchRunning_ && demoSrv_) srv = demoSrv_.Get();
     else if (visMode_ && !benchRunning_ && visSrv_) srv = visSrv_;
     else if (!srv && visSrv_ && !visMode_) srv = visSrv_;   // fractal not ready after leaving the visualizer: hold its last frame
     if (srv) dl->AddImage((ImTextureID)(intptr_t)srv, p0, p1);

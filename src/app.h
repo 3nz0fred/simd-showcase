@@ -1,5 +1,6 @@
 #pragma once
 #include <d3d11.h>
+#include <wrl/client.h>
 #include <atomic>
 #include <chrono>
 #include <map>
@@ -178,7 +179,7 @@ private:
     bool visMode_ = false;
     bool demoMode_ = false;             // third mode: interactive demos (wind tunnel, path tracer, ...)
     Demos::Host demos_;
-    ID3D11ShaderResourceView* demoSrv_ = nullptr;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> demoSrv_;   // owned: a demo may free its image and then return no new one
     Demos::Stats demoStats_;
     float demoU_ = 0, demoV_ = 0;        // last valid pointer position over the demo, 0..1
     bool demoBtn_[3] = {};               // mouse button went down over the demo canvas
