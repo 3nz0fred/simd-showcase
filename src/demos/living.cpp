@@ -438,117 +438,126 @@ public:
     }
 
     // ------------------------------------------------------------------------------ UI
-    void Ui() override
+    void Ui(Demos::Pane pane) override
     {
-        Glass::Section("SIMULATION");
-        static const char* kModes[] = { "Slime", "Reaction", "Multi" };
-        int m = mode_;
-        if (Glass::Segmented("mode", &m, kModes, 3, 0, "Slime: millions of Physarum agents. Reaction: Gray-Scott chemistry. Multi: 2-3 slime species that attract or repel each other's trails.")) SetMode(m);
-
         const bool rd = mode_ == kReaction;
-        Glass::Section("PRESET");
-        PresetGrid();
-
-        Glass::Section("PAINT");
-        {
+        if (pane == Glass::kQuick) {
+            static const char* kModes[] = { "Slime", "Reaction", "Multi" };
+            int m = mode_;
+            if (Glass::Segmented("mode", &m, kModes, 3, 0, "Slime: millions of Physarum agents. Reaction: Gray-Scott chemistry. Multi: 2-3 slime species that attract or repel each other's trails.")) SetMode(m);
+            PresetGrid();
             static const char* gl3[] = { "Food", "Walls", "Erase" };
             static const char* tp3[] = { "Paint attractive trail: agents flock to it.", "Paint solid walls that agents bounce off.", "Erase trails and walls." };
             static const char* gl2[] = { "Seed", "Erase" };
             static const char* tp2[] = { "Drop reagent: patterns grow outward from your stroke.", "Wipe the reagent clean." };
             if (rd) { int t = std::min(tool_, 1); if (Demos::ToolPalette("tool", &t, gl2, tp2, 2, 2)) tool_ = t; if (tool_ > 1) tool_ = 0; }
             else { Demos::ToolPalette("tool", &tool_, gl3, tp3, 3, 3); }
-        }
-        Glass::SliderFloat("Brush size", &brush_, 0.5f, 15.0f, "%.1f%%");
-        Glass::Tip("Brush radius as a percentage of the screen height. Left-drag paints; hold Shift or use the right button to erase.");
-        if (mode_ == kMulti) {
-            static const char* sp[] = { "A", "B", "C" };
-            Glass::Segmented("paintsp", &paintSpecies_, sp, nSpec_, 0, "Which species the Food brush feeds.");
-            paintSpecies_ = std::min(paintSpecies_, nSpec_ - 1);
-        }
-
-        if (!rd) {
-            Glass::Section(mode_ == kMulti ? "MULTI-SPECIES" : "AGENTS");
-            SP& s = sp_[mode_ == kMulti ? 1 : 0];
-            if (mode_ == kMulti) {
-                if (Glass::SliderInt("Species", &nSpec_, 2, 3, "%d")) needReset_ = true;
-                Glass::Tip("How many competing species. Each has its own colour and trail.");
-                Glass::SliderFloat("Interaction", &s.inter, -1.0f, 1.0f, "%+.2f");
-                Glass::Tip("How a species reacts to the others' trails: negative repels (territories), positive attracts (symbiosis).");
-                Glass::SliderFloat("Chase", &s.chase, -1.0f, 1.0f, "%+.2f");
-                Glass::Tip("Cyclic predator/prey pull: A chases B chases C chases A. Negative reverses the cycle.");
+            Glass::SliderFloat("Brush size", &brush_, 0.5f, 15.0f, "%.1f%%");
+            Glass::Tip("Brush radius as a percentage of the screen height. Left-drag paints; hold Shift or use the right button to erase.");
+            if (rd) {
+                Glass::SliderInt("Speed", &rdSteps_, 60, 6000, "%d steps/s", true);
+                Glass::Tip("Simulation steps per second (capped at 64 per frame). More steps grow the pattern faster and cost more GPU time.");
+            } else {
+                Glass::SliderInt("Speed", &steps_, 20, 900, "%d steps/s", true);
+                Glass::Tip("Agent steps per second (capped at 16 per frame): faster evolution at the cost of GPU time.");
             }
-            Glass::SliderFloat("Sensor angle", &s.sa, 2.0f, 130.0f, "%.0f deg");
-            Glass::Tip("How far apart the left/right sensors look. Small angles give long veins, large angles give cells and foam.");
-            Glass::SliderFloat("Sensor distance", &s.sd, 2.0f, 60.0f, "%.0f px");
-            Glass::Tip("How far ahead agents sense the trail. Sets the scale of the pattern.");
-            Glass::SliderFloat("Turn speed", &s.turn, 2.0f, 90.0f, "%.0f deg");
-            Glass::Tip("How sharply agents steer toward stronger trail.");
-            Glass::SliderFloat("Move speed", &s.speed, 0.2f, 4.0f, "%.2f px");
-            Glass::Tip("Distance each agent moves per step.");
-            Glass::SliderFloat("Deposit", &s.dep, 0.1f, 4.0f, "%.2f");
-            Glass::Tip("How much trail each agent leaves per step. Stronger trails make tighter networks.");
-            Glass::SliderFloat("Decay", &s.decay, 0.005f, 0.2f, "%.3f");
-            Glass::Tip("Fraction of trail that evaporates each step: low = long memory, high = short-lived lines.");
-            Glass::SliderFloat("Diffusion", &s.diff, 0.0f, 1.0f, "%.2f");
-            Glass::Tip("How much trail spreads to neighbours each step: blurs and widens the lanes.");
-            Glass::SliderFloat("Swirl", &s.swirl, 0.0f, 0.2f, "%.3f");
-            Glass::Tip("Steers agents around the screen centre, as in the Galaxy preset.");
-            if (mode_ == kSlime) { Glass::ToggleRow("Colour by heading", &heading_, true, "Tint trails by the direction agents travel."); }
-            Glass::SliderInt("Agents", &agentsK_, 50, 6000, "%d k", true);
-            Glass::Tip("Number of agents, in thousands (up to 6 million). More agents fill the grid more densely; applied when you release the slider.");
-        } else {
-            Glass::Section("CHEMISTRY");
-            Glass::SliderFloat("Feed", &rf_, 0.01f, 0.1f, "%.4f");
-            Glass::Tip("Rate at which fresh reagent U is added. Together with Kill it selects the pattern family.");
-            Glass::SliderFloat("Kill", &rk_, 0.04f, 0.075f, "%.4f");
-            Glass::Tip("Rate at which reagent V is removed.");
-            Glass::SliderFloat("Diffusion U", &rdu_, 0.2f, 1.0f, "%.2f");
-            Glass::Tip("How fast the feed chemical spreads. The ratio of U to V diffusion creates the patterns.");
-            Glass::SliderFloat("Diffusion V", &rdv_, 0.05f, 0.9f, "%.2f");
-            Glass::Tip("How fast the activator spreads. Keep it below U diffusion.");
-            Glass::SliderFloat("Time step", &rdt_, 0.2f, 1.0f, "%.2f");
-            Glass::Tip("Simulation step size. Lower is smoother but slower to evolve; above ~1 becomes unstable.");
-            Glass::SliderFloat("Gradient", &grad_, 0.0f, 1.0f, "%.2f");
-            Glass::Tip("Varies feed across the screen horizontally and kill vertically, so different pattern types blend into each other.");
+            if (Demos::PalettePicker("pal", &palette_, &reversed_, "Colour ramp used for trails, species and the glossy surface.")) palDirty_ = true;
+        } else if (pane == Glass::kMain) {
+            if (mode_ == kMulti && Glass::Section("PAINT", true)) {
+                {
+                    static const char* sp[] = { "A", "B", "C" };
+                    Glass::Segmented("paintsp", &paintSpecies_, sp, nSpec_, 0, "Which species the Food brush feeds.");
+                    paintSpecies_ = std::min(paintSpecies_, nSpec_ - 1);
+                }
+            }
+            if (!rd) {
+                if (Glass::Section(mode_ == kMulti ? "MULTI-SPECIES" : "AGENTS", true)) {
+                    SP& s = sp_[mode_ == kMulti ? 1 : 0];
+                    if (mode_ == kMulti) {
+                        if (Glass::SliderInt("Species", &nSpec_, 2, 3, "%d")) needReset_ = true;
+                        Glass::Tip("How many competing species. Each has its own colour and trail.");
+                        Glass::SliderFloat("Interaction", &s.inter, -1.0f, 1.0f, "%+.2f");
+                        Glass::Tip("How a species reacts to the others' trails: negative repels (territories), positive attracts (symbiosis).");
+                        Glass::SliderFloat("Chase", &s.chase, -1.0f, 1.0f, "%+.2f");
+                        Glass::Tip("Cyclic predator/prey pull: A chases B chases C chases A. Negative reverses the cycle.");
+                    }
+                    Glass::SliderFloat("Sensor angle", &s.sa, 2.0f, 130.0f, "%.0f deg");
+                    Glass::Tip("How far apart the left/right sensors look. Small angles give long veins, large angles give cells and foam.");
+                    Glass::SliderFloat("Sensor distance", &s.sd, 2.0f, 60.0f, "%.0f px");
+                    Glass::Tip("How far ahead agents sense the trail. Sets the scale of the pattern.");
+                    Glass::SliderFloat("Turn speed", &s.turn, 2.0f, 90.0f, "%.0f deg");
+                    Glass::Tip("How sharply agents steer toward stronger trail.");
+                    Glass::SliderFloat("Move speed", &s.speed, 0.2f, 4.0f, "%.2f px");
+                    Glass::Tip("Distance each agent moves per step.");
+                    Glass::SliderInt("Agents", &agentsK_, 50, 6000, "%d k", true);
+                    Glass::Tip("Number of agents, in thousands (up to 6 million). More agents fill the grid more densely; applied when you release the slider.");
+                    if (Glass::More(4)) {
+                        Glass::SliderFloat("Deposit", &s.dep, 0.1f, 4.0f, "%.2f");
+                        Glass::Tip("How much trail each agent leaves per step. Stronger trails make tighter networks.");
+                        Glass::SliderFloat("Decay", &s.decay, 0.005f, 0.2f, "%.3f");
+                        Glass::Tip("Fraction of trail that evaporates each step: low = long memory, high = short-lived lines.");
+                        Glass::SliderFloat("Diffusion", &s.diff, 0.0f, 1.0f, "%.2f");
+                        Glass::Tip("How much trail spreads to neighbours each step: blurs and widens the lanes.");
+                        Glass::SliderFloat("Swirl", &s.swirl, 0.0f, 0.2f, "%.3f");
+                        Glass::Tip("Steers agents around the screen centre, as in the Galaxy preset.");
+                    }
+                }
+            } else if (Glass::Section("CHEMISTRY", true)) {
+                Glass::SliderFloat("Feed", &rf_, 0.01f, 0.1f, "%.4f");
+                Glass::Tip("Rate at which fresh reagent U is added. Together with Kill it selects the pattern family.");
+                Glass::SliderFloat("Kill", &rk_, 0.04f, 0.075f, "%.4f");
+                Glass::Tip("Rate at which reagent V is removed.");
+                if (Glass::More(4)) {
+                    Glass::SliderFloat("Diffusion U", &rdu_, 0.2f, 1.0f, "%.2f");
+                    Glass::Tip("How fast the feed chemical spreads. The ratio of U to V diffusion creates the patterns.");
+                    Glass::SliderFloat("Diffusion V", &rdv_, 0.05f, 0.9f, "%.2f");
+                    Glass::Tip("How fast the activator spreads. Keep it below U diffusion.");
+                    Glass::SliderFloat("Time step", &rdt_, 0.2f, 1.0f, "%.2f");
+                    Glass::Tip("Simulation step size. Lower is smoother but slower to evolve; above ~1 becomes unstable.");
+                    Glass::SliderFloat("Gradient", &grad_, 0.0f, 1.0f, "%.2f");
+                    Glass::Tip("Varies feed across the screen horizontally and kill vertically, so different pattern types blend into each other.");
+                }
+            }
+            if (Glass::Section("AUDIO", true)) {
+                Glass::ToggleRow("Audio reactive", &audioOn_, true, "Bass boosts deposit/feed, beats kick the parameters, treble adds shimmer.");
+                Glass::SliderFloat("Amount", &audioAmt_, 0.0f, 2.0f, "%.2f", false, audioOn_);
+                Glass::Tip("How strongly sound drives the simulation.");
+                Glass::ToggleRow("Synthetic beat", &synth_, audioOn_, "Used when no audio is playing: a steady 96 bpm pulse.");
+                if (audioOn_) Glass::Secondary(live_ ? "Listening to live audio" : (synth_ ? "No audio - synthetic beat" : "No audio"));
+            }
+        } else if (pane == Glass::kLook) {
+            if (Glass::Section("LOOK", true)) {
+                if (rd) {
+                    Glass::SliderFloat("Intensity", &rdExp_, 0.3f, 2.5f, "%.2f");
+                } else {
+                    Glass::SliderFloat("Intensity", &K_, 0.08f, 1.5f, "%.2f");
+                }
+                Glass::Tip("Exposure: how quickly trails (or the lit surface) saturate toward white.");
+                Glass::SliderFloat("Glow", &glow_, 0.0f, 3.0f, "%.2f");
+                Glass::Tip("Bloom amount: soft light around bright trails.");
+                Demos::ColorRow("Background", bg_, "Colour of empty space.");
+                Glass::ToggleRow("Invert", &invert_, true, "Flip to a light-on-white print look.");
+                if (mode_ == kSlime) { Glass::ToggleRow("Colour by heading", &heading_, true, "Tint trails by the direction agents travel."); }
+                if (rd && Glass::More(3)) {
+                    Glass::SliderFloat("Bump", &bump_, 0.2f, 6.0f, "%.2f");
+                    Glass::Tip("How strongly the surface is embossed.");
+                    Glass::SliderFloat("Specular", &spec_, 0.0f, 2.5f, "%.2f");
+                    Glass::Tip("Strength of the glossy highlights.");
+                    Glass::SliderFloat("Light angle", &lightAng_, 0.0f, 6.283f, "%.2f rad");
+                    Glass::Tip("Direction the light comes from.");
+                }
+            }
+        } else if (pane == Glass::kEngine) {
+            if (Glass::Section("QUALITY", true)) {
+                if (rd) {
+                    Glass::SliderFloat("Resolution", &rdRes_, 0.2f, 1.0f, "%.2fx");
+                    Glass::Tip("Grid size relative to the window. Higher shows finer detail but changes the pattern scale. Applied when released.");
+                } else {
+                    Glass::SliderFloat("Grid resolution", &gridRes_, 0.25f, 1.0f, "%.2fx");
+                    Glass::Tip("Trail grid size relative to the window. Applied when released; changes the pattern scale.");
+                }
+            }
         }
-
-        Glass::Section("SPEED & QUALITY");
-        if (rd) {
-            Glass::SliderInt("Speed", &rdSteps_, 60, 6000, "%d steps/s", true);
-            Glass::Tip("Simulation steps per second (capped at 64 per frame). More steps grow the pattern faster and cost more GPU time.");
-            Glass::SliderFloat("Resolution", &rdRes_, 0.2f, 1.0f, "%.2fx");
-            Glass::Tip("Grid size relative to the window. Higher shows finer detail but changes the pattern scale. Applied when released.");
-        } else {
-            Glass::SliderInt("Speed", &steps_, 20, 900, "%d steps/s", true);
-            Glass::Tip("Agent steps per second (capped at 16 per frame): faster evolution at the cost of GPU time.");
-            Glass::SliderFloat("Grid resolution", &gridRes_, 0.25f, 1.0f, "%.2fx");
-            Glass::Tip("Trail grid size relative to the window. Applied when released; changes the pattern scale.");
-        }
-
-        Glass::Section("LOOK");
-        if (Demos::PalettePicker("pal", &palette_, &reversed_, "Colour ramp used for trails, species and the glossy surface.")) palDirty_ = true;
-        if (rd) { Glass::SliderFloat("Intensity", &rdExp_, 0.3f, 2.5f, "%.2f"); }
-        else    { Glass::SliderFloat("Intensity", &K_, 0.08f, 1.5f, "%.2f"); }
-        Glass::Tip("Exposure: how quickly trails (or the lit surface) saturate toward white.");
-        Glass::SliderFloat("Glow", &glow_, 0.0f, 3.0f, "%.2f");
-        Glass::Tip("Bloom amount: soft light around bright trails.");
-        Demos::ColorRow("Background", bg_, "Colour of empty space.");
-        Glass::ToggleRow("Invert", &invert_, true, "Flip to a light-on-white print look.");
-        if (rd) {
-            Glass::SliderFloat("Bump", &bump_, 0.2f, 6.0f, "%.2f");
-            Glass::Tip("How strongly the surface is embossed.");
-            Glass::SliderFloat("Specular", &spec_, 0.0f, 2.5f, "%.2f");
-            Glass::Tip("Strength of the glossy highlights.");
-            Glass::SliderFloat("Light angle", &lightAng_, 0.0f, 6.283f, "%.2f rad");
-            Glass::Tip("Direction the light comes from.");
-        }
-
-        Glass::Section("AUDIO");
-        Glass::ToggleRow("Audio reactive", &audioOn_, true, "Bass boosts deposit/feed, beats kick the parameters, treble adds shimmer.");
-        Glass::SliderFloat("Amount", &audioAmt_, 0.0f, 2.0f, "%.2f", false, audioOn_);
-        Glass::Tip("How strongly sound drives the simulation.");
-        Glass::ToggleRow("Synthetic beat", &synth_, audioOn_, "Used when no audio is playing: a steady 96 bpm pulse.");
-        if (audioOn_) Glass::Secondary(live_ ? "Listening to live audio" : (synth_ ? "No audio - synthetic beat" : "No audio"));
     }
 
     void Settings(Demos::SettingsIO& io) override

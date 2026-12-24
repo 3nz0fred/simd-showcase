@@ -185,13 +185,12 @@ void WindTunnel::GetStats(Demos::Stats& s) const
 }
 
 // ------------------------------------------------------------------------------------------ UI
-void WindTunnel::Ui()
+void WindTunnel::Ui(Demos::Pane pane)
 {
     using namespace Glass;
     const float gap = ImGui::GetStyle().ItemSpacing.x;
 
-    Section("SCENE");
-    {
+    if (pane == kQuick) {
         int sel = preset_;
         if (Demos::ToolPalette("preset", &sel, kPresetGlyph, kPresetTip, kPresetCount, 4)) { presetPending_ = false; SetPreset(sel); }
         const float w = (ImGui::GetContentRegionAvail().x - 3 * gap) / 4;
@@ -206,129 +205,138 @@ void WindTunnel::Ui()
         ImGui::SameLine();
         if (Button("Restart", false, w)) resetPending_ = true;
         Tip("Restart the fluid from rest in the current scene, keeping the obstacles.");
+        Demos::ToolPalette("tool", &tool_, kToolGlyph, kToolTip, kToolCount, 5);
+        switch (tool_) {
+        case kBrush: case kEraser: case kLine: case kFan: case kSmoke:
+            SliderFloat(tool_ == kLine ? "Thickness" : "Radius", &brush_, 0.004f, 0.12f, "%.3f", true);
+            Tip("Brush radius as a fraction of the window height. The mouse wheel changes it too.");
+            break;
+        case kWing: case kCylinder: case kCar:
+            SliderFloat(tool_ == kCylinder ? "Diameter" : tool_ == kWing ? "Chord" : "Length", &size_, 0.05f, 0.6f, "%.2f", true);
+            Tip("Size of the placed shape relative to the window height.");
+            break;
+        default: break;
+        }
+        SliderFloat("Speed", &speed_, 0.05f, 0.6f, "%.2f w/s");
+        Tip("Free-stream speed in window widths per second. Faster flow means higher Reynolds number and livelier wakes.");
+        Demos::ToolPalette("view", &view_, kViewGlyph, kViewTip, kViewCount, 4);
+    } else if (pane == kMain) {
+        if (Section("DRAW", true)) {
+            if (tool_ == kWing) {
+                SliderFloat("Angle of attack", &aoa_, -30.0f, 30.0f, "%.1f deg");
+                Tip("Nose-up pitch. Lift grows with angle until the flow separates and the wing stalls (around 15 degrees). The mouse wheel rotates the wing.");
+                SliderFloat("Thickness", &thick_, 4.0f, 30.0f, "%.0f %%");
+                Tip("NACA thickness as a percentage of the chord. Thin wings are fast, thick ones stall gently.");
+                SliderFloat("Camber", &camber_, 0.0f, 9.0f, "%.1f %%");
+                Tip("NACA camber: how curved the wing's centre line is. More camber means more lift at zero angle.");
+            }
+            if (tool_ == kRect || tool_ == kEllipse || tool_ == kCar) {
+                SliderFloat("Rotation", &angle_, -180.0f, 180.0f, "%.0f deg");
+                Tip("Rotation of the shape. The mouse wheel changes it too.");
+            }
+            if (tool_ == kFan) {
+                SliderFloat("Fan strength", &fanStr_, 0.2f, 4.0f, "%.1f");
+                Tip("How hard the fan drags the local fluid towards the speed of your mouse movement.");
+            }
+            if (tool_ == kSmoke) {
+                SliderFloat("Smoke in lanes", &smokeIn_, 0.0f, 1.0f, "%.2f");
+                Tip("How much smoke density the inflow lanes carry (the Smoke view and buoyancy use it). The Smoke tool adds more by hand.");
+            }
+            Secondary("Shift or right-click erases. Ctrl = straight line.");
+        }
+        if (Section("FLOW", true)) {
+            SliderFloat("Turbulence", &wobble_, 0.0f, 1.0f, "%.2f");
+            Tip("Wobble added to the inflow. A little breaks the symmetry so vortex streets start; a lot makes gusty, turbulent air.");
+            SliderFloat("Viscosity", &visc_, 0.0f, 1.0f, "%.2f");
+            Tip("Thickens the fluid. High viscosity gives smooth, syrupy, laminar flow with no vortex shedding.");
+            ToggleRow("Wrap top / bottom", &wrap_, true, "periodic");
+            Tip("Off: solid walls above and below, like a real tunnel. On: the top and bottom edges connect, so the flow is an endless channel.");
+            if (More(5)) {
+                SliderFloat("Vorticity", &vort_, 0.0f, 1.0f, "%.2f");
+                Tip("Vorticity confinement: puts back the small swirls that numerical damping would smear out. More means crisper, livelier eddies.");
+                SliderFloat("Buoyancy", &buoy_, -1.0f, 1.0f, "%+.2f");
+                Tip("Smoke is lighter (positive) or heavier (negative) than the surrounding air, so it rises or sinks. Visible in the Smoke view.");
+                SliderFloat("Dye fade", &fade_, 0.0f, 1.5f, "%.2f /s");
+                Tip("How quickly dye and smoke dissipate. Zero keeps them forever.");
+                SliderFloat("Drag", &damp_, 0.0f, 1.0f, "%.2f /s");
+                Tip("Global friction that slows the whole flow. Zero is a perfect fluid.");
+                SliderFloat("Time scale", &tscale_, 0.1f, 2.0f, "%.2fx");
+                Tip("Plays the simulation slower or faster than real time.");
+            }
+        }
+    } else if (pane == kLook) {
+        if (Section("VIEW", true)) {
+            if (Demos::PalettePicker("pal", &palette_, &reversed_, "Colour palette for the current view.")) palDirty_ = true;
+            {
+                float& e = exps_[std::clamp(view_, 0, kViewCount - 1)];
+                SliderFloat("Intensity", &e, 0.2f, 4.0f, "%.2f", true);
+                Tip("Exposure for the current view. Each view remembers its own setting.");
+            }
+            Demos::ColorRow("Background", bg_, "Colour of the empty tunnel.");
+            ToggleRow("Particles overlay", &overlay_, true, "on any view");
+            Tip("Draw the tracer particles on top of the current view, not only in the Parts view.");
+            ToggleRow("Probe readout", &probeOn_, true, "at cursor");
+            Tip("Show the speed and pressure coefficient under the mouse pointer.");
+            if (More(2)) {
+                SliderFloat("Glow", &glow_, 0.0f, 1.5f, "%.2f");
+                Tip("Soft halo around bright dye and smoke.");
+                SliderFloat("Rim light", &rim_, 0.0f, 2.0f, "%.2f");
+                Tip("Neon edge light on the obstacles.");
+            }
+        }
+        if (Section("DYE", true)) {
+            static const char* m[] = { "Lanes", "Rainbow", "Single" };
+            Segmented("cmode", &colorMode_, m, 3, 0, "Lanes: separate coloured streaks from the palette. Rainbow: one continuous gradient. Single: all streaks in one colour.");
+            SliderInt("Streaks", &lanes_, 3, 40, "%d");
+            Tip("Number of dye lanes released at the inlet.");
+            if (More(4)) {
+                SliderFloat("Streak width", &duty_, 0.1f, 1.0f, "%.2f");
+                Tip("How much of each lane is filled with dye. 1.0 touches its neighbours.");
+                if (colorMode_ == 2) Demos::ColorRow("Dye colour", dyeCol_, "Colour used in Single mode, and by the Smoke tool.");
+                ToggleRow("Sharp dye", &sharp_, true, "MacCormack");
+                Tip("MacCormack advection keeps dye filaments thin and crisp instead of smearing. Costs two extra passes on the dye grid.");
+                ToggleRow("Sharp velocity", &sharpV_, true, "less smearing");
+                Tip("Also uses MacCormack for the velocity field. Reduces numerical viscosity, so wakes shed vortices at a lower resolution.");
+            }
+        }
+        if (Section("PARTICLES", true)) {
+            SliderInt("Count", &pcount_, 0, kMaxParticles, "%d", true);
+            Tip("Number of GPU tracer particles. Up to a million are advected and drawn every frame.");
+            SliderFloat("Brightness", &pgain_, 0.1f, 4.0f, "%.1f", true);
+            Tip("How bright each particle is.");
+            if (More(4)) {
+                SliderFloat("Size", &psize_, 0.4f, 3.0f, "%.1f");
+                Tip("Particle footprint on screen.");
+                SliderFloat("Trail", &ptrail_, 0.0f, 1.0f, "%.2f");
+                Tip("Length of the fading trails.");
+                SliderFloat("Lifetime", &plife_, 1.0f, 20.0f, "%.0f s");
+                Tip("How long a particle lives before it is released again at the inlet.");
+                {
+                    static const char* m[] = { "Speed", "Lane", "Vorticity" };
+                    Segmented("pcol", &pcol_, m, 3, 0, "What colours the particles: their speed, the lane they started in, or the local vorticity.");
+                }
+            }
+        }
+    } else if (pane == kEngine) {
+        if (Section("SOLVER", true)) {
+            static const char* q[] = { "256", "512", "768", "1K", "1.5K", "2K" };
+            Segmented("quality", &quality_, q, kQualityCount, 0, "Grid width in cells. Doubling it quadruples the work but resolves much smaller eddies. Changing it keeps your obstacles but restarts the flow.");
+            if (More(3)) {
+                SliderInt("Substeps", &subs_, 1, 8, "%d");
+                Tip("Simulation steps per frame. More steps mean a smaller timestep: better accuracy and stability, higher cost.");
+                SliderInt("Pressure iterations", &iters_, 4, 160, "%d");
+                Tip("Pressure solver iterations per step. Too few leaves the flow slightly compressible: fluid squeezes through walls and speeds look wrong.");
+                SliderFloat("Over-relaxation", &omega_, 1.0f, 1.98f, "%.2f");
+                Tip("SOR factor. 1.0 is plain Gauss-Seidel; values near 1.9 converge several times faster. If the flow gets noisy, back it off.");
+            }
+        }
+        if (Section("PROBE", true)) {
+            Demos::Readout("Speed at cursor", "%.2f x U", probeSpeed_);
+            Demos::Readout("Pressure Cp", "%+.2f", probeCp_);
+            Demos::Readout("Max speed", "%.2f x U", maxSpeedRel_);
+            Demos::Readout("Obstacle", "%d cells", obsCells_);
+        }
     }
-
-    Section("DRAW");
-    Demos::ToolPalette("tool", &tool_, kToolGlyph, kToolTip, kToolCount, 5);
-    switch (tool_) {
-    case kBrush: case kEraser: case kLine: case kFan: case kSmoke:
-        SliderFloat(tool_ == kLine ? "Thickness" : "Radius", &brush_, 0.004f, 0.12f, "%.3f", true);
-        Tip("Brush radius as a fraction of the window height. The mouse wheel changes it too.");
-        break;
-    case kWing: case kCylinder: case kCar:
-        SliderFloat(tool_ == kCylinder ? "Diameter" : tool_ == kWing ? "Chord" : "Length", &size_, 0.05f, 0.6f, "%.2f", true);
-        Tip("Size of the placed shape relative to the window height.");
-        break;
-    default: break;
-    }
-    if (tool_ == kWing) {
-        SliderFloat("Angle of attack", &aoa_, -30.0f, 30.0f, "%.1f deg");
-        Tip("Nose-up pitch. Lift grows with angle until the flow separates and the wing stalls (around 15 degrees). The mouse wheel rotates the wing.");
-        SliderFloat("Thickness", &thick_, 4.0f, 30.0f, "%.0f %%");
-        Tip("NACA thickness as a percentage of the chord. Thin wings are fast, thick ones stall gently.");
-        SliderFloat("Camber", &camber_, 0.0f, 9.0f, "%.1f %%");
-        Tip("NACA camber: how curved the wing's centre line is. More camber means more lift at zero angle.");
-    }
-    if (tool_ == kRect || tool_ == kEllipse || tool_ == kCar) {
-        SliderFloat("Rotation", &angle_, -180.0f, 180.0f, "%.0f deg");
-        Tip("Rotation of the shape. The mouse wheel changes it too.");
-    }
-    if (tool_ == kFan) {
-        SliderFloat("Fan strength", &fanStr_, 0.2f, 4.0f, "%.1f");
-        Tip("How hard the fan drags the local fluid towards the speed of your mouse movement.");
-    }
-    if (tool_ == kSmoke) {
-        SliderFloat("Smoke in lanes", &smokeIn_, 0.0f, 1.0f, "%.2f");
-        Tip("How much smoke density the inflow lanes carry (the Smoke view and buoyancy use it). The Smoke tool adds more by hand.");
-    }
-    Secondary("Shift or right-click erases. Ctrl = straight line.");
-
-    Section("FLOW");
-    SliderFloat("Speed", &speed_, 0.05f, 0.6f, "%.2f w/s");
-    Tip("Free-stream speed in window widths per second. Faster flow means higher Reynolds number and livelier wakes.");
-    SliderFloat("Turbulence", &wobble_, 0.0f, 1.0f, "%.2f");
-    Tip("Wobble added to the inflow. A little breaks the symmetry so vortex streets start; a lot makes gusty, turbulent air.");
-    SliderFloat("Vorticity", &vort_, 0.0f, 1.0f, "%.2f");
-    Tip("Vorticity confinement: puts back the small swirls that numerical damping would smear out. More means crisper, livelier eddies.");
-    SliderFloat("Viscosity", &visc_, 0.0f, 1.0f, "%.2f");
-    Tip("Thickens the fluid. High viscosity gives smooth, syrupy, laminar flow with no vortex shedding.");
-    SliderFloat("Buoyancy", &buoy_, -1.0f, 1.0f, "%+.2f");
-    Tip("Smoke is lighter (positive) or heavier (negative) than the surrounding air, so it rises or sinks. Visible in the Smoke view.");
-    SliderFloat("Dye fade", &fade_, 0.0f, 1.5f, "%.2f /s");
-    Tip("How quickly dye and smoke dissipate. Zero keeps them forever.");
-    SliderFloat("Drag", &damp_, 0.0f, 1.0f, "%.2f /s");
-    Tip("Global friction that slows the whole flow. Zero is a perfect fluid.");
-    SliderFloat("Time scale", &tscale_, 0.1f, 2.0f, "%.2fx");
-    Tip("Plays the simulation slower or faster than real time.");
-    ToggleRow("Wrap top / bottom", &wrap_, true, "periodic");
-    Tip("Off: solid walls above and below, like a real tunnel. On: the top and bottom edges connect, so the flow is an endless channel.");
-
-    Section("VIEW");
-    Demos::ToolPalette("view", &view_, kViewGlyph, kViewTip, kViewCount, 4);
-    if (Demos::PalettePicker("pal", &palette_, &reversed_, "Colour palette for the current view.")) palDirty_ = true;
-    {
-        float& e = exps_[std::clamp(view_, 0, kViewCount - 1)];
-        SliderFloat("Intensity", &e, 0.2f, 4.0f, "%.2f", true);
-        Tip("Exposure for the current view. Each view remembers its own setting.");
-    }
-    SliderFloat("Glow", &glow_, 0.0f, 1.5f, "%.2f");
-    Tip("Soft halo around bright dye and smoke.");
-    SliderFloat("Rim light", &rim_, 0.0f, 2.0f, "%.2f");
-    Tip("Neon edge light on the obstacles.");
-    Demos::ColorRow("Background", bg_, "Colour of the empty tunnel.");
-    ToggleRow("Particles overlay", &overlay_, true, "on any view");
-    Tip("Draw the tracer particles on top of the current view, not only in the Parts view.");
-    ToggleRow("Probe readout", &probeOn_, true, "at cursor");
-    Tip("Show the speed and pressure coefficient under the mouse pointer.");
-
-    Section("DYE");
-    {
-        static const char* m[] = { "Lanes", "Rainbow", "Single" };
-        Segmented("cmode", &colorMode_, m, 3, 0, "Lanes: separate coloured streaks from the palette. Rainbow: one continuous gradient. Single: all streaks in one colour.");
-        SliderInt("Streaks", &lanes_, 3, 40, "%d");
-        Tip("Number of dye lanes released at the inlet.");
-        SliderFloat("Streak width", &duty_, 0.1f, 1.0f, "%.2f");
-        Tip("How much of each lane is filled with dye. 1.0 touches its neighbours.");
-        if (colorMode_ == 2) Demos::ColorRow("Dye colour", dyeCol_, "Colour used in Single mode, and by the Smoke tool.");
-        ToggleRow("Sharp dye", &sharp_, true, "MacCormack");
-        Tip("MacCormack advection keeps dye filaments thin and crisp instead of smearing. Costs two extra passes on the dye grid.");
-        ToggleRow("Sharp velocity", &sharpV_, true, "less smearing");
-        Tip("Also uses MacCormack for the velocity field. Reduces numerical viscosity, so wakes shed vortices at a lower resolution.");
-    }
-
-    Section("PARTICLES");
-    SliderInt("Count", &pcount_, 0, kMaxParticles, "%d", true);
-    Tip("Number of GPU tracer particles. Up to a million are advected and drawn every frame.");
-    SliderFloat("Size", &psize_, 0.4f, 3.0f, "%.1f");
-    Tip("Particle footprint on screen.");
-    SliderFloat("Brightness", &pgain_, 0.1f, 4.0f, "%.1f", true);
-    Tip("How bright each particle is.");
-    SliderFloat("Trail", &ptrail_, 0.0f, 1.0f, "%.2f");
-    Tip("Length of the fading trails.");
-    SliderFloat("Lifetime", &plife_, 1.0f, 20.0f, "%.0f s");
-    Tip("How long a particle lives before it is released again at the inlet.");
-    {
-        static const char* m[] = { "Speed", "Lane", "Vorticity" };
-        Segmented("pcol", &pcol_, m, 3, 0, "What colours the particles: their speed, the lane they started in, or the local vorticity.");
-    }
-
-    Section("SOLVER");
-    {
-        static const char* q[] = { "256", "512", "768", "1K", "1.5K", "2K" };
-        Segmented("quality", &quality_, q, kQualityCount, 0, "Grid width in cells. Doubling it quadruples the work but resolves much smaller eddies. Changing it keeps your obstacles but restarts the flow.");
-        SliderInt("Substeps", &subs_, 1, 8, "%d");
-        Tip("Simulation steps per frame. More steps mean a smaller timestep: better accuracy and stability, higher cost.");
-        SliderInt("Pressure iterations", &iters_, 4, 160, "%d");
-        Tip("Pressure solver iterations per step. Too few leaves the flow slightly compressible: fluid squeezes through walls and speeds look wrong.");
-        SliderFloat("Over-relaxation", &omega_, 1.0f, 1.98f, "%.2f");
-        Tip("SOR factor. 1.0 is plain Gauss-Seidel; values near 1.9 converge several times faster. If the flow gets noisy, back it off.");
-    }
-
-    Section("PROBE");
-    Demos::Readout("Speed at cursor", "%.2f x U", probeSpeed_);
-    Demos::Readout("Pressure Cp", "%+.2f", probeCp_);
-    Demos::Readout("Max speed", "%.2f x U", maxSpeedRel_);
-    Demos::Readout("Obstacle", "%d cells", obsCells_);
 }
 
 } // namespace wt

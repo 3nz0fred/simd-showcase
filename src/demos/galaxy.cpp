@@ -400,11 +400,9 @@ public:
     }
 
     // ------------------------------------------------------------------ UI
-    void Ui() override
+    void Ui(Demos::Pane pane) override
     {
-        const float em = Glass::Em();
-        Glass::Section("SCENARIO");
-        {
+        if (pane == Glass::kQuick) {
             const float gap = ImGui::GetStyle().ItemSpacing.x, bw = (ImGui::GetContentRegionAvail().x - gap) * 0.5f;
             for (int i = 0; i < GalaxyIC::kScenarioCount; ++i) {
                 if (i % 2) ImGui::SameLine(0, gap);
@@ -414,83 +412,93 @@ public:
             }
             if (Glass::Button("Restart with new geometry", false, ImGui::GetContentRegionAvail().x)) { seed_ = (seed_ * 1664525u + 1013904223u) ^ (uint32_t)(ImGui::GetTime() * 1000); RequestRegen(0); }
             Glass::Tip("Throws a fresh random draw of the same scenario: different tilts, spins and impact parameters, so every collision plays out differently.");
-        }
-
-        Glass::Section("BODIES");
-        {
-            static const char* mLabels[5] = { "1k", "2k", "4k", "8k", "16k" };
-            ImGui::TextUnformatted("Massive bodies"); Glass::Tip("Bodies that attract everything (stars of the galaxies plus their dark cores). The force loop costs tracers x massive per step, so this is the main cost knob.");
-            if (Glass::Segmented("massive", &massIdx_, mLabels, 5, 0, "Number of gravitating bodies. More massive bodies give a smoother, more realistic potential but cost proportionally more.")) RequestRegen(0);
             if (Glass::SliderInt("Tracer stars", &tracers_, 1000, 4000000, "%d", true)) RequestRegen(clock_ + 0.45f);
             Glass::Tip("Massless test-particle stars that only feel the massive bodies. They cost the same per star as massive bodies' force pass but add the beauty: millions of them trace the tidal tails.");
-            Demos::Readout("Total", "%d", MassiveCount() + tracers_);
-            if (genBusy_.load()) Glass::Secondary("Generating initial conditions...");
-        }
-
-        Glass::Section("PHYSICS");
-        Glass::SliderFloat("Softening", &eps_, 0.005f, 0.3f, "%.3f", true);
-        Glass::Tip("Plummer softening length (5 kpc units). Smaller = sharper close encounters but needs a smaller time step; larger = smoother, collisionless galaxies.");
-        Glass::SliderFloat("Time step", &speed_, 0.1f, 3.0f, "%.2fx");
-        Glass::Tip("Leapfrog step size multiplier. Faster simulation but the integration error grows; below 1x is the accurate regime.");
-        Glass::SliderInt("Steps per frame", &subs_, 1, 8, "%d");
-        Glass::Tip("How many integration steps run each frame. Raises the simulated speed and the GPU load linearly.");
-        if (Glass::SliderFloat("Dark halo", &halo_, 0.0f, 1.5f, "%.2f")) RequestRegen(clock_ + 0.45f);
-        Glass::Tip("Strength of an invisible dark-matter halo around each galaxy (a logarithmic potential). It flattens the rotation curve and keeps discs stable; the galaxies are re-seeded to match.");
-        {
-            ImGui::TextUnformatted("Precision"); Glass::Tip("How positions and velocities are stored between steps.");
-            int p = precision_;
-            if (Glass::Segmented("prec", &p, kPrecNames, 2, 0, "FP32 is full float. FP16 rounds every stored position and velocity to binary16 each step (about 3 decimal digits): small kicks are lost and the orbits visibly drift.")) { precision_ = p; reupload_ = true; }
-            if (Glass::ToggleRow("Compare FP32 | FP16", &compare_, true, "Split screen")) reupload_ = true;
-            Glass::Tip("Runs both precisions side by side from identical initial conditions and shows the RMS position drift between them. Doubles the GPU work.");
-            if (hasDoubles_) Glass::Secondary("FP64 shader ops are available on this GPU.");
-        }
-
-        Glass::Section("LOOK");
-        if (Demos::PalettePicker("pal", &palette_, &reversed_, "Colours used by the 'Speed' and 'Density' modes and for the galaxies in 'Population' mode.")) palDirty_ = true;
-        ImGui::TextUnformatted("Colour by"); Glass::Tip("Population: warm bulge, palette-coloured discs per galaxy. Speed: stars coloured by their current speed. Density: coloured by how crowded the pixel is.");
-        Glass::Segmented("colorby", &colorMode_, kColorNames, 3, 0, "How stars are coloured.");
-        ImGui::TextUnformatted("Background");
-        Glass::Segmented("bg", &bg_, kBgNames, 3, 0, "Black, a deep-ink gradient with faint distant stars, or a soft procedural nebula tinted by the palette.");
-        Glass::SliderFloat("Brightness", &bright_, 0.2f, 4.0f, "%.2f", true); Glass::Tip("Brightness of each star sprite before tone mapping.");
-        Glass::SliderFloat("Star size", &size_, 0.5f, 3.0f, "%.2f px"); Glass::Tip("Radius of the Gaussian star sprite in pixels.");
-        Glass::SliderFloat("Glow", &glow_, 0.0f, 3.0f, "%.2f"); Glass::Tip("Amount of HDR bloom added from the blurred, downsampled image.");
-        Glass::SliderFloat("Exposure", &exposure_, 0.3f, 4.0f, "%.2f", true); Glass::Tip("Overall exposure before the tone-mapping curve.");
-        Glass::SliderFloat("Trails", &trail_, 0.0f, 0.97f, "%.2f"); Glass::Tip("Persistence of previous frames (motion-blur feedback). Long trails draw each star's path.");
-
-        Glass::Section("CAMERA");
-        Glass::ToggleRow("Auto-frame", &autoFrame_, true, "Fit view to system");
-        Glass::Tip("Keeps the whole system filling the view as it spreads out (uses the RMS radius of the massive bodies). The wheel then adjusts the zoom relative to that.");
-        Glass::SliderFloat("Auto-orbit", &autoOrbit_, 0.0f, 1.0f, "%.2f"); Glass::Tip("Slow automatic rotation around the system. Pauses while you drag, resumes after a moment.");
-        {
+            Glass::SliderFloat("Time step", &speed_, 0.1f, 3.0f, "%.2fx");
+            Glass::Tip("Leapfrog step size multiplier. Faster simulation but the integration error grows; below 1x is the accurate regime.");
+            Glass::SliderFloat("Exposure", &exposure_, 0.3f, 4.0f, "%.2f", true); Glass::Tip("Overall exposure before the tone-mapping curve.");
             ImGui::TextUnformatted("Follow"); Glass::Tip("Keep the view centred on the system's centre of mass or on one galaxy's core.");
             Glass::Segmented("follow", &follow_, kFollowNames, 4, 0, "Centre of mass, or the core of the first/second galaxy.");
-            const float gap = ImGui::GetStyle().ItemSpacing.x, bw = (ImGui::GetContentRegionAvail().x - gap * 2) / 3.0f;
-            if (Glass::Button("Top", false, bw)) { pitchT_ = 1.55f; }
-            Glass::Tip("Snap to a top-down view of the XY plane.");
-            ImGui::SameLine(0, gap);
-            if (Glass::Button("Edge-on", false, bw)) { pitchT_ = 0.02f; }
-            Glass::Tip("Snap to a side-on view along the XY plane.");
-            ImGui::SameLine(0, gap);
-            if (Glass::Button("3/4", false, bw)) { pitchT_ = 0.75f; }
-            Glass::Tip("Snap to the default three-quarter view.");
+        } else if (pane == Glass::kMain) {
+            if (Glass::Section("BODIES", true)) {
+                static const char* mLabels[5] = { "1k", "2k", "4k", "8k", "16k" };
+                ImGui::TextUnformatted("Massive bodies"); Glass::Tip("Bodies that attract everything (stars of the galaxies plus their dark cores). The force loop costs tracers x massive per step, so this is the main cost knob.");
+                if (Glass::Segmented("massive", &massIdx_, mLabels, 5, 0, "Number of gravitating bodies. More massive bodies give a smoother, more realistic potential but cost proportionally more.")) RequestRegen(0);
+                Demos::Readout("Total", "%d", MassiveCount() + tracers_);
+                if (genBusy_.load()) Glass::Secondary("Generating initial conditions...");
+            }
+            if (Glass::Section("PHYSICS", true)) {
+                if (Glass::SliderFloat("Dark halo", &halo_, 0.0f, 1.5f, "%.2f")) RequestRegen(clock_ + 0.45f);
+                Glass::Tip("Strength of an invisible dark-matter halo around each galaxy (a logarithmic potential). It flattens the rotation curve and keeps discs stable; the galaxies are re-seeded to match.");
+                if (Glass::More(2)) {
+                    Glass::SliderFloat("Softening", &eps_, 0.005f, 0.3f, "%.3f", true);
+                    Glass::Tip("Plummer softening length (5 kpc units). Smaller = sharper close encounters but needs a smaller time step; larger = smoother, collisionless galaxies.");
+                    Glass::SliderInt("Steps per frame", &subs_, 1, 8, "%d");
+                    Glass::Tip("How many integration steps run each frame. Raises the simulated speed and the GPU load linearly.");
+                }
+            }
+        } else if (pane == Glass::kLook) {
+            if (Glass::Section("LOOK", true)) {
+                if (Demos::PalettePicker("pal", &palette_, &reversed_, "Colours used by the 'Speed' and 'Density' modes and for the galaxies in 'Population' mode.")) palDirty_ = true;
+                ImGui::TextUnformatted("Colour by"); Glass::Tip("Population: warm bulge, palette-coloured discs per galaxy. Speed: stars coloured by their current speed. Density: coloured by how crowded the pixel is.");
+                Glass::Segmented("colorby", &colorMode_, kColorNames, 3, 0, "How stars are coloured.");
+                ImGui::TextUnformatted("Background");
+                Glass::Segmented("bg", &bg_, kBgNames, 3, 0, "Black, a deep-ink gradient with faint distant stars, or a soft procedural nebula tinted by the palette.");
+                Glass::SliderFloat("Brightness", &bright_, 0.2f, 4.0f, "%.2f", true); Glass::Tip("Brightness of each star sprite before tone mapping.");
+                Glass::SliderFloat("Glow", &glow_, 0.0f, 3.0f, "%.2f"); Glass::Tip("Amount of HDR bloom added from the blurred, downsampled image.");
+                Glass::SliderFloat("Trails", &trail_, 0.0f, 0.97f, "%.2f"); Glass::Tip("Persistence of previous frames (motion-blur feedback). Long trails draw each star's path.");
+                if (Glass::More(1)) {
+                    Glass::SliderFloat("Star size", &size_, 0.5f, 3.0f, "%.2f px"); Glass::Tip("Radius of the Gaussian star sprite in pixels.");
+                }
+            }
+            if (Glass::Section("CAMERA", true)) {
+                Glass::ToggleRow("Auto-frame", &autoFrame_, true, "Fit view to system");
+                Glass::Tip("Keeps the whole system filling the view as it spreads out (uses the RMS radius of the massive bodies). The wheel then adjusts the zoom relative to that.");
+                Glass::SliderFloat("Auto-orbit", &autoOrbit_, 0.0f, 1.0f, "%.2f"); Glass::Tip("Slow automatic rotation around the system. Pauses while you drag, resumes after a moment.");
+                {
+                    const float gap = ImGui::GetStyle().ItemSpacing.x, bw = (ImGui::GetContentRegionAvail().x - gap * 2) / 3.0f;
+                    if (Glass::Button("Top", false, bw)) { pitchT_ = 1.55f; }
+                    Glass::Tip("Snap to a top-down view of the XY plane.");
+                    ImGui::SameLine(0, gap);
+                    if (Glass::Button("Edge-on", false, bw)) { pitchT_ = 0.02f; }
+                    Glass::Tip("Snap to a side-on view along the XY plane.");
+                    ImGui::SameLine(0, gap);
+                    if (Glass::Button("3/4", false, bw)) { pitchT_ = 0.75f; }
+                    Glass::Tip("Snap to the default three-quarter view.");
+                }
+                Glass::Secondary("Drag: orbit   Right-drag: pan   Wheel: zoom");
+            }
+        } else if (pane == Glass::kEngine) {
+            if (Glass::Section("PRECISION", true)) {
+                ImGui::TextUnformatted("Precision"); Glass::Tip("How positions and velocities are stored between steps.");
+                int p = precision_;
+                if (Glass::Segmented("prec", &p, kPrecNames, 2, 0, "FP32 is full float. FP16 rounds every stored position and velocity to binary16 each step (about 3 decimal digits): small kicks are lost and the orbits visibly drift.")) { precision_ = p; reupload_ = true; }
+                if (Glass::ToggleRow("Compare FP32 | FP16", &compare_, true, "Split screen")) reupload_ = true;
+                Glass::Tip("Runs both precisions side by side from identical initial conditions and shows the RMS position drift between them. Doubles the GPU work.");
+                if (hasDoubles_) Glass::Secondary("FP64 shader ops are available on this GPU.");
+            }
+            if (Glass::Section("QUALITY", true)) {
+                Glass::SliderFloat("Resolution", &res_, 0.4f, 1.0f, "%.2fx"); Glass::Tip("Internal render resolution as a fraction of the window. Lower it on modest GPUs.");
+            }
+            if (Glass::Section("LIVE", true)) {
+                Demos::Readout("Simulated", "%.0f Myr", t_ * kMyr);
+                if (cmpActive_) Demos::Readout("FP16 drift", "%.3f kpc rms", drift_ * kKpc);
+            }
         }
-        Glass::Secondary("Drag: orbit   Right-drag: pan   Wheel: zoom");
+    }
 
-        Glass::Section("QUALITY");
-        Glass::SliderFloat("Resolution", &res_, 0.4f, 1.0f, "%.2fx"); Glass::Tip("Internal render resolution as a fraction of the window. Lower it on modest GPUs.");
-
-        Glass::Section("LIVE");
-        Demos::Readout("Simulated", "%.0f Myr", t_ * kMyr);
-        if (cmpActive_) Demos::Readout("FP16 drift", "%.3f kpc rms", drift_ * kKpc);
-
+    // Labels over the two halves in compare mode, centred in the part of each half the UI leaves open.
+    void Overlay(const Demos::Rect& safe) override
+    {
+        const float em = Glass::Em();
         if (compare_ || cmpActive_) {   // labels over the two halves
-            ImDrawList* dl = ImGui::GetForegroundDrawList();
+            ImDrawList* dl = ImGui::GetBackgroundDrawList();
             const ImVec2 ds = ImGui::GetIO().DisplaySize;
             const char* l[2] = { "FP32 reference", "FP16 half precision" };
             const ImU32 col[2] = { IM_COL32(62, 224, 255, 255), IM_COL32(255, 62, 157, 255) };
             for (int k = 0; k < 2; ++k) {
                 const ImVec2 ts = ImGui::CalcTextSize(l[k]);
-                const float cx = k == 0 ? (std::min(em * 25.0f, ds.x * 0.45f) + ds.x * 0.5f) * 0.5f : ds.x * 0.75f, y = ds.y - em * 4.2f;
+                const float cx = k == 0 ? (safe.x0 + ds.x * 0.5f) * 0.5f : ds.x * 0.75f, y = std::min(safe.y1, ds.y) - em * 2.0f;
                 dl->AddRectFilled(ImVec2(cx - ts.x * 0.5f - em * 0.8f, y - em * 0.2f), ImVec2(cx + ts.x * 0.5f + em * 0.8f, y + ts.y + em * 0.2f), IM_COL32(11, 13, 26, 180), em);
                 dl->AddText(ImVec2(cx - ts.x * 0.5f, y), col[k], l[k]);
             }
@@ -752,7 +760,7 @@ private:
 
     // ------------------------------------------------------------------ rendering
     // In compare mode the left panel hides part of the left half: slide that universe into the visible part.
-    static float PanelWidth(const Demos::FrameArgs& a) { return std::min(Glass::Em() * 25.0f, a.width * 0.45f); }
+    static float PanelWidth(const Demos::FrameArgs& a) { return std::min(std::max(0.0f, a.safe.x0), a.width * 0.45f); }
     float CompareShift(const Demos::FrameArgs& a, int W) const
     {
         const float k = (float)W / std::max(1, a.width), panel = PanelWidth(a) * k;

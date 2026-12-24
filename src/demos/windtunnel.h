@@ -83,7 +83,7 @@ public:
     bool Ready() const override { return shaders_.Ready() && !fatal_; }
     const char* Status() const override;
     ID3D11ShaderResourceView* Frame(const Demos::FrameArgs& a) override;
-    void Ui() override;
+    void Ui(Demos::Pane pane) override;
     void Settings(Demos::SettingsIO& io) override;
     void GetStats(Demos::Stats& s) const override;
     void Reset() override { resetPending_ = true; }

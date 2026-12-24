@@ -262,97 +262,116 @@ public:
     }
 
     // ------------------------------------------------------------------------------------------ UI
-    void Ui() override
+    void Ui(Demos::Pane pane) override
     {
-        Glass::Section("SCENE");
-        {
-            static const char* const names[] = { "Calm", "Breezy", "Storm", "Dusk", "Night" };
-            int sel = -1;
-            if (Glass::Segmented("preset", &sel, names, 5, 0, "One-click looks: sets wind, waves, foam, sky, time of day and camera together. Everything can still be tweaked afterwards.") && sel >= 0) ApplyPreset(sel);
+        if (pane == Glass::kQuick) {
+            {
+                static const char* const names[] = { "Calm", "Breezy", "Storm", "Dusk", "Night" };
+                int sel = -1;
+                if (Glass::Segmented("preset", &sel, names, 5, 0, "One-click looks: sets wind, waves, foam, sky, time of day and camera together. Everything can still be tweaked afterwards.") && sel >= 0) ApplyPreset(sel);
+            }
+            Glass::SliderFloat("Time of day", &tod_, 0.0f, 24.0f, "%.1f h");
+            Glass::Tip("Sun and moon position: 6 h sunrise, 12 h noon, 18 h sunset, 0 h midnight. The sky colours, sun colour, stars, moon and moonlit glints all follow.");
+            Glass::SliderFloat("Wind speed", &wind_, 1.0f, 35.0f, "%.1f m/s");
+            Glass::Tip("Wind speed 10 m above the sea. Sets the wave-height spectrum (JONSWAP): bigger wind builds longer, taller waves. 3 m/s is a glassy swell, 25+ m/s a storm.");
+            Glass::SliderFloat("Wave height", &waveScale_, 0.2f, 3.0f, "%.2fx");
+            Glass::Tip("Overall amplitude multiplier on top of what the wind produces.");
+            Glass::SliderFloat("Exposure", &exposure_, 0.3f, 3.0f, "%.2fx");
+            Glass::Tip("Overall brightness before tone mapping.");
+        } else if (pane == Glass::kMain) {
+            if (Glass::Section("WAVES", true)) {
+                Glass::SliderFloat("Wind direction", &windDeg_, 0.0f, 360.0f, "%.0f deg");
+                Glass::Tip("Direction the waves travel (0 = away from the default camera, 180 = toward it).");
+                Glass::SliderFloat("Choppiness", &chop_, 0.0f, 2.0f, "%.2f");
+                Glass::Tip("Horizontal displacement: pinches the crests sharp and rounds the troughs. 0 is smooth sine-like water; above ~1.5 the surface starts to fold over itself.");
+                if (Glass::More(5)) {
+                    Glass::SliderFloat("Swell", &swell_, 0.0f, 1.0f, "%.2f");
+                    Glass::Tip("Amount of long, orderly swell from a distant storm, mixed with the local wind sea.");
+                    Glass::SliderFloat("Swell direction", &swellDeg_, -180.0f, 180.0f, "%.0f deg");
+                    Glass::Tip("Swell direction relative to the wind. Non-zero values make the cross-hatched, confused sea you see in real life.");
+                    Glass::SliderFloat("Directionality", &spread_, 0.0f, 1.0f, "%.2f");
+                    Glass::Tip("How tightly the waves line up with the wind. Low gives a choppy, multi-directional sea; high gives neat parallel ridges.");
+                    Glass::SliderFloat("Fetch", &fetch_, 10.0f, 1000.0f, "%.0f km", true);
+                    Glass::Tip("How far the wind has blown over open water. A longer fetch lets the sea mature into bigger, longer waves for the same wind speed.");
+                    Glass::SliderFloat("Wave speed", &timeScale_, 0.0f, 2.5f, "%.2fx");
+                    Glass::Tip("Time scale for the whole sea. 0 freezes it, which is useful for taking a picture.");
+                }
+            }
+            if (Glass::Section("FOAM", true)) {
+                Glass::SliderFloat("Foam amount", &foam_, 0.0f, 2.0f, "%.2f");
+                Glass::Tip("How readily crests break. Foam appears where the surface is squeezed (a negative Jacobian) and needs some Choppiness to form.");
+                if (Glass::More(1)) {
+                    Glass::SliderFloat("Foam persistence", &foamDecay_, 0.1f, 2.5f, "%.2f");
+                    Glass::Tip("How long foam lingers before it fades: low values leave long trailing streaks, high values make short flashes.");
+                }
+            }
+        } else if (pane == Glass::kLook) {
+            if (Glass::Section("SKY", true)) {
+                Glass::ToggleRow("Animate time", &todAnim_);
+                Glass::Tip("Lets the day cycle run by itself.");
+                if (todAnim_) { Glass::SliderFloat("Day speed", &todRate_, 0.2f, 12.0f, "%.1f h/min"); Glass::Tip("How many in-game hours pass each real minute."); }
+                Glass::SliderFloat("Clouds", &cloudCover_, 0.0f, 1.0f, "%.2f");
+                Glass::Tip("Cloud cover from clear to a full overcast. Heavy cover also dims the sun and greys the sky.");
+                if (Glass::More(3)) {
+                    Glass::SliderFloat("Sun azimuth", &sunAz_, -180.0f, 180.0f, "%.0f deg");
+                    Glass::Tip("Compass direction of the sun (0 = straight ahead at the default camera). Moves the glitter path across the water.");
+                    Glass::SliderFloat("Cloud speed", &cloudSpeed_, 0.0f, 6.0f, "%.1fx");
+                    Glass::Tip("How fast the cloud layer drifts.");
+                    Glass::SliderFloat("Haze", &haze_, 0.0f, 3.0f, "%.2fx");
+                    Glass::Tip("Distance fog: pulls the far water toward the horizon colour. Lower is crisper, higher is moodier.");
+                }
+            }
+            if (Glass::Section("WATER", true)) {
+                Demos::ColorRow("Water colour", waterCol_, "Deep-water body colour, lit by the sky.");
+                Demos::ColorRow("Scatter colour", scatCol_, "Colour of sunlight scattered through thin crests (the glowing turquoise).");
+                if (Glass::More(3)) {
+                    Glass::SliderFloat("Subsurface", &sss_, 0.0f, 3.0f, "%.2f");
+                    Glass::Tip("Strength of light glowing through the wave crests when the sun is behind them.");
+                    Glass::SliderFloat("Glint", &glint_, 0.0f, 3.0f, "%.2f");
+                    Glass::Tip("Strength of the sun and moon glitter on the surface.");
+                    Glass::SliderFloat("Roughness", &rough_, 0.0f, 0.3f, "%.2f");
+                    Glass::Tip("Extra microscopic roughness: widens and softens the glitter path.");
+                }
+            }
+            if (Glass::Section("CAMERA", true)) {
+                Glass::ToggleRow("Auto drift", &drift_);
+                Glass::Tip("Slowly sails the camera forward and sways the view. Dragging still steers it.");
+                Glass::SliderFloat("Height", &height_, 1.5f, 120.0f, "%.1f m", true);
+                Glass::Tip("Camera height above the mean sea level (mouse wheel changes it too). Drag on the canvas to look around.");
+                Glass::SliderFloat("Field of view", &fov_, 35.0f, 100.0f, "%.0f deg");
+                Glass::Tip("Vertical field of view.");
+                if (Glass::More(1)) {
+                    Glass::SliderFloat("Look up/down", &pitch_, -85.0f, 70.0f, "%.0f deg");
+                    Glass::Tip("Camera pitch. Dragging on the canvas changes this and the heading.");
+                }
+                Glass::Secondary("Drag to look  -  wheel: camera height");
+            }
+            if (Glass::Section("EXPOSURE", true)) {
+                Glass::ToggleRow("Auto exposure", &autoExp_);
+                Glass::Tip("Brightens the scene automatically as the sun sets so night and twilight stay readable.");
+                if (Glass::More(2)) {
+                    Glass::SliderFloat("Glow", &glow_, 0.0f, 2.0f, "%.2f");
+                    Glass::Tip("Bloom around the sun, moon and bright glints.");
+                    Glass::SliderFloat("Saturation", &sat_, 0.5f, 1.5f, "%.2f");
+                    Glass::Tip("Colour intensity of the final image.");
+                }
+            }
+        } else if (pane == Glass::kEngine) {
+            if (Glass::Section("QUALITY", true)) {
+                {
+                    static const char* const sizes[] = { "128", "256", "512" };
+                    if (Glass::Segmented("fft", &fftIdx_, sizes, 3, 0, "FFT grid size per cascade. 512 resolves the finest ripples; 128 is for slow GPUs. Cost grows about 4x per step.")) {}
+                    Glass::SliderInt("Cascades", &cascades_, 1, 3, "%d");
+                    Glass::Tip("Number of FFT tiles at different scales (big swell / mid waves / fine ripples). More cascades add detail and hide tiling.");
+                }
+                Glass::SliderFloat("Resolution", &resScale_, 0.5f, 1.5f, "%.2fx");
+                Glass::Tip("Render resolution relative to the window. Above 1x supersamples to smooth shimmering glints.");
+                if (Glass::More(1)) {
+                    Glass::SliderInt("Mesh density", &meshCells_, 192, 1536, "%d");
+                    Glass::Tip("Number of water-grid cells across the screen. More cells give sharper crests at the cost of vertex work.");
+                }
+            }
         }
-        Glass::Section("SKY");
-        Glass::SliderFloat("Time of day", &tod_, 0.0f, 24.0f, "%.1f h");
-        Glass::Tip("Sun and moon position: 6 h sunrise, 12 h noon, 18 h sunset, 0 h midnight. The sky colours, sun colour, stars, moon and moonlit glints all follow.");
-        Glass::ToggleRow("Animate time", &todAnim_);
-        Glass::Tip("Lets the day cycle run by itself.");
-        if (todAnim_) { Glass::SliderFloat("Day speed", &todRate_, 0.2f, 12.0f, "%.1f h/min"); Glass::Tip("How many in-game hours pass each real minute."); }
-        Glass::SliderFloat("Sun azimuth", &sunAz_, -180.0f, 180.0f, "%.0f deg");
-        Glass::Tip("Compass direction of the sun (0 = straight ahead at the default camera). Moves the glitter path across the water.");
-        Glass::SliderFloat("Clouds", &cloudCover_, 0.0f, 1.0f, "%.2f");
-        Glass::Tip("Cloud cover from clear to a full overcast. Heavy cover also dims the sun and greys the sky.");
-        Glass::SliderFloat("Cloud speed", &cloudSpeed_, 0.0f, 6.0f, "%.1fx");
-        Glass::Tip("How fast the cloud layer drifts.");
-        Glass::SliderFloat("Haze", &haze_, 0.0f, 3.0f, "%.2fx");
-        Glass::Tip("Distance fog: pulls the far water toward the horizon colour. Lower is crisper, higher is moodier.");
-
-        Glass::Section("WAVES");
-        Glass::SliderFloat("Wind speed", &wind_, 1.0f, 35.0f, "%.1f m/s");
-        Glass::Tip("Wind speed 10 m above the sea. Sets the wave-height spectrum (JONSWAP): bigger wind builds longer, taller waves. 3 m/s is a glassy swell, 25+ m/s a storm.");
-        Glass::SliderFloat("Wind direction", &windDeg_, 0.0f, 360.0f, "%.0f deg");
-        Glass::Tip("Direction the waves travel (0 = away from the default camera, 180 = toward it).");
-        Glass::SliderFloat("Wave height", &waveScale_, 0.2f, 3.0f, "%.2fx");
-        Glass::Tip("Overall amplitude multiplier on top of what the wind produces.");
-        Glass::SliderFloat("Choppiness", &chop_, 0.0f, 2.0f, "%.2f");
-        Glass::Tip("Horizontal displacement: pinches the crests sharp and rounds the troughs. 0 is smooth sine-like water; above ~1.5 the surface starts to fold over itself.");
-        Glass::SliderFloat("Swell", &swell_, 0.0f, 1.0f, "%.2f");
-        Glass::Tip("Amount of long, orderly swell from a distant storm, mixed with the local wind sea.");
-        Glass::SliderFloat("Swell direction", &swellDeg_, -180.0f, 180.0f, "%.0f deg");
-        Glass::Tip("Swell direction relative to the wind. Non-zero values make the cross-hatched, confused sea you see in real life.");
-        Glass::SliderFloat("Directionality", &spread_, 0.0f, 1.0f, "%.2f");
-        Glass::Tip("How tightly the waves line up with the wind. Low gives a choppy, multi-directional sea; high gives neat parallel ridges.");
-        Glass::SliderFloat("Fetch", &fetch_, 10.0f, 1000.0f, "%.0f km", true);
-        Glass::Tip("How far the wind has blown over open water. A longer fetch lets the sea mature into bigger, longer waves for the same wind speed.");
-        Glass::SliderFloat("Wave speed", &timeScale_, 0.0f, 2.5f, "%.2fx");
-        Glass::Tip("Time scale for the whole sea. 0 freezes it, which is useful for taking a picture.");
-
-        Glass::Section("FOAM");
-        Glass::SliderFloat("Foam amount", &foam_, 0.0f, 2.0f, "%.2f");
-        Glass::Tip("How readily crests break. Foam appears where the surface is squeezed (a negative Jacobian) and needs some Choppiness to form.");
-        Glass::SliderFloat("Foam persistence", &foamDecay_, 0.1f, 2.5f, "%.2f");
-        Glass::Tip("How long foam lingers before it fades: low values leave long trailing streaks, high values make short flashes.");
-
-        Glass::Section("WATER");
-        Demos::ColorRow("Water colour", waterCol_, "Deep-water body colour, lit by the sky.");
-        Demos::ColorRow("Scatter colour", scatCol_, "Colour of sunlight scattered through thin crests (the glowing turquoise).");
-        Glass::SliderFloat("Subsurface", &sss_, 0.0f, 3.0f, "%.2f");
-        Glass::Tip("Strength of light glowing through the wave crests when the sun is behind them.");
-        Glass::SliderFloat("Glint", &glint_, 0.0f, 3.0f, "%.2f");
-        Glass::Tip("Strength of the sun and moon glitter on the surface.");
-        Glass::SliderFloat("Roughness", &rough_, 0.0f, 0.3f, "%.2f");
-        Glass::Tip("Extra microscopic roughness: widens and softens the glitter path.");
-
-        Glass::Section("CAMERA");
-        Glass::ToggleRow("Auto drift", &drift_);
-        Glass::Tip("Slowly sails the camera forward and sways the view. Dragging still steers it.");
-        Glass::SliderFloat("Height", &height_, 1.5f, 120.0f, "%.1f m", true);
-        Glass::Tip("Camera height above the mean sea level (mouse wheel changes it too). Drag on the canvas to look around.");
-        Glass::SliderFloat("Look up/down", &pitch_, -85.0f, 70.0f, "%.0f deg");
-        Glass::Tip("Camera pitch. Dragging on the canvas changes this and the heading.");
-        Glass::SliderFloat("Field of view", &fov_, 35.0f, 100.0f, "%.0f deg");
-        Glass::Tip("Vertical field of view.");
-
-        Glass::Section("EXPOSURE");
-        Glass::SliderFloat("Exposure", &exposure_, 0.3f, 3.0f, "%.2fx");
-        Glass::Tip("Overall brightness before tone mapping.");
-        Glass::ToggleRow("Auto exposure", &autoExp_);
-        Glass::Tip("Brightens the scene automatically as the sun sets so night and twilight stay readable.");
-        Glass::SliderFloat("Glow", &glow_, 0.0f, 2.0f, "%.2f");
-        Glass::Tip("Bloom around the sun, moon and bright glints.");
-        Glass::SliderFloat("Saturation", &sat_, 0.5f, 1.5f, "%.2f");
-        Glass::Tip("Colour intensity of the final image.");
-
-        Glass::Section("QUALITY");
-        {
-            static const char* const sizes[] = { "128", "256", "512" };
-            if (Glass::Segmented("fft", &fftIdx_, sizes, 3, 0, "FFT grid size per cascade. 512 resolves the finest ripples; 128 is for slow GPUs. Cost grows about 4x per step.")) {}
-            Glass::SliderInt("Cascades", &cascades_, 1, 3, "%d");
-            Glass::Tip("Number of FFT tiles at different scales (big swell / mid waves / fine ripples). More cascades add detail and hide tiling.");
-        }
-        Glass::SliderFloat("Resolution", &resScale_, 0.5f, 1.5f, "%.2fx");
-        Glass::Tip("Render resolution relative to the window. Above 1x supersamples to smooth shimmering glints.");
-        Glass::SliderInt("Mesh density", &meshCells_, 192, 1536, "%d");
-        Glass::Tip("Number of water-grid cells across the screen. More cells give sharper crests at the cost of vertex work.");
-        Glass::Secondary("Drag to look  -  wheel: camera height");
     }
 
     void Settings(Demos::SettingsIO& io) override
