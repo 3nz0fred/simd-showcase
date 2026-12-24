@@ -321,6 +321,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
             }
         }
 
+        // The settings handlers read from App and the demo host, so save while both are alive. Left to itself,
+        // DestroyContext would save after App is gone (use-after-free on every exit, an occasional crash).
+        if (const char* ini = ImGui::GetIO().IniFilename) {
+            ImGui::SaveIniSettingsToDisk(ini);
+            ImGui::GetIO().IniFilename = nullptr;
+        }
         app.Shutdown();
     }
     if (frameTimer) CloseHandle(frameTimer);

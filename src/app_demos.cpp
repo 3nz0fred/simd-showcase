@@ -12,13 +12,13 @@
 
 void App::UpdateDemos(float dt)
 {
-    if (!demoMode_ || benchRunning_) { for (bool& b : demoBtn_) b = false; return; }
+    if (!demoMode_ || Measuring() || job_ != Job::Idle) { for (bool& b : demoBtn_) b = false; return; }   // measuring, or a fractal frame is still in flight
     Demos::Demo* d = demos_.Cur();
     if (!d) return;
 
     const ImGuiIO& io = ImGui::GetIO();
     Demos::FrameArgs a;
-    a.dt = dt; a.time = time_; a.paused = paused_;
+    a.dt = dt; a.time = time_;
     a.width = std::max(1, (int)winW_); a.height = std::max(1, (int)winH_);
     a.audio = bands_;
 
@@ -40,7 +40,14 @@ void App::UpdateDemos(float dt)
     in.wheel = overUi ? 0.0f : io.MouseWheel;
     in.shift = io.KeyShift; in.ctrl = io.KeyCtrl; in.alt = io.KeyAlt;
 
+    if (demoShown_ != demos_.Current()) { demoShown_ = demos_.Current(); demoSrv_ = nullptr; demoWarm_ = 60; }
     if (!d->Ready()) { demoSrv_ = nullptr; return; }
+    // Pause freezes the simulation, but changing a setting or dragging on the canvas still redraws.
+    if (ImGui::IsAnyItemActive() || in.down[0] || in.down[1] || in.down[2] || in.wheel != 0) demoRefreshT_ = 0.5f;
+    a.paused = paused_ && demoWarm_ <= 0;
+    a.refresh = demoRefreshT_ > 0;
+    if (demoWarm_ > 0) --demoWarm_;
+    demoRefreshT_ = std::max(0.0f, demoRefreshT_ - dt);
     if (ID3D11ShaderResourceView* srv = d->Frame(a)) demoSrv_ = srv;
 
     demoStats_ = Demos::Stats{};

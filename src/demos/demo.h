@@ -49,7 +49,9 @@ struct Input {
 struct FrameArgs {
     float dt = 0;                     // seconds since last frame (clamped to 0.1)
     double time = 0;                  // seconds since the app started
-    bool paused = false;              // the big pause button: keep showing the last image, don't advance
+    bool paused = false;              // the big pause button: don't advance the simulation, keep the GPU idle
+    bool refresh = false;             // the user just touched a setting or the canvas: while paused, redraw the
+                                      // current state (no time step) so the change shows; otherwise ignore it
     int width = 0, height = 0;        // window size in pixels; render at or below this (your own quality/resolution setting)
     Input input;
     AudioBands audio;                 // live audio analysis (bass/mid/treble/beat/level 0..~1.5; spectrum[64]); optional use

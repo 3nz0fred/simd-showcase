@@ -4,6 +4,7 @@
 #include <dxgi1_6.h>
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -16,6 +17,7 @@
 #include "imgui_internal.h"
 #include "app_paths.h"
 #include "glass_ui.h"
+#include "shader_cache.h"
 #include "startup.h"
 #include "updater.h"
 #include "version.h"
@@ -224,8 +226,21 @@ void App::UpdateHardwareCards(float dt)
 void App::UpdateVisualizer(float dt)
 {
     bands_ = audio_.Get();
-    if (!visMode_ || benchRunning_ || !vis_.Ok() || paused_ || labRunning_ || labPending_ || precRunning_ || precPending_) return;   // paused / lab busy: keep showing the last frame
-    if (visCycle_ && (visCycleT_ += dt) > 30.0f) {        // auto-cycle scenes
+    if (!visMode_ || !vis_.Ok() || Measuring()) return;   // measuring: keep showing the last frame
+    const int visW = std::max(64, (int)(winW_ * visRes_)), visH = std::max(64, (int)(winH_ * visRes_));
+    {   // Paused: only draw when the scene or a setting changed (a new scene needs a few frames to build up).
+        const float f[3] = { visQuality_, visRes_, visIntensity_ };
+        const uint64_t sceneKey = (uint64_t)scene_ + 1;
+        const uint64_t key = (ShaderCache::Hash64(f, sizeof f) ^ ((uint64_t)visW << 20) ^ ((uint64_t)visH << 40)) * 16 + sceneKey;
+        const bool newScene = (key & 15) != (visKey_ & 15);
+        if (key != visKey_) { visKey_ = key; visWarm_ = newScene ? 45 : 3; }
+        if (paused_) {
+            if (visWarm_ <= 0) return;
+            if (visWarm_ <= 3) dt = 0;
+        }
+        if (visWarm_ > 0) --visWarm_;
+    }
+    if (visCycle_ && !paused_ && (visCycleT_ += dt) > 30.0f) {        // auto-cycle scenes
         visCycleT_ = 0;
         scene_ = (VisScene)(((int)scene_ + 1) % kVisSceneCount);
         sceneTitleT_ = 0;
@@ -237,7 +252,7 @@ void App::UpdateVisualizer(float dt)
     in.treble = std::min(1.5f, bands_.treble * visWeight_[2]); in.beat = std::min(1.5f, bands_.beat * visWeight_[3]);
     in.level = bands_.level; in.synthetic = !bands_.live;
     std::memcpy(in.spectrum, bands_.spectrum, sizeof(in.spectrum));
-    const int w = std::max(64, (int)(winW_ * visRes_)), h = std::max(64, (int)(winH_ * visRes_));
+    const int w = visW, h = visH;
     visSrv_ = vis_.Render(scene_, in, w, h, dt, visQuality_, visIntensity_);
     // Track the visualizer's throughput in the same history graph (G work-units per second).
     static float acc = 0;
@@ -320,6 +335,7 @@ void App::ApplyArgs(const wchar_t* cmd)
         threads_ = std::clamp(_wtoi(s.c_str() + tp + 10), 1, std::max(1, (int)cpu_.logical.size()));
     if (s.find(L"--nosmt") != std::wstring::npos) smt_ = false;
     if (s.find(L"--tiles") != std::wstring::npos) showTiles_ = true;
+    if (s.find(L"--paused") != std::wstring::npos) paused_ = true;
     if (s.find(L"--gallery") != std::wstring::npos) showGallery_ = true;
     if (s.find(L"--nowall") != std::wstring::npos) showWall_ = false;
     if (s.find(L"--bench") != std::wstring::npos) { showBench_ = true; benchPending_ = true; }   // started once the GPU backends are in
@@ -582,7 +598,7 @@ bool App::IsCpuAllowed(int idx) const
 
 void App::StartJob()
 {
-    if (job_ != Job::Idle || labRunning_ || labPending_ || precRunning_ || precPending_ || paused_ || ((visMode_ || demoMode_) && !benchRunning_)) return;
+    if (job_ != Job::Idle || labRunning_ || precRunning_ || (!benchRunning_ && (labPending_ || precPending_)) || ((visMode_ || demoMode_) && !benchRunning_)) return;
     ApplyThreadSettings();
 
     FractalParams p{};
@@ -605,6 +621,11 @@ void App::StartJob()
         p.maxIter = maxIter_;
     }
     p.unroll = unroll_;
+    // Fingerprint of everything that changes the picture or its timing. Paused: render once per change.
+    struct { double cx, cy, scale; int w, h, it, unroll, tier, threads, pin; } k{ p.cx, p.cy, p.scale, p.width, p.height, p.maxIter, p.unroll, (int)t, threads_, pinMode_ };
+    const uint64_t key = ShaderCache::Hash64(&k, offsetof(decltype(k), pin) + sizeof(k.pin)) | 1;
+    if (paused_ && !benchRunning_ && key == renderedKey_) return;
+    const uint64_t startedKey = benchRunning_ ? 0 : key;   // after a benchmark the user's own view is redrawn
     jobTier_ = t;
     jobParams_ = p;
     badge_.Trigger(t);
@@ -613,17 +634,22 @@ void App::StartJob()
         if (gpu_.Begin(p.cx, p.cy, p.scale, p.width, p.height, p.maxIter, TierIsFp64Gpu(t))) {
             job_ = Job::Gpu11;
             jobThreads_ = 0;
-        }
+            renderedKey_ = startedKey;
+            beginRefusedAt_ = -1;
+        } else GpuBeginRefused(GpuApi::D3D11, "could not start a frame");
         return;
     }
     if (ComputeBackend* be = BackendFor(t)) {
         if (be->BeginPrecision(p.cx, p.cy, p.scale, p.width, p.height, p.maxIter, (GpuPrecision)TierGpuPrecision(t))) {
             job_ = Job::GpuExt;
             jobThreads_ = 0;
-        }
+            renderedKey_ = startedKey;
+            beginRefusedAt_ = -1;
+        } else GpuBeginRefused(TierGpuApi(t), be->Error());
         return;
     }
     StartCpuJob(t, p);
+    renderedKey_ = startedKey;
 }
 
 void App::PrepareCpuBuffers(const FractalParams& p)
@@ -766,12 +792,29 @@ void App::PollJob()
     }
 }
 
+// Begin() may refuse now and then (still busy), so only a full second of refusals counts as a failure.
+// Without this the same frame, or the same benchmark item, would be retried forever.
+void App::GpuBeginRefused(GpuApi api, const std::string& why)
+{
+    if (beginRefusedAt_ < 0) { beginRefusedAt_ = time_; return; }
+    if (time_ - beginRefusedAt_ < 1.0) return;
+    beginRefusedAt_ = -1;
+    GpuJobFailed(api, why);
+}
+
 void App::GpuJobFailed(GpuApi api, const std::string& why)
 {
+    if (benchRunning_) {             // drop this API's remaining items and carry on with the next one
+        const size_t from = std::min(benchIdx_, benchQueue_.size());
+        benchQueue_.erase(std::remove_if(benchQueue_.begin() + from, benchQueue_.end(),
+            [&](const BenchItem& b) { return IsGpuTier(b.tier) && TierGpuApi(b.tier) == api; }), benchQueue_.end());
+        benchRep_ = 0; benchBadSamples_ = 0; benchBestMs_ = 0; benchBestGiter_ = 0;
+        if (benchIdx_ >= benchQueue_.size()) { benchRunning_ = false; benchStatus_ = "Finished."; appliedThreads_ = -1; }
+    }
     caps_.ok[(int)api] = false;
     caps_.fp64[(int)api] = false;
     job_ = Job::Idle;
-    gpuFault_ = std::string(GpuApiName(api)) + " stopped responding (" + (why.empty() ? "unknown error" : why) + ") and was switched off";
+    gpuFault_ = std::string(GpuApiName(api)) + " stopped working (" + (why.empty() ? "unknown error" : why) + ") and was switched off";
     OutputDebugStringA(("SimdShowcase: " + gpuFault_ + "\n").c_str());
 }
 
@@ -913,8 +956,9 @@ void App::Frame()
     if (autoIter_) maxIter_ = std::clamp((int)(200 + 80 * std::log2(3.5 / span_)), 200, 8000);
 
     PollJob();
-    if (labPending_ && job_ == Job::Idle && !labRunning_) LabStart();   // lab waits for the in-flight frame
-    if (precPending_ && job_ == Job::Idle && !precRunning_ && !labRunning_) PrecLabStart();
+    // Labs and the benchmark take turns: a lab waits for the in-flight frame and for a running benchmark.
+    if (labPending_ && job_ == Job::Idle && !labRunning_ && !precRunning_ && !benchRunning_) LabStart();
+    if (precPending_ && job_ == Job::Idle && !precRunning_ && !labRunning_ && !benchRunning_) PrecLabStart();
     StartJob();
 
     DrawBackground();

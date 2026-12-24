@@ -426,7 +426,8 @@ public:
         time_ += a.dt;
         HandleInput(a);
         if (objDirty_) { UploadObjects(); count_ = 0; lastReset_ = time_; postDirty_ = true; objDirty_ = false; }
-        if (a.paused) { if (postDirty_) RunPost(); return out_.srv; }
+        // Paused: stop tracing, except for a short burst after a change so the new view is recognisable.
+        if (a.paused && !a.refresh) { if (postDirty_) RunPost(); return out_.srv; }
 
         const bool atTarget = stopAtTarget_ && count_ >= targetSpp_;
         bool traced = false;

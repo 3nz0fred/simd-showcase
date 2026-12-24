@@ -10,6 +10,15 @@ self-tests the exe, and publishes the release with this section as its notes.
 
 ## [Unreleased]
 
+### Changed
+- **Pause** (`P`) now stops only the picture and its compute load. Panels, settings, the benchmark and the labs keep working, and changing the view, a setting, the scene or the demo while paused redraws it once. `--paused` starts the app paused.
+- **Benchmark** runs even when the app is paused, and pauses the visualizer, demos and auto-zoom while it runs. The labs and the benchmark now take turns.
+
+### Fixed
+- OpenGL modes did not start in the app (`wglMakeCurrent failed`), which also left the benchmark stuck on OpenGL forever.
+- A GPU API that refuses to start is now switched off with a message after a second, and the benchmark skips its modes.
+- Settings were saved from freed memory when the app closed, which occasionally crashed it on exit.
+
 ## [0.10.0] - 2026-12-18
 
 ### Added

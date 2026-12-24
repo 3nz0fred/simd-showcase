@@ -345,7 +345,7 @@ void App::UiHud()
     const ImVec2 bp = ImGui::GetCursorScreenPos();
     if (ImGui::InvisibleButton("pause", ImVec2(d, d))) paused_ = !paused_;
     const bool hov = ImGui::IsItemHovered();
-    Glass::Tip(paused_ ? "Resume everything (P)" : "Pause everything (P): freezes zoom, animation and audio reaction so you can inspect a frame.");
+    Glass::Tip(paused_ ? "Resume (P)" : "Pause the picture (P): stops zoom, animation and the compute load so you can inspect a frame. Panels, settings, the benchmark and the labs all keep working.");
     const ImVec2 c(bp.x + d * 0.5f, bp.y + d * 0.5f);
     for (int i = 4; i >= 1; --i) dl->AddCircleFilled(ImVec2(c.x, c.y + 3), d * 0.5f + i * 2.0f, IM_COL32(0, 0, 0, 18));
     dl->AddCircleFilled(c, d * 0.5f, paused_ ? Glass::Alpha(Glass::kGreen, hov ? 1.0f : 0.9f) : IM_COL32(28, 28, 36, hov ? 240 : 215), 48);
@@ -360,13 +360,13 @@ void App::UiHud()
     }
     ImGui::End();
 
-    if (paused_) {                                                // "PAUSED" banner, top centre
+    if (paused_ || benchRunning_) {                               // status banner, top centre: clear of the windows docked along the bottom
         ImDrawList* fg = ImGui::GetForegroundDrawList();
-        const char* t = "PAUSED  \xC2\xB7  press P or the button to resume";
+        const char* t = benchRunning_ ? "BENCHMARK RUNNING  \xC2\xB7  everything else is paused" : "PAUSED  \xC2\xB7  press P or the button to resume";
         const ImVec2 s2 = ImGui::CalcTextSize(t);
-        const ImVec2 a(vp->Size.x * 0.5f - s2.x * 0.5f - em, vp->Size.y - 18 - d * 0.5f - s2.y * 0.5f - em * 0.35f);
+        const ImVec2 a(vp->Size.x * 0.5f - s2.x * 0.5f - em, 14.0f);
         const ImVec2 b(a.x + s2.x + em * 2, a.y + s2.y + em * 0.7f);
-        fg->AddRectFilled(a, b, Glass::Alpha(Glass::kGreen, 0.85f), (b.y - a.y) * 0.5f);
+        fg->AddRectFilled(a, b, Glass::Alpha(benchRunning_ ? Glass::kOrange : Glass::kGreen, 0.85f), (b.y - a.y) * 0.5f);
         fg->AddText(ImVec2(a.x + em, a.y + em * 0.35f), IM_COL32(10, 20, 12, 255), t);
     }
 }

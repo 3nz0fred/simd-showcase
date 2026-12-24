@@ -72,9 +72,9 @@ public:
         if (palDirty_) { Demos::PaletteTexture(c_.dev, c_.ctx, pal_, palette_, reversed_); palDirty_ = false; }
         if (a.input.hover && a.input.down[0]) { mouse_[0] = a.input.u; mouse_[1] = a.input.v; rippleT_ = 1.0f; }
         rippleT_ = std::max(0.0f, rippleT_ - a.dt * 0.7f);
-        if (a.paused) return img_.Src().srv;   // keep the last image
+        if (a.paused && !a.refresh) return img_.Src().srv;   // keep the last image
 
-        t_ += a.dt;
+        if (!a.paused) t_ += a.dt;
         Params p{ { (float)w, (float)h }, t_, speed_, { mouse_[0], mouse_[1] }, rippleT_, intensity_ };
         cb_.Update(c_.ctx, p);
         timer_.Begin(c_.ctx);

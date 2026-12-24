@@ -317,8 +317,16 @@ private:
     bool MakeCurrent()
     {
         if (wglGetCurrentContext() == rc_ && wglGetCurrentDC() == dc_) return true;
-        if (!wglMakeCurrent(dc_, rc_)) { error_ = "wglMakeCurrent failed"; return false; }
-        return true;
+        if (wglMakeCurrent(dc_, rc_)) return true;
+        const DWORD first = GetLastError();
+        // The DC was fetched on the startup worker thread, which has exited by now: fetch it again here.
+        const bool window = IsWindow(hwnd_) != 0;
+        if (HDC dc = window ? GetDC(hwnd_) : nullptr) {
+            dc_ = dc;
+            if (wglMakeCurrent(dc_, rc_)) return true;
+        }
+        error_ = "wglMakeCurrent failed: error " + std::to_string(first) + ", retry " + std::to_string(GetLastError()) + (window ? "" : ", window gone");
+        return false;
     }
 
     template <class F> bool Load(F& fn, const char* name)

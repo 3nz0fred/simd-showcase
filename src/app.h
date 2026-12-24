@@ -248,7 +248,19 @@ private:
     std::atomic<int> selfTestState_{0};   // 0 idle, 1 running, 2 passed, 3 failed
     // GPU job watchdog (see PollJob)
     void GpuJobFailed(GpuApi api, const std::string& why);
+    void GpuBeginRefused(GpuApi api, const std::string& why);
+    double beginRefusedAt_ = -1;     // time_ of the first of a run of refused Begin() calls (-1 = none)
     Job watchedJob_ = Job::Idle;
+    // Pause stops the continuous load, not the app: while paused, a changed view or setting still renders
+    // just enough frames to show the change, then everything goes idle again.
+    uint64_t renderedKey_ = 0;       // fractal: fingerprint of the view/settings last rendered (0 = none)
+    uint64_t visKey_ = 0;            // visualizer: same idea
+    int visWarm_ = 0;                // frames still to render while paused
+    int demoShown_ = -1;             // demo index the current demoSrv_ belongs to
+    int demoWarm_ = 0;               // frames a newly picked demo may run while paused, so it isn't blank
+    float demoRefreshT_ = 0;         // seconds left in which a paused demo may redraw after an interaction
+    // A benchmark or a lab is measuring: nothing else may load the CPU or GPU.
+    bool Measuring() const { return benchRunning_ || labRunning_ || labPending_ || precRunning_ || precPending_; }
     std::chrono::steady_clock::time_point jobSince_{};
     std::string gpuFault_;           // last GPU failure, shown in the stats panel
     bool benchPending_ = false;      // --bench waits until every GPU backend has finished compiling

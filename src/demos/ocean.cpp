@@ -223,9 +223,9 @@ public:
         }
         if (a.input.hover && a.input.wheel != 0) height_ = std::clamp(height_ * std::pow(1.12f, -a.input.wheel), 1.5f, 400.0f);
 
-        if (a.paused) return out_.srv;
+        if (a.paused && !a.refresh) return out_.srv;
 
-        const float dt = std::min(a.dt, 0.1f);
+        const float dt = a.paused ? 0.0f : std::min(a.dt, 0.1f);
         simT_ += dt * timeScale_;
         animT_ += dt;
         if (todAnim_) { tod_ += dt * todRate_ / 60.0f; if (tod_ >= 24.0f) tod_ -= 24.0f; }
