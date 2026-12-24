@@ -23,12 +23,15 @@ class ThreadPool;
 
 namespace Demos {
 
+class Gpu12;   // demo_gpu12.h
+
 struct Context {
     ID3D11Device* dev = nullptr;
     ID3D11DeviceContext* ctx = nullptr;
     const CpuFeatures* cpu = nullptr;
     ThreadPool* pool = nullptr;     // the app's worker pool (resize-safe; only use it from Frame())
     float dpi = 1.0f;
+    Gpu12* gpu12 = nullptr;         // D3D12 path: only for demos whose WantsGpu12() is true; null if unavailable
 };
 
 // Mouse/keyboard state for the demo canvas. Only delivered while the pointer is not over a UI panel
@@ -110,6 +113,7 @@ public:
     virtual void Settings(SettingsIO& io) = 0;
     virtual void GetStats(Stats& out) const = 0;
 
+    virtual bool WantsGpu12() const { return false; }    // true: create the shared D3D12 device before Init()
     virtual void Reset() {}                              // the panel's Reset button / R key
     virtual void Arg(const std::string& kv) { (void)kv; } // --demoarg=key=value (repeatable): for scripted screenshots/tests
 };

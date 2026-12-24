@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "demo.h"
+#include "demo_gpu12.h"
 
 namespace Demos {
 
@@ -35,6 +36,8 @@ public:
 private:
     struct Slot { std::unique_ptr<Demo> demo; bool inited = false; };
     Context ctx_;
+    std::unique_ptr<Gpu12> gpu12_;       // created for the first demo that wants it
+    bool gpu12Tried_ = false;
     std::vector<Slot> slots_;
     int cur_ = 0;
     std::string wantId_;                 // from the ini, applied once the registry is known

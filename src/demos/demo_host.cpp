@@ -113,6 +113,8 @@ void Host::Shutdown()
 {
     for (Slot& s : slots_) if (s.demo && s.inited) s.demo->Shutdown();
     slots_.clear();
+    gpu12_.reset();   // after the demos: they release their D3D12 resources through it
+    ctx_.gpu12 = nullptr;
     ReleaseSamplers();
 }
 
@@ -157,7 +159,12 @@ Demo* Host::Cur()
     const char* id = Registry()[cur_].id;
     if (!s.demo) s.demo = Registry()[cur_].make();
     if (!s.inited) {
-        s.demo->Init(ctx_);
+        Context c = ctx_;
+        if (s.demo->WantsGpu12()) {
+            if (!gpu12Tried_) { gpu12Tried_ = true; gpu12_ = Gpu12::Create(ctx_.dev, ctx_.ctx); }
+            c.gpu12 = gpu12_.get();
+        }
+        s.demo->Init(c);
         s.inited = true;
         Load(s, id);
         for (const std::string& a : args_) s.demo->Arg(a);

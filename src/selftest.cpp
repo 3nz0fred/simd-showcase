@@ -14,6 +14,7 @@
 #include <memory>
 
 #include "cpu_features.h"
+#include "demos/demo_gpu12.h"
 #include "ext_lab.h"
 #include "gpu_backend.h"
 #include "tensor_lab.h"
@@ -249,6 +250,8 @@ int RunSelfTest()
         if (!ok) ++failures;
         Out("\nStart-up jobs: %d of 2 ran (%d ready, %d failed)   %s\n", ran.load(), ready, failed, ok ? "OK" : "FAIL");
     }
+
+    if (only.empty()) failures += Demos::Gpu12SelfTest(Out);
 
     // Extensions Lab: correctness of every supported oddball-extension test.
     if (only.empty()) Out("\nExtensions Lab\n");
