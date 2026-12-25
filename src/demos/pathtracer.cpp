@@ -237,12 +237,23 @@ float SdMandel(V3 p0)
     const V3 p(p0.x, p0.z, p0.y);
     V3 z = p; float dr = 1, r = 0;
     for (int i = 0; i < 7; ++i) {
-        r = Len(z);
-        if (r > 2) break;
-        const float th = std::acos(std::clamp(z.z / r, -1.0f, 1.0f)) * 8, ph = std::atan2(z.y, z.x) * 8;
-        const float r7 = r * r * r * r * r * r * r;
+        const float r2 = Dot(z, z);
+        if (r2 > 4.0f) { r = std::sqrt(r2); break; }
+        r = std::sqrt(r2);
+        const float rho2 = z.x * z.x + z.y * z.y;
+        const float r4 = r2 * r2, r7 = r4 * r2 * r, r8 = r4 * r4;
         dr = r7 * 8 * dr + 1;
-        z = V3(std::sin(th) * std::cos(ph), std::sin(th) * std::sin(ph), std::cos(th)) * (r7 * r) + p;
+        if (rho2 < 1e-12f) { z = V3(0, 0, r8) + p; continue; }
+        const float invR = 1.0f / r, invRho = 1.0f / std::sqrt(rho2);
+        const float ct = z.z * invR, st = rho2 * invRho * invR;
+        const float ct2 = ct * ct - st * st, st2 = 2 * ct * st;
+        const float ct4 = ct2 * ct2 - st2 * st2, st4 = 2 * ct2 * st2;
+        const float ct8 = ct4 * ct4 - st4 * st4, st8 = 2 * ct4 * st4;
+        const float cp = z.x * invRho, sp = z.y * invRho;
+        const float cp2 = cp * cp - sp * sp, sp2 = 2 * cp * sp;
+        const float cp4 = cp2 * cp2 - sp2 * sp2, sp4 = 2 * cp2 * sp2;
+        const float cp8 = cp4 * cp4 - sp4 * sp4, sp8 = 2 * cp4 * sp4;
+        z = V3(st8 * cp8, st8 * sp8, ct8) * r8 + p;
     }
     return 0.5f * std::log(r) * r / dr;
 }
@@ -318,19 +329,22 @@ bool HitObj(const Obj& o, V3 ro, V3 rd, float tmax, float& tOut)
         tOut = t; return true; }
     default: {
         const float s = o.w1; const int kind = (int)o.w2;
-        const float R = s * (kind == 0 ? 1.25f : 1.75f);
+        const float R = s * (kind == 0 ? 1.22f : 1.75f);
         const V3 oc = ro - o.pos;
         const float b = Dot(oc, rd), c = Dot(oc, oc) - R * R, d = b * b - c;
         if (d < 0) return false;
         const float sq = std::sqrt(d), tin = std::max(-b - sq, kTMin), tout = std::min(-b + sq, tmax);
         if (tin >= tout) return false;
-        float t = tin;
+        const float invS = 1.0f / s;
+        const V3 roS = oc * invS;
+        float tS = tin * invS;
+        const float toutS = tout * invS;
         for (int i = 0; i < 128; ++i) {
-            const V3 q = (ro + rd * t - o.pos) * (1.0f / s);
-            const float dd = (kind == 0 ? SdMandel(q) : SdMenger(q)) * s;
-            if (dd < 3e-4f * s + 1.5e-4f * t) { tOut = t; return true; }
-            t += dd * (kind == 0 ? 0.7f : 0.95f);
-            if (t > tout) break;
+            const float dd = kind == 0 ? SdMandel(roS + rd * tS) : SdMenger(roS + rd * tS);
+            if (dd < 3e-4f + 1.5e-4f * tS) { tOut = tS * s; return true; }
+            const float stepK = kind == 0 ? (dd > 0.15f ? 0.9f : 0.72f) : 0.95f;
+            tS += dd * stepK;
+            if (tS > toutS) break;
         }
         return false; }
     }
@@ -393,10 +407,28 @@ public:
         trace_.Start(c.dev, std::string(PathTracerHlsl::kCommon) + PathTracerHlsl::kTrace, "pathtracer_trace.hlsl", { { "CSTrace", &csTrace_ } });
         post_.Start(c.dev, PathTracerHlsl::kPost, "pathtracer_post.hlsl",
                     { { "CSPost", &csPost_ }, { "CSBloomDown", &csDown_ }, { "CSBlurH", &csBlurH_ }, { "CSBlurV", &csBlurV_ }, { "CSAtrous", &csAtrous_ } });
+        logEnabled_ = GetEnvironmentVariableA("SIMD_GPU_LOG", nullptr, 0) > 0;
+        logMsPerSpp_.clear();
     }
     void Shutdown() override
     {
         trace_.Join(); post_.Join();
+        if (logEnabled_ && !logMsPerSpp_.empty()) {
+            char path[MAX_PATH] = {};
+            if (GetEnvironmentVariableA("SIMD_GPU_LOG", path, MAX_PATH)) {
+                std::sort(logMsPerSpp_.begin(), logMsPerSpp_.end());
+                const double med = logMsPerSpp_[logMsPerSpp_.size() / 2];
+                double sum = 0; for (double v : logMsPerSpp_) sum += v;
+                const double mean = sum / logMsPerSpp_.size();
+                const double px = (double)acc_.W() * acc_.H();
+                FILE* f = nullptr;
+                if (!fopen_s(&f, path, "a") && f) {
+                    std::fprintf(f, "pathtracer,D3D11,scene=%s,res=%dx%d,spp=%d,samples=%zu,median_ms_per_spp=%.3f,mean_ms_per_spp=%.3f,median_msps=%.1f\n",
+                                 kScenes[scene_].key, acc_.W(), acc_.H(), count_, logMsPerSpp_.size(), med, mean, med > 0 ? px / (med * 1e3) : 0.0);
+                    std::fclose(f);
+                }
+            }
+        }
         for (ID3D11ComputeShader** s : { &csTrace_, &csPost_, &csDown_, &csBlurH_, &csBlurV_, &csAtrous_ }) Demos::SafeRelease(*s);
         ReleaseTargets();
         objBuf_.Release(); cbT_.Release(); cbP_.Release(); timer_.Release();
@@ -432,6 +464,8 @@ public:
         const bool atTarget = stopAtTarget_ && count_ >= targetSpp_;
         bool traced = false;
         if (!atTarget && objBuf_.srv) {
+            if (logEnabled_ && frameSeed_ > 12 && timer_.Ms() > 0.0 && lastSppFrame_ > 0)
+                logMsPerSpp_.push_back(timer_.Ms() / (double)lastSppFrame_);
             int spp = AutoSpp(w, h);
             if (stopAtTarget_) spp = std::min(spp, std::max(1, targetSpp_ - count_));
             TraceCB cb = MakeTraceCB(w, h, spp);
@@ -695,6 +729,9 @@ public:
         else if (k == "click") { float u, v2; if (sscanf_s(v.c_str(), "%f,%f", &u, &v2) == 2) { clickU_ = u; clickV_ = v2; pendingClick_ = true; } }
         else if (k == "scroll") { scrollY_ = (float)std::atof(v.c_str()); }
         else if (k == "res") { resScale_ = std::clamp((float)std::atof(v.c_str()), 0.25f, 1.0f); }
+        else if (k == "autospp") { autoSpp_ = std::atoi(v.c_str()) != 0; }
+        else if (k == "sppf") { sppSetting_ = std::clamp(std::atoi(v.c_str()), 1, 64); autoSpp_ = false; }
+        else if (k == "dynres") { dynOn_ = std::atoi(v.c_str()) != 0; if (!dynOn_) dynRes_ = 1.0f; }
     }
 
 private:
@@ -971,6 +1008,7 @@ private:
     bool dynOn_ = true; float dynRes_ = 1.0f; int dynBad_ = 0, dynGood_ = 0;
     bool autoSpp_ = true; int sppSetting_ = 4; float resScale_ = 1.0f;
     bool stopAtTarget_ = true; int targetSpp_ = 2048;
+    bool logEnabled_ = false; std::vector<double> logMsPerSpp_;
     // post
     int tone_ = 0; float expo_ = 0, sat_ = 1.0f, bloom_ = 0.25f;
     float bloomRad_ = 1.5f, vig_ = 0.35f; bool denoise_ = true; float denoiseStr_ = 0.5f; int denoiseIter_ = 3;

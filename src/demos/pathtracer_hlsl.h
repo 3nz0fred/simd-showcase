@@ -76,17 +76,28 @@ float3 specRGB(float l)
 float sdMandel(float3 p0)
 {
     float3 p = p0.xzy;
-    float3 z = p; float dr = 1.0, r = 0.0;
+    float3 z = p; float dr = 1.0, r2 = 0.0;
     [loop] for (int i = 0; i < 7; i++)
     {
-        r = length(z);
-        if (r > 2.0) break;
-        float th = acos(clamp(z.z / r, -1.0, 1.0)) * 8.0;
-        float ph = atan2(z.y, z.x) * 8.0;
-        float r2 = r * r, r7 = r2 * r2 * r2 * r;
-        dr = r7 * 8.0 * dr + 1.0;
-        z = r7 * r * float3(sin(th) * cos(ph), sin(th) * sin(ph), cos(th)) + p;
+        r2 = dot(z, z);
+        if (r2 > 4.0) break;
+        float rho2 = z.x * z.x + z.y * z.y;
+        float invR = rsqrt(max(r2, 1e-24));
+        float r4 = r2 * r2, r8 = r4 * r4;
+        dr = (r8 * invR) * 8.0 * dr + 1.0;
+        if (rho2 < 1e-12) { z = float3(0.0, 0.0, r8) + p; continue; }
+        float invRho = rsqrt(rho2);
+        float ct = z.z * invR, st = rho2 * invRho * invR;
+        float ct2 = ct * ct - st * st, st2 = 2.0 * ct * st;
+        float ct4 = ct2 * ct2 - st2 * st2, st4 = 2.0 * ct2 * st2;
+        float ct8 = ct4 * ct4 - st4 * st4, st8 = 2.0 * ct4 * st4;
+        float cp = z.x * invRho, sp = z.y * invRho;
+        float cp2 = cp * cp - sp * sp, sp2 = 2.0 * cp * sp;
+        float cp4 = cp2 * cp2 - sp2 * sp2, sp4 = 2.0 * cp2 * sp2;
+        float cp8 = cp4 * cp4 - sp4 * sp4, sp8 = 2.0 * cp4 * sp4;
+        z = r8 * float3(st8 * cp8, st8 * sp8, ct8) + p;
     }
+    float r = sqrt(r2);
     return 0.5 * log(r) * r / dr;
 }
 float sdBox3(float3 p, float3 b) { float3 d = abs(p) - b; return min(max(d.x, max(d.y, d.z)), 0.0) + length(max(d, 0.0)); }
@@ -108,7 +119,7 @@ float sdMenger(float3 p)
 float sdfEval(int kind, float3 p) { return kind == 0 ? sdMandel(p) : sdMenger(p); }
 
 // ---- primitives. type: 0 sphere, 1 plane, 2 box, 3 quad, 4 disc, 5 sdf ----
-bool hitObj(Obj o, float3 ro, float3 rd, float tmax, out float t, out float3 n)
+bool hitObj(Obj o, float3 ro, float3 rd, float tmax, bool needNormal, out float t, out float3 n)
 {
     t = 1e30; n = float3(0, 0, 0);
     int ty = (int)o.p0.w;
@@ -184,29 +195,37 @@ bool hitObj(Obj o, float3 ro, float3 rd, float tmax, out float t, out float3 n)
     // sdf
     {
         float s = o.p1.w; int kind = (int)o.p2.w;
-        float R = s * (kind == 0 ? 1.25 : 1.75);
+        float R = s * (kind == 0 ? 1.20 : 1.75);
         float3 oc = ro - c;
         float b = dot(oc, rd), cc = dot(oc, oc) - R * R, d = b * b - cc;
         if (d < 0.0) return false;
         float sq = sqrt(d), tin = max(-b - sq, TMIN), tout = min(-b + sq, tmax);
         if (tin >= tout) return false;
-        float tt = tin;
-        float stepK = kind == 0 ? 0.7 : 0.95;
+        float invS = 1.0 / s;
+        float3 roS = oc * invS;
+        float ttS = tin * invS, toutS = tout * invS;
+        int maxSteps = needNormal ? 128 : 64;
+        float epsBase = needNormal ? 3e-4 : 9e-4;
+        float epsSlope = needNormal ? 1.5e-4 : 3.5e-4;
+        float stepFast = needNormal ? 0.90 : 0.95;
+        float stepNear = needNormal ? 0.72 : 0.80;
         bool hit = false;
-        [loop] for (int i = 0; i < 128; i++)
+        [loop] for (int i = 0; i < maxSteps; i++)
         {
-            float3 q = (ro + rd * tt - c) / s;
-            float dd = sdfEval(kind, q) * s;
-            if (dd < 3e-4 * s + 1.5e-4 * tt) { hit = true; break; }
-            tt += dd * stepK;
-            if (tt > tout) break;
+            float dd = sdfEval(kind, roS + rd * ttS);
+            if (dd < epsBase + epsSlope * ttS) { hit = true; break; }
+            float stepK = kind == 0 ? (dd > 0.08 ? stepFast : stepNear) : 0.95;
+            ttS += dd * stepK;
+            if (ttS > toutS) break;
         }
         if (!hit) return false;
-        float3 p = (ro + rd * tt - c) / s;
+        t = ttS * s;
+        if (!needNormal) { n = float3(0, 1, 0); return true; }
+        float3 p = roS + rd * ttS;
         const float e = 1.5e-3;
         float3 g = float3(1, -1, -1) * sdfEval(kind, p + float3(e, -e, -e)) + float3(-1, -1, 1) * sdfEval(kind, p + float3(-e, -e, e))
                  + float3(-1, 1, -1) * sdfEval(kind, p + float3(-e, e, -e)) + float3(1, 1, 1) * sdfEval(kind, p + float3(e, e, e));
-        t = tt; n = normalize(g);
+        n = normalize(g);
         return true;
     }
 }
@@ -219,7 +238,7 @@ int nearest(float3 ro, float3 rd, float tmax, bool anyHit, out float tt, out flo
     [loop] for (int i = 0; i < cnt; i++)
     {
         float t; float3 n;
-        if (hitObj(objs[i], ro, rd, tt, t, n)) { tt = t; nn = n; id = i; if (anyHit) break; }
+        if (hitObj(objs[i], ro, rd, tt, !anyHit, t, n)) { tt = t; nn = n; id = i; if (anyHit) break; }
     }
     return id;
 }

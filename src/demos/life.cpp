@@ -443,8 +443,8 @@ public:
         if (!pal_.srv) palDirty_ = true;
         if (palDirty_) { Demos::PaletteTexture(c_.dev, c_.ctx, pal_, palette_, reversed_); palDirty_ = false; }
         if (!gpuChecked_) { gpuChecked_ = true; GpuSelfCheck(); }
-        if (sizeIdx_ != allocIdx_ || !bits_[0].buf) {
-            if (!AllocGrid(sizeIdx_)) { gpuFailed_ = true; return nullptr; }
+        if (targetW() != allocW_ || !bits_[0].buf) {
+            if (!AllocGrid(targetW())) { gpuFailed_ = true; return nullptr; }
             needSeed_ = true;
         }
         const int ow = std::max(64, (int)(a.width * renderScale_)), oh = std::max(64, (int)(a.height * renderScale_));
@@ -558,7 +558,7 @@ public:
         } else if (pane == Glass::kMain) {
             if (Glass::Section("FIELD", true)) {
                 int sz = sizeIdx_;
-                if (Glass::Segmented("size", &sz, kSizeLabels, 4, 0, "Grid width in cells (the height is half): 2048x1024 up to 16384x8192 = 134 million cells = 16 MB of bits. Changing it restarts the field.") && sz != sizeIdx_) { sizeIdx_ = sz; }
+                if (Glass::Segmented("size", &sz, kSizeLabels, 4, 0, "Grid width in cells (the height is half): 2048x1024 up to 16384x8192 = 134 million cells = 16 MB of bits. Changing it restarts the field.") && sz != sizeIdx_) { sizeIdx_ = sz; customW_ = 0; }
                 RuleGrid();
                 Demos::Readout("Rule", "%s", RuleText().c_str());
             }
@@ -606,7 +606,7 @@ public:
             if (Glass::Section("ENGINE", true)) {
                 EngineButtons();
                 Demos::Readout("Engine", "%s", kEngineLong[engine_]);
-                Demos::Readout("Threads", "%s", engine_ == kGpu ? "GPU (1 thread per word)" : std::to_string(Threads()).c_str());
+                Demos::Readout("Threads", "%s", engine_ == kGpu ? "GPU (1 thread per word)" : std::to_string(EffectiveThreads()).c_str());
                 Demos::Readout("Rate", "%.1f G cell-updates/s", live_[engine_]);
                 Glass::Tip("Billions of cell updates per second, measured while this engine steps the field. Switch engines to compare.");
                 EngineBars(em);
@@ -642,7 +642,7 @@ void Overlay(const Demos::Rect& safe) override
         io.Int("brush", brush_); io.Int("tool", tool_);
         if (io.Loading()) {
             palette_ = std::clamp(palette_, 0, Demos::kPaletteCount - 1); palDirty_ = true;
-            sizeIdx_ = std::clamp(sizeIdx_, 0, 3); rule_ = std::clamp(rule_, 0, kRuleCount - 2); seed_ = std::clamp(seed_, 0, kSeedCount - 1);
+            sizeIdx_ = std::clamp(sizeIdx_, 0, 3); customW_ = 0; rule_ = std::clamp(rule_, 0, kRuleCount - 2); seed_ = std::clamp(seed_, 0, kSeedCount - 1);
             wantEngine_ = std::clamp(wantEngine_, 0, 3);
             if (!avail_[wantEngine_]) wantEngine_ = BestCpu();
             brush_ = std::clamp(brush_, 1, 9); tool_ = std::clamp(tool_, 0, 5);
@@ -660,7 +660,7 @@ void Overlay(const Demos::Rect& safe) override
         std::snprintf(b, sizeof b, "%.0f", gensPerSec_);
         s.cards[1] = { "GENERATIONS", b, "/s", "Generations simulated per second." };
         s.cards[2] = { "ENGINE", kEngineNames[engine_], "", "Active engine. Scalar, AVX2 and AVX-512 run on CPU threads; GPU is a D3D11 compute shader." };
-        unitBuf_ = engine_ == kGpu ? std::string("GPU") : std::to_string(Threads()) + (Threads() == 1 ? " thread" : " threads");
+        unitBuf_ = engine_ == kGpu ? std::string("GPU") : std::to_string(EffectiveThreads()) + (EffectiveThreads() == 1 ? " thread" : " threads");
         s.cards[2].unit = unitBuf_.c_str();
         s.cards[3] = { "GRID", std::to_string(W_) + "x" + std::to_string(H_), "", "Torus size in cells; one bit each." };
         s.history = (float)live_[engine_];
@@ -686,7 +686,9 @@ void Overlay(const Demos::Rect& safe) override
             for (int i = 0; i < kSeedCount; i++) if (lv == n[i]) { seed_ = i; needSeed_ = true; }
         } else if (k == "size") {
             const int w = std::atoi(v.c_str());
-            for (int i = 0; i < 4; i++) if (w == kSizes[i] || w == kSizes[i] / 1024) sizeIdx_ = i;
+            bool matched = false;
+            for (int i = 0; i < 4; i++) if (w == kSizes[i] || w == kSizes[i] / 1024) { sizeIdx_ = i; customW_ = 0; matched = true; }
+            if (!matched && w >= 512 && w <= 16384) { customW_ = std::clamp((w + 256) & ~511, 512, 16384); sizeIdx_ = -1; }
         } else if (k == "rule") {
             for (int i = 0; i < kRuleCount - 1; i++) if (lv == lower(kRules[i].name) || lv == lower(kRules[i].bs)) { rule_ = i; ApplyRule(); }
             uint32_t b, s;
@@ -735,17 +737,31 @@ private:
     static LifeK::StepFn StepFnFor(int e) { return e == kAvx512 ? LifeK::StepAvx512 : (e == kAvx2 ? LifeK::StepAvx2 : LifeK::StepScalar); }
 
     // ------------------------------------------------------------------ grid allocation
+    int targetW() const { return (sizeIdx_ >= 0 && sizeIdx_ < 4) ? kSizes[sizeIdx_] : std::clamp(customW_, 512, 16384); }
+    int EffectiveThreads() const
+    {
+        const int t = Threads();
+        if (singleThread_ || !c_.pool || c_.pool->Threads() == 0) return 1;
+        const size_t totalWords = (size_t)wpr64_ * H_;
+        const size_t minPoolWords = std::max<size_t>(2048, (size_t)t * 1024);
+        if (totalWords <= minPoolWords) return 1;
+        const int maxTilesByWork = std::max(1, (int)(totalWords / 1536));
+        const int maxTilesByRows = std::max(1, H_ / 16);
+        const int wantTiles = totalWords >= 524288 ? t * 4 : t * 2;
+        const int tiles = std::clamp(std::min(wantTiles, maxTilesByWork), 1, maxTilesByRows);
+        return tiles <= 1 ? 1 : std::min(t, tiles);
+    }
     void FreeGrid()
     {
         for (auto& b : bits_) b.Release();
         heat_.Release(); red_.Release();
         for (auto& v : cpu_) { v.clear(); v.shrink_to_fit(); }
-        allocIdx_ = -1;
+        allocW_ = 0;
     }
-    bool AllocGrid(int idx)
+    bool AllocGrid(int w)
     {
         FreeGrid();
-        W_ = kSizes[idx]; H_ = W_ / 2; wpr64_ = W_ / 64; wpr32_ = W_ / 32;
+        W_ = w; H_ = W_ / 2; wpr64_ = W_ / 64; wpr32_ = W_ / 32;
         try { for (auto& v : cpu_) v.assign((size_t)wpr64_ * H_, 0); } catch (...) { return false; }
         const UINT n = (UINT)wpr32_ * (UINT)H_;
         if (!bits_[0].Create(c_.dev, 4, n) || !bits_[1].Create(c_.dev, 4, n)) return false;
@@ -755,7 +771,7 @@ private:
         if (!red_.Create(c_.dev, W_ / N, H_ / N, DXGI_FORMAT_R32_FLOAT)) return false;
         const UINT z[4] = {};
         c_.ctx->ClearUnorderedAccessViewUint(heat_.uav, z);
-        allocIdx_ = idx; cur_ = 0; gcur_ = 0; onGpu_ = false; uploadDirty_ = true; heatDirty_ = true;
+        allocW_ = w; cur_ = 0; gcur_ = 0; onGpu_ = false; uploadDirty_ = true; heatDirty_ = true;
         gen_ = 0; viewValid_ = false;
         live_[0] = live_[1] = live_[2] = live_[3] = 0;
         return true;
@@ -1025,8 +1041,19 @@ private:
     {
         LifeK::Job j; j.cur = cur; j.next = nxt; j.wpr = wpr64_; j.h = H_; j.birth = birth_; j.survive = survive_; j.life = life_;
         const int t = Threads();
-        if (singleThread_ || !c_.pool || c_.pool->Threads() == 0) { fn(j, 0, H_, scratch_[0].data()); return; }
-        const int tiles = std::clamp(t * 4, 1, H_ / 8);
+        const size_t totalWords = (size_t)wpr64_ * H_;
+        // Waking all ThreadPool workers costs ~10-150 us; run small/L2 grids inline to avoid wake overhead
+        // dominating compute, and cap tiles on medium grids so each tile has >= ~1536 words and >= 16 rows.
+        const size_t minPoolWords = std::max<size_t>(2048, (size_t)t * 1024);
+        if (singleThread_ || !c_.pool || c_.pool->Threads() == 0 || totalWords <= minPoolWords) {
+            fn(j, 0, H_, scratch_[0].data());
+            return;
+        }
+        const int maxTilesByWork = std::max(1, (int)(totalWords / 1536));
+        const int maxTilesByRows = std::max(1, H_ / 16);
+        const int wantTiles = totalWords >= 524288 ? t * 4 : t * 2;
+        const int tiles = std::clamp(std::min(wantTiles, maxTilesByWork), 1, maxTilesByRows);
+        if (tiles <= 1) { fn(j, 0, H_, scratch_[0].data()); return; }
         const int band = (H_ + tiles - 1) / tiles;
         c_.pool->Start(tiles, [&, fn](int tile, int wk) {
             const int y0 = tile * band, y1 = std::min(H_, y0 + band);
@@ -1360,7 +1387,19 @@ private:
     void RunBench()
     {
         Bench& b = bench_;
-        if (b.stage >= (int)b.order.size()) { b.active = false; b.done = true; return; }
+        if (b.stage >= (int)b.order.size()) {
+            b.active = false; b.done = true;
+            char path[MAX_PATH] = {};
+            if (GetEnvironmentVariableA("SIMD_GPU_LOG", path, MAX_PATH)) {
+                FILE* f = nullptr;
+                if (!fopen_s(&f, path, "a") && f) {
+                    std::fprintf(f, "life,bench,grid=%dx%d,threads=%d,eff_threads=%d,scalar=%.2f,avx2=%.2f,avx512=%.2f,gpu=%.2f\n",
+                                 W_, H_, Threads(), EffectiveThreads(), b.rate[0], b.rate[1], b.rate[2], b.rate[3]);
+                    std::fclose(f);
+                }
+            }
+            return;
+        }
         const int e = b.order[b.stage];
         const size_t words = (size_t)wpr64_ * H_;
         if (b.gensDone < 0) {   // set up this engine's run
@@ -1388,11 +1427,13 @@ private:
         const LifeK::StepFn fn = StepFnFor(e);
         const double frameStart = NowMs();
         while (b.warm > 0 && NowMs() - frameStart < 8) { RunCpuGen(fn, b.a.data(), b.b.data()); b.a.swap(b.b); b.warm--; }
-        while (b.warm == 0 && b.gensDone < kBenchGens && NowMs() - frameStart < 8) {
+        if (b.warm == 0 && b.gensDone < kBenchGens) {
             const double t0 = NowMs();
-            RunCpuGen(fn, b.a.data(), b.b.data());
+            while (b.gensDone < kBenchGens && NowMs() - frameStart < 8) {
+                RunCpuGen(fn, b.a.data(), b.b.data());
+                b.a.swap(b.b); b.gensDone++;
+            }
             b.ms += NowMs() - t0;
-            b.a.swap(b.b); b.gensDone++;
         }
         if (b.gensDone >= kBenchGens || b.ms > 2500) {
             b.rate[e] = b.ms > 0 ? (double)std::max(b.gensDone, 1) * W_ * H_ / (b.ms * 1e6) : 0;
@@ -1436,7 +1477,7 @@ private:
     bool onGpu_ = false, uploadDirty_ = true, heatDirty_ = true, gpuFailed_ = false, gpuChecked_ = false;
     bool avail_[4] = {};
     int engine_ = kAvx2, wantEngine_ = kAvx2;
-    int sizeIdx_ = 1, allocIdx_ = -1, W_ = 4096, H_ = 2048, wpr64_ = 64, wpr32_ = 128, redN_ = 1;
+    int sizeIdx_ = 1, customW_ = 0, allocW_ = 0, W_ = 4096, H_ = 2048, wpr64_ = 64, wpr32_ = 128, redN_ = 1;
     int rule_ = 0; uint32_t birth_ = 8, survive_ = 12, customB_ = 8, customS_ = 12; bool life_ = true;
     int seed_ = kGuns, seedCount_ = 0; float density_ = 0.32f;
     bool needSeed_ = true;
