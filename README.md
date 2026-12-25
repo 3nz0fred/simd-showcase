@@ -82,6 +82,7 @@ Press `D`, or pick **Demos** on the left rail. Each demo has its own presets, pa
 | **Bit-packed Life** | Game of Life at one bit per cell on scalar, AVX2, AVX-512 and the GPU, up to 134 million cells |
 | **Neural Paint** | A small neural network learns an image live, in FP32, FP16, BF16 or FP8, on the GPU or the CPU |
 | **Ocean** | Tessendorf FFT waves with foam and a dawn-to-night sky |
+| **Black Hole** | Curved-spacetime Kerr geodesic ray tracing with a Novikov-Thorne accretion disc, Doppler beaming and lensed starfield on scalar, AVX2, AVX-512 and the GPU |
 
 The demos run on Direct3D 11 compute shaders. Ocean, Neural Paint and Galaxy Collider can also use Direct3D 12 with Shader Model 6.6 (**Engine > Compute API**) and fall back to Direct3D 11 if it is unavailable.
 
@@ -230,7 +231,7 @@ Replace `-<cpu>` with the flag for a CPU that has the feature (see `sde64 -help`
 | `--updatetest` | Check both update channels and exit (`--offline` runs offline crypto/JSON/ZIP security unit tests; developer: `--download`, `--install`, `--pretend-version=X.Y.Z`; `--sigfile=F.sig --zipfile=F.zip [--tag=vX.Y.Z]` verifies a local signature) |
 | `--tier=NAME` | Start in a mode, e.g. `AVX2`, `MMX`, `D3D11`, `CUDA` |
 | `--vis=N` | Start in visualizer scene N |
-| `--demo=ID` | Start in a demo: `windtunnel`, `pathtracer`, `living`, `galaxy`, `life`, `neural` or `ocean`. `--demoarg=key=value` sets one of its options (repeat it for more) |
+| `--demo=ID` | Start in a demo: `windtunnel`, `pathtracer`, `living`, `galaxy`, `life`, `neural`, `ocean` or `blackhole`. `--demoarg=key=value` sets one of its options (repeat it for more) |
 | `--formula=`, `--julia=re,im`, `--preset=`, `--palette=` | Fractal formula, Julia constant, preset and palette. Also `--offset=`, `--density=`, `--reverse`, `--cycle`, `--histogram`, `--smooth`, `--ss`, `--interior=`, `--view=`, `--iters=` |
 | `--benchout=FILE` | Run the benchmark, write a CSV and exit |
 | `--paused` | Start with the picture paused |

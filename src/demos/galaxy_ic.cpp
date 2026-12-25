@@ -53,8 +53,9 @@ struct Curve {
     float vc[kN] = {}, omega[kN] = {}, kappa[kN] = {}, sigma[kN] = {};   // circular speed, frequencies, surface density
     static float At(const float* t, float x)
     {
+        if (!(x >= 0.0f)) x = 0.0f;
         x = std::clamp(x, 0.0f, (float)(kN - 1));
-        const int i = std::min((int)x, kN - 2);
+        const int i = std::clamp((int)x, 0, kN - 2);
         return t[i] + (t[i + 1] - t[i]) * (x - (float)i);
     }
 };
@@ -210,7 +211,10 @@ void DiscPoint(const Gal& g, Rng& r, float& rr, float& th)
 
 void BulgePoint(const Gal& g, Rng& r, float& rr, float* x)
 {
-    do { rr = g.aB / std::sqrt(std::pow(r.u() + 1e-6f, -2.0f / 3.0f) - 1.0f); } while (rr > 7.0f * g.aB);
+    do {
+        const float u = std::clamp(r.u(), 1e-6f, 1.0f - 1e-6f);
+        rr = g.aB / std::sqrt(std::max(1e-12f, std::pow(u, -2.0f / 3.0f) - 1.0f));
+    } while (!(rr <= 7.0f * g.aB));
     const float cz = 2 * r.u() - 1, ph = r.u() * kTau, sz = std::sqrt(std::max(0.0f, 1 - cz * cz));
     x[0] = rr * sz * std::cos(ph); x[1] = rr * sz * std::sin(ph); x[2] = rr * cz;
 }
@@ -306,7 +310,11 @@ int MakeStar(const Gal& g, const Curve& curve, float eps2, bool massive, int k, 
             mass = g.starM * m / (mean * std::max(1, massiveCount));
         }
         const float a = g.hD;
-        float rr; do { rr = a / std::sqrt(std::pow(r.u() + 1e-6f, -2.0f / 3.0f) - 1.0f); } while (rr > g.rMax);
+        float rr;
+        do {
+            const float u = std::clamp(r.u(), 1e-6f, 1.0f - 1e-6f);
+            rr = a / std::sqrt(std::max(1e-12f, std::pow(u, -2.0f / 3.0f) - 1.0f));
+        } while (!(rr <= g.rMax));
         float cz = 2 * r.u() - 1, ph = r.u() * kTau, sz = std::sqrt(std::max(0.0f, 1 - cz * cz));
         l[0] = rr * sz * std::cos(ph); l[1] = rr * sz * std::sin(ph); l[2] = rr * cz;
         float q, gq; do { q = r.u(); gq = r.u() * 0.1f; } while (gq > q * q * std::pow(1 - q * q, 3.5f));

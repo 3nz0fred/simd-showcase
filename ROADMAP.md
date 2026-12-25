@@ -20,14 +20,15 @@ them off or move them to "Done" when they ship.
 - [ ] Test the Direct3D 12 demos on AMD and Intel GPUs, and with the D3D12 debug layer.
 
 ### Next: refine existing demos
-- [ ] Path Tracer: measure and improve the Mandelbulb frame rate.
+- [x] Path Tracer: measure and improve the Mandelbulb frame rate.
 - [ ] Neural Paint: re-measure the per-step submission overhead on Direct3D 12.
-- [ ] Life: multithreaded AVX2 gains little on small grids.
-- [ ] Fractals: remove the first-use shader compile hitch, and keep a GPU API alive if one shader variant fails to compile.
+- [x] Life: multithreaded AVX2 gains little on small grids.
+- [x] Fractals: keep a GPU API alive if one shader variant fails to compile.
+- [ ] Fractals: prewarm or remove the first-use shader compile hitch for optional variants.
 - [x] Labs sheet: the mode badge covers the close button (`Esc` still closes it).
 
 ### Next: new demos
-- [ ] **Black hole:** ray-traced gravitational lensing on every CPU mode and the GPU.
+- [x] **Black hole:** ray-traced gravitational lensing on every CPU mode and the GPU.
 - [ ] **Material simulation (MLS-MPM):** sand, snow and water.
 - [ ] **3D smoke or air flow** with a lattice Boltzmann solver.
 

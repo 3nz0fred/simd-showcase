@@ -738,8 +738,6 @@ public:
             }
             Glass::Tip("Choose a relativistic black-hole configuration (Gargantua, M87*, Schwarzschild, Einstein Ring, or Retrograde Spin).");
 
-            DrawEngineSelector(full);
-
             Glass::SliderFloat("Spin a/M", &spin_, -0.99f, 0.99f, "%+.2f");
             Glass::Tip("Dimensionless Kerr spin parameter a/M. Positive prograde spin drags spacetime forward and shrinks the ISCO; negative retrograde spin pushes the ISCO outward.");
 
@@ -747,6 +745,9 @@ public:
 
             Glass::SliderFloat("Inclination", &pitchDeg_, -80.0f, 80.0f, "%.0f deg");
             Glass::Tip("Camera elevation angle above the equatorial accretion disc. Low angles reveal dramatic upper and lower Einstein lensing arcs.");
+
+            Glass::SliderFloat("Exposure", &exposure_, 0.3f, 3.0f, "%.2f");
+            Glass::Tip("Scene exposure before ACES filmic tonemapping.");
 
             if (Glass::Button("Reset view", false, full)) Reset();
             Glass::Tip("Restore the current preset's camera orbit, distance, and simulation phase.");
