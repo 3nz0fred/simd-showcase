@@ -75,7 +75,7 @@ public:
     {
         if (busy_) WaitIdle();
         Rel(out_); Rel(readback_); Rel(tsReadback_); Rel(queryHeap_);
-        for (auto& [key, pso] : variants_) Rel(pso);
+        for (auto& [key, vk] : variants_) Rel(vk.pso);
         Rel(psoF_); Rel(psoD_); Rel(rootSig_); Rel(lib_); Rel(device1_);
         Rel(list_); Rel(alloc_); Rel(fence_); Rel(queue_); Rel(device_);
         if (event_) CloseHandle(event_);
@@ -100,28 +100,37 @@ public:
         return Submit(fp64 ? psoD_ : psoF_, &rc, kNumConsts, w, h);
     }
 
+    bool SupportsVariant(const FractalVariant& v, GpuPrecision p) const override
+    {
+        if (!SupportsPrecision(p) || !ok_) return false;
+        if (IsPlain(v)) return true;
+        const auto it = variants_.find(FractalVariantKey(v, p == GpuPrecision::FP64));
+        return it == variants_.end() || !it->second.failed;
+    }
+
     bool BeginVariant(const FractalVariant& v, double cx, double cy, double scale, int w, int h, int maxIter, GpuPrecision p) override
     {
         const bool fp64 = p == GpuPrecision::FP64;
         if (IsPlain(v)) return Begin(cx, cy, scale, w, h, maxIter, fp64);
         if (!ok_ || busy_ || w <= 0 || h <= 0 || (fp64 && !psoD_) || !EnsureBuffers(w, h)) return false;
-        ID3D12PipelineState*& pso = variants_[FractalVariantKey(v, fp64)];
-        if (!pso) {
+        Variant& vk = variants_[FractalVariantKey(v, fp64)];
+        if (vk.failed) return false;
+        if (!vk.pso) {
             const std::string src = FractalHlsl(v.formula, v.smooth != 0, fp64);
             ID3DBlob* cs = nullptr; ID3DBlob* err = nullptr;
             const HRESULT hr = ShaderCache::CompileHlsl(src.c_str(), src.size(), "fractal12.hlsl", "CSMain", "cs_5_0",
                 fp64 ? (D3DCOMPILE_IEEE_STRICTNESS | D3DCOMPILE_SKIP_OPTIMIZATION) : D3DCOMPILE_OPTIMIZATION_LEVEL3, &cs, &err);
             if (err) { OutputDebugStringA((const char*)err->GetBufferPointer()); err->Release(); }
-            if (FAILED(hr)) return Fail("Fractal variant shader compile failed");
+            if (FAILED(hr)) { vk.failed = true; return Fail("Fractal variant shader compile failed"); }
             D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {};
             pd.pRootSignature = rootSig_;
             pd.CS = { cs->GetBufferPointer(), cs->GetBufferSize() };
-            device_->CreateComputePipelineState(&pd, IID_PPV_ARGS(&pso));
+            device_->CreateComputePipelineState(&pd, IID_PPV_ARGS(&vk.pso));
             cs->Release();
-            if (!pso) return Fail("Fractal variant pipeline failed");
+            if (!vk.pso) { vk.failed = true; return Fail("Fractal variant pipeline failed"); }
         }
         const FractalShaderParams fp = MakeFractalShaderParams(v, cx, cy, scale, w, h, maxIter);
-        return Submit(pso, &fp, kRootConsts, w, h);
+        return Submit(vk.pso, &fp, kRootConsts, w, h);
     }
 
     bool Submit(ID3D12PipelineState* pso, const void* consts, UINT numConsts, int w, int h)
@@ -409,7 +418,8 @@ private:
     bool libDirty_ = false;
     ID3D12PipelineState* psoF_ = nullptr;
     ID3D12PipelineState* psoD_ = nullptr;
-    std::map<int, ID3D12PipelineState*> variants_;   // compiled on first use
+    struct Variant { ID3D12PipelineState* pso = nullptr; bool failed = false; };
+    std::map<int, Variant> variants_;   // compiled on first use
     ID3D12QueryHeap* queryHeap_ = nullptr;
     ID3D12Resource* tsReadback_ = nullptr;
     ID3D12Resource* out_ = nullptr;

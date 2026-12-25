@@ -191,6 +191,14 @@ public:
         return Submit({}, fp64 ? fnD_ : fnF_, cx, cy, scale, w, h, maxIter, fp64);
     }
 
+    bool SupportsVariant(const FractalVariant& v, GpuPrecision p) const override
+    {
+        if (!SupportsPrecision(p) || !ok_) return false;
+        if (IsPlain(v)) return true;
+        const auto it = variants_.find(FractalVariantKey(v, p == GpuPrecision::FP64));
+        return it == variants_.end() || !it->second.failed;
+    }
+
     bool BeginVariant(const FractalVariant& v, double cx, double cy, double scale, int w, int h, int maxIter, GpuPrecision p) override
     {
         if (p != GpuPrecision::FP32 && p != GpuPrecision::FP64) return false;
@@ -199,17 +207,21 @@ public:
         if (!ok_ || busy_ || (fp64 && !fnD_)) return false;
         api_.hipSetDevice(devIndex_);
         Variant& hv = variants_[FractalVariantKey(v, fp64)];
+        if (hv.failed) return false;
         if (!hv.fn) {
             const std::string src = VariantSource(v, fp64);
             const std::string key = ShaderCache::MakeKey({ src, name_, rtcId_ });
             std::vector<uint8_t> cached;
             if (ShaderCache::Load("hip", key, cached) && !cached.empty()) hv.code.assign(cached.begin(), cached.end());
             if (hv.code.empty() || api_.hipModuleLoadData(&hv.module, hv.code.data()) != hipSuccess) {
-                if (!Compile(src.c_str(), hv.code)) return false;
+                if (!Compile(src.c_str(), hv.code)) { hv.failed = true; return false; }
                 ShaderCache::Store("hip", key, hv.code.data(), hv.code.size());
-                if (api_.hipModuleLoadData(&hv.module, hv.code.data()) != hipSuccess) { hv.module = nullptr; error_ = "hipModuleLoadData failed"; return false; }
+                if (api_.hipModuleLoadData(&hv.module, hv.code.data()) != hipSuccess) { hv.module = nullptr; hv.failed = true; error_ = "hipModuleLoadData failed"; return false; }
             }
-            if (api_.hipModuleGetFunction(&hv.fn, hv.module, "fractal") != hipSuccess) { hv.fn = nullptr; error_ = "Kernel not found"; return false; }
+            if (api_.hipModuleGetFunction(&hv.fn, hv.module, "fractal") != hipSuccess) {
+                api_.hipModuleUnload(hv.module); hv.module = nullptr;
+                hv.fn = nullptr; hv.failed = true; error_ = "Kernel not found"; return false;
+            }
         }
         return Submit(v, hv.fn, cx, cy, scale, w, h, maxIter, fp64);
     }
@@ -460,7 +472,7 @@ private:
         return true;
     }
 
-    struct Variant { hipModule_t module = nullptr; hipFunction_t fn = nullptr; std::vector<char> code; };
+    struct Variant { hipModule_t module = nullptr; hipFunction_t fn = nullptr; std::vector<char> code; bool failed = false; };
     std::map<int, Variant> variants_;   // compiled on first use; modules live as long as the process
     HMODULE lib_ = nullptr, rtcLib_ = nullptr;
     HipApi api_ = {};

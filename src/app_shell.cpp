@@ -684,6 +684,8 @@ void App::UiHud()
         }
     }
     if (!gpuFault_.empty() && chip("GPU fault", Glass::kRed, gpuFault_.c_str())) statsOpen_ = true;
+    if (!benchRunning_ && !visMode_ && !demoMode_ && ssGuarded_ && fx_.look.supersample)
+        chip("1x1 guard", Glass::kYellow, "2x2 supersampling stepped back to 1x1 because the last frame took over 450 ms. Lower iterations/resolution, zoom out, or switch tiers to re-enable.");
 
     // Two headline numbers for the current subject.
     auto stat = [&](const char* label, const char* value, const char* unit, const char* tip) {

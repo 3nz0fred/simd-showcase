@@ -24,7 +24,7 @@ them off or move them to "Done" when they ship.
 - [ ] Neural Paint: re-measure the per-step submission overhead on Direct3D 12.
 - [ ] Life: multithreaded AVX2 gains little on small grids.
 - [ ] Fractals: remove the first-use shader compile hitch, and keep a GPU API alive if one shader variant fails to compile.
-- [ ] Labs sheet: the mode badge covers the close button (`Esc` still closes it).
+- [x] Labs sheet: the mode badge covers the close button (`Esc` still closes it).
 
 ### Next: new demos
 - [ ] **Black hole:** ray-traced gravitational lensing on every CPU mode and the GPU.

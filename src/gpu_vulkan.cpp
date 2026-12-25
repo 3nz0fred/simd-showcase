@@ -564,6 +564,15 @@ public:
         return Submit({}, cx, cy, scale, w, h, maxIter, fp64);
     }
 
+    bool SupportsVariant(const FractalVariant& v, GpuPrecision p) const override
+    {
+        if (!SupportsPrecision(p) || !ok_) return false;
+        if (IsPlain(v)) return true;
+        const int key = v.formula * 4 + (v.smooth ? 2 : 0) + (p == GpuPrecision::FP64 ? 1 : 0);
+        const auto it = variants_.find(key);
+        return it == variants_.end() || !it->second.failed;
+    }
+
     bool BeginVariant(const FractalVariant& v, double cx, double cy, double scale, int w, int h, int maxIter, GpuPrecision p) override
     {
         if (p != GpuPrecision::FP32 && p != GpuPrecision::FP64) return false;
@@ -589,9 +598,10 @@ public:
         uint32_t pushSize = fp64 ? pushSizeD_ : pushSizeF_;
         if (!IsPlain(v)) {
             Variant& vk = variants_[v.formula * 4 + (v.smooth ? 2 : 0) + (fp64 ? 1 : 0)];
+            if (vk.failed) return false;
             if (!vk.pipe) {
                 const std::vector<uint32_t> spv = BuildMandelSpirv(fp64, vk.pushSize, &v);
-                if (!MakePipeline(fp64, spv, vk.pushSize, vk.layout, vk.pipe)) return false;
+                if (!MakePipeline(fp64, spv, vk.pushSize, vk.layout, vk.pipe)) { vk.failed = true; return false; }
             }
             pipe = vk.pipe; layout = vk.layout; pushSize = vk.pushSize;
         }
@@ -964,7 +974,7 @@ private:
     VkPipelineLayout layoutF_ = 0, layoutD_ = 0; VkPipeline pipeF_ = 0, pipeD_ = 0;
     VkPipelineCache pcache_ = 0; std::string cacheKey_; std::vector<char> cacheId_;
     uint32_t pushSizeF_ = 0, pushSizeD_ = 0;
-    struct Variant { VkPipeline pipe = 0; VkPipelineLayout layout = 0; uint32_t pushSize = 0; };
+    struct Variant { VkPipeline pipe = 0; VkPipelineLayout layout = 0; uint32_t pushSize = 0; bool failed = false; };
     std::map<int, Variant> variants_;   // built on first use
     VkCommandPool cpool_ = 0; VkCommandBuffer cb_ = nullptr; VkQueryPool qp_ = 0; VkFence fence_ = 0;
     VkBuffer devBuf_ = 0, stageBuf_ = 0;

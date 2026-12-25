@@ -3,11 +3,18 @@ cmake_minimum_required(VERSION 3.24)
 # "## [x.y.z]" section to CHANGELOG.md; tagging vX.Y.Z publishes a release.
 project(SimdShowcase VERSION 0.10.0 LANGUAGES C CXX ASM_MASM RC)
 
-# Short commit hash for "About" text (empty when building outside git).
-execute_process(COMMAND git rev-parse --short HEAD
-                WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-                OUTPUT_VARIABLE SIMD_GIT_HASH OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
-configure_file(src/version.h.in ${CMAKE_BINARY_DIR}/generated/version.h @ONLY)
+# Short commit hash for "About" text and --selftest (checked on every build; only rewrites version.h on change).
+set(SIMD_VERSION_H "${CMAKE_BINARY_DIR}/generated/version.h")
+execute_process(
+  COMMAND ${CMAKE_COMMAND}
+    -DSOURCE_DIR=${CMAKE_SOURCE_DIR}
+    -DBINARY_DIR=${CMAKE_BINARY_DIR}
+    -DPROJECT_VERSION=${PROJECT_VERSION}
+    -DPROJECT_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
+    -DPROJECT_VERSION_MINOR=${PROJECT_VERSION_MINOR}
+    -DPROJECT_VERSION_PATCH=${PROJECT_VERSION_PATCH}
+    -P ${CMAKE_SOURCE_DIR}/cmake/git_version.cmake
+)
 configure_file(src/version.rc.in ${CMAKE_BINARY_DIR}/generated/version.rc @ONLY)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -134,3 +141,17 @@ set_source_files_properties(src/kernels/k_avx10_2.cpp PROPERTIES COMPILE_OPTIONS
 
 # Re-embed the icon when the .ico changes.
 set_source_files_properties(${CMAKE_BINARY_DIR}/generated/version.rc PROPERTIES OBJECT_DEPENDS ${CMAKE_SOURCE_DIR}/resources/app.ico)
+
+add_custom_target(update_git_version ALL
+  COMMAND ${CMAKE_COMMAND}
+    -DSOURCE_DIR=${CMAKE_SOURCE_DIR}
+    -DBINARY_DIR=${CMAKE_BINARY_DIR}
+    -DPROJECT_VERSION=${PROJECT_VERSION}
+    -DPROJECT_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
+    -DPROJECT_VERSION_MINOR=${PROJECT_VERSION_MINOR}
+    -DPROJECT_VERSION_PATCH=${PROJECT_VERSION_PATCH}
+    -P ${CMAKE_SOURCE_DIR}/cmake/git_version.cmake
+  BYPRODUCTS "${SIMD_VERSION_H}"
+  COMMENT "Checking git commit hash for version.h"
+)
+add_dependencies(simd_showcase update_git_version)

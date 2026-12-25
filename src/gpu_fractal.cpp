@@ -141,7 +141,7 @@ void GpuFractal::Shutdown()
     SafeRelease(csF_); SafeRelease(csD_); SafeRelease(cb_);
     SafeRelease(countsF_); SafeRelease(countsD_); SafeRelease(lutBuf_); SafeRelease(lutSrv_);
     SafeRelease(countsUav_); SafeRelease(countsBuf_); SafeRelease(countsStaging_); countsCap_ = 0;
-    for (auto& [key, cs] : variants_) SafeRelease(cs);
+    for (auto& [key, vk] : variants_) SafeRelease(vk.cs);
     variants_.clear();
     SafeRelease(srv_); SafeRelease(uav_); SafeRelease(tex_);
     SafeRelease(oldSrv_); SafeRelease(oldTex_);
@@ -252,22 +252,45 @@ bool GpuFractal::Begin(double cx, double cy, double scale, int width, int height
     return BeginImpl(cs, &p, sizeof(p), width, height, lut, maxIter);
 }
 
+bool GpuFractal::SupportsVariant(const FractalVariant& v, bool fp64) const
+{
+    if (!Ok() || (fp64 && !csD_)) return false;
+    if (IsPlain(v)) return true;
+    const auto it = variants_.find(FractalVariantKey(v, fp64));
+    return it == variants_.end() || !it->second.failed;
+}
+
 bool GpuFractal::BeginVariant(const FractalVariant& v, double cx, double cy, double scale, int width, int height, int maxIter, bool fp64)
 {
     if (busy_ || !Ok() || (fp64 && !csD_)) return false;
-    ID3D11ComputeShader*& cs = variants_[FractalVariantKey(v, fp64)];
-    if (!cs) {
+    Variant& vk = variants_[FractalVariantKey(v, fp64)];
+    if (vk.failed) return false;
+    if (!vk.cs) {
         const std::string src = FractalHlsl(v.formula, v.smooth != 0, fp64);
         ID3DBlob* blob = nullptr; ID3DBlob* err = nullptr;
         const HRESULT hr = ShaderCache::CompileHlsl(src.c_str(), src.size(), "fractal.hlsl", "CSMain", "cs_5_0",
             fp64 ? (D3DCOMPILE_IEEE_STRICTNESS | D3DCOMPILE_SKIP_OPTIMIZATION) : D3DCOMPILE_OPTIMIZATION_LEVEL3, &blob, &err);
-        if (err) { OutputDebugStringA((const char*)err->GetBufferPointer()); err->Release(); }
-        if (FAILED(hr)) return false;
-        dev_->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &cs);
+        if (err) {
+            const char* msg = (const char*)err->GetBufferPointer();
+            OutputDebugStringA(msg);
+            if (FAILED(hr)) error_ = msg;
+            err->Release();
+        }
+        if (FAILED(hr)) {
+            if (error_.empty()) error_ = "D3D11 variant shader compile failed";
+            vk.failed = true;
+            return false;
+        }
+        dev_->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &vk.cs);
         blob->Release();
+        if (!vk.cs) {
+            error_ = "D3D11 CreateComputeShader (variant) failed";
+            vk.failed = true;
+            return false;
+        }
     }
     const FractalShaderParams p = MakeFractalShaderParams(v, cx, cy, scale, width, height, maxIter);
-    return BeginImpl(cs, &p, sizeof(p), width, height, nullptr, maxIter);
+    return BeginImpl(vk.cs, &p, sizeof(p), width, height, nullptr, maxIter);
 }
 
 bool GpuFractal::BeginImpl(ID3D11ComputeShader* cs, const void* constants, size_t bytes, int width, int height, const uint32_t* lut, int maxIter)

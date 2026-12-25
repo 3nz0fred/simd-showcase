@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <atomic>
 #include <map>
+#include <string>
 
 #include "kernels/kernels.h"
 
@@ -24,6 +25,8 @@ public:
     void Shutdown();
     bool SupportsDoubles() const { return Finished() && doubles_; }
     bool Ok() const { return Finished() && csF_ != nullptr; }
+    bool SupportsVariant(const FractalVariant& v, bool fp64) const;
+    const std::string& Error() const { return error_; }
 
     // lut (maxIter + 1 RGBA entries): colour straight into Srv(). lut == nullptr: return raw counts.
     bool Begin(double cx, double cy, double scale, int width, int height, int maxIter, bool fp64, const uint32_t* lut);
@@ -56,7 +59,9 @@ private:
     ID3D11Buffer* countsBuf_ = nullptr;
     ID3D11UnorderedAccessView* countsUav_ = nullptr;
     ID3D11Buffer* countsStaging_ = nullptr;
-    std::map<int, ID3D11ComputeShader*> variants_;   // compiled on first use
+    struct Variant { ID3D11ComputeShader* cs = nullptr; bool failed = false; };
+    std::map<int, Variant> variants_;   // compiled on first use
+    std::string error_;
     size_t countsCap_ = 0, pixels_ = 0;
     bool countsMode_ = false;
     std::vector<uint32_t> host_;

@@ -75,11 +75,22 @@ jobs:
         id: package
         run: |
           $v = "${{ steps.version.outputs.version }}"
-          $zip = "simd-showcase-$v-win64.zip"
-          $setup = "simd-showcase-$v-setup.exe"
-          $portable = "simd-showcase-$v-portable.exe"
+          if ($env:GITHUB_REF -eq 'refs/heads/main') {
+            $sha7 = $env:GITHUB_SHA.Substring(0, 7)
+            $base = "simd-showcase-nightly-$sha7"
+          } else {
+            $base = "simd-showcase-$v"
+          }
+          $zip = "$base-win64.zip"
+          $setup = "$base-setup.exe"
+          $portable = "$base-portable.exe"
           New-Item -ItemType Directory -Force dist, out | Out-Null
-          Copy-Item build\simd_showcase.exe, build\selftest.txt, README.md, CHANGELOG.md, LICENSE dist\
+          Copy-Item build\simd_showcase.exe, build\selftest.txt, CHANGELOG.md, LICENSE dist\
+          # Strip local relative-path <img> / screenshot table blocks so packaged README.md has no broken icons offline.
+          $readme = Get-Content README.md -Raw
+          $readme = [regex]::Replace($readme, '(?m)^<p align="center"><img src="(?:resources|docs/images)/[^>]+></p>\r?\n*', '')
+          $readme = [regex]::Replace($readme, '(?ms)^\| \| \|\r?\n\|:---:\|:---:\|\r?\n(?:\|[^\r\n]*<img src="docs/images/[^>]+>[^\r\n]*\|\r?\n)+\r?\n(?:\*Screenshots show[^\r\n]*\*\r?\n*)?', '')
+          Set-Content -Path dist\README.md -Value $readme -Encoding utf8 -NoNewline
           Copy-Item third_party\imgui\LICENSE.txt dist\LICENSE-dear-imgui.txt
           Compress-Archive -Path dist\* -DestinationPath out\$zip -Force
 
@@ -98,6 +109,9 @@ jobs:
           Write-Host "Using $iscc"
           & $iscc "/DAppVersion=$v" "/DSourceDir=$((Resolve-Path dist).Path)" "/O$((Resolve-Path out).Path)" installer\simd-showcase.iss
           if ($LASTEXITCODE) { throw "ISCC failed ($LASTEXITCODE)" }
+          if ($setup -ne "simd-showcase-$v-setup.exe") {
+            Move-Item -Force "out\simd-showcase-$v-setup.exe" "out\$setup"
+          }
           foreach ($f in $zip, $setup, $portable) { if (-not (Test-Path "out\$f")) { throw "Missing $f" } }
           Get-ChildItem out | Format-Table Name, Length
           "zip=$zip" >> $env:GITHUB_OUTPUT

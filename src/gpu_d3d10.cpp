@@ -79,7 +79,7 @@ public:
             ctx_->Flush();
         }
         ReleaseTargets();
-        for (auto& [key, ps] : variants_) Rel(ps);
+        for (auto& [key, vk] : variants_) Rel(vk.ps);
         Rel(qDisjoint_); Rel(qStart_); Rel(qEnd_);
         Rel(cb_); Rel(rs_); Rel(ps_); Rel(vs_);
         Rel(ctx_);
@@ -97,20 +97,29 @@ public:
         return Submit(ps_, {}, cx, cy, scale, w, h, maxIter);
     }
 
+    bool SupportsVariant(const FractalVariant& v, GpuPrecision p) const override
+    {
+        if (p != GpuPrecision::FP32 || !ok_) return false;
+        if (IsPlain(v)) return true;
+        const auto it = variants_.find(FractalVariantKey(v, false));
+        return it == variants_.end() || !it->second.failed;
+    }
+
     bool BeginVariant(const FractalVariant& v, double cx, double cy, double scale, int w, int h, int maxIter, GpuPrecision p) override
     {
         if (p != GpuPrecision::FP32 || !ok_) return false;
         if (IsPlain(v)) return Submit(ps_, {}, cx, cy, scale, w, h, maxIter);
-        ID3D10PixelShader*& ps = variants_[FractalVariantKey(v, false)];
-        if (!ps) {
+        Variant& vk = variants_[FractalVariantKey(v, false)];
+        if (vk.failed) return false;
+        if (!vk.ps) {
             const std::string src = VariantShader(v);
             ID3DBlob* code = Compile("PSMain", "ps_4_0", src.c_str());
-            if (!code) return false;
-            ctx_->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), &ps);
+            if (!code) { vk.failed = true; return false; }
+            ctx_->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), &vk.ps);
             code->Release();
-            if (!ps) return Fail("CreatePixelShader (variant)");
+            if (!vk.ps) { vk.failed = true; return Fail("CreatePixelShader (variant)"); }
         }
-        return Submit(ps, v, cx, cy, scale, w, h, maxIter);
+        return Submit(vk.ps, v, cx, cy, scale, w, h, maxIter);
     }
 
     bool Submit(ID3D10PixelShader* ps, const FractalVariant& v, double cx, double cy, double scale, int w, int h, int maxIter)
@@ -294,7 +303,8 @@ private:
     ID3D10Device* ctx_ = nullptr;
     ID3D10VertexShader* vs_ = nullptr;
     ID3D10PixelShader* ps_ = nullptr;
-    std::map<int, ID3D10PixelShader*> variants_;   // compiled on first use
+    struct Variant { ID3D10PixelShader* ps = nullptr; bool failed = false; };
+    std::map<int, Variant> variants_;   // compiled on first use
     ID3D10Buffer* cb_ = nullptr;
     ID3D10RasterizerState* rs_ = nullptr;
     ID3D10Texture2D* target_ = nullptr;

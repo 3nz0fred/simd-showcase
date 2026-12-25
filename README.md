@@ -45,7 +45,7 @@ Prebuilt Windows x64 builds are on the [Releases](https://github.com/3nz0fred/si
 
 - Versioned releases are listed there, and each version's changes are in [CHANGELOG.md](CHANGELOG.md).
 - Ideas for upcoming versions live in [ROADMAP.md](ROADMAP.md).
-- The `latest` pre-release is rebuilt on every push to `main`.
+- The `latest` pre-release is rebuilt on every push to `main`. Nightly files are named `simd-showcase-nightly-<commit>-setup.exe`, `simd-showcase-nightly-<commit>-portable.exe` and `simd-showcase-nightly-<commit>-win64.zip`.
 
 **Where your data lives**
 
@@ -121,7 +121,7 @@ Every GPU mode except D3D11 returns raw iteration counts, which the CPU thread p
 Every fractal mode shares the same options, on the **Main** and **Look** tabs:
 
 - **Formulas:** Mandelbrot, Julia, Burning Ship, Tricorn, Multibrot 3 and Multibrot 4. MMX and 3DNow! draw Mandelbrot and Julia only.
-- **Colour:** 11 palettes with offset, density, reverse and cycling, smooth colouring, histogram equalisation, interior colour and 2x2 supersampling.
+- **Colour:** 11 palettes with offset, density, reverse and cycling, smooth colouring, histogram equalisation, interior colour and 2x2 supersampling. Smooth colouring is not available on MMX, 3DNow! or the low-precision CUDA modes (FP16 to FP4).
 - **Presets:** eleven locations and looks, from Seahorse Valley to the Burning Ship's armada.
 
 The benchmark always draws the same plain Mandelbrot scene, so results stay comparable.
@@ -237,8 +237,10 @@ Replace `-<cpu>` with the flag for a CPU that has the feature (see `sde64 -help`
 | `--uitab=quick\|main\|look\|engine`, `--sheet=NAME`, `--hideui` | Open a panel tab or a side sheet (`bench`, `ext`, `lowp`, `features`, `badges`, `machine`, `about`, `general`, `performance`, `updates`), or hide the interface |
 | `--bench`, `--lab`, `--lowp`, `--gallery`, `--settings` | Open (and run) that panel; `--settingstab=0..3` picks a Settings tab |
 | `--tiles`, `--nowall`, `--gpudie`, `--nosmt` | Tile heatmap on, feature wall off, GPU die view, SMT off |
+| `--threads=N` | Set the worker thread count for CPU modes |
 | `--nocache` | Compile shaders without the disk cache |
 | `--capture=out.png --at=SECONDS` | Save a screenshot after N seconds and exit (no update check; add `--checkupdates` to allow one) |
+| `--picker`, `--pinwall`, `--statscard`, `--uiexpand`, `--rendericon=DIR` | Developer/screenshot switches: open the mode picker, pin the feature wall, open the Throughput card, expand "More" sections, or export logo PNGs and `.ico` |
 | `--modeflip` | Stress test: flip modes, scenes and sizes quickly and log any bad frame to `modeflip.txt` |
 
 The badges are original procedural artwork in era-inspired styles. No vendor logos are reproduced.

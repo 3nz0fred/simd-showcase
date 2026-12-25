@@ -689,7 +689,7 @@ public:
     }
 
     bool Ok() const override { return ok_; }
-    bool SupportsFp64() const override { return ok_; }
+    bool SupportsFp64() const override { return ok_ && fnD_ != nullptr; }
     const std::string& DeviceName() const override { return name_; }
     const std::string& Error() const override { return error_; }
     bool Busy() const override { return busy_; }
@@ -697,8 +697,17 @@ public:
     bool SupportsPrecision(GpuPrecision p) const override
     {
         if (!ok_) return false;
-        if (p == GpuPrecision::FP32 || p == GpuPrecision::FP64) return true;
+        if (p == GpuPrecision::FP32) return true;
+        if (p == GpuPrecision::FP64) return fnD_ != nullptr;
         return (int)p >= 0 && (int)p < kGpuPrecisionCount && lpFn_[(int)p] != nullptr;
+    }
+    bool SupportsVariant(const FractalVariant& v, GpuPrecision p) const override
+    {
+        if (!SupportsPrecision(p)) return false;
+        if (IsPlain(v)) return true;
+        if (p >= GpuPrecision::FP16 && v.smooth) return false;
+        const auto it = variants_.find(((int)p) * 16 + v.formula * 2 + (v.smooth ? 1 : 0));
+        return it == variants_.end() || !it->second.failed;
     }
     bool BeginPrecision(double cx, double cy, double scale, int w, int h, int maxIter, GpuPrecision p) override
     {
@@ -713,17 +722,19 @@ public:
         if (!ok_ || busy_ || !SupportsPrecision(p) || (low && v.smooth)) return false;
         api_.cuCtxSetCurrent(ctx_);
         Variant& vk = variants_[((int)p) * 16 + v.formula * 2 + (v.smooth ? 1 : 0)];
+        if (vk.failed) return false;
         if (!vk.fn) {
             const std::string ptx = low ? BuildLowPrecisionPtx(p, lpTarget_[(int)p], &v) : BuildVariantPtx(v, p == GpuPrecision::FP64);
             char log[4096] = {};
             if (cache_.Load(ptx, (void**)&vk.module, log, sizeof(log)) != CUDA_SUCCESS) {
-                vk.module = nullptr;
+                vk.module = nullptr; vk.failed = true;
                 error_ = std::string("PTX JIT failed (variant): ") + log;
                 OutputDebugStringA(error_.c_str());
                 return false;
             }
             if (api_.cuModuleGetFunction(&vk.fn, vk.module, low ? "mandel_lp" : "mandel_var") != CUDA_SUCCESS) {
-                vk.fn = nullptr; error_ = "Kernel not found"; return false;
+                api_.cuModuleUnload(vk.module); vk.module = nullptr;
+                vk.fn = nullptr; vk.failed = true; error_ = "Kernel not found"; return false;
             }
         }
         return BeginImpl(cx, cy, scale, w, h, maxIter, p == GpuPrecision::FP64, p, vk.fn, v.jx, v.jy);
@@ -853,8 +864,8 @@ private:
             OutputDebugStringA(error_.c_str());
             return false;
         }
-        if (api_.cuModuleGetFunction(&fnF_, module_, "mandel_f32") != CUDA_SUCCESS ||
-            api_.cuModuleGetFunction(&fnD_, module_, "mandel_f64") != CUDA_SUCCESS) { error_ = "Kernel not found"; return false; }
+        if (api_.cuModuleGetFunction(&fnF_, module_, "mandel_f32") != CUDA_SUCCESS) { error_ = "Kernel not found"; return false; }
+        if (api_.cuModuleGetFunction(&fnD_, module_, "mandel_f64") != CUDA_SUCCESS) fnD_ = nullptr;
         api_.cuStreamCreate(&stream_, 1 /*CU_STREAM_NON_BLOCKING*/);
         api_.cuEventCreate(&evStart_, 0);
         api_.cuEventCreate(&evStop_, 0);
@@ -904,7 +915,7 @@ private:
     CUfunction lpFn_[kGpuPrecisionCount] = {};
     std::string lpLog_[kGpuPrecisionCount];
     PtxTarget lpTarget_[kGpuPrecisionCount] = {};
-    struct Variant { CUmodule module = nullptr; CUfunction fn = nullptr; };
+    struct Variant { CUmodule module = nullptr; CUfunction fn = nullptr; bool failed = false; };
     std::map<int, Variant> variants_;   // compiled on first use
     CUstream stream_ = nullptr;
     CUevent evStart_ = nullptr, evStop_ = nullptr, evDone_ = nullptr;

@@ -95,7 +95,7 @@ public:
         }
         ReleaseTargets();
         Rel(qEvent_); Rel(qDisjoint_); Rel(qStart_); Rel(qEnd_); Rel(qFreq_);
-        for (auto& [key, ps] : variants_) Rel(ps);
+        for (auto& [key, vk] : variants_) Rel(vk.ps);
         Rel(ps_); Rel(dev_); Rel(d3d_);
         if (hwnd_) DestroyWindow(hwnd_);
     }
@@ -112,23 +112,32 @@ public:
         return Submit(ps_, {}, cx, cy, scale, w, h, maxIter);
     }
 
+    bool SupportsVariant(const FractalVariant& v, GpuPrecision p) const override
+    {
+        if (p != GpuPrecision::FP32 || !ok_) return false;
+        if (IsPlain(v)) return true;
+        const auto it = variants_.find(FractalVariantKey(v, false));
+        return it == variants_.end() || !it->second.failed;
+    }
+
     bool BeginVariant(const FractalVariant& v, double cx, double cy, double scale, int w, int h, int maxIter, GpuPrecision p) override
     {
         if (p != GpuPrecision::FP32 || !ok_) return false;
         if (IsPlain(v)) return Submit(ps_, {}, cx, cy, scale, w, h, maxIter);
-        IDirect3DPixelShader9*& ps = variants_[FractalVariantKey(v, false)];
-        if (!ps) {
+        Variant& vk = variants_[FractalVariantKey(v, false)];
+        if (vk.failed) return false;
+        if (!vk.ps) {
             const std::string src = VariantShader9(v);
             ID3DBlob* code = nullptr; ID3DBlob* err = nullptr;
             const HRESULT hr = ShaderCache::CompileHlsl(src.c_str(), src.size(), "fractal9.hlsl", "PSMain", "ps_3_0",
                                                         D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_IEEE_STRICTNESS, &code, &err);
             if (err) { OutputDebugStringA((const char*)err->GetBufferPointer()); if (FAILED(hr)) error_ = (const char*)err->GetBufferPointer(); err->Release(); }
-            if (FAILED(hr)) return false;
-            dev_->CreatePixelShader((const DWORD*)code->GetBufferPointer(), &ps);
+            if (FAILED(hr)) { if (error_.empty()) error_ = "D3D9 variant compile failed"; vk.failed = true; return false; }
+            dev_->CreatePixelShader((const DWORD*)code->GetBufferPointer(), &vk.ps);
             code->Release();
-            if (!ps) return Fail("CreatePixelShader (variant) failed");
+            if (!vk.ps) { vk.failed = true; return Fail("CreatePixelShader (variant) failed"); }
         }
-        return Submit(ps, v, cx, cy, scale, w, h, maxIter);
+        return Submit(vk.ps, v, cx, cy, scale, w, h, maxIter);
     }
 
     bool Submit(IDirect3DPixelShader9* ps, const FractalVariant& v, double cx, double cy, double scale, int w, int h, int maxIter)
@@ -315,7 +324,8 @@ private:
     IDirect3D9Ex* d3d_ = nullptr;
     IDirect3DDevice9Ex* dev_ = nullptr;
     IDirect3DPixelShader9* ps_ = nullptr;
-    std::map<int, IDirect3DPixelShader9*> variants_;   // compiled on first use
+    struct Variant { IDirect3DPixelShader9* ps = nullptr; bool failed = false; };
+    std::map<int, Variant> variants_;   // compiled on first use
     bool smoothJob_ = false;
     IDirect3DTexture9* rtTex_ = nullptr;
     IDirect3DSurface9* rtSurf_ = nullptr;

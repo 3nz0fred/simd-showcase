@@ -246,6 +246,14 @@ public:
         return Submit({}, cx, cy, scale, w, h, maxIter, fp64);
     }
 
+    bool SupportsVariant(const FractalVariant& v, GpuPrecision p) const override
+    {
+        if (!SupportsPrecision(p) || !ok_) return false;
+        if (IsPlain(v)) return true;
+        const auto it = variants_.find(FractalVariantKey(v, p == GpuPrecision::FP64));
+        return it == variants_.end() || !it->second.failed;
+    }
+
     bool BeginVariant(const FractalVariant& v, double cx, double cy, double scale, int w, int h, int maxIter, GpuPrecision p) override
     {
         if (p != GpuPrecision::FP32 && p != GpuPrecision::FP64) return false;
@@ -279,11 +287,12 @@ public:
         Uniforms u = fp64 ? uniD_ : uniF_;
         if (!IsPlain(v)) {
             Variant& vp = variants_[FractalVariantKey(v, fp64)];
+            if (vp.failed) return false;
             if (!vp.prog) {
                 const std::string src = VariantSource(v, fp64);
                 std::string log;
                 vp.prog = BuildProgram(src.c_str(), log);
-                if (!vp.prog) { error_ = "OpenGL variant shader failed: " + log; OutputDebugStringA(error_.c_str()); return false; }
+                if (!vp.prog) { vp.failed = true; error_ = "OpenGL variant shader failed: " + log; OutputDebugStringA(error_.c_str()); return false; }
                 GetUniforms(vp.prog, vp.uni);
             }
             prog = vp.prog;
@@ -360,7 +369,7 @@ public:
 
 private:
     struct Uniforms { GLint cx = -1, cy = -1, scale = -1, width = -1, height = -1, maxIter = -1, jx = -1, jy = -1; };
-    struct Variant { GLuint prog = 0; Uniforms uni; };
+    struct Variant { GLuint prog = 0; Uniforms uni; bool failed = false; };
     static constexpr const wchar_t* kClassName = L"SimdShowcaseGLHidden";
 
     bool MakeCurrent()

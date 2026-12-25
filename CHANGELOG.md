@@ -38,6 +38,12 @@ self-tests the exe, and publishes the release with this section as its notes.
 - OpenGL modes did not start in the app (`wglMakeCurrent failed`), which also left the benchmark stuck on OpenGL forever.
 - A GPU API that refuses to start is now switched off with a message after a second, and the benchmark skips its modes.
 - Settings were saved from freed memory when the app closed, which occasionally crashed it on exit.
+- Direct3D 11 GPU timings in Ocean, Neural Paint and Galaxy Collider no longer include the wait for the frame-rate cap (`5eca518`).
+- Labs sheet: the mode badge now docks to the left of narrow sheets or draws behind wide sheets instead of covering the `[X]` close button.
+- Local incremental builds now refresh the embedded git commit hash whenever `HEAD` changes without unnecessary recompiles.
+- GPU fractal backends now keep plain Mandelbrot enabled if a non-baseline formula or smooth-colouring shader variant fails to compile.
+- Interactive Fractal mode steps back from 2x2 supersampling to 1x1 if a frame takes over 450 ms (such as heavy zoomed FP64 views), keeping the UI responsive and avoiding driver timeouts without affecting `--bench`.
+- Nightly CI builds now use `simd-showcase-nightly-<commit>-*` filenames, and packaged `README.md` copies strip relative screenshot and logo image blocks for offline viewing.
 
 ## [0.10.0] - 2026-12-18
 

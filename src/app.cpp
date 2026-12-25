@@ -542,16 +542,34 @@ void App::Shutdown()
     SecureZeroMemory(tokenBuf_, sizeof(tokenBuf_));
 }
 
+bool App::TierVariantSupported(Tier t, const FractalVariant& v) const
+{
+    const GpuApi api = TierGpuApi(t);
+    if (api == GpuApi::None) return true;
+    if (api == GpuApi::D3D11) return gpu_.SupportsVariant(v, TierIsFp64Gpu(t));
+    if (const ComputeBackend* be = BackendFor(t)) return be->SupportsVariant(v, (GpuPrecision)TierGpuPrecision(t));
+    return false;
+}
+
 Tier App::ActiveTier() const
 {
-    // Fractal mode skips tiers that cannot draw the chosen formula (a manual choice falls back to Auto).
+    // Fractal mode skips tiers that cannot draw the chosen formula or failed to compile that variant
+    // (a manual choice falls back to Auto, keeping manualTier_ intact for plain Mandelbrot).
     const int formula = visMode_ || demoMode_ ? (int)kMandelbrot : fx_.formula;
+    auto variantFor = [&](Tier t) {
+        if (visMode_ || demoMode_) return FractalVariant{};
+        const int smooth = (fx_.look.smooth && !TierSmoothReason(t)) ? 1 : 0;
+        return FractalVariant{ fx_.formula, smooth, fx_.jx, fx_.jy };
+    };
     if (!autoTier_) {
         if (!TierSupported(manualTier_, cpu_, caps_)) return Tier::Scalar;
-        if (!TierFormulaReason(manualTier_, formula)) return manualTier_;
+        if (!TierFormulaReason(manualTier_, formula) && TierVariantSupported(manualTier_, variantFor(manualTier_)))
+            return manualTier_;
     }
     for (Tier t : kAutoOrder)
-        if (enabled_[(int)t] && TierSupported(t, cpu_, caps_) && !TierFormulaReason(t, formula)) return t;
+        if (enabled_[(int)t] && TierSupported(t, cpu_, caps_) && !TierFormulaReason(t, formula) &&
+            TierVariantSupported(t, variantFor(t)))
+            return t;
     return Tier::Scalar;
 }
 
@@ -654,8 +672,17 @@ void App::StartJob()
         p.maxIter = maxIter_;
     }
     p.unroll = unroll_;
+    // Reset the interactive 1x1 guard when supersample is turned off or faster settings are chosen.
+    if (!benchRunning_ && ssGuarded_) {
+        if (!fx_.look.supersample || t != ssGuardTier_ || fx_.formula != ssGuardFormula_ ||
+            p.maxIter < ssGuardMaxIter_ || resScale_ < ssGuardRes_ || span_ > ssGuardSpan_ * 2.0) {
+            ssGuarded_ = false;
+            ssGuardTrips_ = 0;
+        }
+    }
     // The benchmark always renders the plain default: Mandelbrot, no extras.
     jobFx_ = benchRunning_ ? FractalSettings{} : fx_;
+    if (!benchRunning_ && ssGuarded_) jobFx_.look.supersample = false;
     if (TierSmoothReason(t)) jobFx_.look.smooth = false;   // drawn in bands; the options panel says why
     const FractalLook& look = jobFx_.look;
     const float phase = look.offset + (benchRunning_ ? 0.0f : cyclePhase_);
@@ -687,22 +714,33 @@ void App::StartJob()
         if (plain ? gpu_.Begin(p.cx, p.cy, p.scale, p.width, p.height, p.maxIter, TierIsFp64Gpu(t), lut)
                   : gpu_.BeginVariant(jobVariant_, p.cx, p.cy, p.scale, p.width, p.height, p.maxIter, TierIsFp64Gpu(t))) {
             job_ = Job::Gpu11;
+            watchedJob_ = job_;
+            jobSince_ = std::chrono::steady_clock::now();
             jobThreads_ = 0;
             renderedKey_ = startedKey;
             beginRefusedAt_ = -1;
-        } else GpuBeginRefused(GpuApi::D3D11, "could not start a frame");
+        } else if (!plain && gpu_.Ok() && !gpu_.Busy() && !gpu_.SupportsVariant(jobVariant_, TierIsFp64Gpu(t))) {
+            VariantUnavailable(GpuApi::D3D11, gpu_.Error());
+        } else GpuBeginRefused(GpuApi::D3D11, gpu_.Error().empty() ? "could not start a frame" : gpu_.Error());
         return;
     }
     if (ComputeBackend* be = BackendFor(t)) {
-        if (be->BeginVariant(jobVariant_, p.cx, p.cy, p.scale, p.width, p.height, p.maxIter, (GpuPrecision)TierGpuPrecision(t))) {
+        const GpuPrecision gp = (GpuPrecision)TierGpuPrecision(t);
+        if (be->BeginVariant(jobVariant_, p.cx, p.cy, p.scale, p.width, p.height, p.maxIter, gp)) {
             job_ = Job::GpuExt;
+            watchedJob_ = job_;
+            jobSince_ = std::chrono::steady_clock::now();
             jobThreads_ = 0;
             renderedKey_ = startedKey;
             beginRefusedAt_ = -1;
+        } else if (!plain && be->Ok() && !be->Busy() && !be->SupportsVariant(jobVariant_, gp)) {
+            VariantUnavailable(TierGpuApi(t), be->Error());
         } else GpuBeginRefused(TierGpuApi(t), be->Error());
         return;
     }
     StartCpuJob(t, p);
+    watchedJob_ = job_;
+    jobSince_ = std::chrono::steady_clock::now();
     renderedKey_ = startedKey;
 }
 
@@ -934,6 +972,17 @@ void App::GpuBeginRefused(GpuApi api, const std::string& why)
     GpuJobFailed(api, why);
 }
 
+void App::VariantUnavailable(GpuApi api, const std::string& why)
+{
+    // Keep caps_.ok[(int)api] alive: only this shader variant failed on this backend.
+    // ActiveTier() skips this backend for the failing variant and falls back cleanly.
+    beginRefusedAt_ = -1;
+    job_ = Job::Idle;
+    gpuFault_ = std::string(GpuApiName(api)) + " could not compile this fractal variant (" +
+                (why.empty() ? "unsupported" : why) + "); switched to another mode (plain Mandelbrot still works)";
+    OutputDebugStringA(("SimdShowcase: " + gpuFault_ + "\n").c_str());
+}
+
 void App::GpuJobFailed(GpuApi api, const std::string& why)
 {
     if (benchRunning_) {             // drop this API's remaining items and carry on with the next one
@@ -962,7 +1011,25 @@ void App::RecordResult(double ms, uint64_t iterations)
         histPos_ = (histPos_ + 1) % (int)history_.size();
     }
 
-    if (!jobIsBench_ || !benchRunning_ || jobBenchRunId_ != benchRunId_) return;
+    if (!jobIsBench_) {
+        const double wallMs = jobSince_.time_since_epoch().count() != 0
+            ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - jobSince_).count()
+            : 0.0;
+        const double frameMs = validMs ? ms : wallMs;
+        if (jobFx_.look.supersample && frameMs > 450.0) {
+            ssGuarded_ = true;
+            ssGuardTier_ = jobTier_;
+            ssGuardFormula_ = jobFx_.formula;
+            ssGuardMaxIter_ = jobParams_.maxIter;
+            ssGuardRes_ = resScale_;
+            ssGuardSpan_ = span_;
+            ++ssGuardTrips_;
+        } else if (ssGuarded_ && ssGuardTrips_ < 2 && validMs && ms < 60.0) {
+            ssGuarded_ = false;
+        }
+        return;
+    }
+    if (!benchRunning_ || jobBenchRunId_ != benchRunId_) return;
     if (!validMs) {
         // Disjoint/corrupt GPU timestamp: skip sample and retry without recording a fake spike.
         if (++benchBadSamples_ <= 3) return;
@@ -1123,7 +1190,13 @@ void App::Frame()
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     if (!Startup::SplashActive() && !uiHidden_) {
         const Demos::Rect safe = SafeArea();   // the badge lands in the corner of the picture, not on a panel
-        badge_.Draw(ImGui::GetForegroundDrawList(), ImVec2(vp->Pos.x + safe.x0, vp->Pos.y), ImVec2(safe.x1 - safe.x0, safe.y1), dt, time_);
+        const Layout l = ComputeLayout();
+        const float badgeRight = sheet_ != Sheet::None ? l.sheetX
+                                 : (pinWall_ && !noWall_ ? winW_ - l.m - l.inspW : winW_);
+        const bool badgeFits = badgeRight - safe.x0 >= Glass::Em() * 14.0f;
+        const float badgeW = badgeFits ? (badgeRight - safe.x0) : (safe.x1 - safe.x0);
+        ImDrawList* badgeDl = badgeFits ? ImGui::GetForegroundDrawList() : ImGui::GetBackgroundDrawList();
+        badge_.Draw(badgeDl, ImVec2(vp->Pos.x + safe.x0, vp->Pos.y), ImVec2(badgeW, safe.y1), dt, time_);
     }
 }
 

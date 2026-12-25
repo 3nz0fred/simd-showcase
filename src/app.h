@@ -84,6 +84,7 @@ private:
     void ModeFlipCheck(ID3D11ShaderResourceView* srv); // --modeflip repro: detect a uniform/uninitialised displayed frame
     void RecordResult(double ms, uint64_t iterations);
     Tier ActiveTier() const;
+    bool TierVariantSupported(Tier t, const FractalVariant& v) const;
     void ApplyThreadSettings();
     const std::vector<int>& AllowedCpus() const;
     bool IsCpuAllowed(int idx) const;
@@ -312,8 +313,18 @@ private:
     // GPU job watchdog (see PollJob)
     void GpuJobFailed(GpuApi api, const std::string& why);
     void GpuBeginRefused(GpuApi api, const std::string& why);
+    void VariantUnavailable(GpuApi api, const std::string& why);
     double beginRefusedAt_ = -1;     // time_ of the first of a run of refused Begin() calls (-1 = none)
     Job watchedJob_ = Job::Idle;
+    // Interactive 2x2 supersampling guard (never affects benchmark runs):
+    // steps back to 1x1 when a frame exceeds 450 ms to avoid sluggish UI / WDDM TDR.
+    bool ssGuarded_ = false;
+    Tier ssGuardTier_ = Tier::Scalar;
+    int ssGuardFormula_ = kMandelbrot;
+    int ssGuardMaxIter_ = 0;
+    float ssGuardRes_ = 1.0f;
+    double ssGuardSpan_ = 3.5;
+    int ssGuardTrips_ = 0;
     // Pause stops the continuous load, not the app: while paused, a changed view or setting still renders
     // just enough frames to show the change, then everything goes idle again.
     uint64_t renderedKey_ = 0;       // fractal: fingerprint of the view/settings last rendered (0 = none)

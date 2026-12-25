@@ -164,6 +164,14 @@ public:
         return Submit({}, cx, cy, scale, w, h, maxIter, fp64);
     }
 
+    bool SupportsVariant(const FractalVariant& v, GpuPrecision p) const override
+    {
+        if (!SupportsPrecision(p) || !ok_) return false;
+        if (IsPlain(v)) return true;
+        const auto it = variants_.find(FractalVariantKey(v, p == GpuPrecision::FP64));
+        return it == variants_.end() || !it->second.failed;
+    }
+
     bool BeginVariant(const FractalVariant& v, double cx, double cy, double scale, int w, int h, int maxIter, GpuPrecision p) override
     {
         if (p != GpuPrecision::FP32 && p != GpuPrecision::FP64) return false;
@@ -178,14 +186,19 @@ public:
         const size_t* local = fp64 ? localD_ : localF_;
         if (!IsPlain(v)) {
             Variant& vk = variants_[FractalVariantKey(v, fp64)];
+            if (vk.failed) return false;
             if (!vk.kernel) {
                 const std::string src = VariantSource(v, fp64);
                 std::string log;
                 vk.program = Build(src.c_str(), "", log);
-                if (!vk.program) { error_ = "OpenCL variant build failed: " + log; return false; }
+                if (!vk.program) { vk.failed = true; error_ = "OpenCL variant build failed: " + log; return false; }
                 cl_int ke = 0;
                 vk.kernel = api_.clCreateKernel(vk.program, "fractal", &ke);
-                if (!vk.kernel || ke != CL_SUCCESS) { vk.kernel = nullptr; error_ = "OpenCL variant kernel not found"; return false; }
+                if (!vk.kernel || ke != CL_SUCCESS) {
+                    vk.kernel = nullptr; vk.failed = true;
+                    api_.clReleaseProgram(vk.program); vk.program = nullptr;
+                    error_ = "OpenCL variant kernel not found"; return false;
+                }
                 PickLocal(vk.kernel, vk.local);
             }
             k = vk.kernel;
@@ -431,7 +444,7 @@ private:
         return true;
     }
 
-    struct Variant { cl_program program = nullptr; cl_kernel kernel = nullptr; size_t local[2] = { 16, 16 }; };
+    struct Variant { cl_program program = nullptr; cl_kernel kernel = nullptr; size_t local[2] = { 16, 16 }; bool failed = false; };
     std::map<int, Variant> variants_;   // compiled on first use
     HMODULE lib_ = nullptr;
     ClApi api_ = {};

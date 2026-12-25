@@ -31,6 +31,10 @@ public:
     }
     // Other formulas, Julia and smooth colouring. Results are count | (fraction << 16). The plain
     // Mandelbrot goes through the kernels above, unchanged.
+    virtual bool SupportsVariant(const FractalVariant& v, GpuPrecision p) const
+    {
+        return IsPlain(v) && SupportsPrecision(p);
+    }
     virtual bool BeginVariant(const FractalVariant& v, double cx, double cy, double scale, int width, int height, int maxIter, GpuPrecision p)
     {
         return IsPlain(v) && BeginPrecision(cx, cy, scale, width, height, maxIter, p);
