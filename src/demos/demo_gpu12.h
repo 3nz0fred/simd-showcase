@@ -33,8 +33,14 @@ namespace Demos {
 struct Caps12 {
     bool fp16 = false;          // native 16-bit ops (-enable-16bit-types shaders)
     bool waveOps = false;
+    bool fl12_2 = false;        // D3D_FEATURE_LEVEL_12_2 (Direct3D 12 Ultimate)
     UINT waveLanes = 0;         // minimum wave size
     UINT shaderModel = 0;       // 0x66, 0x67, ...
+    int raytracingTier = 0;     // 10 = DXR 1.0, 11 = DXR 1.1 (inline RayQuery)
+    int meshShaderTier = 0;     // 10 = Tier 1
+    int vrsTier = 0;            // 1 = Tier 1, 2 = Tier 2
+    int samplerFeedbackTier = 0;// 90 = Tier 0.9, 100 = Tier 1.0
+    int workGraphsTier = 0;     // 10 = Tier 1.0
     std::string adapter;
 };
 

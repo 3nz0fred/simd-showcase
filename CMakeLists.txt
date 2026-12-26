@@ -144,6 +144,8 @@ simd_shader(galaxy_sim FILES bind.hlsli galaxy_sim.hlsl ENTRIES CSKick:cs CSAcc:
 simd_shader(galaxy_stat FILES bind.hlsli galaxy_stat.hlsl ENTRIES CSStat:cs)
 simd_shader(galaxy_render FILES bind.hlsli galaxy_render.hlsl ENTRIES CSSplat:cs CSResolve:cs)
 simd_shader(galaxy_post FILES bind.hlsli galaxy_post.hlsl ENTRIES CSDown:cs CSBlur:cs CSTone:cs)
+simd_shader(life FILES bind.hlsli life.hlsl ENTRIES CSStep:cs CSEdit:cs CSHeat:cs CSReduce:cs CSDisplay:cs)
+simd_shader(living FILES bind.hlsli living.hlsl ENTRIES CSClearDep:cs CSAgentInit:cs CSAgent:cs CSDiffuse:cs CSSlimeDisp:cs CSRdInit:cs CSRdStep:cs CSRdDisp:cs)
 simd_shader_table(simd_showcase)
 
 target_include_directories(simd_showcase PRIVATE src ${CMAKE_BINARY_DIR}/generated)

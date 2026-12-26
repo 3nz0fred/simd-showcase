@@ -95,6 +95,29 @@ bool Gpu12::Init(ID3D11Device* dev, ID3D11DeviceContext* ctx, std::string* why)
     if (SUCCEEDED(dev_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &o1, sizeof o1))) { caps_.waveOps = o1.WaveOps; caps_.waveLanes = o1.WaveLaneCountMin; }
     D3D12_FEATURE_DATA_D3D12_OPTIONS4 o4 = {};
     if (SUCCEEDED(dev_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, &o4, sizeof o4))) caps_.fp16 = o4.Native16BitShaderOpsSupported;
+    const D3D_FEATURE_LEVEL reqLevels[] = {
+        D3D_FEATURE_LEVEL_12_2, D3D_FEATURE_LEVEL_12_1, D3D_FEATURE_LEVEL_12_0,
+        D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0
+    };
+    D3D12_FEATURE_DATA_FEATURE_LEVELS fl = { (UINT)_countof(reqLevels), reqLevels, D3D_FEATURE_LEVEL_11_0 };
+    if (SUCCEEDED(dev_->CheckFeatureSupport(D3D12_FEATURE_FEATURE_LEVELS, &fl, sizeof fl)))
+        caps_.fl12_2 = fl.MaxSupportedFeatureLevel >= D3D_FEATURE_LEVEL_12_2;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS5 o5 = {};
+    if (SUCCEEDED(dev_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &o5, sizeof o5)))
+        caps_.raytracingTier = (int)o5.RaytracingTier;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS6 o6 = {};
+    if (SUCCEEDED(dev_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS6, &o6, sizeof o6)))
+        caps_.vrsTier = (int)o6.VariableShadingRateTier;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS7 o7 = {};
+    if (SUCCEEDED(dev_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &o7, sizeof o7))) {
+        caps_.meshShaderTier = (int)o7.MeshShaderTier;
+        caps_.samplerFeedbackTier = (int)o7.SamplerFeedbackTier;
+    }
+#if defined(D3D12_WORK_GRAPHS_BACKING_MEMORY_ALIGNMENT_IN_BYTES) || defined(D3D12_WORK_GRAPHS_TIER_1_0)
+    D3D12_FEATURE_DATA_D3D12_OPTIONS21 o21 = {};
+    if (SUCCEEDED(dev_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS21, &o21, sizeof o21)))
+        caps_.workGraphsTier = (int)o21.WorkGraphsTier;
+#endif
 
     // A direct queue: the ocean rasterises, and a direct queue runs compute too.
     D3D12_COMMAND_QUEUE_DESC qd = {};
@@ -131,12 +154,13 @@ bool Gpu12::Init(ID3D11Device* dev, ID3D11DeviceContext* ctx, std::string* why)
     rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; rp[1].Descriptor = { 0, 0 };
     rp[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; rp[2].Descriptor = { 1, 0 };
     for (int gfx = 0; gfx < 2; ++gfx) {
-        const D3D12_STATIC_SAMPLER_DESC samp[2] = {
+        const D3D12_STATIC_SAMPLER_DESC samp[3] = {
             gfx ? Sampler(0, D3D12_FILTER_ANISOTROPIC, D3D12_TEXTURE_ADDRESS_MODE_WRAP, 8)
                 : Sampler(0, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_CLAMP),
-            Sampler(1, D3D12_FILTER_MIN_MAG_MIP_POINT, D3D12_TEXTURE_ADDRESS_MODE_CLAMP) };
+            Sampler(1, D3D12_FILTER_MIN_MAG_MIP_POINT, D3D12_TEXTURE_ADDRESS_MODE_CLAMP),
+            Sampler(2, D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_WRAP) };
         D3D12_ROOT_SIGNATURE_DESC rs = {};
-        rs.NumParameters = 3; rs.pParameters = rp; rs.NumStaticSamplers = 2; rs.pStaticSamplers = samp;
+        rs.NumParameters = 3; rs.pParameters = rp; rs.NumStaticSamplers = gfx ? 2 : 3; rs.pStaticSamplers = samp;
         rs.Flags = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED;
         ComPtr<ID3DBlob> blob, err;
         ComPtr<ID3D12RootSignature>& out = gfx ? rsGraphics_ : rsCompute_;
@@ -954,16 +978,24 @@ static void Note(const char* text)
 void ApiSelector(const Gpu12* gpu12, const Gpu12* active, int* api)
 {
     if (!gpu12) { Note("Direct3D 12 compute is not available here: running on D3D11."); return; }
-    static const char* const names[] = { "D3D11", "D3D12" };
+    const bool ult = gpu12->Caps().fl12_2;
+    static const char* const names12[] = { "D3D11", "D3D12" };
+    static const char* const names12_2[] = { "D3D11", "D3D12.2" };
     int v = gpu12->Lost() ? 0 : *api;
     ImGui::TextUnformatted("Compute API");
-    if (Glass::Segmented("api", &v, names, 2, 0, "D3D11: cs_5_0, compiled at run time. D3D12: the same HLSL built ahead of time for Shader Model 6.6, on its own queue, sharing the finished image with D3D11.") && !gpu12->Lost())
+    if (Glass::Segmented("api", &v, ult ? names12_2 : names12, 2, 0,
+            ult ? "D3D11: cs_5_0, compiled at run time. D3D12.2 compute, SM 6.6: Direct3D 12 Ultimate HLSL built ahead of time, on its own queue, sharing the finished image with D3D11."
+                : "D3D11: cs_5_0, compiled at run time. D3D12: the same HLSL built ahead of time for Shader Model 6.6, on its own queue, sharing the finished image with D3D11.") && !gpu12->Lost())
         *api = v;
     if (gpu12->Lost()) Note("The Direct3D 12 device was lost: running on D3D11 until the app restarts.");
     else if (*api == 1 && !active) Note("Direct3D 12 could not be used for this demo: running on D3D11.");
 }
 
-const char* ApiName(const Gpu12* active) { return active ? "D3D12 SM 6.6" : "D3D11"; }
+const char* ApiName(const Gpu12* active)
+{
+    if (!active) return "D3D11";
+    return active->Caps().fl12_2 ? "D3D12.2 compute, SM 6.6" : "D3D12 SM 6.6";
+}
 
 // ------------------------------------------------------------------------------------------------ self-test
 
@@ -980,8 +1012,17 @@ int Gpu12SelfTest(void (*out)(const char*, ...))
     std::string why;
     std::unique_ptr<Gpu12> g = Gpu12::Create(dev.Get(), ctx.Get(), &why);
     if (!g) { out("  skipped (%s)\n", why.c_str()); return 0; }
-    out("  %s, SM %u.%u, FP16 %s, wave ops %s (%u lanes)\n", g->Caps().adapter.c_str(), g->Caps().shaderModel >> 4, g->Caps().shaderModel & 15,
-        g->Caps().fp16 ? "yes" : "no", g->Caps().waveOps ? "yes" : "no", g->Caps().waveLanes);
+    const Caps12& caps = g->Caps();
+    out("  %s, %sSM %u.%u, FP16 %s, wave ops %s (%u lanes)\n", caps.adapter.c_str(),
+        caps.fl12_2 ? "FL 12.2, " : "",
+        caps.shaderModel >> 4, caps.shaderModel & 15,
+        caps.fp16 ? "yes" : "no", caps.waveOps ? "yes" : "no", caps.waveLanes);
+    out("  DXR %s, Mesh %s, VRS %s, SamplerFeedback %s, WorkGraphs %s\n",
+        caps.raytracingTier >= 12 ? "1.2" : caps.raytracingTier >= 11 ? "1.1" : caps.raytracingTier >= 10 ? "1.0" : "no",
+        caps.meshShaderTier >= 10 ? "Tier 1" : "no",
+        caps.vrsTier >= 2 ? "Tier 2" : caps.vrsTier == 1 ? "Tier 1" : "no",
+        caps.samplerFeedbackTier >= 100 ? "1.0" : caps.samplerFeedbackTier >= 90 ? "0.9" : "no",
+        caps.workGraphsTier >= 10 ? "1.0" : "no");
 
     constexpr UINT W = 64, H = 16, N = W * H;
     const Shaders::Blob cs = Shaders::Dxil("gpu12", "CSTest");
