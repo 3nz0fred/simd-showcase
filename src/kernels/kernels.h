@@ -43,6 +43,7 @@ void kernel_avx512_ex  (const FractalParams&, const FractalVariant&, int, int, i
 void kernel_avx512_fp16_ex(const FractalParams&, const FractalVariant&, int, int, int, int, uint32_t*);
 void kernel_avx10_1_ex (const FractalParams&, const FractalVariant&, int, int, int, int, uint32_t*);
 void kernel_avx10_2_ex (const FractalParams&, const FractalVariant&, int, int, int, int, uint32_t*);
+void kernel_perturb_ex (const FractalParams&, const FractalVariant&, int, int, int, int, uint32_t*);
 
 // Packs a smooth result from the |z|^2 an escaped lane stopped at. Defined in the baseline-ISA
 // translation unit so no kernel needs its own copy of log().
@@ -68,3 +69,4 @@ void kernel_avx512 (const FractalParams&, int, int, int, int, uint16_t*);
 void kernel_avx512_fp16(const FractalParams&, int, int, int, int, uint16_t*);
 void kernel_avx10_1(const FractalParams&, int, int, int, int, uint16_t*);
 void kernel_avx10_2(const FractalParams&, int, int, int, int, uint16_t*);
+void kernel_perturb(const FractalParams&, int, int, int, int, uint16_t*);

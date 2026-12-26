@@ -49,6 +49,9 @@ static const TierInfo kTiers[kTierCount] = {
     { Tier::AVX10_2, "AVX10.2", "2026", "Intel", "8 x FP64",  "FP64",
       "Adds saturating converts, minmax and more. Uses VCVTTPD2QQS for counters.",
       kernel_avx10_2, 2.2e-16, { "AVX10", "AVX10/512" } },
+    { Tier::Perturb, "Perturb 256", "2026", "Intel + AMD", "256-bit ref + FP64", "256-bit",
+      "Perturbation theory with 256-bit reference orbit and Zhuoran rebasing - zooms past FP64's 1e-15 wall.",
+      kernel_perturb, 1e-75, {} },
     // GPU tiers. Graphics-pipeline APIs (D3D9, D3D10) run the kernel in a pixel shader.
     { Tier::D3D9FP32,  "D3D9 PS3",   "2002", "GPU", "pixel shader 3.0", "FP32",
       "Direct3D 9: no compute shaders, so the fractal runs in a ps_3_0 pixel shader on a full-screen quad.",
@@ -159,6 +162,8 @@ const char* TierFormulaReason(Tier t, int formula)
 {
     if ((t == Tier::MMX || t == Tier::AMD3DNow) && formula != kMandelbrot && formula != kJulia)
         return "its hand-written MASM loop only implements z^2 + c (Mandelbrot and Julia)";
+    if (t == Tier::Perturb && formula != kMandelbrot)
+        return "perturbation reference orbit is implemented for Mandelbrot only";
     return nullptr;
 }
 
@@ -189,6 +194,7 @@ KernelExFn TierKernelEx(Tier t)
     case Tier::AVX512FP16: return kernel_avx512_fp16_ex;
     case Tier::AVX10_1:  return kernel_avx10_1_ex;
     case Tier::AVX10_2:  return kernel_avx10_2_ex;
+    case Tier::Perturb:  return kernel_perturb_ex;
     default:             return nullptr;
     }
 }
@@ -228,6 +234,7 @@ bool TierSupported(Tier t, const CpuFeatures& f, const GpuCaps& g)
     case Tier::AVX512FP16: return f.osAvx512 && f.avx512f && f.avx512bw && f.avx512fp16;
     case Tier::AVX10_1:   return f.avx10 && f.avx10Version >= 1 && f.avx10_512;
     case Tier::AVX10_2:   return f.avx10 && f.avx10Version >= 2 && f.avx10_512;
+    case Tier::Perturb:   return true;
     default:              return false;
     }
 }

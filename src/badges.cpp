@@ -372,6 +372,28 @@ void DrawBadge(ImDrawList* dl, Tier t, ImVec2 c, float s, float A, float shine, 
         Lanes(dl, lanesAt, s, 8, c1, Col(30, 30, 40), time, A, 7);
     } break;
 
+    case Tier::Perturb: {
+        const ImU32 accent = Col(48, 228, 216);
+        GradRect(dl, a, b, 10 * s, Col(6, 26, 36), Col(2, 10, 16), A);
+        dl->PushClipRect(a, b, true);
+        const ImVec2 oc(a.x + 48 * s, c.y - 6 * s);
+        for (int k = 1; k <= 4; ++k) {
+            const float r = (10.0f * k + std::fmod(time * 8.0f, 10.0f)) * s;
+            dl->AddCircle(oc, r, WithAlpha(accent, (0.32f - 0.06f * k) * A), 32, 1.3f * s);
+        }
+        dl->PopClipRect();
+        dl->AddRect(a, b, WithAlpha(accent, A), 10 * s, 0, 2.0f * s);
+        ts.size = 64 * s; ts.top = Col(230, 255, 255); ts.bottom = accent;
+        ts.shadow = Col(0, 0, 0, 0.7f); ts.shadowOff = ImVec2(3 * s, 4 * s);
+        FancyText(dl, ImVec2(textC.x - 24 * s, textC.y), "PERTURB", ts, A);
+        const ImVec2 ta(b.x - 98 * s, c.y - 30 * s), tb(b.x - 20 * s, c.y + 4 * s);
+        GradRect(dl, ta, tb, 6 * s, Col(100, 240, 255), Col(20, 170, 180), A);
+        TextStyle t2; t2.depth = 0; t2.bevel = false; t2.font = g_fonts.heavy; t2.size = 24 * s; t2.top = t2.bottom = Col(2, 20, 26);
+        FancyText(dl, ImVec2((ta.x + tb.x) * 0.5f, (ta.y + tb.y) * 0.5f), "256", t2, A);
+        Caption(dl, ImVec2(c.x, capY), "256-BIT REF ORBIT  \xC2\xB7  ZHUORAN REBASE  \xC2\xB7  1e-75", 14 * s, Col(180, 248, 250), A);
+        Lanes(dl, lanesAt, s, 4, accent, Col(8, 36, 44), time, A, 10);
+    } break;
+
     case Tier::SSE3: {
         // Late chrome with a cool cyan cast, and a complex-plane motif
         const ImVec2 mid(b.x, c.y + 4 * s);
@@ -550,6 +572,7 @@ ImU32 TierAccent(Tier t)
     case Tier::AVX512FP16: return IM_COL32(255, 110, 220, 255);
     case Tier::AVX10_1:   return IM_COL32(120, 90, 255, 255);
     case Tier::AVX10_2:   return IM_COL32(255, 196, 40, 255);
+    case Tier::Perturb:   return IM_COL32(48, 228, 216, 255);
     case Tier::D3D9FP32:  return IM_COL32(255, 120, 200, 255);
     case Tier::D3D10FP32: return IM_COL32(255, 170, 60, 255);
     case Tier::OpenGLFP32: case Tier::OpenGLFP64: return IM_COL32(90, 160, 255, 255);

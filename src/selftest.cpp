@@ -22,6 +22,7 @@
 #include "ext_lab.h"
 #include "gpu_backend.h"
 #include "gpu_fractal.h"
+#include "perturb.h"
 #include "shader_cache.h"
 #include "tensor_lab.h"
 #include "startup.h"
@@ -162,8 +163,8 @@ static int TestVariants(const CpuFeatures& cpu, const std::function<bool(const c
                     worstCount = std::max(worstCount, d.countPct);
                     worstValue = std::max(worstValue, d.valuePct);
                 }
-                const double allowed = (t == Tier::MMX || t == Tier::AVX512FP16) ? 50.0 : 1.0;
-                const bool ok = worstCount <= allowed && worstValue <= 1.0;
+                const double allowed = (t == Tier::MMX || t == Tier::AVX512FP16) ? 50.0 : (t == Tier::Perturb ? 0.05 : 1.0);
+                const bool ok = worstCount <= allowed && worstValue <= (t == Tier::Perturb ? 0.05 : 1.0);
                 if (!ok) ++failures;
                 Out("  %s%s %.3f%s", kFormulaTag[f], s ? "~" : "", worstCount, ok ? "" : " FAIL");
                 if (!ok) Out(" (smooth %.2f)", worstValue);
@@ -344,7 +345,7 @@ int RunSelfTest()
             const double pct = 100.0 * diff / n;
             // FP64 tiers should match almost exactly (FMA rounding can flip a
             // few boundary pixels); FP32, FP16, and fixed point are allowed to drift.
-            const double allowed = (t == Tier::MMX) ? 50.0 : ((t == Tier::AVX512FP16) ? 20.0 : ((t == Tier::SSE || t == Tier::AMD3DNow) ? 10.0 : 0.5));
+            const double allowed = (t == Tier::MMX) ? 50.0 : ((t == Tier::AVX512FP16) ? 20.0 : ((t == Tier::SSE || t == Tier::AMD3DNow) ? 10.0 : ((t == Tier::Perturb) ? 0.05 : 0.5)));
             const bool ok = untouched == 0 && pct <= allowed;
             if (!ok) ++failures;
             Out("%-12s  ILPx%d  %8.2f ms   %6.3f%% pixels differ   %s\n", ti.name, u, ms, pct, ok ? "OK" : "FAIL");
@@ -592,6 +593,34 @@ int RunSelfTest()
             const bool mmxOk = mismatches == 0;
             if (!mmxOk) ++failures;
             Out("MMX Q3.12 reference (%dx%d tile): %zu mismatched pixels   %s\n", tw, th, mismatches, mmxOk ? "OK" : "FAIL");
+        }
+
+        // Perturbation deep-zoom check at span = 1e-18 (beyond FP64's 2.2e-16 wall).
+        {
+            const BigReal one = BigReal::FromDouble(1.0);
+            const BigReal eps = BigReal::FromString("1e-40");
+            const bool bigOk = ((one + eps) - one - eps).Abs() < BigReal::FromString("1e-70");
+
+            FractalParams dp{};
+            dp.width = 64; dp.height = 64; dp.scale = 1e-18 / dp.width; dp.maxIter = 8192; dp.unroll = 1;
+            const BigReal dcx = BigReal::FromString("-0.743643887037158704752191506114774");
+            const BigReal dcy = BigReal::FromString("0.131825904205311970493132056385139");
+            dp.cx = dcx.ToDouble();
+            dp.cy = dcy.ToDouble();
+            std::vector<uint16_t> deepOut((size_t)dp.width * dp.height, 0xFFFF);
+            kernel_perturb_big(dp, dcx, dcy, 0, 0, dp.width, dp.height, deepOut.data());
+            uint16_t minIt = 65535, maxIt = 0;
+            std::vector<uint8_t> seen(dp.maxIter + 1, 0);
+            int distinct = 0;
+            for (uint16_t v : deepOut) {
+                if (v < minIt) minIt = v;
+                if (v > maxIt) maxIt = v;
+                if (v <= dp.maxIter && !seen[v]) { seen[v] = 1; ++distinct; }
+            }
+            const bool deepOk = bigOk && distinct >= 20 && maxIt > minIt + 20;
+            if (!deepOk) ++failures;
+            Out("Perturb 256 deep zoom (span=1e-18): %d distinct iters [%u..%u]   %s\n",
+                distinct, minIt, maxIt, deepOk ? "OK" : "FAIL");
         }
     }
 
