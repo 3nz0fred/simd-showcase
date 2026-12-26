@@ -72,6 +72,14 @@ void Tip(const char* text);
 bool TipBegin();
 void TipEnd();
 
+// Accessibility (persisted in the ImGui ini under [Glass][Prefs]).
+// HighContrast raises panel opacity, strengthens borders/hairlines, and boosts text/highlight contrast.
+// ReducedMotion snaps animated transitions immediately without smoothing lag.
+bool HighContrast();
+void SetHighContrast(bool on);
+bool ReducedMotion();
+void SetReducedMotion(bool on);
+
 // Helpers
 ImU32 Mix(ImU32 a, ImU32 b, float t);
 ImU32 Alpha(ImU32 c, float a);

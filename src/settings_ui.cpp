@@ -240,6 +240,21 @@ void App::UiSettingsBody(int tab)
             int s = gpuCard_.dieView ? 1 : 0;
             if (Glass::Segmented("cardStyle", &s, styles, 2, em * 10)) { gpuCard_.dieView = s == 1; dirty = true; }
         }
+        Glass::Section("ACCESSIBILITY");
+        {
+            bool hc = Glass::HighContrast();
+            if (Glass::ToggleRow("High-contrast glass", &hc, true,
+                                 "Raises panel background opacity, strengthens borders and hairlines, and boosts secondary text and active highlights to WCAG AA contrast.")) {
+                Glass::SetHighContrast(hc);
+                dirty = true;
+            }
+            bool rm = Glass::ReducedMotion();
+            if (Glass::ToggleRow("Reduced motion", &rm, true,
+                                 "Snaps toggle, pill, and overlay transitions immediately without animation lag.")) {
+                Glass::SetReducedMotion(rm);
+                dirty = true;
+            }
+        }
         Glass::Section("PANELS");
         if (Glass::ToggleRow("Pin the feature wall", &pinWall_, true, "Feature wall: every CPU instruction-set extension this machine supports, and which ones the current mode uses. Pinning keeps it on screen as a floating card.")) { noWall_ = false; dirty = true; }
         {
@@ -261,9 +276,9 @@ void App::UiSettingsBody(int tab)
             { "1-9, 0", "Pick a mode" }, { "A", "Automatic: fastest enabled mode" }, { "Space", "Auto-zoom on / off" },
             { "Mouse wheel / drag", "Zoom / pan the fractal" }, { "T", "Tile heatmap" }, { "B", "Benchmark" },
             { "L", "Extensions Lab" }, { "Q", "Low-Precision Lab" }, { "V", "Visualizer" }, { "N", "Next visualizer scene" },
-            { "P / Pause", "Pause the picture (panels keep working)" }, { "S", "Settings" }, { "H", "Hide / show the whole UI" },
-            { "Esc", "Close the open sheet" }, { "D", "Demos" }, { "N (demos)", "Next demo" }, { "R (demos)", "Restart the demo" },
-            { "Ctrl+Z / Ctrl+Y", "Wind tunnel undo / redo" } };
+            { "P / Pause", "Pause the picture (panels keep working)" }, { "S", "Settings" }, { "Ctrl+K", "Command palette" },
+            { "H", "Hide / show the whole UI" }, { "Esc", "Close the open sheet" }, { "D", "Demos" },
+            { "N (demos)", "Next demo" }, { "R (demos)", "Restart the demo" }, { "Ctrl+Z / Ctrl+Y", "Wind tunnel undo / redo" } };
         if (ImGui::BeginTable("keys", 2, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg)) {
             ImGui::TableSetupColumn("k", ImGuiTableColumnFlags_WidthFixed, em * 9);
             ImGui::TableSetupColumn("d", ImGuiTableColumnFlags_WidthStretch);
@@ -277,7 +292,7 @@ void App::UiSettingsBody(int tab)
         }
         ImGui::Dummy(ImVec2(0, em * 0.4f));
         if (Glass::Button("Reset settings to defaults", false, ImGui::GetContentRegionAvail().x)) {
-            Glass::tooltipsEnabled = true; gpuCard_.dieView = false;
+            Glass::tooltipsEnabled = true; Glass::SetHighContrast(false); Glass::SetReducedMotion(false); gpuCard_.dieView = false;
             vsync_ = true; fpsCap_ = 0; priority_ = 0; hiResTimer_ = false;
             checkUpdates_ = true; updateChannel_ = 0;
             dirty = true;
