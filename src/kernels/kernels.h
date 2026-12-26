@@ -40,6 +40,7 @@ void kernel_fma4_ex    (const FractalParams&, const FractalVariant&, int, int, i
 void kernel_avx2_ex    (const FractalParams&, const FractalVariant&, int, int, int, int, uint32_t*);
 void kernel_avx512vl_ex(const FractalParams&, const FractalVariant&, int, int, int, int, uint32_t*);
 void kernel_avx512_ex  (const FractalParams&, const FractalVariant&, int, int, int, int, uint32_t*);
+void kernel_avx512_fp16_ex(const FractalParams&, const FractalVariant&, int, int, int, int, uint32_t*);
 void kernel_avx10_1_ex (const FractalParams&, const FractalVariant&, int, int, int, int, uint32_t*);
 void kernel_avx10_2_ex (const FractalParams&, const FractalVariant&, int, int, int, int, uint32_t*);
 
@@ -64,5 +65,6 @@ void kernel_fma4   (const FractalParams&, int, int, int, int, uint16_t*);
 void kernel_avx2   (const FractalParams&, int, int, int, int, uint16_t*);
 void kernel_avx512vl(const FractalParams&, int, int, int, int, uint16_t*);
 void kernel_avx512 (const FractalParams&, int, int, int, int, uint16_t*);
+void kernel_avx512_fp16(const FractalParams&, int, int, int, int, uint16_t*);
 void kernel_avx10_1(const FractalParams&, int, int, int, int, uint16_t*);
 void kernel_avx10_2(const FractalParams&, int, int, int, int, uint16_t*);

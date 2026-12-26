@@ -44,6 +44,7 @@ set(KERNEL_SOURCES
   src/kernels/k_avx2.cpp
   src/kernels/k_avx512vl.cpp
   src/kernels/k_avx512.cpp
+  src/kernels/k_avx512_fp16.cpp
   src/kernels/k_avx10_1.cpp
   src/kernels/k_avx10_2.cpp
 )
@@ -137,6 +138,7 @@ set_source_files_properties(src/kernels/k_fma4.cpp    PROPERTIES COMPILE_OPTIONS
 set_source_files_properties(src/kernels/k_avx2.cpp    PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
 set_source_files_properties(src/kernels/k_avx512vl.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
 set_source_files_properties(src/kernels/k_avx512.cpp  PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+set_source_files_properties(src/kernels/k_avx512_fp16.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
 set_source_files_properties(src/kernels/k_avx10_1.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX10.1")
 set_source_files_properties(src/kernels/k_avx10_2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX10.2")
 

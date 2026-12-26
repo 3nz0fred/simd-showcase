@@ -140,10 +140,10 @@ static int TestVariants(const CpuFeatures& cpu, const std::function<bool(const c
         KernelExFn fn = TierKernelEx(t);
         if (!fn) continue;
         const bool standIn = t == Tier::AMD3DNow;
-        if (!standIn && !TierSupported(t, cpu, GpuCaps{})) { Out("%-11s  skipped (not supported on this CPU: compiled, not run)\n", ti.name); continue; }
+        if (!standIn && !TierSupported(t, cpu, GpuCaps{})) { Out("%-12s  skipped (not supported on this CPU: compiled, not run)\n", ti.name); continue; }
         if (standIn) fn = kernel_3dnow_logic_check_ex;
-        const bool fp32 = t == Tier::SSE || standIn;
-        Out("%-11s", standIn ? "3DNow!(SSE)" : ti.name);
+        const bool fp32 = t == Tier::SSE || standIn || t == Tier::AVX512FP16;
+        Out("%-12s", standIn ? "3DNow!(SSE)" : ti.name);
         for (int f = 0; f < kFormulaCount; ++f) {
             if (TierFormulaReason(t, f)) continue;
             for (int s = 0; s < 2; ++s) {
@@ -158,7 +158,7 @@ static int TestVariants(const CpuFeatures& cpu, const std::function<bool(const c
                     worstCount = std::max(worstCount, d.countPct);
                     worstValue = std::max(worstValue, d.valuePct);
                 }
-                const double allowed = t == Tier::MMX ? 50.0 : 1.0;
+                const double allowed = (t == Tier::MMX || t == Tier::AVX512FP16) ? 50.0 : 1.0;
                 const bool ok = worstCount <= allowed && worstValue <= 1.0;
                 if (!ok) ++failures;
                 Out("  %s%s %.3f%s", kFormulaTag[f], s ? "~" : "", worstCount, ok ? "" : " FAIL");
@@ -322,7 +322,7 @@ int RunSelfTest()
         const Tier t = (Tier)i;
         const TierInfo& ti = GetTier(t);
         if (!ti.kernel) continue;
-        if (!TierSupported(t, cpu, GpuCaps{})) { Out("%-11s  skipped (not supported)\n", ti.name); continue; }
+        if (!TierSupported(t, cpu, GpuCaps{})) { Out("%-12s  skipped (not supported)\n", ti.name); continue; }
         for (int u : { 1, 2, 4 }) {
             p.unroll = u;
             std::fill(out.begin(), out.end(), (uint16_t)0xFFFF);
@@ -339,11 +339,11 @@ int RunSelfTest()
             }
             const double pct = 100.0 * diff / n;
             // FP64 tiers should match almost exactly (FMA rounding can flip a
-            // few boundary pixels); FP32 and fixed point are allowed to drift.
-            const double allowed = (t == Tier::MMX) ? 50.0 : ((t == Tier::SSE || t == Tier::AMD3DNow) ? 10.0 : 0.5);
+            // few boundary pixels); FP32, FP16, and fixed point are allowed to drift.
+            const double allowed = (t == Tier::MMX) ? 50.0 : ((t == Tier::AVX512FP16) ? 20.0 : ((t == Tier::SSE || t == Tier::AMD3DNow) ? 10.0 : 0.5));
             const bool ok = untouched == 0 && pct <= allowed;
             if (!ok) ++failures;
-            Out("%-11s  ILPx%d  %8.2f ms   %6.3f%% pixels differ   %s\n", ti.name, u, ms, pct, ok ? "OK" : "FAIL");
+            Out("%-12s  ILPx%d  %8.2f ms   %6.3f%% pixels differ   %s\n", ti.name, u, ms, pct, ok ? "OK" : "FAIL");
         }
     }
 

@@ -321,7 +321,8 @@ void App::ApplyArgs(const wchar_t* cmd)
             { L"D3D12-64", Tier::D3D12FP64 }, { L"CUDA", Tier::CudaFP32 }, { L"CUDA-64", Tier::CudaFP64 },
             { L"CUDA-FP16", Tier::CudaFP16 }, { L"CUDA-BF16", Tier::CudaBF16 }, { L"CUDA-FP8", Tier::CudaFP8 },
             { L"CUDA-FP6", Tier::CudaFP6 }, { L"CUDA-FP4", Tier::CudaFP4 },
-            { L"AVX512VL", Tier::AVX512VL }, { L"D3D9", Tier::D3D9FP32 }, { L"D3D10", Tier::D3D10FP32 },
+            { L"AVX512VL", Tier::AVX512VL }, { L"AVX512FP16", Tier::AVX512FP16 }, { L"AVX512-FP16", Tier::AVX512FP16 },
+            { L"D3D9", Tier::D3D9FP32 }, { L"D3D10", Tier::D3D10FP32 },
             { L"OPENGL", Tier::OpenGLFP32 }, { L"OPENGL-64", Tier::OpenGLFP64 }, { L"OPENCL", Tier::OpenCLFP32 }, { L"OPENCL-64", Tier::OpenCLFP64 },
             { L"VULKAN", Tier::VulkanFP32 }, { L"VULKAN-64", Tier::VulkanFP64 }, { L"HIP", Tier::HipFP32 }, { L"HIP-64", Tier::HipFP64 } };
         for (auto& a : aliases) if (v == a.alias) { manualTier_ = a.t; autoTier_ = false; }

@@ -40,6 +40,9 @@ static const TierInfo kTiers[kTierCount] = {
     { Tier::AVX512,  "AVX-512", "2016", "Intel + AMD", "8 x FP64",  "FP64",
       "512-bit ZMM, 32 registers, opmask registers for per-lane escape.",
       kernel_avx512, 2.2e-16, { "512F", "512DQ", "512BW", "512VL" } },
+    { Tier::AVX512FP16, "AVX-512 FP16", "2023", "Intel", "32 x FP16", "FP16",
+      "Native half-precision maths in 512-bit ZMM (Sapphire Rapids+). 32 pixels per register, 10-bit mantissa.",
+      kernel_avx512_fp16, 9.8e-4, { "512F", "512BW", "FP16" } },
     { Tier::AVX10_1, "AVX10.1", "2024", "Intel", "8 x FP64",  "FP64",
       "Converged AVX-512 with version-based CPUID enumeration.",
       kernel_avx10_1, 2.2e-16, { "AVX10", "AVX10/512" } },
@@ -163,6 +166,7 @@ const char* TierSmoothReason(Tier t)
 {
     if (t == Tier::MMX) return "Q3.12 fixed point cannot hold the large bailout smooth colouring needs";
     if (t == Tier::AMD3DNow) return "its MASM loop returns iteration counts only";
+    if (t == Tier::AVX512FP16) return "FP16 returns counts only: the bailout of 256 / log2 precision does not fit half precision";
     if (TierGpuPrecision(t) >= 2 && IsGpuTier(t)) return "the low-precision kernels return counts only: the bailout of 256 does not fit these formats";
     return nullptr;
 }
@@ -182,6 +186,7 @@ KernelExFn TierKernelEx(Tier t)
     case Tier::AVX2:     return kernel_avx2_ex;
     case Tier::AVX512VL: return kernel_avx512vl_ex;
     case Tier::AVX512:   return kernel_avx512_ex;
+    case Tier::AVX512FP16: return kernel_avx512_fp16_ex;
     case Tier::AVX10_1:  return kernel_avx10_1_ex;
     case Tier::AVX10_2:  return kernel_avx10_2_ex;
     default:             return nullptr;
@@ -220,6 +225,7 @@ bool TierSupported(Tier t, const CpuFeatures& f, const GpuCaps& g)
     case Tier::AVX2:      return f.avx2 && f.fma && f.bmi1 && f.bmi2;
     case Tier::AVX512VL:
     case Tier::AVX512:    return f.avx512f && f.avx512cd && f.avx512dq && f.avx512bw && f.avx512vl;
+    case Tier::AVX512FP16: return f.osAvx512 && f.avx512f && f.avx512bw && f.avx512fp16;
     case Tier::AVX10_1:   return f.avx10 && f.avx10Version >= 1 && f.avx10_512;
     case Tier::AVX10_2:   return f.avx10 && f.avx10Version >= 2 && f.avx10_512;
     default:              return false;

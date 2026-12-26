@@ -292,8 +292,10 @@ void DrawBadge(ImDrawList* dl, Tier t, ImVec2 c, float s, float A, float shine, 
     } break;
 
     case Tier::AVX512:
-    case Tier::AVX512VL: {
+    case Tier::AVX512VL:
+    case Tier::AVX512FP16: {
         const bool vl = t == Tier::AVX512VL;
+        const bool fp16 = t == Tier::AVX512FP16;
         GradRect(dl, a, b, 12 * s, vl ? Col(8, 16, 28) : Col(12, 10, 24), vl ? Col(12, 30, 52) : Col(30, 14, 52), A);
         dl->PushClipRect(a, b, true);                    // faint hex lattice
         const float hr = 14 * s;
@@ -322,6 +324,15 @@ void DrawBadge(ImDrawList* dl, Tier t, ImVec2 c, float s, float A, float shine, 
             FancyText(dl, ImVec2((ta.x + tb.x) * 0.5f, (ta.y + tb.y) * 0.5f), "/256", t2, A);
             Caption(dl, ImVec2(c.x, capY), "AVX-512VL  \xC2\xB7  OPMASKS ON YMM  \xC2\xB7  NO ZMM DOWNCLOCK", 14 * s, Col(200, 220, 255), A);
             Lanes(dl, lanesAt, s, 4, Hsv(time * 0.15f + 0.6f, 0.6f, 1, 1), Col(30, 40, 60), time, A, 7);
+        } else if (fp16) {
+            ts.size = 58 * s;
+            FancyText(dl, ImVec2(textC.x - 42 * s, textC.y), "AVX-512", ts, A);
+            const ImVec2 ta(b.x - 108 * s, c.y - 30 * s), tb(b.x - 22 * s, c.y + 4 * s);
+            dl->AddRectFilled(ta, tb, Hsv(time * 0.15f + 0.5f, 0.6f, 1, A), 6 * s);
+            TextStyle t2; t2.depth = 0; t2.bevel = false; t2.font = g_fonts.heavy; t2.size = 24 * s; t2.top = t2.bottom = Col(10, 10, 30);
+            FancyText(dl, ImVec2((ta.x + tb.x) * 0.5f, (ta.y + tb.y) * 0.5f), "FP16", t2, A);
+            Caption(dl, ImVec2(c.x, capY), "512-BIT ZMM  \xC2\xB7  32 x FP16 LANES  \xC2\xB7  2023", 14 * s, Col(230, 210, 255), A);
+            Lanes(dl, lanesAt, s, 16, Hsv(time * 0.15f + 0.6f, 0.6f, 1, 1), Col(40, 30, 60), time, A, 3);
         } else {
             FancyText(dl, textC, "AVX-512", ts, A);
             Caption(dl, ImVec2(c.x, capY), "512-BIT ZMM  \xC2\xB7  32 REGISTERS  \xC2\xB7  OPMASKS  \xC2\xB7  2016", 14 * s, Col(220, 200, 255), A);
@@ -536,6 +547,7 @@ ImU32 TierAccent(Tier t)
     case Tier::AVX2:      return IM_COL32(255, 138, 31, 255);
     case Tier::AVX512VL:  return IM_COL32(120, 170, 255, 255);
     case Tier::AVX512:    return IM_COL32(236, 72, 200, 255);
+    case Tier::AVX512FP16: return IM_COL32(255, 110, 220, 255);
     case Tier::AVX10_1:   return IM_COL32(120, 90, 255, 255);
     case Tier::AVX10_2:   return IM_COL32(255, 196, 40, 255);
     case Tier::D3D9FP32:  return IM_COL32(255, 120, 200, 255);
