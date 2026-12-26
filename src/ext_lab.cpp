@@ -19,6 +19,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <utility>
 
 namespace {
 
@@ -810,6 +811,501 @@ LabResult TestAvxVnni()
     return Result(ref() == ext(), TimeMs(ref), TimeMs(ext), "256K-element uint8 x int8 dot product (VPDPBUSD ymm, VEX)");
 }
 
+// ---------------------------------------------------------------------------
+// AVX-VNNI-INT8: signed x signed int8 dot product (VPDPBSSD)
+// ---------------------------------------------------------------------------
+int64_t DotS8S8Ref(const int8_t* a, const int8_t* b, size_t n)
+{
+    int64_t s = 0;
+#pragma loop(no_vector)
+    for (size_t i = 0; i < n; ++i) s += (int)a[i] * (int)b[i];
+    return s;
+}
+
+LabResult TestAvxVnniInt8()
+{
+    const size_t n = 1 << 18;
+    const auto araw = RandomBytes(n, 34), braw = RandomBytes(n, 35);
+    const int8_t* a = (const int8_t*)araw.data();
+    const int8_t* b = (const int8_t*)braw.data();
+    auto ref = [&] { return (uint64_t)DotS8S8Ref(a, b, n); };
+    auto ext = [&] {
+        __m256i acc = _mm256_setzero_si256();
+        for (size_t i = 0; i < n; i += 32)
+            acc = _mm256_dpbssd_epi32(acc, _mm256_loadu_si256((const __m256i*)&a[i]), _mm256_loadu_si256((const __m256i*)&b[i]));
+        alignas(32) int32_t v[8];
+        _mm256_store_si256((__m256i*)v, acc);
+        int64_t s = 0;
+        for (int k = 0; k < 8; ++k) s += v[k];
+        _mm256_zeroupper();
+        return (uint64_t)s;
+    };
+    return Result(ref() == ext(), TimeMs(ref), TimeMs(ext), "256K-element int8 x int8 dot product (VPDPBSSD ymm, VEX)");
+}
+
+// ---------------------------------------------------------------------------
+// AVX-VNNI-INT16: signed x unsigned int16 dot product (VPDPWSUD)
+// ---------------------------------------------------------------------------
+int64_t DotS16U16Ref(const int16_t* a, const uint16_t* b, size_t n)
+{
+    int64_t s = 0;
+#pragma loop(no_vector)
+    for (size_t i = 0; i < n; ++i) s += (int64_t)a[i] * (int64_t)b[i];
+    return s;
+}
+
+LabResult TestAvxVnniInt16()
+{
+    // Edge-case verification across full signed/unsigned 16-bit range (including bit 15).
+    alignas(32) int16_t ea[16];
+    alignas(32) uint16_t eb[16];
+    for (int i = 0; i < 16; ++i) {
+        ea[i] = (i & 1) ? (int16_t)(-32768 + i * 111) : (int16_t)(32767 - i * 111);
+        eb[i] = (uint16_t)(32768u + i * 2048u + 17u);
+    }
+    const __m256i edgeAcc = _mm256_dpwsud_epi32(_mm256_setzero_si256(), _mm256_load_si256((const __m256i*)ea),
+                                                 _mm256_load_si256((const __m256i*)eb));
+    alignas(32) int32_t ev[8];
+    _mm256_store_si256((__m256i*)ev, edgeAcc);
+    int64_t edgeSum = 0;
+    for (int k = 0; k < 8; ++k) edgeSum += ev[k];
+    const bool edgeOk = edgeSum == DotS16U16Ref(ea, eb, 16);
+
+    // Timed pass: keep per-1024-element chunk within int32 range while exercising unsigned bit 15.
+    const size_t n = 1 << 17;
+    std::vector<int16_t> a(n);
+    std::vector<uint16_t> b(n);
+    Rng rng(36);
+    for (size_t i = 0; i < n; ++i) {
+        const uint64_t q = rng.next();
+        a[i] = (int16_t)((int)(q & 0x1FFu) - 256);
+        b[i] = (uint16_t)(0x8000u | ((q >> 16) & 0xFFu));
+    }
+    auto ref = [&] { return (uint64_t)DotS16U16Ref(a.data(), b.data(), n); };
+    auto ext = [&] {
+        int64_t total = 0;
+        for (size_t base = 0; base < n; base += 1024) {
+            __m256i acc = _mm256_setzero_si256();
+            for (size_t i = base; i < base + 1024; i += 16)
+                acc = _mm256_dpwsud_epi32(acc, _mm256_loadu_si256((const __m256i*)&a[i]),
+                                            _mm256_loadu_si256((const __m256i*)&b[i]));
+            alignas(32) int32_t v[8];
+            _mm256_store_si256((__m256i*)v, acc);
+            for (int k = 0; k < 8; ++k) total += v[k];
+        }
+        _mm256_zeroupper();
+        return (uint64_t)total;
+    };
+    return Result(edgeOk && ref() == ext(), TimeMs(ref), TimeMs(ext),
+                  "128K-element int16 x uint16 dot product (VPDPWSUD ymm, VEX)");
+}
+
+// ---------------------------------------------------------------------------
+// SHA-512: VSHA512RNDS2 / VSHA512MSG1 / VSHA512MSG2
+// ---------------------------------------------------------------------------
+constexpr uint64_t kSha512H[8] = {
+    0x6a09e667f3bcc908ull, 0xbb67ae8584caa73bull, 0x3c6ef372fe94f82bull, 0xa54ff53a5f1d36f1ull,
+    0x510e527fade682d1ull, 0x9b05688c2b3e6c1full, 0x1f83d9abfb41bd6bull, 0x5be0cd19137e2179ull,
+};
+
+constexpr uint64_t kSha512K[80] = {
+    0x428a2f98d728ae22ull, 0x7137449123ef65cdull, 0xb5c0fbcfec4d3b2full, 0xe9b5dba58189dbbcull,
+    0x3956c25bf348b538ull, 0x59f111f1b605d019ull, 0x923f82a4af194f9bull, 0xab1c5ed5da6d8118ull,
+    0xd807aa98a3030242ull, 0x12835b0145706fbeull, 0x243185be4ee4b28cull, 0x550c7dc3d5ffb4e2ull,
+    0x72be5d74f27b896full, 0x80deb1fe3b1696b1ull, 0x9bdc06a725c71235ull, 0xc19bf174cf692694ull,
+    0xe49b69c19ef14ad2ull, 0xefbe4786384f25e3ull, 0x0fc19dc68b8cd5b5ull, 0x240ca1cc77ac9c65ull,
+    0x2de92c6f592b0275ull, 0x4a7484aa6ea6e483ull, 0x5cb0a9dcbd41fbd4ull, 0x76f988da831153b5ull,
+    0x983e5152ee66dfabull, 0xa831c66d2db43210ull, 0xb00327c898fb213full, 0xbf597fc7beef0ee4ull,
+    0xc6e00bf33da88fc2ull, 0xd5a79147930aa725ull, 0x06ca6351e003826full, 0x142929670a0e6e70ull,
+    0x27b70a8546d22ffcull, 0x2e1b21385c26c926ull, 0x4d2c6dfc5ac42aedull, 0x53380d139d95b3dfull,
+    0x650a73548baf63deull, 0x766a0abb3c77b2a8ull, 0x81c2c92e47edaee6ull, 0x92722c851482353bull,
+    0xa2bfe8a14cf10364ull, 0xa81a664bbc423001ull, 0xc24b8b70d0f89791ull, 0xc76c51a30654be30ull,
+    0xd192e819d6ef5218ull, 0xd69906245565a910ull, 0xf40e35855771202aull, 0x106aa07032bbd1b8ull,
+    0x19a4c116b8d2d0c8ull, 0x1e376c085141ab53ull, 0x2748774cdf8eeb99ull, 0x34b0bcb5e19b48a8ull,
+    0x391c0cb3c5c95a63ull, 0x4ed8aa4ae3418acbull, 0x5b9cca4f7763e373ull, 0x682e6ff3d6b2b8a3ull,
+    0x748f82ee5defb2fcull, 0x78a5636f43172f60ull, 0x84c87814a1f0ab72ull, 0x8cc702081a6439ecull,
+    0x90befffa23631e28ull, 0xa4506cebde82bde9ull, 0xbef9a3f7b2c67915ull, 0xc67178f2e372532bull,
+    0xca273eceea26619cull, 0xd186b8c721c0c207ull, 0xeada7dd6cde0eb1eull, 0xf57d4f7fee6ed178ull,
+    0x06f067aa72176fbaull, 0x0a637dc5a2c898a6ull, 0x113f9804bef90daeull, 0x1b710b35131c471bull,
+    0x28db77f523047d84ull, 0x32caab7b40c72493ull, 0x3c9ebe0a15c9bebcull, 0x431d67c49c100d4cull,
+    0x4cc5d4becb3e42b6ull, 0x597f299cfc657e2aull, 0x5fcb6fab3ad6faecull, 0x6c44198c4a475817ull,
+};
+
+void Sha512BlocksRef(uint64_t st[8], const uint8_t* p, size_t blocks)
+{
+    for (size_t b = 0; b < blocks; ++b, p += 128) {
+        uint64_t w[80];
+        for (int i = 0; i < 16; ++i) {
+            w[i] = ((uint64_t)p[8 * i] << 56) | ((uint64_t)p[8 * i + 1] << 48) |
+                   ((uint64_t)p[8 * i + 2] << 40) | ((uint64_t)p[8 * i + 3] << 32) |
+                   ((uint64_t)p[8 * i + 4] << 24) | ((uint64_t)p[8 * i + 5] << 16) |
+                   ((uint64_t)p[8 * i + 6] << 8) | (uint64_t)p[8 * i + 7];
+        }
+#pragma loop(no_vector)
+        for (int i = 16; i < 80; ++i) {
+            const uint64_t s0 = std::rotr(w[i - 15], 1) ^ std::rotr(w[i - 15], 8) ^ (w[i - 15] >> 7);
+            const uint64_t s1 = std::rotr(w[i - 2], 19) ^ std::rotr(w[i - 2], 61) ^ (w[i - 2] >> 6);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint64_t a = st[0], bb = st[1], c = st[2], d = st[3], e = st[4], f = st[5], g = st[6], h = st[7];
+#pragma loop(no_vector)
+        for (int i = 0; i < 80; ++i) {
+            const uint64_t S1 = std::rotr(e, 14) ^ std::rotr(e, 18) ^ std::rotr(e, 41);
+            const uint64_t ch = (e & f) ^ (~e & g);
+            const uint64_t t1 = h + S1 + ch + kSha512K[i] + w[i];
+            const uint64_t S0 = std::rotr(a, 28) ^ std::rotr(a, 34) ^ std::rotr(a, 39);
+            const uint64_t maj = (a & bb) ^ (a & c) ^ (bb & c);
+            const uint64_t t2 = S0 + maj;
+            h = g; g = f; f = e; e = d + t1; d = c; c = bb; bb = a; a = t1 + t2;
+        }
+        st[0] += a; st[1] += bb; st[2] += c; st[3] += d; st[4] += e; st[5] += f; st[6] += g; st[7] += h;
+    }
+}
+
+void Sha512BlocksNi(uint64_t st[8], const uint8_t* p, size_t blocks)
+{
+    const __m256i SWAP64 = _mm256_set_epi64x(0x08090a0b0c0d0e0full, 0x0001020304050607ull,
+                                             0x08090a0b0c0d0e0full, 0x0001020304050607ull);
+    __m256i abef = _mm256_set_epi64x((long long)st[0], (long long)st[1], (long long)st[4], (long long)st[5]);
+    __m256i cdgh = _mm256_set_epi64x((long long)st[2], (long long)st[3], (long long)st[6], (long long)st[7]);
+
+    for (size_t b = 0; b < blocks; ++b, p += 128) {
+        const __m256i abefSave = abef, cdghSave = cdgh;
+        __m256i w[4];
+        for (int k = 0; k < 4; ++k)
+            w[k] = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(p + 32 * k)), SWAP64);
+
+        for (int g = 0; g < 20; ++g) {
+            const __m256i wk = _mm256_add_epi64(w[g & 3], _mm256_loadu_si256((const __m256i*)&kSha512K[4 * g]));
+            cdgh = _mm256_sha512rnds2_epi64(cdgh, abef, _mm256_castsi256_si128(wk));
+            abef = _mm256_sha512rnds2_epi64(abef, cdgh, _mm256_extracti128_si256(wk, 1));
+            if (g < 16) {
+                const __m256i m1 = _mm256_sha512msg1_epi64(w[g & 3], _mm256_castsi256_si128(w[(g + 1) & 3]));
+                const __m256i w23 = _mm256_permute2x128_si256(w[(g + 2) & 3], w[(g + 3) & 3], 0x21);
+                const __m256i w9_12 = _mm256_alignr_epi8(w23, w[(g + 2) & 3], 8);
+                w[g & 3] = _mm256_sha512msg2_epi64(_mm256_add_epi64(m1, w9_12), w[(g + 3) & 3]);
+            }
+        }
+        abef = _mm256_add_epi64(abef, abefSave);
+        cdgh = _mm256_add_epi64(cdgh, cdghSave);
+    }
+
+    alignas(32) uint64_t r0[4], r1[4];
+    _mm256_store_si256((__m256i*)r0, abef);
+    _mm256_store_si256((__m256i*)r1, cdgh);
+    st[0] = r0[3]; st[1] = r0[2]; st[2] = r1[3]; st[3] = r1[2];
+    st[4] = r0[1]; st[5] = r0[0]; st[6] = r1[1]; st[7] = r1[0];
+    _mm256_zeroupper();
+}
+
+template <class Blocks>
+void Sha512(const uint8_t* msg, size_t len, uint64_t out[8], Blocks blocksFn)
+{
+    std::memcpy(out, kSha512H, 64);
+    const size_t full = len / 128;
+    blocksFn(out, msg, full);
+    uint8_t tail[256] = {};
+    const size_t rem = len - full * 128;
+    std::memcpy(tail, msg + full * 128, rem);
+    tail[rem] = 0x80;
+    const size_t tailLen = rem + 17 <= 128 ? 128 : 256;
+    const uint64_t bits = (uint64_t)len * 8;
+    for (int i = 0; i < 8; ++i) tail[tailLen - 1 - i] = (uint8_t)(bits >> (8 * i));
+    blocksFn(out, tail, tailLen / 128);
+}
+
+LabResult TestSha512()
+{
+    static const uint64_t abc[8] = {
+        0xddaf35a193617abaull, 0xcc417349ae204131ull, 0x12e6fa4e89a97ea2ull, 0x0a9eeee64b55d39aull,
+        0x2192992a274fc1a8ull, 0x36ba3c23a3feebbdull, 0x454d4423643ce80eull, 0x2a9ac94fa54ca49full,
+    };
+    uint64_t h1[8], h2[8];
+    Sha512((const uint8_t*)"abc", 3, h1, Sha512BlocksRef);
+    Sha512((const uint8_t*)"abc", 3, h2, Sha512BlocksNi);
+    const bool vecOk = std::memcmp(h1, abc, 64) == 0 && std::memcmp(h2, abc, 64) == 0;
+    const auto buf = RandomBytes((1 << 18) + 29, 37);
+    Sha512(buf.data(), buf.size(), h1, Sha512BlocksRef);
+    Sha512(buf.data(), buf.size(), h2, Sha512BlocksNi);
+    const bool bufOk = std::memcmp(h1, h2, 64) == 0;
+    auto ref = [&] { uint64_t h[8]; Sha512(buf.data(), buf.size(), h, Sha512BlocksRef); return h[0]; };
+    auto ext = [&] { uint64_t h[8]; Sha512(buf.data(), buf.size(), h, Sha512BlocksNi); return h[0]; };
+    return Result(vecOk && bufOk, TimeMs(ref), TimeMs(ext),
+                  std::string("SHA-512 of 256 KB; \"abc\" test vector ") + (vecOk ? "OK" : "FAILED"));
+}
+
+// ---------------------------------------------------------------------------
+// SM3: VSM3MSG1 / VSM3MSG2 / VSM3RNDS2
+// ---------------------------------------------------------------------------
+constexpr uint32_t kSm3Iv[8] = {
+    0x7380166fu, 0x4914b2b9u, 0x172442d7u, 0xda8a0600u,
+    0xa96f30bcu, 0x163138aau, 0xe38dee4du, 0xb0fb0e4eu,
+};
+
+void Sm3BlocksRef(uint32_t st[8], const uint8_t* p, size_t blocks)
+{
+    auto p0 = [](uint32_t x) { return x ^ std::rotl(x, 9) ^ std::rotl(x, 17); };
+    auto p1 = [](uint32_t x) { return x ^ std::rotl(x, 15) ^ std::rotl(x, 23); };
+    for (size_t b = 0; b < blocks; ++b, p += 64) {
+        uint32_t w[68];
+        for (int i = 0; i < 16; ++i)
+            w[i] = ((uint32_t)p[4 * i] << 24) | ((uint32_t)p[4 * i + 1] << 16) | ((uint32_t)p[4 * i + 2] << 8) | p[4 * i + 3];
+#pragma loop(no_vector)
+        for (int j = 16; j < 68; ++j)
+            w[j] = p1(w[j - 16] ^ w[j - 9] ^ std::rotl(w[j - 3], 15)) ^ std::rotl(w[j - 13], 7) ^ w[j - 6];
+
+        uint32_t a = st[0], bb = st[1], c = st[2], d = st[3], e = st[4], f = st[5], g = st[6], h = st[7];
+#pragma loop(no_vector)
+        for (int j = 0; j < 64; ++j) {
+            const uint32_t tj = j < 16 ? 0x79cc4519u : 0x7a879d8au;
+            const uint32_t a12 = std::rotl(a, 12);
+            const uint32_t ss1 = std::rotl(a12 + e + std::rotl(tj, j), 7);
+            const uint32_t ss2 = ss1 ^ a12;
+            const uint32_t ff = j < 16 ? (a ^ bb ^ c) : ((a & bb) | (a & c) | (bb & c));
+            const uint32_t gg = j < 16 ? (e ^ f ^ g) : ((e & f) | (~e & g));
+            const uint32_t tt1 = ff + d + ss2 + (w[j] ^ w[j + 4]);
+            const uint32_t tt2 = gg + h + ss1 + w[j];
+            d = c; c = std::rotl(bb, 9); bb = a; a = tt1;
+            h = g; g = std::rotl(f, 19); f = e; e = p0(tt2);
+        }
+        st[0] ^= a; st[1] ^= bb; st[2] ^= c; st[3] ^= d;
+        st[4] ^= e; st[5] ^= f; st[6] ^= g; st[7] ^= h;
+    }
+}
+
+void Sm3BlocksNi(uint32_t st[8], const uint8_t* p, size_t blocks)
+{
+    const __m128i BSWAP32 = _mm_set_epi8(12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3);
+    auto rotlVec = [](__m128i v, int loRot, int hiRot) {
+        const __m128i lo = _mm_or_si128(_mm_slli_epi32(v, loRot), _mm_srli_epi32(v, 32 - loRot));
+        const __m128i hi = _mm_or_si128(_mm_slli_epi32(v, hiRot), _mm_srli_epi32(v, 32 - hiRot));
+        return _mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(lo), _mm_castsi128_ps(hi), 0xE4));
+    };
+
+    __m128i abef = _mm_set_epi32((int)st[0], (int)st[1], (int)st[4], (int)st[5]);
+    __m128i cdgh = _mm_set_epi32((int)st[2], (int)st[3], (int)st[6], (int)st[7]);
+
+    for (size_t b = 0; b < blocks; ++b, p += 64) {
+        const __m128i abefSave = abef, cdghSave = cdgh;
+        __m128i w[17];
+        for (int k = 0; k < 4; ++k)
+            w[k] = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(p + 16 * k)), BSWAP32);
+        for (int k = 4; k < 17; ++k) {
+            const __m128i w7_10 = _mm_alignr_epi8(w[k - 2], w[k - 3], 12);
+            const __m128i w13_15 = _mm_srli_si128(w[k - 1], 4);
+            const __m128i w3_6 = _mm_alignr_epi8(w[k - 3], w[k - 4], 12);
+            const __m128i w10_13 = _mm_alignr_epi8(w[k - 1], w[k - 2], 8);
+            w[k] = _mm_sm3msg2_epi32(_mm_sm3msg1_epi32(w7_10, w13_15, w[k - 4]), w3_6, w10_13);
+        }
+
+        // VSM3RNDS2 rotates cdgh on entry by (9, 9, 19, 19), so pre-rotate right for round 0.
+        cdgh = rotlVec(cdgh, 13, 23);
+        auto step4 = [&]<int G>() {
+            cdgh = _mm_sm3rnds2_epi32(cdgh, abef, _mm_unpacklo_epi64(w[G], w[G + 1]), G * 4);
+            abef = _mm_sm3rnds2_epi32(abef, cdgh, _mm_unpackhi_epi64(w[G], w[G + 1]), G * 4 + 2);
+        };
+        [&]<size_t... Gs>(std::index_sequence<Gs...>) {
+            (step4.template operator()<(int)Gs>(), ...);
+        }(std::make_index_sequence<16>{});
+
+        cdgh = _mm_xor_si128(rotlVec(cdgh, 19, 9), cdghSave);
+        abef = _mm_xor_si128(abef, abefSave);
+    }
+
+    alignas(16) uint32_t r0[4], r1[4];
+    _mm_store_si128((__m128i*)r0, abef);
+    _mm_store_si128((__m128i*)r1, cdgh);
+    st[0] = r0[3]; st[1] = r0[2]; st[2] = r1[3]; st[3] = r1[2];
+    st[4] = r0[1]; st[5] = r0[0]; st[6] = r1[1]; st[7] = r1[0];
+}
+
+template <class Blocks>
+void Sm3(const uint8_t* msg, size_t len, uint32_t out[8], Blocks blocksFn)
+{
+    std::memcpy(out, kSm3Iv, 32);
+    const size_t full = len / 64;
+    blocksFn(out, msg, full);
+    uint8_t tail[128] = {};
+    const size_t rem = len - full * 64;
+    std::memcpy(tail, msg + full * 64, rem);
+    tail[rem] = 0x80;
+    const size_t tailLen = rem + 9 <= 64 ? 64 : 128;
+    const uint64_t bits = (uint64_t)len * 8;
+    for (int i = 0; i < 8; ++i) tail[tailLen - 1 - i] = (uint8_t)(bits >> (8 * i));
+    blocksFn(out, tail, tailLen / 64);
+}
+
+LabResult TestSm3()
+{
+    static const uint32_t abc[8] = {
+        0x66c7f0f4u, 0x62eeedd9u, 0xd1f2d46bu, 0xdc10e4e2u, 0x4167c487u, 0x5cf2f7a2u, 0x297da02bu, 0x8f4ba8e0u,
+    };
+    uint32_t h1[8], h2[8];
+    Sm3((const uint8_t*)"abc", 3, h1, Sm3BlocksRef);
+    Sm3((const uint8_t*)"abc", 3, h2, Sm3BlocksNi);
+    const bool vecOk = std::memcmp(h1, abc, 32) == 0 && std::memcmp(h2, abc, 32) == 0;
+    const auto buf = RandomBytes((1 << 18) + 17, 38);
+    Sm3(buf.data(), buf.size(), h1, Sm3BlocksRef);
+    Sm3(buf.data(), buf.size(), h2, Sm3BlocksNi);
+    const bool bufOk = std::memcmp(h1, h2, 32) == 0;
+    auto ref = [&] { uint32_t h[8]; Sm3(buf.data(), buf.size(), h, Sm3BlocksRef); return (uint64_t)h[0]; };
+    auto ext = [&] { uint32_t h[8]; Sm3(buf.data(), buf.size(), h, Sm3BlocksNi); return (uint64_t)h[0]; };
+    return Result(vecOk && bufOk, TimeMs(ref), TimeMs(ext),
+                  std::string("SM3 of 256 KB; \"abc\" test vector ") + (vecOk ? "OK" : "FAILED"));
+}
+
+// ---------------------------------------------------------------------------
+// SM4: VSM4KEY4 / VSM4RNDS4
+// ---------------------------------------------------------------------------
+uint8_t g_sm4Sbox[256];
+uint32_t g_sm4Ck[32];
+constexpr uint32_t kSm4Fk[4] = { 0xa3b1bac6u, 0x56aa3350u, 0x677d9197u, 0xb27022dcu };
+
+void InitSm4Constants()
+{
+    auto gfMul = [](uint8_t a, uint8_t b) {
+        uint8_t p = 0;
+        for (int i = 0; i < 8; ++i) {
+            if (b & 1) p ^= a;
+            const bool hi = (a & 0x80) != 0;
+            a <<= 1;
+            if (hi) a ^= 0xF5; // x^8 + x^7 + x^6 + x^5 + x^4 + x^2 + 1
+            b >>= 1;
+        }
+        return p;
+    };
+    auto gfInv = [&](uint8_t x) -> uint8_t {
+        if (!x) return 0;
+        uint8_t r = 1, base = x;
+        for (int e = 254; e; e >>= 1) {
+            if (e & 1) r = gfMul(r, base);
+            base = gfMul(base, base);
+        }
+        return r;
+    };
+    auto affine = [](uint8_t v) -> uint8_t {
+        uint8_t y = 0xD3;
+        for (int i = 0; i < 8; ++i)
+            if (std::popcount((unsigned)(v & std::rotl<uint8_t>(0xA7u, i))) & 1) y ^= (uint8_t)(1u << i);
+        return y;
+    };
+    for (int x = 0; x < 256; ++x) g_sm4Sbox[x] = affine(gfInv(affine((uint8_t)x)));
+    for (int i = 0; i < 32; ++i) {
+        uint32_t ck = 0;
+        for (int j = 0; j < 4; ++j) ck = (ck << 8) | (((4u * i + j) * 7u) & 0xFFu);
+        g_sm4Ck[i] = ck;
+    }
+}
+
+uint32_t Sm4Tau(uint32_t x)
+{
+    return ((uint32_t)g_sm4Sbox[(x >> 24) & 0xFF] << 24) |
+           ((uint32_t)g_sm4Sbox[(x >> 16) & 0xFF] << 16) |
+           ((uint32_t)g_sm4Sbox[(x >> 8) & 0xFF] << 8) |
+           (uint32_t)g_sm4Sbox[x & 0xFF];
+}
+
+void Sm4ExpandKeyRef(const uint8_t key[16], uint32_t rk[32])
+{
+    uint32_t k[36];
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t mk = ((uint32_t)key[4 * i] << 24) | ((uint32_t)key[4 * i + 1] << 16) |
+                            ((uint32_t)key[4 * i + 2] << 8) | key[4 * i + 3];
+        k[i] = mk ^ kSm4Fk[i];
+    }
+    for (int i = 0; i < 32; ++i) {
+        const uint32_t b = Sm4Tau(k[i + 1] ^ k[i + 2] ^ k[i + 3] ^ g_sm4Ck[i]);
+        k[i + 4] = k[i] ^ b ^ std::rotl(b, 13) ^ std::rotl(b, 23);
+        rk[i] = k[i + 4];
+    }
+}
+
+void Sm4EncryptRef(const uint32_t rk[32], const uint8_t in[16], uint8_t out[16])
+{
+    uint32_t x[36];
+    for (int i = 0; i < 4; ++i)
+        x[i] = ((uint32_t)in[4 * i] << 24) | ((uint32_t)in[4 * i + 1] << 16) |
+               ((uint32_t)in[4 * i + 2] << 8) | in[4 * i + 3];
+    for (int i = 0; i < 32; ++i) {
+        const uint32_t b = Sm4Tau(x[i + 1] ^ x[i + 2] ^ x[i + 3] ^ rk[i]);
+        x[i + 4] = x[i] ^ b ^ std::rotl(b, 2) ^ std::rotl(b, 10) ^ std::rotl(b, 18) ^ std::rotl(b, 24);
+    }
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t w = x[35 - i];
+        out[4 * i]     = (uint8_t)(w >> 24);
+        out[4 * i + 1] = (uint8_t)(w >> 16);
+        out[4 * i + 2] = (uint8_t)(w >> 8);
+        out[4 * i + 3] = (uint8_t)w;
+    }
+}
+
+void Sm4ExpandKeyNi(const uint8_t key[16], __m128i rk[8])
+{
+    const __m128i bswap32 = _mm_set_epi8(12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3);
+    const __m128i fk = _mm_loadu_si128((const __m128i*)kSm4Fk);
+    __m128i k = _mm_xor_si128(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)key), bswap32), fk);
+    for (int g = 0; g < 8; ++g) {
+        k = _mm_sm4key4_epi32(k, _mm_loadu_si128((const __m128i*)&g_sm4Ck[4 * g]));
+        rk[g] = k;
+    }
+}
+
+void Sm4EcbNi(const __m128i rk128[8], const uint8_t* in, uint8_t* out, size_t blocks)
+{
+    const __m128i bswap32 = _mm_set_epi8(12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3);
+    const __m128i rev128 = _mm_set_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    auto shuffle256 = [](__m256i v, __m128i mask) {
+        return _mm256_set_m128i(_mm_shuffle_epi8(_mm256_extractf128_si256(v, 1), mask),
+                                _mm_shuffle_epi8(_mm256_castsi256_si128(v), mask));
+    };
+    __m256i rk[8];
+    for (int r = 0; r < 8; ++r) rk[r] = _mm256_set_m128i(rk128[r], rk128[r]);
+
+    for (size_t b = 0; b < blocks; b += 8) {
+        __m256i x[4];
+        for (int k = 0; k < 4; ++k)
+            x[k] = shuffle256(_mm256_loadu_si256((const __m256i*)(in + (b + 2 * k) * 16)), bswap32);
+        for (int r = 0; r < 8; ++r)
+            for (int k = 0; k < 4; ++k)
+                x[k] = _mm256_sm4rnds4_epi32(x[k], rk[r]);
+        for (int k = 0; k < 4; ++k)
+            _mm256_storeu_si256((__m256i*)(out + (b + 2 * k) * 16), shuffle256(x[k], rev128));
+    }
+    _mm256_zeroupper();
+}
+
+LabResult TestSm4()
+{
+    InitSm4Constants();
+    static const uint8_t tvKey[16] = {
+        0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10
+    };
+    static const uint8_t tvExpect[16] = {
+        0x68, 0x1e, 0xdf, 0x34, 0xd2, 0x06, 0x96, 0x5e, 0x86, 0xb3, 0xe9, 0x4f, 0x53, 0x6e, 0x42, 0x46
+    };
+    uint32_t tvRk[32];
+    uint8_t tvOut[16];
+    Sm4ExpandKeyRef(tvKey, tvRk);
+    Sm4EncryptRef(tvRk, tvKey, tvOut);
+    __m128i tvRkNi[8];
+    Sm4ExpandKeyNi(tvKey, tvRkNi);
+    const bool tvOk = std::memcmp(tvOut, tvExpect, 16) == 0 && std::memcmp(tvRkNi, tvRk, 128) == 0;
+
+    uint8_t key[16];
+#pragma loop(no_vector)
+    for (int i = 0; i < 16; ++i) key[i] = (uint8_t)(i * 11 + 3);
+    uint32_t rk[32]; Sm4ExpandKeyRef(key, rk);
+    __m128i rkni[8]; Sm4ExpandKeyNi(key, rkni);
+    const size_t blocks = 1 << 13;   // 128 KB
+    const auto in = RandomBytes(blocks * 16, 39);
+    std::vector<uint8_t> o1(blocks * 16), o2(blocks * 16);
+    auto ref = [&] { for (size_t b = 0; b < blocks; ++b) Sm4EncryptRef(rk, &in[b * 16], &o1[b * 16]); return (uint64_t)o1[5]; };
+    auto ext = [&] { Sm4EcbNi(rkni, in.data(), o2.data(), blocks); return (uint64_t)o2[5]; };
+    ref(); ext();
+    return Result(tvOk && o1 == o2, TimeMs(ref), TimeMs(ext),
+                  std::string("SM4-ECB of 128 KB; GB/T 32907 vector ") + (tvOk ? "OK" : "FAILED"));
+}
+
 LabResult TestAvx512Vnni()
 {
     const size_t n = 1 << 18;
@@ -1239,6 +1735,12 @@ const std::vector<LabTest> kTests = {
       [](const CpuFeatures& f) { return f.aes && f.sse41; }, TestAesNi },
     { "SHA-256",         "SHA",        "2017", "SHA-256 rounds and message schedule in hardware.", "Portable SHA-256",
       [](const CpuFeatures& f) { return f.sha && f.sse41 && f.ssse3; }, TestShaNi },
+    { "SHA-512",         "SHA-512",    "2024", "VEX-encoded SHA-512 rounds and message schedule in YMM.", "Portable SHA-512",
+      [](const CpuFeatures& f) { return f.osAvx && f.sha512; }, TestSha512 },
+    { "SM3 hash",        "SM3",        "2024", "Hardware SM3 message schedule and compression rounds.", "Portable SM3",
+      [](const CpuFeatures& f) { return f.osAvx && f.sm3; }, TestSm3 },
+    { "SM4 cipher",      "SM4",        "2024", "Four SM4 key-schedule or cipher rounds per instruction.", "Software SM4",
+      [](const CpuFeatures& f) { return f.osAvx && f.sm4; }, TestSm4 },
     { "Half floats",     "F16C",       "2012", "Convert FP32 <-> FP16, 8 at a time.", "Bit-exact software conversion",
       [](const CpuFeatures& f) { return f.f16c && f.avx; }, TestF16c },
     { "Hardware RNG",    "RDRAND",     "2012", "On-chip DRBG random numbers.", "xorshift64",
@@ -1253,6 +1755,10 @@ const std::vector<LabTest> kTests = {
       [](const CpuFeatures& f) { return f.gfni && f.sse41; }, TestGfni },
     { "Int8 dot product", "AVX-VNNI",  "2021", "VEX-encoded VPDPBUSD for CPUs without AVX-512 (Alder/Raptor Lake, Zen 5).", "Scalar loop",
       [](const CpuFeatures& f) { return f.avxVnni && f.avx2; }, TestAvxVnni },
+    { "Signed int8 dot", "AVX-VNNI-INT8", "2024", "VEX-encoded VPDPBSSD: signed x signed int8 dot product into int32.", "Scalar loop",
+      [](const CpuFeatures& f) { return f.osAvx && f.avxVnniInt8; }, TestAvxVnniInt8 },
+    { "Int16 dot product", "AVX-VNNI-INT16", "2024", "VEX-encoded VPDPWSUD: signed x unsigned int16 pairs into int32.", "Scalar loop",
+      [](const CpuFeatures& f) { return f.osAvx && f.avxVnniInt16; }, TestAvxVnniInt16 },
     { "Int8 dot product", "AVX512-VNNI", "2019", "uint8 x int8 multiply-accumulate for inference.", "Scalar loop",
       [](const CpuFeatures& f) { return f.avx512vnni && f.avx512bw && f.avx512f; }, TestAvx512Vnni },
     { "BF16 dot product", "AVX512-BF16", "2020", "bfloat16 pair dot products into FP32.", "FP32 on rounded inputs",

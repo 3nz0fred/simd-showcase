@@ -15,7 +15,7 @@ struct CpuFeatures {
     bool popcnt = false;
     // AVX family
     bool avx = false, f16c = false, fma = false, fma4 = false, xop = false, avx2 = false;
-    bool bmi1 = false, bmi2 = false, avxVnni = false, avxIfma = false;
+    bool bmi1 = false, bmi2 = false, avxVnni = false, avxVnniInt8 = false, avxVnniInt16 = false, avxIfma = false;
     // AVX-512
     bool avx512f = false, avx512cd = false, avx512dq = false, avx512bw = false, avx512vl = false;
     bool avx512ifma = false, avx512vbmi = false, avx512vbmi2 = false, avx512vnni = false;
@@ -24,7 +24,7 @@ struct CpuFeatures {
     bool avx10 = false; int avx10Version = 0; bool avx10_512 = false;
     bool apx = false, amxTile = false, amxBf16 = false, amxInt8 = false;
     // Crypto / bit / misc
-    bool aes = false, pclmul = false, sha = false, gfni = false, vaes = false, vpclmul = false;
+    bool aes = false, pclmul = false, sha = false, sha512 = false, sm3 = false, sm4 = false, gfni = false, vaes = false, vpclmul = false;
     bool lzcnt = false, movbe = false, rdrand = false, rdseed = false, adx = false, tbm = false;
 
     // Topology

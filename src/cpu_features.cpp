@@ -186,11 +186,16 @@ CpuFeatures DetectCpu()
 
         if (static_cast<uint32_t>(r7.a) >= 1u) {
             Regs r71 = cpuid(7, 1);
-            f.avxVnni    = bit(r71.a, 4);
-            f.avx512bf16 = bit(r71.a, 5);
-            f.avxIfma    = bit(r71.a, 23);
-            f.avx10      = bit(r71.d, 19);
-            f.apx        = bit(r71.d, 21);
+            f.sha512       = bit(r71.a, 0);
+            f.sm3          = bit(r71.a, 1);
+            f.sm4          = bit(r71.a, 2);
+            f.avxVnni      = bit(r71.a, 4);
+            f.avx512bf16   = bit(r71.a, 5);
+            f.avxIfma      = bit(r71.a, 23);
+            f.avxVnniInt8  = bit(r71.d, 4);
+            f.avxVnniInt16 = bit(r71.d, 10);
+            f.avx10        = bit(r71.d, 19);
+            f.apx          = bit(r71.d, 21);
 
             if (f.avx10 && maxLeaf >= 0x24u) {
                 Regs r24 = cpuid(0x24, 0);
@@ -247,7 +252,10 @@ CpuFeatures DetectCpu()
     }
 
     // Without OS support the instructions fault, so mask them off.
-    if (!f.osAvx) { f.avx = f.avx2 = f.fma = f.fma4 = f.xop = f.f16c = f.avxVnni = f.avxIfma = f.vaes = f.vpclmul = false; }
+    if (!f.osAvx) {
+        f.avx = f.avx2 = f.fma = f.fma4 = f.xop = f.f16c = f.avxVnni = f.avxVnniInt8 = f.avxVnniInt16 =
+        f.avxIfma = f.vaes = f.vpclmul = f.sha512 = f.sm3 = f.sm4 = false;
+    }
     if (!f.osAvx512) {
         f.avx512f = f.avx512cd = f.avx512dq = f.avx512bw = f.avx512vl = f.avx512ifma = f.avx512vbmi =
         f.avx512vbmi2 = f.avx512vnni = f.avx512bitalg = f.avx512vpopcntdq = f.avx512bf16 = f.avx512fp16 = false;
@@ -293,7 +301,8 @@ std::vector<FeatureChip> FeatureWall(const CpuFeatures& f)
         { "RDSEED", &f.rdseed, "Bits & misc" },
 
         { "AVX", &f.avx, "AVX" }, { "F16C", &f.f16c, "AVX" }, { "FMA3", &f.fma, "AVX" },
-        { "AVX2", &f.avx2, "AVX" }, { "AVX-VNNI", &f.avxVnni, "AVX" }, { "AVX-IFMA", &f.avxIfma, "AVX" },
+        { "AVX2", &f.avx2, "AVX" }, { "AVX-VNNI", &f.avxVnni, "AVX" }, { "AVX-VNNI-INT8", &f.avxVnniInt8, "AVX" },
+        { "AVX-VNNI-INT16", &f.avxVnniInt16, "AVX" }, { "AVX-IFMA", &f.avxIfma, "AVX" },
 
         { "512F", &f.avx512f, "AVX-512" }, { "512CD", &f.avx512cd, "AVX-512" }, { "512DQ", &f.avx512dq, "AVX-512" },
         { "512BW", &f.avx512bw, "AVX-512" }, { "512VL", &f.avx512vl, "AVX-512" }, { "IFMA", &f.avx512ifma, "AVX-512" },
@@ -305,6 +314,7 @@ std::vector<FeatureChip> FeatureWall(const CpuFeatures& f)
         { "AMX-TILE", &f.amxTile, "Next gen" }, { "AMX-BF16", &f.amxBf16, "Next gen" }, { "AMX-INT8", &f.amxInt8, "Next gen" },
 
         { "AES-NI", &f.aes, "Crypto" }, { "PCLMUL", &f.pclmul, "Crypto" }, { "SHA", &f.sha, "Crypto" },
+        { "SHA-512", &f.sha512, "Crypto" }, { "SM3", &f.sm3, "Crypto" }, { "SM4", &f.sm4, "Crypto" },
         { "GFNI", &f.gfni, "Crypto" }, { "VAES", &f.vaes, "Crypto" }, { "VPCLMUL", &f.vpclmul, "Crypto" },
     };
 }
