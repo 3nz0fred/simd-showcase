@@ -10,6 +10,7 @@
 #include <string>
 
 #include "glass_ui.h"
+#include "shader_cache.h"
 #include "startup.h"
 #include "ui_common.h"
 #include "updater.h"
@@ -684,6 +685,47 @@ void App::UiHud()
         }
     }
     if (!gpuFault_.empty() && chip("GPU fault", Glass::kRed, gpuFault_.c_str())) statsOpen_ = true;
+    if (showCacheHud_) {
+        const ShaderCache::Stats gs = ShaderCache::GlobalStats();
+        const uint64_t lookups = gs.hits + gs.misses;
+        char label[64];
+        ImU32 col = Glass::kBlue;
+        if (!ShaderCache::Enabled()) {
+            std::snprintf(label, sizeof(label), "Cache OFF");
+            col = Glass::kYellow;
+        } else if (lookups > 0) {
+            const double pct = 100.0 * double(gs.hits) / double(lookups);
+            std::snprintf(label, sizeof(label), "Cache %lluH/%lluM (%.0f%%)",
+                          (unsigned long long)gs.hits, (unsigned long long)gs.misses, pct);
+            col = pct >= 70.0 ? Glass::kGreen : (pct >= 30.0 ? Glass::kYellow : Glass::kRed);
+        } else {
+            std::snprintf(label, sizeof(label), "Cache 0H/0M (--)");
+        }
+        std::string tip;
+        char head[192];
+        std::snprintf(head, sizeof(head),
+                      "Shader cache: %s\nHits: %llu  \xC2\xB7  Misses: %llu  \xC2\xB7  Stores: %llu  \xC2\xB7  Bypassed: %llu",
+                      ShaderCache::Enabled() ? "enabled" : "disabled",
+                      (unsigned long long)gs.hits, (unsigned long long)gs.misses,
+                      (unsigned long long)gs.stores, (unsigned long long)gs.bypassed);
+        tip = head;
+        static constexpr struct { const char* kind; const char* name; } kKinds[6] = {
+            { "d3d", "D3D" }, { "vk", "Vulkan" }, { "gl", "OpenGL" },
+            { "cl", "OpenCL" }, { "cuda", "CUDA" }, { "hip", "HIP" }
+        };
+        for (const auto& k : kKinds) {
+            const ShaderCache::Stats ks = ShaderCache::KindStats(k.kind);
+            if (ks.hits || ks.misses || ks.stores || ks.bypassed) {
+                char rowTip[96];
+                std::snprintf(rowTip, sizeof(rowTip), "\n%s: %lluH / %lluM / %lluS / %lluB",
+                              k.name, (unsigned long long)ks.hits, (unsigned long long)ks.misses,
+                              (unsigned long long)ks.stores, (unsigned long long)ks.bypassed);
+                tip += rowTip;
+            }
+        }
+        tip += "\nClick to open Settings > Performance.";
+        if (chip(label, col, tip.c_str())) OpenSheet(Sheet::Settings, 1);
+    }
     if (!benchRunning_ && !visMode_ && !demoMode_ && ssGuarded_ && fx_.look.supersample)
         chip("1x1 guard", Glass::kYellow, "2x2 supersampling stepped back to 1x1 because the last frame took over 450 ms. Lower iterations/resolution, zoom out, or switch tiers to re-enable.");
     if (!benchRunning_ && !visMode_ && !demoMode_) {

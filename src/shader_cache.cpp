@@ -13,6 +13,45 @@ namespace ShaderCache {
 namespace {
 
 std::atomic<bool> g_enabled{ true };
+constexpr const char* kKinds[] = { "d3d", "vk", "gl", "cl", "cuda", "hip" };
+constexpr size_t kKindCount = sizeof(kKinds) / sizeof(kKinds[0]);
+std::atomic<bool> g_kindEnabled[kKindCount] = { true, true, true, true, true, true };
+
+struct AtomicStats {
+    std::atomic<uint64_t> hits{0};
+    std::atomic<uint64_t> misses{0};
+    std::atomic<uint64_t> stores{0};
+    std::atomic<uint64_t> bypassed{0};
+};
+AtomicStats g_globalStats;
+AtomicStats g_kindStats[kKindCount];
+
+int KindIndex(const char* kind)
+{
+    if (!kind) return -1;
+    for (size_t i = 0; i < kKindCount; ++i) {
+        if (std::strcmp(kind, kKinds[i]) == 0) return (int)i;
+    }
+    return -1;
+}
+
+Stats ReadStats(const AtomicStats& s)
+{
+    return {
+        s.hits.load(std::memory_order_relaxed),
+        s.misses.load(std::memory_order_relaxed),
+        s.stores.load(std::memory_order_relaxed),
+        s.bypassed.load(std::memory_order_relaxed)
+    };
+}
+
+void Bump(std::atomic<uint64_t> AtomicStats::* field, const char* kind)
+{
+    (g_globalStats.*field).fetch_add(1, std::memory_order_relaxed);
+    const int idx = KindIndex(kind);
+    if (idx >= 0) (g_kindStats[idx].*field).fetch_add(1, std::memory_order_relaxed);
+}
+
 constexpr uint32_t kMagic = 0x31435353;   // "SSC1"
 
 struct Header { uint32_t magic; uint32_t version; uint64_t size; uint64_t hash; };
@@ -58,6 +97,20 @@ std::wstring PathFor(const char* kind, const std::string& key)
 
 void SetEnabled(bool on) { g_enabled = on; }
 bool Enabled() { return g_enabled; }
+
+void SetKindEnabled(const char* kind, bool on)
+{
+    const int idx = KindIndex(kind);
+    if (idx >= 0) g_kindEnabled[idx].store(on);
+}
+
+bool KindEnabled(const char* kind)
+{
+    if (!g_enabled.load()) return false;
+    const int idx = KindIndex(kind);
+    return idx >= 0 ? g_kindEnabled[idx].load() : true;
+}
+
 std::wstring Directory() { return Dir(); }
 
 uint64_t Hash64(const void* data, size_t bytes, uint64_t h)
@@ -82,9 +135,32 @@ std::string MakeKey(std::initializer_list<std::string_view> parts)
 
 Counters& ThreadCounters() { thread_local Counters c; return c; }
 
+Stats GlobalStats() { return ReadStats(g_globalStats); }
+
+Stats KindStats(const char* kind)
+{
+    const int idx = KindIndex(kind);
+    return idx >= 0 ? ReadStats(g_kindStats[idx]) : Stats{};
+}
+
+void ResetStats()
+{
+    auto zero = [](AtomicStats& s) {
+        s.hits.store(0, std::memory_order_relaxed);
+        s.misses.store(0, std::memory_order_relaxed);
+        s.stores.store(0, std::memory_order_relaxed);
+        s.bypassed.store(0, std::memory_order_relaxed);
+    };
+    zero(g_globalStats);
+    for (auto& ks : g_kindStats) zero(ks);
+}
+
 bool Load(const char* kind, const std::string& key, std::vector<uint8_t>& out)
 {
-    if (!g_enabled) return false;
+    if (!KindEnabled(kind)) {
+        Bump(&AtomicStats::bypassed, kind);
+        return false;
+    }
     const std::wstring path = PathFor(kind, key);
     if (path.empty()) return false;
     bool ok = false;
@@ -108,12 +184,13 @@ bool Load(const char* kind, const std::string& key, std::vector<uint8_t>& out)
     }
     Counters& c = ThreadCounters();
     (ok ? c.hits : c.misses)++;
+    Bump(ok ? &AtomicStats::hits : &AtomicStats::misses, kind);
     return ok;
 }
 
 void Store(const char* kind, const std::string& key, const void* data, size_t bytes)
 {
-    if (!g_enabled || !data || !bytes || bytes >= (1ULL << 31)) return;
+    if (!KindEnabled(kind) || !data || !bytes || bytes >= (1ULL << 31)) return;
     const std::wstring path = PathFor(kind, key);
     if (path.empty()) return;
     const std::wstring tmp = path + L"." + std::to_wstring(GetCurrentThreadId()) + L".tmp";
@@ -132,7 +209,9 @@ void Store(const char* kind, const std::string& key, const void* data, size_t by
                     WriteFile(f, data, (DWORD)bytes, &w2, nullptr) && w2 == (DWORD)bytes;
     CloseHandle(f);
     // Write-then-rename so a crash or a second instance never leaves a half-written entry.
-    if (!ok || !MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) DeleteFileW(tmp.c_str());
+    const bool stored = ok && MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
+    if (!stored) DeleteFileW(tmp.c_str());
+    else Bump(&AtomicStats::stores, kind);
 }
 
 void Remove(const char* kind, const std::string& key)
@@ -146,7 +225,7 @@ HRESULT CompileHlsl(const char* src, size_t len, const char* name, const char* e
                     UINT flags, ID3DBlob** code, ID3DBlob** err)
 {
     std::string key;
-    if (g_enabled) {
+    if (KindEnabled("d3d")) {
         const std::string fl = std::to_string(flags);
         key = MakeKey({ std::string_view(src ? src : "", src ? len : 0),
                         name ? name : "", entry ? entry : "", profile ? profile : "", fl });
@@ -156,6 +235,8 @@ HRESULT CompileHlsl(const char* src, size_t len, const char* name, const char* e
             if (err) *err = nullptr;
             return S_OK;
         }
+    } else {
+        Bump(&AtomicStats::bypassed, "d3d");
     }
     const HRESULT hr = D3DCompile(src, len, name, nullptr, nullptr, entry, profile, flags, 0, code, err);
     if (SUCCEEDED(hr) && code && *code && !key.empty()) Store("d3d", key, (*code)->GetBufferPointer(), (*code)->GetBufferSize());

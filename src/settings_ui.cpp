@@ -294,6 +294,7 @@ void App::UiSettingsBody(int tab)
         if (Glass::Button("Reset settings to defaults", false, ImGui::GetContentRegionAvail().x)) {
             Glass::tooltipsEnabled = true; Glass::SetHighContrast(false); Glass::SetReducedMotion(false); gpuCard_.dieView = false;
             vsync_ = true; fpsCap_ = 0; priority_ = 0; hiResTimer_ = false;
+            showCacheHud_ = false;
             checkUpdates_ = true; updateChannel_ = 0;
             dirty = true;
         }
@@ -329,23 +330,110 @@ void App::UiSettingsBody(int tab)
                                   "Costs a little battery life on laptops.");
 
         Glass::Section("SHADER CACHE");
-        if (cacheScanT_ <= 0) { ScanShaderCache(); cacheScanT_ = 2.0f; }
-        cacheScanT_ -= ImGui::GetIO().DeltaTime;
-        Glass::Secondary("%d compiled shaders, %s, in %%LOCALAPPDATA%%\\SimdShowcase\\shadercache. %s",
-                         cacheFiles_, Bytes(cacheBytes_).c_str(), ShaderCache::Enabled() ? "Cache is on." : "Cache is off (--nocache).");
-        const float bw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
-        const std::wstring cacheDir = ShaderCache::Directory();
-        if (Glass::Button("Open folder", false, bw) && !cacheDir.empty()) OpenPath(cacheDir);
-        Glass::Tip("Show the cached shaders in Explorer.");
-        ImGui::SameLine();
-        if (Glass::Button("Clear cache", false, bw) && !cacheDir.empty()) {
-            std::error_code ec;
-            const fs::path dir(cacheDir);
-            for (auto it = fs::directory_iterator(dir, ec); !ec && it != fs::directory_iterator(); it.increment(ec))
-                if (it->is_regular_file(ec)) fs::remove(it->path(), ec);
-            cacheScanT_ = 0;
+        {
+            bool cacheOn = ShaderCache::Enabled();
+            if (Glass::ToggleRow("Enable shader disk cache", &cacheOn, true,
+                                 "Master switch for reading and writing compiled shaders on disk. Turning off bypasses the cache without deleting stored files.")) {
+                ShaderCache::SetEnabled(cacheOn);
+            }
+
+            struct CacheBackendBtn { const char* kind; const char* label; };
+            static constexpr CacheBackendBtn kBackends[6] = {
+                { "d3d", "D3D" }, { "vk", "Vulkan" }, { "gl", "OpenGL" },
+                { "cl", "OpenCL" }, { "cuda", "CUDA" }, { "hip", "HIP" }
+            };
+            const float sp = ImGui::GetStyle().ItemSpacing.x;
+            const float availW = ImGui::GetContentRegionAvail().x;
+            const float kbw = std::floor((availW - sp * 5.0f) / 6.0f);
+            ImGui::BeginDisabled(!cacheOn);
+            for (int i = 0; i < 6; ++i) {
+                if (i > 0) ImGui::SameLine();
+                const bool kindOn = ShaderCache::KindEnabled(kBackends[i].kind);
+                char btnId[32];
+                std::snprintf(btnId, sizeof(btnId), "%s##sc_%s", kBackends[i].label, kBackends[i].kind);
+                if (Glass::Button(btnId, cacheOn && kindOn, kbw, Glass::kBlue) && cacheOn) {
+                    ShaderCache::SetKindEnabled(kBackends[i].kind, !kindOn);
+                }
+                char tipBuf[96];
+                std::snprintf(tipBuf, sizeof(tipBuf), "%s disk cache: %s. Click to %s.",
+                              kBackends[i].label, !cacheOn ? "disabled by master switch" : (kindOn ? "enabled" : "bypassed"),
+                              kindOn ? "bypass" : "enable");
+                Glass::Tip(tipBuf);
+            }
+            ImGui::EndDisabled();
+
+            const ShaderCache::Stats gs = ShaderCache::GlobalStats();
+            const uint64_t lookups = gs.hits + gs.misses;
+            const float hitFrac = lookups ? float(double(gs.hits) / double(lookups)) : 0.0f;
+            char rateStr[16];
+            if (lookups) std::snprintf(rateStr, sizeof(rateStr), "%.0f%%", hitFrac * 100.0f);
+            else std::snprintf(rateStr, sizeof(rateStr), "--");
+
+            ImGui::Dummy(ImVec2(0, em * 0.15f));
+            ImGui::Text("Hits: %llu  \xC2\xB7  Misses: %llu  \xC2\xB7  Hit rate: %s  \xC2\xB7  Stores: %llu  \xC2\xB7  Bypassed: %llu",
+                        (unsigned long long)gs.hits, (unsigned long long)gs.misses, rateStr,
+                        (unsigned long long)gs.stores, (unsigned long long)gs.bypassed);
+            {
+                const ImVec2 p = ImGui::GetCursorScreenPos();
+                const float w = availW, h = em * 0.45f;
+                ImDrawList* dl = ImGui::GetWindowDrawList();
+                dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), IM_COL32(255, 255, 255, 25), h);
+                if (lookups > 0 && hitFrac > 0.0f) {
+                    const ImU32 barCol = hitFrac >= 0.70f ? Glass::kGreen : (hitFrac >= 0.30f ? Glass::kYellow : Glass::kRed);
+                    dl->AddRectFilled(p, ImVec2(p.x + std::max(h, w * hitFrac), p.y + h), barCol, h);
+                }
+                ImGui::Dummy(ImVec2(w, h + em * 0.25f));
+            }
+
+            std::string breakdown;
+            for (int i = 0; i < 6; ++i) {
+                const ShaderCache::Stats ks = ShaderCache::KindStats(kBackends[i].kind);
+                const uint64_t kl = ks.hits + ks.misses;
+                if (kl == 0 && ks.bypassed == 0 && ks.stores == 0) continue;
+                if (!breakdown.empty()) breakdown += "  \xC2\xB7  ";
+                char seg[64];
+                if (kl > 0 && ks.bypassed > 0)
+                    std::snprintf(seg, sizeof(seg), "%s %lluH/%lluM (%.0f%%, %lluB)", kBackends[i].label,
+                                  (unsigned long long)ks.hits, (unsigned long long)ks.misses, 100.0 * ks.hits / double(kl), (unsigned long long)ks.bypassed);
+                else if (kl > 0)
+                    std::snprintf(seg, sizeof(seg), "%s %lluH/%lluM (%.0f%%)", kBackends[i].label,
+                                  (unsigned long long)ks.hits, (unsigned long long)ks.misses, 100.0 * ks.hits / double(kl));
+                else if (ks.bypassed > 0)
+                    std::snprintf(seg, sizeof(seg), "%s %lluB", kBackends[i].label, (unsigned long long)ks.bypassed);
+                else
+                    std::snprintf(seg, sizeof(seg), "%s %lluS", kBackends[i].label, (unsigned long long)ks.stores);
+                breakdown += seg;
+            }
+            if (!breakdown.empty()) {
+                ImGui::PushTextWrapPos(0);
+                Glass::Secondary("%s", breakdown.c_str());
+                ImGui::PopTextWrapPos();
+            }
+
+            dirty |= Glass::ToggleRow("Show cache hits/misses in HUD", &showCacheHud_, true,
+                                      "Show a compact shader cache hit/miss chip in the bottom-right HUD strip.");
+
+            if (cacheScanT_ <= 0) { ScanShaderCache(); cacheScanT_ = 2.0f; }
+            cacheScanT_ -= ImGui::GetIO().DeltaTime;
+            Glass::Secondary("%d compiled shaders, %s, in %%LOCALAPPDATA%%\\SimdShowcase\\shadercache.",
+                             cacheFiles_, Bytes(cacheBytes_).c_str());
+            const float bw3 = std::floor((availW - sp * 2.0f) / 3.0f);
+            const std::wstring cacheDir = ShaderCache::Directory();
+            if (Glass::Button("Open folder", false, bw3) && !cacheDir.empty()) OpenPath(cacheDir);
+            Glass::Tip("Show the cached shaders in Explorer.");
+            ImGui::SameLine();
+            if (Glass::Button("Clear cache", false, bw3) && !cacheDir.empty()) {
+                std::error_code ec;
+                const fs::path dir(cacheDir);
+                for (auto it = fs::directory_iterator(dir, ec); !ec && it != fs::directory_iterator(); it.increment(ec))
+                    if (it->is_regular_file(ec)) fs::remove(it->path(), ec);
+                cacheScanT_ = 0;
+            }
+            Glass::Tip("Delete the cached shaders. The next launch compiles everything again (a few seconds), then caches it.");
+            ImGui::SameLine();
+            if (Glass::Button("Reset counters", false, bw3)) ShaderCache::ResetStats();
+            Glass::Tip("Reset the session hit, miss, store, and bypass counters to zero.");
         }
-        Glass::Tip("Delete the cached shaders. The next launch compiles everything again (a few seconds), then caches it.");
 
         Glass::Section("DIAGNOSTICS");
         {

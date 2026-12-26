@@ -347,6 +347,7 @@ private:
     uint64_t cacheBytes_ = 0;
     int cacheFiles_ = 0;
     float cacheScanT_ = 0;
+    bool showCacheHud_ = false;
     std::thread precThread_;
     std::mutex precMutex_;
     std::vector<TensorResult> precResults_;
