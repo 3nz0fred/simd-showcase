@@ -307,7 +307,7 @@ void App::UpdateFractalOptions(float dt)
         }
         if (const std::string v = Arg(cmd, L"--iters="); !v.empty()) { maxIter_ = std::clamp(std::atoi(v.c_str()), 32, 8000); autoIter_ = false; }
     }
-    if (fx_.look.cycle && !paused_ && !benchRunning_)
+    if (fx_.look.cycle && !paused_ && !Measuring())
         cyclePhase_ = std::fmod(cyclePhase_ + fx_.look.cycleSpeed * dt, 1.0f);
 }
 

@@ -11,6 +11,7 @@ self-tests the exe, and publishes the release with this section as its notes.
 ## [Unreleased]
 
 ### Added
+- **Benchmark sweeps** can be started with `--sweep`. JSON v2 profiles record separate workload dimensions and iteration counts for full benchmarks and scaling sweeps.
 - **Perturbation deep-zoom fractal tier (`Perturb 256`):** zero-dependency 256-bit `BigReal` reference orbit + FP64 perturbation delta loop with Zhuoran automatic rebasing (`epsilon = 1e-75`, zooming past FP64's `~1e-15` wall), badge, and `--selftest` deep-zoom verification.
 - **JSON benchmark profiles & Thread/ILP scaling charts:** RFC-8259 JSON export/import (`Export JSON` / `Import JSON`) plus an asynchronous `THREAD & ILP SCALING` sweep in the Benchmark sheet with a custom scaling curve (actual vs ideal linear + efficiency %) and `ILP x1 / x2 / x4` comparison bars.
 - **Unified GPU adapter selection (`gpu_adapter.*`):** captures the primary D3D11 adapter's DXGI LUID, vendor/device IDs, and name and matches them across D3D12, Vulkan (`VkPhysicalDeviceIDProperties`), CUDA (`cuDeviceGetLuid`), OpenCL, and HIP so multi-GPU systems target the same discrete GPU consistently.
@@ -55,6 +56,10 @@ self-tests the exe, and publishes the release with this section as its notes.
 - **Benchmark** runs even when the app is paused, and pauses the visualizer, demos and auto-zoom while it runs. The labs and the benchmark now take turns.
 
 ### Fixed
+- Scaling sweeps wait for live rendering to drain, run separately from benchmarks and labs, and release the scene when cancelled or complete.
+- The comparison table keeps scaling-only results out of full benchmark scores. Repeated UI exports retain earlier runs, including saves in the same second.
+- Vulkan fractals and Compute Lab guard optional timestamps and label host timing. Compute Lab polls delayed frames and falls back to Direct3D 11 during prolonged waits or device loss.
+- CUDA now respects live cache toggles even when the master switch was off at startup.
 - Galaxy Collider ran faster on faster displays (four times too fast at 240 Hz). It now runs at the same speed at any frame rate from 60 up.
 - Galaxy Collider: rare Plummer bulge draws near `u = 1` at high star counts (such as 4 million tracers) could produce `NaN` in the rotation-curve lookup and crash (`0xC0000005`).
 - Demos: if the pointer was lost in the middle of a stroke, the brush drew a wall to the top-left corner.

@@ -18,12 +18,14 @@
 #include <memory>
 
 #include "cpu_features.h"
+#include "bench_profile.h"
 #include "demos/demo_gpu12.h"
 #include "ext_lab.h"
 #include "gpu_backend.h"
 #include "gpu_fractal.h"
 #include "perturb.h"
 #include "shader_cache.h"
+#include "vulkan_timing.h"
 #include "tensor_lab.h"
 #include "startup.h"
 #include "thread_pool.h"
@@ -181,7 +183,13 @@ static int TestVariants(const CpuFeatures& cpu, const std::function<bool(const c
         { "CUDA", CreateCudaBackend, Tier::CudaFP32, Tier::CudaFP64 }, { "HIP", CreateHipBackend, Tier::HipFP32, Tier::HipFP64 } };
     for (auto& b : backends) {
         if (!wanted(b.name)) continue;
+        // Exercise the same CUDA helper across a saved-off -> live-on transition.
+        const bool toggleCuda = std::string(b.name) == "CUDA" && ShaderCache::Enabled();
+        const auto beforeInit = ShaderCache::KindStats("cuda");
+        if (toggleCuda) ShaderCache::SetEnabled(false);
         std::unique_ptr<ComputeBackend> be(b.make());
+        if (toggleCuda) ShaderCache::SetEnabled(true);
+        const auto afterInit = ShaderCache::KindStats("cuda");
         if (!be->Ok()) { Out("%-11s  skipped (%s)\n", b.name, be->Error().c_str()); continue; }
         for (bool fp64 : { false, true }) {
             if (fp64 && !be->SupportsFp64()) continue;
@@ -196,6 +204,12 @@ static int TestVariants(const CpuFeatures& cpu, const std::function<bool(const c
                         Out("  %s%s FAIL (%s)", kFormulaTag[f], s ? "~" : "", be->Error().substr(0, 600).c_str());
                         ++failures;
                         continue;
+                    }
+                    if (toggleCuda && !fp64 && f == kMandelbrot && s && afterInit.bypassed > beforeInit.bypassed) {
+                        const auto stats = ShaderCache::KindStats("cuda");
+                        const bool lookedUp = stats.hits > afterInit.hits || stats.misses > afterInit.misses;
+                        Out("  cache re-enable %s", lookedUp ? "OK" : "FAIL");
+                        if (!lookedUp) ++failures;
                     }
                     const VariantDiff d = Compare(counts, fp64 ? ref[f][s] : refF[f][s], p.maxIter);
                     const bool ok = d.countPct <= (fp64 ? 1.0 : 10.0) && d.valuePct <= (fp64 ? 1.0 : 5.0);
@@ -501,6 +515,37 @@ int RunSelfTest()
         if (!ok) ++failures;
         Out("\nStart-up jobs: %d of 2 ran (%d ready, %d failed)   %s\n", ran.load(), ready, failed, ok ? "OK" : "FAIL");
 
+        {
+            BenchProfile a, b;
+            a.cpuBrand = "Test CPU"; a.gpuName = "Device A"; a.schemaVersion = 2;
+            a.modeWidth = 1280; a.modeHeight = 720; a.modeIterations = 1024;
+            a.scalingWidth = kScaleW; a.scalingHeight = kScaleH; a.scalingIterations = kScaleIter;
+            a.threadScaling.push_back({1, 10.0, 5.0, 1.0});
+            bool ok = ParseBenchProfileJson(SerializeBenchProfileJson(a), b) &&
+                !HasComparableModes(b, 1280, 720, 1024) &&
+                IsCompatibleScalingWorkload(b, kScaleW, kScaleH, kScaleIter) &&
+                !IsCompatibleScalingWorkload(b, kScaleW, kScaleH, kScaleIter + 1);
+            a.modes.push_back({"Scalar", 1, 1, 2.0, 3.0});
+            ok = ok && ParseBenchProfileJson(SerializeBenchProfileJson(a), b) &&
+                HasComparableModes(b, 1280, 720, 1024) && !HasComparableModes(b, 640, 360, 500);
+            b.gpuName = "Device B";
+            ok = ok && BenchProfileDisplayLabel(a) != BenchProfileDisplayLabel(b);
+            b = a; b.duplicateIndex = 2;
+            ok = ok && BenchProfileDisplayLabel(a) != BenchProfileDisplayLabel(b) &&
+                ParseBenchProfileJson(R"({"schemaVersion":1,"cpuBrand":"Legacy","modes":[{"tier":"Scalar","ms":1,"giter":1}]})", b) &&
+                HasComparableModes(b, 1280, 720, 1024);
+            if (!ok) ++failures;
+            Out("Benchmark profiles: legacy, workload isolation and run identity   %s\n", ok ? "OK" : "FAIL");
+        }
+        // Timestamp counters may wrap during a dispatch, or be absent entirely.
+        {
+            const bool ok = VulkanTimestampMs(0, 1, 0, 100) == 0 &&
+                VulkanTimestampMs(64, 0, 0, 100) == 0 &&
+                std::abs(VulkanTimestampMs(32, 2, 0xfffffffeULL, 3) - 0.000010) < 1e-12 &&
+                std::abs(VulkanTimestampMs(64, 1, 0, 1000000) - 1.0) < 1e-12;
+            if (!ok) ++failures;
+            Out("Vulkan timestamp availability and rollover   %s\n", ok ? "OK" : "FAIL");
+        }
         // ThreadPool: 4,096 tiles across worker threads, each tile runs once and worker index in [0, Threads()).
         {
             ThreadPool pool;

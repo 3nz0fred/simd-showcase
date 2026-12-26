@@ -9,6 +9,8 @@
 #include "cpu_features.h"
 #include "tiers.h"
 
+inline constexpr int kScaleW = 640, kScaleH = 360, kScaleIter = 500;
+
 struct BenchProfile {
     struct Mode {
         std::string tier;
@@ -33,6 +35,7 @@ struct BenchProfile {
     };
 
     int schemaVersion = 1;
+    unsigned duplicateIndex = 1; // display only, assigned in sorted file order on import
     std::string appVersion;
     std::string gitHash;
     std::string timestampUtc;
@@ -41,6 +44,9 @@ struct BenchProfile {
     int logicalThreads = 0;
     std::string gpuName;
     std::string scalingTier;
+    // Workload provenance for apples-to-apples comparisons. Zero means legacy/unknown.
+    int modeWidth = 0, modeHeight = 0, modeIterations = 0;
+    int scalingWidth = 0, scalingHeight = 0, scalingIterations = 0;
     std::vector<Mode> modes;
     std::vector<ThreadPoint> threadScaling;
     std::vector<IlpPoint> ilpScaling;
@@ -56,6 +62,10 @@ std::vector<BenchProfile> LoadAllBenchProfiles(const std::filesystem::path& dir)
 // Helpers for profile metadata, filenames, and CPU scaling tier selection.
 std::string CurrentUtcTimestampIso8601();
 std::string SanitizeProfileFilename(const std::string& name);
+std::filesystem::path UniqueProfilePath(const std::filesystem::path& dir, const std::string& stem, const std::string& extension);
+std::string BenchProfileDisplayLabel(const BenchProfile& profile);
+bool HasComparableModes(const BenchProfile& profile, int width, int height, int iterations);
+bool IsCompatibleScalingWorkload(const BenchProfile& profile, int width, int height, int iterations);
 Tier BestCpuTier(const CpuFeatures& cpu);
 std::vector<int> BuildThreadSweepCounts(int physicalCores, int logicalThreads);
 

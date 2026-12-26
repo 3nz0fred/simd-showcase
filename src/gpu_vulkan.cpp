@@ -3,6 +3,7 @@
 // words from a tiny assembler below (no glslc, no glslang). If there is no Vulkan loader or no suitable
 // device the tier simply reports unavailable.
 #include "gpu_backend.h"
+#include "vulkan_timing.h"
 #include "gpu_adapter.h"
 #include "shader_cache.h"
 #include <cstdio>
@@ -679,12 +680,12 @@ public:
         if (fn_.vkResetCommandBuffer(cb_, 0) != VK_SUCCESS) return Fail("vkResetCommandBuffer failed");
         VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr };
         if (fn_.vkBeginCommandBuffer(cb_, &bi) != VK_SUCCESS) return Fail("vkBeginCommandBuffer failed");
-        fn_.vkCmdResetQueryPool(cb_, qp_, 0, 2);
+        if (qp_) fn_.vkCmdResetQueryPool(cb_, qp_, 0, 2);
         fn_.vkCmdBindPipeline(cb_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
         fn_.vkCmdBindDescriptorSets(cb_, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set_, 0, nullptr);
         fn_.vkCmdPushConstants(cb_, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, pushSize, fp64 ? (const void*)&pd : (const void*)&pf);
 
-        fn_.vkCmdWriteTimestamp(cb_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qp_, 0);
+        if (qp_) fn_.vkCmdWriteTimestamp(cb_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qp_, 0);
         fn_.vkCmdDispatch(cb_, (uint32_t)(w + 15) / 16, (uint32_t)(h + 15) / 16, 1);
         VkBufferMemoryBarrier toCopy = {
             VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr,
@@ -694,7 +695,7 @@ public:
         };
         fn_.vkCmdPipelineBarrier(cb_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                  0, 0, nullptr, 1, &toCopy, 0, nullptr);
-        fn_.vkCmdWriteTimestamp(cb_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp_, 1);
+        if (qp_) fn_.vkCmdWriteTimestamp(cb_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp_, 1);
         VkBufferCopy region = { 0, 0, bytes };
         fn_.vkCmdCopyBuffer(cb_, devBuf_, stageBuf_, 1, &region);
         VkBufferMemoryBarrier toHost = {
@@ -715,6 +716,8 @@ public:
         busy_ = true;
         return true;
     }
+
+    bool LastTimingIsHost() const override { return hostTiming_; }
 
     bool Poll(double& kernelMs, const uint32_t*& counts) override
     {
@@ -738,17 +741,12 @@ public:
 
         double ms = 0.0;
         bool haveTs = false;
-        if (tsBits_ > 0) {
+        if (qp_) {
             uint64_t ts[2] = {};
             if (fn_.vkGetQueryPoolResults(device_, qp_, 0, 2, sizeof(ts), ts, sizeof(uint64_t),
                                           VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
-                const uint64_t mask = (tsBits_ >= 64) ? ~0ull : ((1ull << tsBits_) - 1ull);
-                const uint64_t t0 = ts[0] & mask;
-                const uint64_t t1 = ts[1] & mask;
-                if (t1 > t0) {
-                    ms = double(t1 - t0) * double(tsPeriod_) * 1e-6;
-                    haveTs = true;
-                }
+                ms = VulkanTimestampMs(tsBits_, tsPeriod_, ts[0], ts[1]);
+                haveTs = ms > 0.0;
             }
         }
         if (!haveTs) {
@@ -759,6 +757,7 @@ public:
                      ? double(q1.QuadPart - submitTicks_) * 1000.0 / double(qf.QuadPart)
                      : 0.0;
         }
+        hostTiming_ = !haveTs;
         kernelMs = ms;
         fn_.vkResetFences(device_, 1, &fence_);
         counts = host_.data();
@@ -846,7 +845,7 @@ private:
             fn_.vkGetPhysicalDeviceQueueFamilyProperties(d, &qn, qf.data());
             for (uint32_t i = 0; i < qn; ++i) {
                 if (!(qf[i].queueFlags & VK_QUEUE_COMPUTE_BIT)) continue;
-                if (!best || rank > bestRank) {
+                if (!best || rank > bestRank || (best == d && !bestTs && qf[i].timestampValidBits)) {
                     best = d; bestQ = i; bestRank = rank; bestTs = qf[i].timestampValidBits; bestApi = devApi;
                     // apiVersion, driverVersion, vendorID, deviceID (16 B) + pipelineCacheUUID (16 B)
                     cacheId_.resize(32);
@@ -855,12 +854,12 @@ private:
                     bestName.assign(props.data() + kPropsDeviceName, strnlen(props.data() + kPropsDeviceName, 256));
                     memcpy(&bestPeriod, props.data() + kPropsTimestampPeriod, 4);
                 }
-                break;
+                if (qf[i].timestampValidBits) break;
             }
         }
         if (!best) return Fail("No Vulkan device with a compute queue");
         phys_ = best; queueFamily_ = bestQ; tsBits_ = bestTs; name_ = bestName;
-        tsPeriod_ = (bestPeriod > 0.0f && bestPeriod < 1e6f) ? bestPeriod : 1.0f;
+        tsPeriod_ = bestPeriod;
 
         VkPhysicalDeviceFeatures have = {};
         fn_.vkGetPhysicalDeviceFeatures(phys_, &have);
@@ -979,7 +978,8 @@ private:
         VkCommandBufferAllocateInfo cbai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, cpool_, 0, 1 };
         if (fn_.vkAllocateCommandBuffers(device_, &cbai, &cb_) != VK_SUCCESS) return Fail("vkAllocateCommandBuffers failed");
         VkQueryPoolCreateInfo qpci = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP, 2, 0 };
-        if (fn_.vkCreateQueryPool(device_, &qpci, nullptr, &qp_) != VK_SUCCESS) return Fail("vkCreateQueryPool failed");
+        if (tsBits_ && tsBits_ <= 64 && std::isfinite(tsPeriod_) && tsPeriod_ > 0 &&
+            fn_.vkCreateQueryPool(device_, &qpci, nullptr, &qp_) != VK_SUCCESS) qp_ = 0;
         VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0 };
         if (fn_.vkCreateFence(device_, &fci, nullptr, &fence_) != VK_SUCCESS) return Fail("vkCreateFence failed");
         return true;
@@ -1121,6 +1121,7 @@ private:
     VkInstance instance_ = nullptr; VkPhysicalDevice phys_ = nullptr; VkDevice device_ = nullptr; VkQueue queue_ = nullptr;
     uint32_t queueFamily_ = 0, tsBits_ = 0;
     float tsPeriod_ = 1.0f;
+    bool hostTiming_ = false;
     long long submitTicks_ = 0;
     VkPhysicalDeviceMemoryProperties memProps_ = {};
     VkDescriptorSetLayout dsl_ = 0; VkDescriptorPool dpool_ = 0; VkDescriptorSet set_ = 0;

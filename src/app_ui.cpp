@@ -324,8 +324,8 @@ void App::UiStatsBody()
     if (vis) { std::snprintf(v, sizeof(v), "%.0f", bands_.level * 100.0f); Glass::StatCard("AUDIO LEVEL", v, "%", Glass::kOrange, cw); Glass::Tip("Current loudness of the captured audio."); }
     else { Glass::StatCard("COMPUTE", v, "GFLOP/s", Glass::kOrange, cw); Glass::Tip("Estimated floating-point operations per second (about 8 per iteration). Compare with your CPU's or GPU's theoretical peak."); }
     std::snprintf(v, sizeof(v), lastMs_ >= 10 ? "%.1f" : "%.2f", lastMs_);
-    Glass::StatCard(vis ? "GPU TIME" : "FRAME", v, "ms", Glass::kTeal, cw);
-    Glass::Tip(vis ? "Time the GPU spent on the last frame of this scene." : "Time to compute one full frame. Lower is better; this is what the SIMD width and thread count shrink."); ImGui::SameLine();
+    Glass::StatCard(vis ? "GPU TIME" : lastHostTiming_ ? "HOST TIME" : "FRAME", v, "ms", Glass::kTeal, cw);
+    Glass::Tip(vis ? "Time the GPU spent on the last frame of this scene." : lastHostTiming_ ? "Host elapsed time includes submission and readback. Excluded from GPU rankings." : "Time to compute one full frame. Lower is better; this is what the SIMD width and thread count shrink."); ImGui::SameLine();
     std::snprintf(v, sizeof(v), "%.0f", lastMpix_);
     Glass::StatCard("PIXELS", v, "Mpix/s", Glass::kPurple, cw);
     Glass::Tip("Millions of pixels finished per second. Differs from iterations because deep pixels need more iterations than shallow ones.");
@@ -466,7 +466,6 @@ void App::UiFeatureWallBody()
 namespace {
 
 struct BenchUiState {
-    ScalingRunner scaling;
     std::vector<BenchProfile> jsonProfiles;
     int ilpScope = 0;            // 0 = 1 thread (latency hiding), 1 = all threads
     int compareProfileIdx = -1;  // -1 = none, >= 0 = overlay imported JSON profile on scaling chart
@@ -484,14 +483,6 @@ int TierIndexByName(const std::string& name)
         if (name == GetTier((Tier)i).name) return i;
     }
     return -1;
-}
-
-std::string FormatGpuDeviceName(const GpuCardData& gpu)
-{
-    if (gpu.vendor.empty()) return gpu.model;
-    if (gpu.model.empty()) return gpu.vendor;
-    if (gpu.model.find(gpu.vendor) != std::string::npos) return gpu.model;
-    return gpu.vendor + " " + gpu.model;
 }
 
 void DrawDashedLine(ImDrawList* dl, ImVec2 a, ImVec2 b, ImU32 col, float thickness, float dashLen, float gapLen)
@@ -790,10 +781,10 @@ void App::UiBenchmarkBody()
 {
     const float em = Glass::Em();
     BenchUiState& ui = GetBenchUiState();
-    const bool scalingRunning = ui.scaling.IsRunning();
+    const bool scalingRunning = ScalingSweepRunning() || scalingPending_;
 
     if (!benchRunning_) {
-        ImGui::BeginDisabled(scalingRunning);
+        ImGui::BeginDisabled(scalingRunning || benchPending_ || labRunning_ || precRunning_ || labPending_ || precPending_);
         if (Glass::Button("Run all modes", true, em * 9, Glass::kOrange)) BenchStart();
         ImGui::EndDisabled();
         Glass::Tip("Renders one fixed scene in every supported mode, best of several runs, and ranks them against scalar code. Results are comparable across machines.");
@@ -846,51 +837,57 @@ void App::UiBenchmarkBody()
 
     if (Glass::Section("THREAD & ILP SCALING", true)) {
         if (!scalingRunning) {
-            ImGui::BeginDisabled(benchRunning_);
-            if (Glass::Button("Run scaling sweep", false, em * 11, Glass::kTeal)) ui.scaling.Start(cpu_);
+            ImGui::BeginDisabled(benchRunning_ || benchPending_ || labPending_ || precPending_ || labRunning_ || precRunning_);
+            if (Glass::Button("Run scaling sweep", false, em * 11, Glass::kTeal)) RequestScalingSweep();
             ImGui::EndDisabled();
             Glass::Tip("Measures thread scaling (1 to logical threads) and ILP unrolling (x1, x2, x4) on a 640x360 Mandelbrot scene.");
-            const std::string status = ui.scaling.StatusText();
+            const std::string status = scaling_.StatusText();
             if (!status.empty()) {
                 ImGui::SameLine();
                 ImGui::SetCursorPosY(ImGui::GetCursorPosY() + em * 0.3f);
                 Glass::Capsule(status.c_str(), Glass::kTeal);
             }
         } else {
-            if (Glass::Button("Stop sweep", false, em * 11, Glass::kRed)) ui.scaling.Cancel();
+            if (Glass::Button("Stop sweep", false, em * 11, Glass::kRed)) CancelScalingSweep();
             Glass::Tip("Cancel the running thread and ILP scaling sweep.");
             ImGui::SameLine();
             ImGui::SetCursorPosY(ImGui::GetCursorPosY() + em * 0.3f);
-            Glass::Capsule(ui.scaling.ProgressText().c_str(), Glass::kTeal);
+            Glass::Capsule(scalingPending_ ? "Waiting for idle" : scaling_.ProgressText().c_str(), Glass::kTeal);
         }
 
         // Collect imported JSON profiles that contain scaling data for optional chart overlay
         std::vector<int> jsonWithScaling;
         for (size_t i = 0; i < ui.jsonProfiles.size(); ++i) {
-            if (!ui.jsonProfiles[i].threadScaling.empty()) jsonWithScaling.push_back((int)i);
+            if (!ui.jsonProfiles[i].threadScaling.empty() && IsCompatibleScalingWorkload(ui.jsonProfiles[i], kScaleW, kScaleH, kScaleIter)) jsonWithScaling.push_back((int)i);
         }
         if (ui.compareProfileIdx >= (int)ui.jsonProfiles.size() ||
-            (ui.compareProfileIdx >= 0 && ui.jsonProfiles[(size_t)ui.compareProfileIdx].threadScaling.empty())) {
+            (ui.compareProfileIdx >= 0 && (ui.jsonProfiles[(size_t)ui.compareProfileIdx].threadScaling.empty() ||
+             !IsCompatibleScalingWorkload(ui.jsonProfiles[(size_t)ui.compareProfileIdx], kScaleW, kScaleH, kScaleIter)))) {
             ui.compareProfileIdx = -1;
         }
         if (!jsonWithScaling.empty()) {
             ImGui::SetNextItemWidth(em * 16.0f);
-            const char* preview = ui.compareProfileIdx >= 0 ? ui.jsonProfiles[(size_t)ui.compareProfileIdx].cpuBrand.c_str() : "None (local only)";
+            const std::string previewLabel = ui.compareProfileIdx >= 0 ? BenchProfileDisplayLabel(ui.jsonProfiles[(size_t)ui.compareProfileIdx]) : "None (local only)";
+            const char* preview = previewLabel.c_str();
             if (ImGui::BeginCombo("Compare scaling", preview)) {
                 if (ImGui::Selectable("None (local only)", ui.compareProfileIdx < 0)) ui.compareProfileIdx = -1;
                 for (int idx : jsonWithScaling) {
                     const bool sel = (ui.compareProfileIdx == idx);
-                    if (ImGui::Selectable(ui.jsonProfiles[(size_t)idx].cpuBrand.c_str(), sel)) ui.compareProfileIdx = idx;
+                    const std::string label = BenchProfileDisplayLabel(ui.jsonProfiles[(size_t)idx]);
+                    ImGui::PushID(idx);
+                    if (ImGui::Selectable(label.c_str(), sel)) ui.compareProfileIdx = idx;
+                    ImGui::PopID();
                 }
                 ImGui::EndCombo();
             }
         }
 
-        const auto liveThreadPts = ui.scaling.ThreadScaling();
-        const auto liveIlpPts = ui.scaling.IlpScaling();
+        const auto liveThreadPts = scaling_.ThreadScaling();
+        const auto liveIlpPts = scaling_.IlpScaling();
         const std::vector<BenchProfile::ThreadPoint>* mainThreadPts = &liveThreadPts;
         const std::vector<BenchProfile::IlpPoint>* mainIlpPts = &liveIlpPts;
         const std::vector<BenchProfile::ThreadPoint>* overlayThreadPts = nullptr;
+        std::string overlayLabelStorage;
         const char* overlayLabel = nullptr;
         int chartPhysCores = cpu_.physicalCores;
 
@@ -902,7 +899,8 @@ void App::UiBenchmarkBody()
         } else if (ui.compareProfileIdx >= 0) {
             const BenchProfile& jp = ui.jsonProfiles[(size_t)ui.compareProfileIdx];
             overlayThreadPts = &jp.threadScaling;
-            overlayLabel = jp.cpuBrand.c_str();
+            overlayLabelStorage = BenchProfileDisplayLabel(jp);
+            overlayLabel = overlayLabelStorage.c_str();
         }
 
         const float availW = std::max(em * 12.0f, ImGui::GetContentRegionAvail().x);
@@ -917,24 +915,18 @@ void App::UiBenchmarkBody()
     // Merge CSV imports (imported_) and loaded JSON profiles cleanly for side-by-side comparison.
     std::map<std::string, std::map<int, double>> combined = imported_;
     for (const BenchProfile& jp : ui.jsonProfiles) {
-        const std::string label = jp.cpuBrand.empty() ? "Unknown CPU" : jp.cpuBrand;
+        if (!HasComparableModes(jp, kBenchW, kBenchH, kBenchIter)) continue;
+        const std::string label = BenchProfileDisplayLabel(jp) + " [JSON]";
         for (const BenchProfile::Mode& m : jp.modes) {
             const int ti = TierIndexByName(m.tier);
             if (ti < 0) continue;
             double& bestVal = combined[label][ti];
             bestVal = std::max(bestVal, m.giter);
         }
-        if (jp.modes.empty() && !jp.threadScaling.empty() && !jp.scalingTier.empty()) {
-            const int ti = TierIndexByName(jp.scalingTier);
-            if (ti >= 0) {
-                double& bestVal = combined[label][ti];
-                for (const auto& tp : jp.threadScaling) bestVal = std::max(bestVal, tp.giter);
-            }
-        }
     }
 
     if (!combined.empty()) {
-        Glass::Section("BEST G ITER/S PER MACHINE");
+        Glass::Section("BEST G ITER/S PER RUN");
         const int cols = std::min<int>(1 + (int)combined.size(), IMGUI_TABLE_MAX_COLUMNS);
         const int maxMachines = cols - 1;
         if (ImGui::BeginTable("cmp", cols, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_ScrollX)) {
@@ -962,7 +954,7 @@ void App::UiBenchmarkBody()
     }
     ImGui::EndChild();
 
-    const bool hasAnyData = !benchResults_.empty() || ui.scaling.HasResults();
+    const bool hasAnyData = !benchResults_.empty() || scaling_.HasResults();
     ImGui::BeginDisabled(benchRunning_ || benchResults_.empty());
     if (Glass::Button("Export CSV")) BenchExport();
     Glass::Tip("Save these results to a CSV file so you can compare machines later.");
@@ -971,7 +963,7 @@ void App::UiBenchmarkBody()
     ImGui::BeginDisabled(benchRunning_ || scalingRunning || !hasAnyData);
     if (Glass::Button("Export JSON")) {
         BenchProfile profile;
-        profile.schemaVersion = 1;
+        profile.schemaVersion = 2;
         profile.appVersion = SIMD_SHOWCASE_VERSION;
         profile.gitHash = SIMD_SHOWCASE_GIT_HASH;
         profile.timestampUtc = CurrentUtcTimestampIso8601();
@@ -979,15 +971,17 @@ void App::UiBenchmarkBody()
         profile.physicalCores = cpu_.physicalCores > 0 ? cpu_.physicalCores : (int)cpu_.logical.size();
         profile.logicalThreads = !cpu_.logical.empty() ? (int)cpu_.logical.size() : 1;
         profile.gpuName = FormatGpuDeviceName(gpuCard_);
-        if (ui.scaling.HasResults()) profile.scalingTier = GetTier(ui.scaling.ActiveScalingTier()).name;
+        profile.modeWidth = kBenchW; profile.modeHeight = kBenchH; profile.modeIterations = kBenchIter;
+        profile.scalingWidth = kScaleW; profile.scalingHeight = kScaleH; profile.scalingIterations = kScaleIter;
+        if (scaling_.HasResults()) profile.scalingTier = GetTier(scaling_.ActiveScalingTier()).name;
         for (const auto& r : benchResults_) {
             profile.modes.push_back({ GetTier(r.tier).name, r.threads, r.unroll, r.ms, r.giter });
         }
-        profile.threadScaling = ui.scaling.ThreadScaling();
-        profile.ilpScaling = ui.scaling.IlpScaling();
+        profile.threadScaling = scaling_.ThreadScaling();
+        profile.ilpScaling = scaling_.IlpScaling();
 
         const std::filesystem::path dir(AppPaths::ResultsDir());
-        const std::filesystem::path file = dir / (SanitizeProfileFilename(profile.cpuBrand) + ".json");
+        const std::filesystem::path file = UniqueProfilePath(dir, profile.cpuBrand + "-" + profile.gpuName + "-" + profile.timestampUtc, ".json");
         std::string err;
         if (SaveBenchProfileJson(file, profile, &err)) {
             benchStatus_ = "Saved " + file.string();
@@ -1004,6 +998,7 @@ void App::UiBenchmarkBody()
     if (Glass::Button("Import JSON")) {
         const std::filesystem::path dir(AppPaths::ResultsDir());
         ui.jsonProfiles = LoadAllBenchProfiles(dir);
+        ui.compareProfileIdx = -1;
         benchStatus_ = "Loaded " + std::to_string(ui.jsonProfiles.size()) + " JSON profile(s) from " + dir.string();
     }
     Glass::Tip("Load JSON benchmark profiles from your results folder into the comparison table and scaling overlay.");

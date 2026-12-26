@@ -221,9 +221,13 @@ One-time setup (done for this repository; key id `7a2a44041b25ded2`):
 <p align="center"><img src="docs/images/benchmark.jpg" width="80%" alt="Benchmark sheet comparing scalar, MMX, SSE and AVX speed on one and 48 threads"></p>
 
 1. Run the **Benchmark** on each machine (a fixed 1280x720 scene, so results are comparable) and optionally run **Thread & ILP Scaling** to chart multi-core efficiency and ILP `x1/x2/x4` speedups.
-2. Click **Export CSV** or **Export JSON**. The results land in `Documents\SimdShowcase\results\<cpu>.{csv,json}` (portable: `SimdShowcaseData\results`).
+2. Click **Export CSV** or **Export JSON**. Each export gets a CPU, GPU and UTC timestamp in its filename, plus a suffix for repeated saves. Files go to `Documents\SimdShowcase\results` or `SimdShowcaseData\results` in portable mode.
 3. Copy all the CSV/JSON files into that `results` folder on one machine.
-4. Click **Compare machines** or **Import JSON** to see them side by side (including overlaid scaling curves).
+4. Click **Compare machines** for CSV or **Import JSON** for profiles. Each run has its own column. Scaling-only profiles appear in the scaling chart.
+
+Full benchmarks use 1280 × 720 with 1,024 iterations. Scaling sweeps use 640 × 360 with 500 iterations. JSON v2 records both workloads. Older v1 profiles and legacy CSVs are accepted with their original workload assumptions. Sweeps wait for startup and active rendering to finish, hold the scene during measurement and resume it afterwards. **Stop sweep** cancels a queued or running sweep.
+
+If a Vulkan device cannot provide GPU timestamps, the display identifies host elapsed time. These samples are excluded from the fractal benchmark rankings.
 
 ## Testing modes your CPU lacks
 
@@ -247,6 +251,7 @@ Replace `-<cpu>` with the flag for a CPU that has the feature (see `sde64 -help`
 | `--vis=N` | Start in visualizer scene N |
 | `--demo=ID` | Start in a demo: `windtunnel`, `pathtracer`, `living`, `galaxy`, `life`, `neural`, `ocean`, `blackhole`, `mpm`, `lbm3d`, `rigidbody`, `cloth`, `fdtd`, `surrogate` or `vkcompute`. `--demoarg=key=value` sets one of its options (repeat it for more) |
 | `--formula=`, `--julia=re,im`, `--preset=`, `--palette=` | Fractal formula, Julia constant, preset and palette. Also `--offset=`, `--density=`, `--reverse`, `--cycle`, `--histogram`, `--smooth`, `--ss`, `--interior=`, `--view=`, `--iters=` |
+| `--sweep` | Open Benchmark and run the CPU thread and ILP scaling sweep after startup |
 | `--benchout=FILE` | Run the benchmark, write a CSV and exit |
 | `--paused` | Start with the picture paused |
 | `--uitab=quick\|main\|look\|engine`, `--sheet=NAME`, `--hideui` | Open a panel tab or a side sheet (`bench`, `ext`, `lowp`, `features`, `badges`, `machine`, `about`, `general`, `performance`, `updates`), or hide the interface |

@@ -12,6 +12,7 @@
 
 #include "audio_capture.h"
 #include "badges.h"
+#include "bench_profile.h"
 #include "visualizer.h"
 #include "command_palette.h"
 #include "demos/demo_host.h"
@@ -29,6 +30,7 @@
 // Benchmark scene: the whole set, fixed size, so results compare across machines.
 inline constexpr int kBenchW = 1280, kBenchH = 720, kBenchIter = 1024, kBenchReps = 3;
 inline constexpr double kBenchCx = -0.65, kBenchCy = 0.0, kBenchSpan = 3.2;
+std::string FormatGpuDeviceName(const GpuCardData& gpu);
 
 inline ImU32 WorkerColor(int w, int n, float a) { return ImColor::HSV(n > 0 ? (float)w / (float)n : 0.0f, 0.75f, 1.0f, a); }
 
@@ -121,6 +123,9 @@ private:
     void UiStatsBody();
     void UiFeatureWallBody();
     void UiBenchmarkBody();
+    void RequestScalingSweep() { scalingPending_ = true; }
+    void CancelScalingSweep() { scalingPending_ = false; scaling_.Cancel(); }
+    bool ScalingSweepRunning() const { return scaling_.IsRunning(); }
     void UiGalleryBody();
     void UiLabBody();
     void LabStart();
@@ -266,6 +271,7 @@ private:
     int flipStageW_ = 0, flipStageH_ = 0, flipStageFmt_ = 0;
 
     // stats
+    bool lastHostTiming_ = false;
     double lastMs_ = 0, lastGiter_ = 0, lastMpix_ = 0;
     std::vector<float> history_ = std::vector<float>(180, 0.0f);
     int histPos_ = 0;
@@ -336,10 +342,12 @@ private:
     int demoWarm_ = 0;               // frames a newly picked demo may run while paused, so it isn't blank
     float demoRefreshT_ = 0;         // seconds left in which a paused demo may redraw after an interaction
     // A benchmark or a lab is measuring: nothing else may load the CPU or GPU.
-    bool Measuring() const { return benchRunning_ || labRunning_ || labPending_ || precRunning_ || precPending_; }
+    bool Measuring() const { return benchRunning_ || labRunning_ || labPending_ || precRunning_ || precPending_ || scalingPending_ || ScalingSweepRunning(); }
     std::chrono::steady_clock::time_point jobSince_{};
     std::string gpuFault_;           // last GPU failure, shown in the stats panel
     bool benchPending_ = false;      // --bench waits until every GPU backend has finished compiling
+    ScalingRunner scaling_;
+    bool scalingPending_ = false;
     std::mutex selfTestProcMutex_;
     HANDLE selfTestProcess_ = nullptr;    // the running --selftest child (guarded by selfTestProcMutex_)
     HANDLE selfTestCancelEvt_ = nullptr;  // manual-reset event signalled on shutdown (guarded by selfTestProcMutex_)

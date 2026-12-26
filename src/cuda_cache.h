@@ -49,7 +49,8 @@ public:
         }
         devKey_ = std::string(deviceName ? deviceName : "") + "|sm" + std::to_string(ccMaj) + "." + std::to_string(ccMin) +
                   "|drv" + std::to_string(drv) + dllStamp;
-        usable_ = loadEx_ && link && getVer && getAttr && ShaderCache::Enabled();
+        // Cache policy can change after device creation. Load and Store consult it per request.
+        usable_ = loadEx_ && link && getVer && getAttr;
     }
 
     // Loads `ptx` into *mod (a CUmodule). Returns the CUresult (0 = success); `log` receives the JIT error log on failure.
@@ -70,7 +71,7 @@ public:
             char llog[2048] = {};
             int opts[] = { 5, 6 };   // CU_JIT_ERROR_LOG_BUFFER, ..._SIZE_BYTES
             void* vals[] = { llog, (void*)(uintptr_t)sizeof(llog) };
-            if (linkCreate_(2, opts, vals, &state) == 0) {
+            if (ShaderCache::KindEnabled("cuda") && linkCreate_(2, opts, vals, &state) == 0) {
                 void* out = nullptr; size_t outSize = 0;
                 if (linkAdd_(state, 1 /*CU_JIT_INPUT_PTX*/, (void*)ptx.c_str(), ptx.size() + 1, "mandel.ptx", 0, nullptr, nullptr) == 0 &&
                     linkComplete_(state, &out, &outSize) == 0 && out && outSize) {

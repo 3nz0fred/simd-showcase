@@ -20,9 +20,6 @@ namespace {
 constexpr int kJsonMaxDepth = 64;
 
 // Scaling benchmark scene: crisp 640x360 Mandelbrot matching the app's canonical view.
-constexpr int kScaleW = 640;
-constexpr int kScaleH = 360;
-constexpr int kScaleIter = 500;
 constexpr int kScaleTile = 32;
 constexpr int kScaleReps = 3;
 constexpr double kScaleCx = -0.65;
@@ -501,6 +498,12 @@ std::string SerializeBenchProfileJson(const BenchProfile& profile)
     writeIntField("logicalThreads", profile.logicalThreads, true);
     writeStrField("gpuName", profile.gpuName, true);
     writeStrField("scalingTier", profile.scalingTier, true);
+    writeIntField("modeWidth", profile.modeWidth, true);
+    writeIntField("modeHeight", profile.modeHeight, true);
+    writeIntField("modeIterations", profile.modeIterations, true);
+    writeIntField("scalingWidth", profile.scalingWidth, true);
+    writeIntField("scalingHeight", profile.scalingHeight, true);
+    writeIntField("scalingIterations", profile.scalingIterations, true);
 
     out += "  \"modes\": [";
     if (!profile.modes.empty()) out.push_back('\n');
@@ -560,7 +563,7 @@ bool ParseBenchProfileJson(const std::string& jsonText, BenchProfile& out, std::
     const JsonObject& obj = root.AsObject();
     BenchProfile parsed;
     if (!ReadRequiredInt(obj, "schemaVersion", parsed.schemaVersion, 1, err)) return fail(err);
-    if (parsed.schemaVersion != 1) return fail("unsupported schemaVersion: " + std::to_string(parsed.schemaVersion));
+    if (parsed.schemaVersion < 1 || parsed.schemaVersion > 2) return fail("unsupported schemaVersion: " + std::to_string(parsed.schemaVersion));
 
     if (!ReadOptionalString(obj, "appVersion", parsed.appVersion, err)) return fail(err);
     if (!ReadOptionalString(obj, "gitHash", parsed.gitHash, err)) return fail(err);
@@ -570,6 +573,12 @@ bool ParseBenchProfileJson(const std::string& jsonText, BenchProfile& out, std::
     if (!ReadOptionalInt(obj, "logicalThreads", parsed.logicalThreads, 0, err)) return fail(err);
     if (!ReadOptionalString(obj, "gpuName", parsed.gpuName, err)) return fail(err);
     if (!ReadOptionalString(obj, "scalingTier", parsed.scalingTier, err)) return fail(err);
+    if (!ReadOptionalInt(obj, "modeWidth", parsed.modeWidth, 0, err) ||
+        !ReadOptionalInt(obj, "modeHeight", parsed.modeHeight, 0, err) ||
+        !ReadOptionalInt(obj, "modeIterations", parsed.modeIterations, 0, err) ||
+        !ReadOptionalInt(obj, "scalingWidth", parsed.scalingWidth, 0, err) ||
+        !ReadOptionalInt(obj, "scalingHeight", parsed.scalingHeight, 0, err) ||
+        !ReadOptionalInt(obj, "scalingIterations", parsed.scalingIterations, 0, err)) return fail(err);
 
     if (auto it = obj.find("modes"); it != obj.end()) {
         if (!it->second.IsArray()) return fail("'modes' must be an array");
@@ -663,9 +672,12 @@ std::vector<BenchProfile> LoadAllBenchProfiles(const fs::path& dir)
     }
     std::sort(files.begin(), files.end());
 
+    std::map<std::string, unsigned> counts;
     for (const fs::path& file : files) {
         BenchProfile p;
-        if (LoadBenchProfileJson(file, p)) profiles.push_back(std::move(p));
+        if (!LoadBenchProfileJson(file, p)) continue;
+        p.duplicateIndex = ++counts[BenchProfileDisplayLabel(p)];
+        profiles.push_back(std::move(p));
     }
     return profiles;
 }
@@ -705,6 +717,39 @@ std::string SanitizeProfileFilename(const std::string& name)
     while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '.')) s.pop_back();
     if (!s.empty() && (s[0] == '=' || s[0] == '+' || s[0] == '-' || s[0] == '@')) s[0] = '_';
     return s.empty() ? "Unknown CPU" : s;
+}
+
+fs::path UniqueProfilePath(const fs::path& dir, const std::string& stem, const std::string& extension)
+{
+    const std::string safe = SanitizeProfileFilename(stem);
+    fs::path candidate = dir / (safe + extension);
+    std::error_code ec;
+    for (unsigned suffix = 2; fs::exists(candidate, ec); ++suffix)
+        candidate = dir / (safe + "-" + std::to_string(suffix) + extension);
+    return candidate;
+}
+
+std::string BenchProfileDisplayLabel(const BenchProfile& profile)
+{
+    std::string label = profile.cpuBrand.empty() ? "Unknown CPU" : profile.cpuBrand;
+    if (!profile.gpuName.empty()) label += " / " + profile.gpuName;
+    if (!profile.timestampUtc.empty()) label += " / " + profile.timestampUtc;
+    if (profile.duplicateIndex > 1) label += " #" + std::to_string(profile.duplicateIndex);
+    return label;
+}
+
+bool HasComparableModes(const BenchProfile& profile, int width, int height, int iterations)
+{
+    if (profile.modes.empty()) return false;
+    if (profile.schemaVersion == 1 && !profile.modeWidth && !profile.modeHeight && !profile.modeIterations) return true;
+    return profile.modeWidth == width && profile.modeHeight == height && profile.modeIterations == iterations;
+}
+
+bool IsCompatibleScalingWorkload(const BenchProfile& profile, int width, int height, int iterations)
+{
+    // Legacy v1 profiles have no provenance; keep them importable for existing users.
+    if (profile.schemaVersion == 1 && profile.scalingWidth == 0 && profile.scalingHeight == 0 && profile.scalingIterations == 0) return true;
+    return profile.scalingWidth == width && profile.scalingHeight == height && profile.scalingIterations == iterations;
 }
 
 Tier BestCpuTier(const CpuFeatures& cpu)

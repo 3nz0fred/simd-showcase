@@ -16,6 +16,7 @@
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "app_paths.h"
+#include "bench_profile.h"
 #include "glass_ui.h"
 #include "shader_cache.h"
 #include "startup.h"
@@ -23,6 +24,14 @@
 #include "version.h"
 
 namespace fs = std::filesystem;
+
+std::string FormatGpuDeviceName(const GpuCardData& gpu)
+{
+    if (gpu.vendor.empty()) return gpu.model;
+    if (gpu.model.empty()) return gpu.vendor;
+    if (gpu.model.find(gpu.vendor) != std::string::npos) return gpu.model;
+    return gpu.vendor + " " + gpu.model;
+}
 
 namespace {
 constexpr int kTile = 64;
@@ -57,21 +66,6 @@ std::string FormatGpuApis(const GpuCaps& caps)
 fs::path ResultsDir()
 {
     return fs::path(AppPaths::ResultsDir());
-}
-
-std::string Sanitize(std::string s)
-{
-    for (char& c : s) {
-        if (c == ',' || c == '\\' || c == '/' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' || c == '\r' || c == '\n')
-            c = ' ';
-    }
-    size_t p = 0;
-    while (p < s.size() && (s[p] == ' ' || s[p] == '\t')) ++p;
-    while (p < s.size() && (s[p] == '=' || s[p] == '+' || s[p] == '-' || s[p] == '@')) {
-        s[p] = '_';
-        ++p;
-    }
-    return s;
 }
 
 int TierFromName(const std::string& n)
@@ -254,6 +248,7 @@ void App::UpdateVisualizer(float dt)
     acc += dt;
     if (acc > 0.1f && vis_.GpuMs() > 0) {
         acc = 0;
+        lastHostTiming_ = false;
         lastMs_ = vis_.GpuMs();
         lastGiter_ = 1000.0 / vis_.GpuMs();   // GPU frames per second (the work budget is only an upper bound)
         lastMpix_ = (double)w * h / (vis_.GpuMs() * 1e3);
@@ -338,6 +333,7 @@ void App::ApplyArgs(const wchar_t* cmd)
     if (s.find(L"--paused") != std::wstring::npos) paused_ = true;
     if (s.find(L"--gallery") != std::wstring::npos) OpenSheet(Sheet::Info, 1);
     if (s.find(L"--nowall") != std::wstring::npos) noWall_ = true;
+    if (s.find(L"--sweep") != std::wstring::npos) { OpenSheet(Sheet::Bench); RequestScalingSweep(); }
     if (s.find(L"--bench") != std::wstring::npos) { OpenSheet(Sheet::Bench); benchPending_ = true; }   // started once the GPU backends are in
     if (const size_t bo = s.find(L"--benchout="); bo != std::wstring::npos) {
         benchOut_ = s.substr(bo + 11, s.find(L' ', bo) - (bo + 11));
@@ -513,6 +509,7 @@ void App::ModeFlipCheck(ID3D11ShaderResourceView* srv)
 
 void App::Shutdown()
 {
+    CancelScalingSweep();
     if (modeFlip_)
         FlipLog("SUMMARY frames checked=" + std::to_string(flipChecked_) + " bad=" + std::to_string(flipBad_) + " steps=" + std::to_string(flipStep_));
     if (flipStaging_) { flipStaging_->Release(); flipStaging_ = nullptr; }
@@ -667,7 +664,8 @@ bool App::IsCpuAllowed(int idx) const
 
 void App::StartJob()
 {
-    if (job_ != Job::Idle || labRunning_ || precRunning_ || (!benchRunning_ && (labPending_ || precPending_)) || ((visMode_ || demoMode_) && !benchRunning_)) return;
+    if (job_ != Job::Idle || labRunning_ || precRunning_ || ScalingSweepRunning()) return;
+    if (!benchRunning_ && (scalingPending_ || labPending_ || precPending_ || visMode_ || demoMode_)) return;
     ApplyThreadSettings();
 
     FractalParams p{};
@@ -1022,6 +1020,8 @@ void App::RecordResult(double ms, uint64_t iterations)
 {
     shownTier_ = jobTier_;
     g_flipShownSpan = g_flipJobSpan;
+    const ComputeBackend* timingBackend = BackendFor(jobTier_);
+    lastHostTiming_ = timingBackend && timingBackend->LastTimingIsHost();
     const bool validMs = std::isfinite(ms) && ms > 0.0;
     if (validMs) {
         lastMs_ = ms;
@@ -1050,7 +1050,8 @@ void App::RecordResult(double ms, uint64_t iterations)
         return;
     }
     if (!benchRunning_ || jobBenchRunId_ != benchRunId_) return;
-    if (!validMs) {
+    if (!validMs || lastHostTiming_) {
+        // Host elapsed time includes queueing and readback, so never rank it as GPU time.
         // Disjoint/corrupt GPU timestamp: skip sample and retry without recording a fake spike.
         if (++benchBadSamples_ <= 3) return;
         // Too many consecutive invalid timings on this tier: move on without corrupting results.
@@ -1108,13 +1109,15 @@ void App::BenchExport()
 {
     std::error_code ec;
     fs::create_directories(ResultsDir(), ec);
-    const std::string brand = Sanitize(cpu_.brand.empty() ? "Unknown CPU" : cpu_.brand);
-    const fs::path file = ResultsDir() / (brand + ".csv");
+    const std::string brand = SanitizeProfileFilename(cpu_.brand.empty() ? "Unknown CPU" : cpu_.brand);
+    const std::string timestamp = CurrentUtcTimestampIso8601();
+    const std::string gpu = SanitizeProfileFilename(FormatGpuDeviceName(gpuCard_));
+    const fs::path file = UniqueProfilePath(ResultsDir(), brand + "-" + gpu + "-" + timestamp, ".csv");
     std::ofstream out(file);
-    out << "cpu,tier,threads,unroll,ms,giter_per_s,app_version\n";
+    out << "cpu,gpu,timestamp_utc,tier,threads,unroll,ms,giter_per_s,app_version,width,height,iterations\n";
     for (auto& r : benchResults_)
-        out << brand << ',' << GetTier(r.tier).name << ',' << r.threads << ',' << r.unroll << ',' << r.ms << ',' << r.giter
-            << ',' << SIMD_SHOWCASE_VERSION << '\n';
+        out << brand << ',' << gpu << ',' << timestamp << ',' << GetTier(r.tier).name << ',' << r.threads << ',' << r.unroll << ',' << r.ms << ',' << r.giter
+            << ',' << SIMD_SHOWCASE_VERSION << ',' << kBenchW << ',' << kBenchH << ',' << kBenchIter << '\n';
     out.flush();
     benchStatus_ = out.good() ? ("Saved " + file.string()) : ("Error: failed to write " + file.string());
 }
@@ -1132,27 +1135,47 @@ void App::BenchFinishCli()
 void App::BenchImport()
 {
     imported_.clear();
+    std::map<std::string, unsigned> runCounts;
     std::error_code ec;
     for (auto& e : fs::directory_iterator(ResultsDir(), ec)) {
         if (e.path().extension() != ".csv") continue;
         std::ifstream in(e.path());
         std::string line;
         std::getline(in, line); // header
+        std::map<std::string, std::string> fileLabels;
+        const bool modern = line.find("cpu,gpu,timestamp_utc,") == 0;
         while (std::getline(in, line)) {
             std::stringstream ss(line);
-            std::string cpu, tier, threads, unroll, ms, giter;
-            if (!std::getline(ss, cpu, ',') || !std::getline(ss, tier, ',') || !std::getline(ss, threads, ',') ||
-                !std::getline(ss, unroll, ',') || !std::getline(ss, ms, ',') || !std::getline(ss, giter, ',')) continue;
+            std::string cpu, gpu, timestamp, tier, threads, unroll, ms, giter;
+            if (!std::getline(ss, cpu, ',')) continue;
+            if (modern) {
+                if (!std::getline(ss, gpu, ',') || !std::getline(ss, timestamp, ',') || !std::getline(ss, tier, ',') ||
+                    !std::getline(ss, threads, ',') || !std::getline(ss, unroll, ',') || !std::getline(ss, ms, ',') || !std::getline(ss, giter, ',')) continue;
+            } else if (!std::getline(ss, tier, ',') || !std::getline(ss, threads, ',') || !std::getline(ss, unroll, ',') ||
+                       !std::getline(ss, ms, ',') || !std::getline(ss, giter, ',')) continue;
+            if (modern) {
+                std::string version, w, h, it;
+                if (!std::getline(ss, version, ',') || !std::getline(ss, w, ',') ||
+                    !std::getline(ss, h, ',') || !std::getline(ss, it, ',') ||
+                    w != std::to_string(kBenchW) || h != std::to_string(kBenchH) || it != std::to_string(kBenchIter)) continue;
+            }
             const int ti = TierFromName(tier);
             if (ti < 0) continue;
             char* end = nullptr;
             const double val = std::strtod(giter.c_str(), &end);
             if (end == giter.c_str() || !std::isfinite(val) || val <= 0.0) continue;
-            double& best = imported_[cpu][ti];
+            std::string label = cpu;
+            if (modern) { if (!gpu.empty()) label += " / " + gpu; if (!timestamp.empty()) label += " / " + timestamp; }
+            auto& run = fileLabels[label];
+            if (run.empty()) {
+                const unsigned index = ++runCounts[label];
+                run = label + (index > 1 ? " #" + std::to_string(index) : "") + " [CSV]";
+            }
+            double& best = imported_[run][ti];
             best = std::max(best, val);
         }
     }
-    benchStatus_ = "Loaded " + std::to_string(imported_.size()) + " machine(s) from " + ResultsDir().string();
+    benchStatus_ = "Loaded " + std::to_string(imported_.size()) + " run(s) from " + ResultsDir().string();
 }
 
 // ---------------------------------------------------------------------------
@@ -1192,8 +1215,13 @@ void App::Frame()
     PollJob();
     BenchFinishCli();
     // Labs and the benchmark take turns: a lab waits for the in-flight frame and for a running benchmark.
-    if (labPending_ && job_ == Job::Idle && !labRunning_ && !precRunning_ && !benchRunning_) LabStart();
-    if (precPending_ && job_ == Job::Idle && !precRunning_ && !labRunning_ && !benchRunning_) PrecLabStart();
+    if (labPending_ && job_ == Job::Idle && !labRunning_ && !precRunning_ && !benchRunning_ && !ScalingSweepRunning()) LabStart();
+    if (precPending_ && job_ == Job::Idle && !precRunning_ && !labRunning_ && !benchRunning_ && !ScalingSweepRunning()) PrecLabStart();
+    if (scalingPending_ && Startup::Done() && !benchPending_ && job_ == Job::Idle &&
+        !labRunning_ && !precRunning_ && !labPending_ && !precPending_ && !benchRunning_ && !ScalingSweepRunning()) {
+        scalingPending_ = false;
+        scaling_.Start(cpu_);
+    }
     StartJob();
 
     DrawBackground();
@@ -1225,7 +1253,7 @@ void App::HandleInput(float dt)
 {
     if (winW_ <= 0 || winH_ <= 0) return;
     ImGuiIO& io = ImGui::GetIO();
-    if (autoZoom_ && !benchRunning_ && !paused_) {
+    if (autoZoom_ && !Measuring() && !paused_) {
         span_ *= std::exp(-zoomSpeed_ * dt);
         if (span_ < 2e-13) span_ = 3.5;
     }

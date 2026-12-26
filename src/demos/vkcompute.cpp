@@ -23,6 +23,7 @@
 #include "../glass_ui.h"
 #include "../gpu_adapter.h"
 #include "../shader_cache.h"
+#include "../vulkan_timing.h"
 
 namespace {
 
@@ -1123,22 +1124,27 @@ public:
             struct QFP { uint32_t flags, count, tsBits, w, h, dep; };
             std::vector<QFP> qf(qn);
             vkGetPhysicalDeviceQueueFamilyProperties_(d, &qn, qf.data());
+            uint32_t computeQ = ~0u, timedQ = ~0u;
             for (uint32_t i = 0; i < qn; ++i) {
                 if (!(qf[i].flags & 2u)) continue; // VK_QUEUE_COMPUTE_BIT
-                if (!best || rank > bestRank) {
-                    best = d; bestQ = i; bestRank = rank; bestTs = qf[i].tsBits; bestApi = devApi;
+                if (computeQ == ~0u) computeQ = i;
+                if (qf[i].tsBits > 0 && timedQ == ~0u) timedQ = i;
+            }
+            if (computeQ != ~0u) {
+                const uint32_t selectedQ = (timedQ != ~0u) ? timedQ : computeQ;
+                if (!best || rank > bestRank || (rank == bestRank && bestTs == 0 && qf[selectedQ].tsBits > 0)) {
+                    best = d; bestQ = selectedQ; bestRank = rank; bestTs = qf[selectedQ].tsBits; bestApi = devApi;
                     cacheId_.resize(32);
                     std::memcpy(cacheId_.data(), props.data(), 16);
                     std::memcpy(cacheId_.data() + 16, props.data() + 276, 16);
                     bestName.assign(props.data() + 20, strnlen(props.data() + 20, 256));
                     std::memcpy(&bestPeriod, props.data() + 296 + 424, 4);
                 }
-                break;
             }
         }
         if (!best) return Fail("No Vulkan compute device");
         phys_ = best; qFam_ = bestQ; tsBits_ = bestTs; name_ = bestName;
-        tsPeriod_ = (bestPeriod > 0.0f && bestPeriod < 1e6f) ? bestPeriod : 1.0f;
+        tsPeriod_ = bestPeriod;
         const uint32_t ver = std::min(bestApi, instApi);
         char vbuf[32];
         std::snprintf(vbuf, sizeof vbuf, "Vulkan %u.%u", (ver >> 22) & 0x7Fu, (ver >> 12) & 0x3FFu);
@@ -1258,71 +1264,107 @@ public:
         if (vkCreateCommandPool_(device_, &cpci2, nullptr, &cpool_) != 0) return Fail("vkCreateCommandPool failed");
         struct { int32_t sType; const void* pNext; uint64_t cp; uint32_t level, count; } cbai = { 40, nullptr, cpool_, 0, 1 };
         if (vkAllocateCommandBuffers_(device_, &cbai, &cb_) != 0) return Fail("vkAllocateCommandBuffers failed");
-        struct { int32_t sType; const void* pNext; uint32_t flags, qt, qc, ps; } qpci = { 11, nullptr, 0, 2, 2, 0 };
-        if (vkCreateQueryPool_(device_, &qpci, nullptr, &qp_) != 0) return Fail("vkCreateQueryPool failed");
+        if (tsBits_ && tsBits_ <= 64 && std::isfinite(tsPeriod_) && tsPeriod_ > 0) {
+            struct { int32_t sType; const void* pNext; uint32_t flags, qt, qc, ps; } qpci = { 11, nullptr, 0, 2, 2, 0 };
+            if (vkCreateQueryPool_(device_, &qpci, nullptr, &qp_) != 0) qp_ = 0;
+        }
         struct { int32_t sType; const void* pNext; uint32_t flags; } fci = { 8, nullptr, 0 };
         if (vkCreateFence_(device_, &fci, nullptr, &fence_) != 0) return Fail("vkCreateFence failed");
         ok_ = true;
         return true;
     }
 
-    bool Render(const Params& p, double& gpuMs, const void*& outRgba)
+    enum class RenderResult { Success, Timeout, DeviceLost, Failure };
+
+    RenderResult Render(const Params& p, double& gpuMs, const void*& outRgba, bool& gpuTimed)
     {
-        if (!ok_) return false;
+        if (!ok_) return RenderResult::Failure;
+        gpuTimed = false;
+        outRgba = nullptr;
+        // A previous frame may still own cb_, fence_, query pool and staging memory.
+        // Poll once without blocking; do not touch or resize any in-flight resource.
+        if (submitted_) {
+            const int32_t poll = vkWaitForFences_(device_, 1, &fence_, 1, 0);
+            if (poll == 2) return RenderResult::Timeout; // VK_TIMEOUT
+            if (poll == -4) return RenderResult::DeviceLost; // VK_ERROR_DEVICE_LOST
+            if (poll != 0) return RenderResult::Failure;
+            submitted_ = false;
+            if (vkResetFences_(device_, 1, &fence_) != 0) return RenderResult::Failure;
+            if (pendingW_ == p.width && pendingH_ == p.height)
+                return ReadCompleted(gpuMs, outRgba, gpuTimed);
+        }
         const size_t bytes = (size_t)p.width * p.height * 4;
-        if (bytes > cap_ && !AllocBuffer(bytes)) return false;
+        if (bytes > cap_ && !AllocBuffer(bytes)) return RenderResult::Failure;
 
-        if (vkResetCommandBuffer_(cb_, 0) != 0) return false;
+        if (vkResetCommandBuffer_(cb_, 0) != 0) return RenderResult::Failure;
         struct { int32_t sType; const void* pNext; uint32_t flags; const void* inh; } bi = { 42, nullptr, 1, nullptr };
-        if (vkBeginCommandBuffer_(cb_, &bi) != 0) return false;
+        if (vkBeginCommandBuffer_(cb_, &bi) != 0) return RenderResult::Failure;
 
-        vkCmdResetQueryPool_(cb_, qp_, 0, 2);
+        if (tsBits_ > 0 && qp_) vkCmdResetQueryPool_(cb_, qp_, 0, 2);
         vkCmdBindPipeline_(cb_, 1, pipe_);
         vkCmdBindDescriptorSets_(cb_, 1, layout_, 0, 1, &set_, 0, nullptr);
         vkCmdPushConstants_(cb_, layout_, 0x20, 0, sizeof(Params), &p);
-        vkCmdWriteTimestamp_(cb_, 1 /* TOP_OF_PIPE */, qp_, 0);
+        if (tsBits_ > 0 && qp_) vkCmdWriteTimestamp_(cb_, 1 /* TOP_OF_PIPE */, qp_, 0);
         vkCmdDispatch_(cb_, (p.width + 7) / 8, (p.height + 7) / 8, 1);
 
         struct BMB { int32_t sType; const void* pNext; uint32_t srcA, dstA, srcQ, dstQ; uint64_t buf, off, sz; };
         BMB toCopy = { 44, nullptr, 0x40, 0x800, ~0u, ~0u, devBuf_, 0, bytes };
         vkCmdPipelineBarrier_(cb_, 0x800 /* COMPUTE */, 0x1000 /* TRANSFER */, 0, 0, nullptr, 1, &toCopy, 0, nullptr);
-        vkCmdWriteTimestamp_(cb_, 0x2000 /* BOTTOM_OF_PIPE */, qp_, 1);
+        if (tsBits_ > 0 && qp_) vkCmdWriteTimestamp_(cb_, 0x2000 /* BOTTOM_OF_PIPE */, qp_, 1);
 
         struct { uint64_t srcOff, dstOff, sz; } reg = { 0, 0, bytes };
         vkCmdCopyBuffer_(cb_, devBuf_, stageBuf_, 1, &reg);
         BMB toHost = { 44, nullptr, 0x1000, 0x2000, ~0u, ~0u, stageBuf_, 0, bytes };
         vkCmdPipelineBarrier_(cb_, 0x1000, 0x4000 /* HOST */, 0, 0, nullptr, 1, &toHost, 0, nullptr);
-        if (vkEndCommandBuffer_(cb_) != 0) return false;
+        if (vkEndCommandBuffer_(cb_) != 0) return RenderResult::Failure;
 
         struct { int32_t sType; const void* pNext; uint32_t wc; const void* ws, *wm; uint32_t cc; void* const* cb; uint32_t sc; const void* ss; }
             si = { 4, nullptr, 0, nullptr, nullptr, 1, &cb_, 0, nullptr };
         LARGE_INTEGER q0; QueryPerformanceCounter(&q0);
-        if (vkQueueSubmit_(queue_, 1, &si, fence_) != 0) return false;
-        if (vkWaitForFences_(device_, 1, &fence_, 1, 2000000000ull) != 0) return false;
-        vkResetFences_(device_, 1, &fence_);
+        const int32_t submit = vkQueueSubmit_(queue_, 1, &si, fence_);
+        if (submit == -4) return RenderResult::DeviceLost;
+        if (submit != 0) return RenderResult::Failure;
+        submitted_ = true;
+        submittedQpc_ = q0;
+        submittedAt_ = GetTickCount64();
+        pendingW_ = p.width;
+        pendingH_ = p.height;
+        const int32_t wait = vkWaitForFences_(device_, 1, &fence_, 1, 2000000ull); // 2 ms per frame
+        if (wait == 2) return RenderResult::Timeout;
+        if (wait == -4) return RenderResult::DeviceLost;
+        if (wait != 0) return RenderResult::Failure;
+        submitted_ = false;
+        if (vkResetFences_(device_, 1, &fence_) != 0) return RenderResult::Failure;
 
+        return ReadCompleted(gpuMs, outRgba, gpuTimed);
+    }
+
+    RenderResult ReadCompleted(double& gpuMs, const void*& outRgba, bool& gpuTimed)
+    {
         if (!stageCoherent_) {
             struct { int32_t sType; const void* pNext; uint64_t mem, off, sz; } rng = { 6, nullptr, stageMem_, 0, ~0ull };
-            vkInvalidateMappedMemoryRanges_(device_, 1, &rng);
+            if (vkInvalidateMappedMemoryRanges_(device_, 1, &rng) != 0) return RenderResult::Failure;
         }
 
         double ms = 0.0;
         bool haveTs = false;
-        if (tsBits_ > 0) {
+        if (tsBits_ > 0 && qp_) {
             uint64_t ts[2] = {};
             if (vkGetQueryPoolResults_(device_, qp_, 0, 2, sizeof(ts), ts, sizeof(uint64_t), 3 /* 64_BIT | WAIT */) == 0) {
-                const uint64_t mask = (tsBits_ >= 64) ? ~0ull : ((1ull << tsBits_) - 1ull);
-                const uint64_t t0 = ts[0] & mask, t1 = ts[1] & mask;
-                if (t1 > t0) { ms = double(t1 - t0) * double(tsPeriod_) * 1e-6; haveTs = true; }
+                ms = VulkanTimestampMs(tsBits_, tsPeriod_, ts[0], ts[1]);
+                haveTs = ms > 0.0;
             }
         }
         if (!haveTs) {
             LARGE_INTEGER q1, qf; QueryPerformanceCounter(&q1); QueryPerformanceFrequency(&qf);
-            ms = (qf.QuadPart > 0 && q1.QuadPart > q0.QuadPart) ? double(q1.QuadPart - q0.QuadPart) * 1000.0 / double(qf.QuadPart) : 0.0;
+            ms = (qf.QuadPart > 0 && q1.QuadPart > submittedQpc_.QuadPart) ? double(q1.QuadPart - submittedQpc_.QuadPart) * 1000.0 / double(qf.QuadPart) : 0.0;
         }
         gpuMs = ms;
+        gpuTimed = haveTs;
         outRgba = mapped_;
-        return true;
+        retryable_ = false;
+        error_.clear();
+        return RenderResult::Success;
     }
 
     void Shutdown()
@@ -1347,7 +1389,11 @@ public:
 
     bool Ok() const { return ok_; }
     const std::string& Error() const { return error_; }
-    void Disable(const char* reason) { error_ = reason; ok_ = false; }
+    void Disable(const char* reason) { error_ = reason; retryable_ = false; ok_ = false; }
+    void SetRetryableStatus(const char* status) { error_ = status; retryable_ = true; }
+    bool Retryable() const { return retryable_; }
+    bool HasOutstanding() const { return submitted_; }
+    bool Delayed() const { return submitted_ && GetTickCount64() - submittedAt_ >= 100; }
     const std::string& DeviceName() const { return name_; }
     const std::string& ApiLabel() const { return apiLabel_; }
     size_t SpvWords() const { return spvWords_; }
@@ -1420,7 +1466,10 @@ private:
     uint64_t devBuf_ = 0, stageBuf_ = 0, devMem_ = 0, stageMem_ = 0;
     void* mapped_ = nullptr;
     size_t cap_ = 0, spvWords_ = 0;
-    bool stageCoherent_ = true, ok_ = false;
+    bool stageCoherent_ = true, ok_ = false, submitted_ = false, retryable_ = false;
+    LARGE_INTEGER submittedQpc_{};
+    ULONGLONG submittedAt_ = 0;
+    uint32_t pendingW_ = 0, pendingH_ = 0;
     std::string name_, apiLabel_ = "Vulkan", error_;
     std::vector<char> cacheId_;
 
@@ -1533,7 +1582,7 @@ public:
     ID3D11ShaderResourceView* Frame(const Demos::FrameArgs& a) override
     {
         if (!Ready()) return nullptr;
-        if (api_ == 0 && !vk_.Ok()) api_ = 1; // seamless fallback if vulkan-1.dll absent
+        if (api_ == 0 && !vk_.Ok() && !vk_.Retryable()) api_ = 1; // fallback if unavailable or lost
 
         const int w = std::max(128, (int)(a.width * res_));
         const int h = std::max(128, (int)(a.height * res_));
@@ -1555,7 +1604,7 @@ public:
                 moved = true;
             }
         }
-        if (a.paused && !a.refresh && !moved && curW_ == w && curH_ == h && lastApi_ == api_) return outTex_.srv;
+        if (a.paused && !a.refresh && !moved && curW_ == w && curH_ == h && lastApi_ == api_ && (api_ != 0 || !vk_.HasOutstanding())) return outTex_.srv;
 
         if (!a.paused) {
             t_ += a.dt * speed_;
@@ -1616,15 +1665,25 @@ public:
         if (api_ == 0 && vk_.Ok()) {
             double ms = 0.0;
             const void* rgba = nullptr;
-            if (vk_.Render(p, ms, rgba) && rgba) {
+            bool gpuTimed = false;
+            const VkRunner::RenderResult result = vk_.Render(p, ms, rgba, gpuTimed);
+            if (result == VkRunner::RenderResult::Success && rgba) {
                 c_.ctx->UpdateSubresource(outTex_.tex, 0, nullptr, rgba, (UINT)(w * 4), 0);
                 lastMs_ = ms;
+                lastMsIsGpu_ = gpuTimed;
+                lastMsWasVulkan_ = true;
+                vkLastGpu_ = gpuTimed;
                 vkLastMs_ = ms;
                 renderedVulkan = true;
+            } else if (result == VkRunner::RenderResult::Timeout) {
+                // A normal frame can outlast the short wait. Keep presenting the last
+                // image instead of submitting duplicate work to the same adapter.
+                if (!vk_.Delayed() && curW_ == w && curH_ == h) return outTex_.srv;
+                if (vk_.Delayed()) vk_.SetRetryableStatus("Vulkan delayed. Showing D3D11 while waiting.");
             } else {
-                // A device or submission failure can happen after successful initialization. Disable
-                // the failed Vulkan path and run the same frame through the always-available D3D11 mirror.
-                vk_.Disable("Vulkan compute dispatch failed; using D3D11 fallback");
+                vk_.Disable(result == VkRunner::RenderResult::DeviceLost
+                    ? "Vulkan device lost; using D3D11 fallback"
+                    : "Vulkan compute dispatch failed; using D3D11 fallback");
                 api_ = 1;
             }
         }
@@ -1634,7 +1693,10 @@ public:
             Demos::Dispatch(c_.ctx, cs_, { {}, { outTex_.uav }, { cb_.buf } }, (UINT)w, (UINT)h, 1, 8, 8, 1);
             d3dTimer_.End(c_.ctx);
             const double ms = d3dTimer_.Ms();
-            if (ms > 0.0) { lastMs_ = ms; d3dLastMs_ = ms; }
+            if (ms > 0.0) d3dLastMs_ = ms;
+            lastMs_ = d3dLastMs_;
+            lastMsIsGpu_ = true;
+            lastMsWasVulkan_ = false;
         }
         curW_ = w; curH_ = h;
         lastApi_ = api_;
@@ -1694,10 +1756,11 @@ public:
                     else if (eng == 1) api_ = 1;
                 }
                 if (!vk_.Ok()) Glass::Secondary("Vulkan unavailable: %s", vk_.Error().c_str());
+                else if (vk_.Retryable()) Glass::Secondary("%s", vk_.Error().c_str());
                 Glass::SliderFloat("Resolution", &res_, 0.35f, 1.0f, "%.2fx");
                 if (vk_.Ok()) {
                     Demos::Readout("SPIR-V Module", "%zu words", vk_.SpvWords());
-                    if (vkLastMs_ > 0.0) Demos::Readout("Vulkan GPU", "%.2f ms", vkLastMs_);
+                    if (vkLastMs_ > 0.0) Demos::Readout(vkLastGpu_ ? "Vulkan GPU" : "Vulkan host", "%.2f ms", vkLastMs_);
                 }
                 if (d3dLastMs_ > 0.0) Demos::Readout("D3D11 GPU", "%.2f ms", d3dLastMs_);
             }
@@ -1731,13 +1794,16 @@ public:
         std::snprintf(b1, sizeof b1, "%.0f", mpix);
         std::snprintf(b3, sizeof b3, "%dx%d", curW_, curH_);
 
-        s.cards[0] = { "GPU TIME", b0, "ms", "Compute kernel execution time from GPU timestamp queries." };
-        s.cards[1] = { "PIXELS", b1, "Mpix/s", "Shaded 3D raymarch throughput." };
-        s.cards[2] = { "API", (api_ == 0 && vk_.Ok()) ? vk_.ApiLabel() : std::string("D3D11"), "", "Active compute backend." };
+        s.cards[0] = { lastMsIsGpu_ ? "GPU TIME" : "HOST ELAPSED", b0, "ms",
+            lastMsIsGpu_ ? (lastMsWasVulkan_ ? "Vulkan GPU timestamp query." : "D3D11 GPU timer.")
+                         : "Vulkan host elapsed time, including submission, wait and readback; not GPU kernel time." };
+        s.cards[1] = { lastMsIsGpu_ ? "PIXELS" : "HOST PIXELS", b1, "Mpix/s",
+            lastMsIsGpu_ ? "Shaded 3D raymarch throughput measured against GPU time." : "Host throughput includes submission, wait and readback; not comparable to GPU-only rankings." };
+        s.cards[2] = { "API", lastMsWasVulkan_ ? vk_.ApiLabel() : std::string("D3D11"), "", "Active compute backend." };
         s.cards[3] = { "RESOLUTION", b3, "", "Current compute dispatch dimensions." };
         s.history = (float)ms;
         s.capsule = std::string(kPresetNames[preset_]) + "  \xC2\xB7  " +
-                    ((api_ == 0 && vk_.Ok()) ? "Hand-assembled SPIR-V" : "HLSL cs_5_0");
+                    (lastMsWasVulkan_ ? "Hand-assembled SPIR-V" : "HLSL cs_5_0");
         s.subtitle = std::string("Vulkan Compute Lab  \xC2\xB7  ") +
                      (vk_.Ok() ? vk_.DeviceName() : std::string("D3D11 Fallback"));
     }
@@ -1806,6 +1872,9 @@ private:
     float t_ = 0.0f;
     int curW_ = 0, curH_ = 0;
     double pixels_ = 0.0, lastMs_ = 0.0, vkLastMs_ = 0.0, d3dLastMs_ = 0.0;
+    bool vkLastGpu_ = false;
+    bool lastMsIsGpu_ = true;
+    bool lastMsWasVulkan_ = false;
 };
 
 } // namespace

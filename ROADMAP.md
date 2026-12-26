@@ -8,19 +8,20 @@ them off or move them to "Done" when they ship.
 
 ### Review priorities for 0.11.0
 
-The [code review](docs/code-review-2026-12-26.md) gives source evidence and acceptance checks for R1–R7. This is the recommended order, with existing feature work retained below.
+The [code review](docs/code-review-2026-12-26.md) gives source evidence and acceptance checks for R1–R7. Phase 8 addressed six findings on local main. R5 remains open for the next phase. Checked items indicate implemented changes. Hardware and recovery testing still needed is listed below.
 
 1. **Before publishing benchmark results**
-   - [ ] R1 — Pause live rendering and serialize scaling sweeps with benchmarks and labs. Use this as the first step in extracting the planned benchmark subsystem.
-   - [ ] R2 — Separate scaling-only results from full benchmark comparisons and identify each workload.
-   - [ ] R3 — Guard Vulkan timestamp commands on both compute paths and distinguish host timing from GPU timing.
+   - [x] R1 — Pause live rendering and serialize scaling sweeps with benchmarks and labs. Use this as the first step in extracting the planned benchmark subsystem.
+   - [x] R2 — Separate scaling-only results from full benchmark comparisons and identify each workload.
+   - [x] R3 — Guard Vulkan timestamp commands on both compute paths and distinguish host timing from GPU timing.
 2. **Before the release candidate**
-   - [ ] R4 — Preserve repeated CSV and JSON exports. Distinguish machines and runs that share a CPU model.
+   - [x] R4 — Preserve repeated CSV and JSON exports. Distinguish machines and runs that share a CPU model.
    - [ ] R5 — Connect exact Perturb coordinates to navigation and command-line input, or document the interactive limit until supported.
-   - [ ] R6 — Make CUDA cache re-enabling work after starting with the saved master switch off.
-   - [ ] R7 — Distinguish a delayed Vulkan frame from device loss and support safe recovery.
+   - [x] R6 — Make CUDA cache re-enabling work after starting with the saved master switch off.
+   - [x] R7 — Distinguish a delayed Vulkan frame from device loss and support safe recovery.
 3. **Release checks and follow-on work**
-   - [ ] Add automated regression coverage for profile comparisons, sweep isolation, cache transitions and timestamp availability. Keep the existing self-test and offline updater checks.
+   - [x] Add self-tests for workload separation, legacy profiles, run identity, CUDA cache re-enabling and Vulkan timestamp arithmetic.
+   - [ ] Automate cancellation and scene-resume checks during sweeps. Simulate delayed fences and device loss. Verify zero timestamp writes on a queue without timestamp support.
    - [ ] Validate on the existing AMD, Intel and NVIDIA hardware matrix below. Include D3D11 fallback, Vulkan FP16 availability, zero-timestamp handling and driver diagnostics.
    - [ ] Re-measure Neural Paint after timing fixes. Continue the Path Tracer and Wind Tunnel ports before the six visualizer scenes. Keep DXR, Work Graphs and PhysX as separate feature work.
 

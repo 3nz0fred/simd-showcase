@@ -822,7 +822,7 @@ void App::UiHud()
         std::snprintf(a, sizeof(a), lastGiter_ >= 100 ? "%.0f" : "%.2f", lastGiter_);
         std::snprintf(b, sizeof(b), lastMs_ >= 10 ? "%.1f" : "%.2f", lastMs_);
         stat(vis ? "GPU RATE" : "ITERATIONS", a, vis ? "fps" : "G/s", vis ? "How many frames per second the GPU could produce for this scene." : "Billions of Mandelbrot iterations per second.");
-        stat(vis ? "GPU TIME" : "FRAME", b, "ms", vis ? "Time the GPU spent on the last frame of this scene." : "Time to compute one full frame.");
+        stat(vis ? "GPU TIME" : lastHostTiming_ ? "HOST TIME" : "FRAME", b, "ms", vis ? "Time the GPU spent on the last frame of this scene." : lastHostTiming_ ? "Host elapsed time including readback. Excluded from GPU rankings." : "Time to compute one full frame.");
     }
 
     // App frame rate (UI + display), colour-coded.

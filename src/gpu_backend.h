@@ -46,6 +46,8 @@ public:
     virtual bool Begin(double cx, double cy, double scale, int width, int height, int maxIter, bool fp64) = 0;
     // kernelMs is GPU kernel time only (timestamps/events), not the readback.
     // `counts` stays valid until the next Begin().
+    // True if the most recent completed job used host elapsed time instead of a GPU query.
+    virtual bool LastTimingIsHost() const { return false; }
     virtual bool Poll(double& kernelMs, const uint32_t*& counts) = 0;
     virtual bool Busy() const = 0;
 };
