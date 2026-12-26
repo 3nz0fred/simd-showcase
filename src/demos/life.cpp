@@ -19,6 +19,8 @@
 
 #include "demo.h"
 #include "demo_gpu.h"
+#include "demo_gpu12.h"
+#include "demo_shaders.h"
 #include "demo_ui.h"
 #include "life_kernels.h"
 #include "../glass_ui.h"
@@ -27,222 +29,8 @@
 namespace {
 
 // ---------------------------------------------------------------------------------------------------
-// HLSL. One shared constant buffer layout for every kernel (mirrored by struct P below).
+// Constant buffer layouts (mirrored by life.hlsl).
 // ---------------------------------------------------------------------------------------------------
-const char* kHlslCommon = R"(
-cbuffer P : register(b0) {
-    float2 res;  float2 win;
-    float2 center; float s; float time;
-    float2 grid; uint wpr; uint heatW;
-    float4 hi;
-    float4 hv;
-    float3 aliveCol; float glow;
-    float intensity; float trailGain; float gridOn; float mapOn;
-    float4 mapRect;
-    float redScale; uint H; uint birth; uint survive;
-    uint life; uint heatDec; uint redN; uint editN;
-    uint2 redDim; uint2 pad2;
-};
-cbuffer E : register(b1) { uint4 cells[64]; };
-StructuredBuffer<uint> tA : register(t0);      // bit grid (read)
-StructuredBuffer<uint> tB : register(t1);      // heat bytes
-Texture2D<float> redTex : register(t2);        // reduced heat / density
-Texture2D<float4> palTex : register(t3);
-SamplerState lin : register(s0);
-RWStructuredBuffer<uint> uBuf : register(u0);
-RWTexture2D<float> uRed : register(u1);
-RWTexture2D<float4> uOut : register(u2);
-)";
-
-// One generation, thread per uint32 word. Identical algebra to the CPU kernels.
-const char* kHlslStep = R"(
-void RowSums(uint row, uint k, out uint rs, out uint rc, out uint hs, out uint hc)
-{
-    uint o = row * wpr;
-    uint m = tA[o + k], p = tA[o + ((k + wpr - 1) & (wpr - 1))], q = tA[o + ((k + 1) & (wpr - 1))];
-    uint w = (m << 1) | (p >> 31), e = (m >> 1) | (q << 31);
-    uint x = w ^ m;
-    rs = x ^ e;  rc = (w & m) | (e & x);
-    hs = w ^ e;  hc = w & e;
-}
-[numthreads(64, 1, 1)]
-void CSStep(uint3 id : SV_DispatchThreadID)
-{
-    uint k = id.x, y = id.y;
-    if (k >= wpr || y >= H) return;
-    uint yu = y == 0 ? H - 1 : y - 1, yd = y + 1 == H ? 0 : y + 1;
-    uint as, ac, cs, cc, bs, bc, d0, d1, d2, d3;
-    RowSums(yu, k, as, ac, d0, d1);
-    RowSums(yd, k, cs, cc, d2, d3);
-    RowSums(y, k, d0, d1, bs, bc);
-    uint alive = tA[y * wpr + k];
-    uint s0 = as ^ cs ^ bs, k1 = (as & cs) | (bs & (as ^ cs));
-    uint u0 = ac ^ cc ^ bc, u1 = (ac & cc) | (bc & (ac ^ cc));
-    uint res1;
-    if (life != 0) {
-        res1 = ((u0 ^ k1) & ~u1) & (s0 | alive);
-    } else {
-        uint s1 = u0 ^ k1, cr = u0 & k1, s2 = u1 ^ cr, s3 = u1 & cr;
-        uint L[4] = { ~(s0 | s1), s0 & ~s1, s1 & ~s0, s0 & s1 };
-        uint Hh[3] = { ~(s2 | s3), s2 & ~s3, s3 & ~s2 };
-        uint born = 0, stay = 0;
-        [unroll] for (uint n = 0; n <= 8; n++) {
-            uint eq = Hh[n >> 2] & L[n & 3];
-            if ((birth >> n) & 1) born |= eq;
-            if ((survive >> n) & 1) stay |= eq;
-        }
-        res1 = (~alive & born) | (alive & stay);
-    }
-    uBuf[y * wpr + k] = res1;
-}
-
-[numthreads(64, 1, 1)]
-void CSEdit(uint3 id : SV_DispatchThreadID)
-{
-    if (id.x >= editN) return;
-    uint4 c = cells[id.x];
-    uint idx = c.y * wpr + (c.x >> 5), b = 1u << (c.x & 31);
-    if (c.z != 0) { uint o; InterlockedOr(uBuf[idx], b, o); }
-    else          { uint o; InterlockedAnd(uBuf[idx], ~b, o); }
-}
-)";
-
-// Heat bytes (4 cells per uint): alive -> 255, dead -> decay. Then the reduced density texture.
-const char* kHlslHeat = R"(
-[numthreads(64, 1, 1)]
-void CSHeat(uint3 id : SV_DispatchThreadID)
-{
-    uint hpr = heatW >> 2;
-    if (id.x >= hpr || id.y >= H) return;
-    uint x0 = id.x * 4;
-    uint word = tA[id.y * wpr + (x0 >> 5)];
-    uint nib = (word >> (x0 & 31)) & 15;
-    uint old = uBuf[id.y * hpr + id.x];
-    uint outv = 0;
-    [unroll] for (uint i = 0; i < 4; i++) {
-        uint o = (old >> (8 * i)) & 255;
-        uint n = ((nib >> i) & 1) ? 255 : (o > heatDec ? o - heatDec : 0);
-        outv |= n << (8 * i);
-    }
-    uBuf[id.y * hpr + id.x] = outv;
-}
-
-[numthreads(8, 8, 1)]
-void CSReduce(uint3 id : SV_DispatchThreadID)
-{
-    if (id.x >= redDim.x || id.y >= redDim.y) return;
-    float acc = 0;
-    for (uint r = 0; r < redN; r++) {
-        uint y = id.y * redN + r;
-        for (uint c = 0; c < redN; c++) {
-            uint x = id.x * redN + c;
-            uint v = tB[(y * heatW + x) >> 2];
-            acc += (float)((v >> (8 * (x & 3))) & 255);
-        }
-    }
-    uRed[id.xy] = acc / (255.0 * redN * redN);
-}
-)";
-
-const char* kHlslView = R"(
-float hash21(float2 p) { return frac(sin(dot(p, float2(12.9898, 78.233))) * 43758.5453); }
-float3 Pal(float u) { return palTex.SampleLevel(lin, float2(saturate(u), 0.5), 0).rgb; }
-float3 Trail(float t) { return Pal(0.55 + 0.45 * t) * smoothstep(0.0, 0.28, t) * (0.3 + 0.7 * t) * trailGain; }
-float Red(float2 uv) { return redTex.SampleLevel(lin, uv, 0); }
-float3 DensityCol(float a) { return lerp(Pal(0.55 + 0.45 * saturate(a * 3.0)), aliveCol, smoothstep(0.1, 0.55, a)) * min(a * 3.2, 1.6); }
-float Outline(float2 p, float4 r, float w)
-{
-    if (r.z <= r.x) return 0;
-    float2 d = float2(min(abs(p.x - r.x), abs(p.x - r.z)), min(abs(p.y - r.y), abs(p.y - r.w))) * s;
-    float a = 0;
-    if (p.y >= r.y - 1.0 / s && p.y <= r.w + 1.0 / s) a = max(a, 1.0 - smoothstep(w * 0.5, w * 0.5 + 1.0, d.x));
-    if (p.x >= r.x - 1.0 / s && p.x <= r.z + 1.0 / s) a = max(a, 1.0 - smoothstep(w * 0.5, w * 0.5 + 1.0, d.y));
-    return a;
-}
-
-[numthreads(8, 8, 1)]
-void CSDisplay(uint3 id : SV_DispatchThreadID)
-{
-    if (id.x >= (uint)res.x || id.y >= (uint)res.y) return;
-    float2 fc = (id.xy + 0.5) / res * win;
-    float2 p = center + (fc - 0.5 * win) / s;
-    float2 uv = p / grid;
-    bool inside = p.x >= 0 && p.y >= 0 && p.x < grid.x && p.y < grid.y;
-
-    float fp = 1.0 / (s * redScale);
-    float2 o = 0.5 * max(fp, 1.0) / float2(redDim);
-    float avg = fp > 1.25 ? 0.25 * (Red(uv + float2(-o.x, -o.y)) + Red(uv + float2(o.x, -o.y)) + Red(uv + float2(-o.x, o.y)) + Red(uv + float2(o.x, o.y))) : Red(uv);
-    float gl = 0;
-    if (glow > 0.001 && inside) {
-        [unroll] for (int i = 0; i < 8; i++) {
-            float a = i * 0.785398 + 0.3;
-            float2 d = float2(cos(a), sin(a));
-            gl += 0.5 * Red(uv + d * (6.0 / s) / grid) + 0.5 * Red(uv + d * (16.0 / s) / grid);
-        }
-        gl *= 0.125;
-    }
-
-    float2 f = frac(p);
-    float ed = min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y)) * s;
-    float zin = smoothstep(3.0, 9.0, s);
-    float m = smoothstep(0.8, 1.8, s);
-    float3 emit = DensityCol(avg);
-    if (inside && s > 0.7) {
-        int2 cc = clamp(int2(floor(p)), int2(0, 0), int2(grid) - 1);
-        uint wd = tA[cc.y * wpr + (cc.x >> 5)];
-        float alive = (float)((wd >> (cc.x & 31)) & 1);
-        uint hw = tB[((uint)cc.y * heatW + (uint)cc.x) >> 2];
-        float hh = (float)((hw >> (8 * (cc.x & 3))) & 255) / 255.0;
-        float inset = lerp(1.0, smoothstep(0.25, 0.25 + clamp(0.07 * s, 0.5, 2.2), ed), zin);
-        float3 crisp = (alive > 0.5 ? aliveCol * 1.25 + 0.15 : Trail(hh)) * inset;
-        float3 glowc = lerp(Pal(0.75), aliveCol, smoothstep(0.05, 0.5, gl)) * gl * 1.1 * glow;
-        emit = lerp(emit, crisp + glowc, m);
-    } else if (inside) {
-        emit += lerp(Pal(0.75), aliveCol, smoothstep(0.05, 0.5, gl)) * gl * 0.9 * glow;
-    }
-    emit *= intensity;
-
-    float3 bg = inside ? float3(0.050, 0.058, 0.118) : float3(0.024, 0.028, 0.058);
-    if (inside) bg += float3(0.5, 0.55, 1.0) * (1.0 - smoothstep(0.0, 1.1, ed)) * 0.07 * zin * gridOn;
-    float sd = min(min(p.x, grid.x - p.x), min(p.y, grid.y - p.y));
-    float ep = abs(sd) * s;
-    bg += float3(0.54, 0.49, 1.0) * (exp(-ep * 0.9) * 0.45 + (inside ? 0.0 : exp(-ep * 0.03) * 0.05));
-    float2 q = fc / win - 0.5;
-    float3 col = bg * (1.0 - 0.7 * dot(q, q)) + (inside ? (1.0 - exp(-emit * 1.6)) : float3(0, 0, 0));
-
-    // "under the hood" word highlight and the draw-mode brush outline
-    if (hi.z > hi.x) {
-        bool hin = p.x >= hi.x && p.x < hi.z && p.y >= hi.y && p.y < hi.w;
-        if (hin) col += float3(0.07, 0.04, 0.12);
-        col += float3(1.0, 0.24, 0.62) * 0.8 * Outline(p, hi, 2.0) * smoothstep(1.5, 5.0, s);
-        float r = length((p - 0.5 * (hi.xy + hi.zw)) * s);
-        col += float3(1.0, 0.24, 0.62) * (1.0 - smoothstep(0.0, 1.6, abs(r - 16.0))) * (1.0 - smoothstep(3.0, 6.0, s)) * 0.9;
-    }
-    col += float3(0.9, 0.95, 1.0) * 0.85 * Outline(p, hv, 1.6);
-
-    if (mapOn > 0.5 && all(fc >= mapRect.xy) && all(fc < mapRect.zw)) {
-        float2 ms = mapRect.zw - mapRect.xy;
-        float2 mq = (fc - mapRect.xy) / ms;
-        float2 fo = 0.33 * float2(redDim) / ms / float2(redDim);
-        float a = 0;
-        [unroll] for (int j = -1; j <= 1; j++) [unroll] for (int k = -1; k <= 1; k++) a += Red(mq + float2(j, k) * fo * 1.5);
-        a /= 9.0;
-        float3 mc = float3(0.03, 0.035, 0.08) + DensityCol(a) * 0.9;
-        float2 v0 = (center - 0.5 * win / s) / grid, v1 = (center + 0.5 * win / s) / grid;
-        float2 dd = float2(min(abs(mq.x - v0.x), abs(mq.x - v1.x)) * ms.x, min(abs(mq.y - v0.y), abs(mq.y - v1.y)) * ms.y);
-        float ol = 0;
-        if (mq.y >= v0.y - 0.004 && mq.y <= v1.y + 0.004) ol = max(ol, 1.0 - smoothstep(0.7, 1.7, dd.x));
-        if (mq.x >= v0.x - 0.004 && mq.x <= v1.x + 0.004) ol = max(ol, 1.0 - smoothstep(0.7, 1.7, dd.y));
-        mc = lerp(mc, float3(1, 1, 1), ol * 0.9);
-        float2 be = min(fc - mapRect.xy, mapRect.zw - fc);
-        mc = lerp(mc, float3(0.6, 0.65, 1.0), (1.0 - smoothstep(0.5, 1.5, min(be.x, be.y))) * 0.5);
-        col = lerp(col, mc, 0.92);
-    }
-    col += (hash21(fc) - 0.5) / 255.0;
-    uOut[id.xy] = float4(col, 1);
-}
-)";
-
 // Mirror of cbuffer P (all 4-byte members, 11 x 16 bytes).
 struct P {
     float res[2], win[2];
@@ -258,7 +46,8 @@ struct P {
     uint32_t redDim[2], pad2[2];
 };
 static_assert(sizeof(P) == 176, "P layout");
-struct EditCB { uint32_t cells[64][4]; };
+struct EditCB { uint32_t editInfo[4]; uint32_t cells[63][4]; };
+static_assert(sizeof(EditCB) == 1024, "EditCB layout");
 
 // ---------------------------------------------------------------------------------------------------
 // Rules, seeds, patterns
@@ -405,69 +194,106 @@ public:
         return i;
     }
 
+    bool WantsGpu12() const override { return true; }
+
     // ------------------------------------------------------------------ lifecycle
     void Init(const Demos::Context& c) override
     {
         c_ = c;
-        cb_.Create(c.dev); eb_.Create(c.dev); timer_.Create(c.dev);
+        xc_.Init(c);
+        timer_.Create(c.dev);
         const CpuFeatures* f = c.cpu;
         avail_[kScalar] = true;
         avail_[kAvx2] = f && f->avx2 && f->osAvx;
         avail_[kAvx512] = f && f->avx512f && f->osAvx512;
         avail_[kGpu] = true;   // refined once the shaders have compiled
         // Verify every CPU tier against a naive reference before offering it.
-        checkText_ = CpuSelfCheck();
-        std::string src = std::string(kHlslCommon) + kHlslStep + kHlslHeat + kHlslView;
-        shaders_.Start(c.dev, src, "life.hlsl", { { "CSStep", &csStep_ }, { "CSEdit", &csEdit_ }, { "CSHeat", &csHeat_ }, { "CSReduce", &csReduce_ }, { "CSDisplay", &csDisplay_ } });
+        cpuCheckText_ = CpuSelfCheck();
+        checkText_ = cpuCheckText_;
+        shaders_.Start(c.dev, c.gpu12, "life",
+            { { "CSStep", &kStep_ }, { "CSEdit", &kEdit_ }, { "CSHeat", &kHeat_ }, { "CSReduce", &kReduce_ }, { "CSDisplay", &kDisplay_ } });
         engine_ = BestCpu();
         wantEngine_ = engine_;
     }
     void Shutdown() override
     {
         shaders_.Join();
-        Demos::SafeRelease(csStep_); Demos::SafeRelease(csEdit_); Demos::SafeRelease(csHeat_);
-        Demos::SafeRelease(csReduce_); Demos::SafeRelease(csDisplay_);
+        log_.Flush("life", Demos::ApiName(xc_.G()));
+        for (Demos::XKernel* k : { &kStep_, &kEdit_, &kHeat_, &kReduce_, &kDisplay_ }) Demos::XShaders::Release(*k);
         FreeGrid();
-        pal_.Release(); out_.Release(); cb_.Release(); eb_.Release(); timer_.Release();
-        for (auto*& s : stage_) Demos::SafeRelease(s);
+        pal_.Release(); xc_.Release(pal12_); xc_.Release(out_); xc_.Shutdown();
+        timer_.Release();
     }
-    bool Ready() const override { return shaders_.Ready() && !gpuFailed_; }
-    const char* Status() const override { return gpuFailed_ ? "GPU resource creation failed" : (shaders_.Failed() ? "Shader compile failed" : "Compiling shaders..."); }
+    bool Ready() const override
+    {
+        if (gpuFailed_) return false;
+        if (Want12()) {
+            if (!shaders_.Done12()) return false;
+            if (shaders_.Ready12()) return true;
+        }
+        return shaders_.Ready11();
+    }
+    const char* Status() const override { return gpuFailed_ ? "GPU resource creation failed" : (shaders_.Failed11() ? "Shader compile failed" : "Compiling shaders..."); }
 
     // ------------------------------------------------------------------ frame
     ID3D11ShaderResourceView* Frame(const Demos::FrameArgs& a) override
     {
         safe_ = a.safe;   // the minimap stays clear of the HUD and any sheet
         if (!Ready()) return nullptr;
+        Demos::Gpu12* want = Want12() && shaders_.Ready12() ? c_.gpu12 : nullptr;
+        if (want != xc_.G()) SwitchApi(want);
         winW_ = (float)a.width; winH_ = (float)a.height;
-        if (!pal_.srv) palDirty_ = true;
-        if (palDirty_) { Demos::PaletteTexture(c_.dev, c_.ctx, pal_, palette_, reversed_); palDirty_ = false; }
         if (!gpuChecked_) { gpuChecked_ = true; GpuSelfCheck(); }
-        if (targetW() != allocW_ || !bits_[0].buf) {
-            if (!AllocGrid(targetW())) { gpuFailed_ = true; return nullptr; }
+        if (targetW() != allocW_) {
+            if (!AllocGrid(targetW())) {
+                if (!xc_.D3D12()) { gpuFailed_ = true; return nullptr; }
+                api_ = 0; SwitchApi(nullptr);
+                if (!AllocGrid(targetW())) { gpuFailed_ = true; return nullptr; }
+            }
             needSeed_ = true;
+        } else if (!bits_[0].count) {
+            if (!AllocGpuBuffers()) {
+                if (!xc_.D3D12()) { gpuFailed_ = true; return nullptr; }
+                api_ = 0; SwitchApi(nullptr);
+                if (!AllocGpuBuffers()) { gpuFailed_ = true; return nullptr; }
+            }
         }
         const int ow = std::max(64, (int)(a.width * renderScale_)), oh = std::max(64, (int)(a.height * renderScale_));
-        if (out_.w != ow || out_.h != oh) { out_.Release(); if (!out_.Create(c_.dev, ow, oh, DXGI_FORMAT_R16G16B16A16_FLOAT)) { gpuFailed_ = true; return nullptr; } }
+        if (out_.w != ow || out_.h != oh) {
+            if (!xc_.Create(out_, ow, oh, DXGI_FORMAT_R16G16B16A16_FLOAT)) {
+                if (!xc_.D3D12()) { gpuFailed_ = true; return nullptr; }
+                api_ = 0; SwitchApi(nullptr);
+                if (!AllocGpuBuffers() || !xc_.Create(out_, ow, oh, DXGI_FORMAT_R16G16B16A16_FLOAT)) { gpuFailed_ = true; return nullptr; }
+            }
+        }
         EnsureScratch();
         if (wantEngine_ != engine_) SwitchEngine(wantEngine_);
         if (needSeed_) { DoSeed(); needSeed_ = false; }
         ApplyViewRequest();
         HandleInput(a);
         UpdateZoom(a.dt);
+        if (bench_.active) RunBench();
+
+        if (!xc_.Begin()) return out_.Srv();
+        struct Submit { Demos::XCompute& x; ~Submit() { x.End(); } } submit{ xc_ };
+        if (palDirty_ || (!xc_.D3D12() && !pal_.srv) || (xc_.D3D12() && !pal12_.w)) { MakePalette(); palDirty_ = false; }
+        if (uploadDirty_ && engine_ == kGpu) {
+            xc_.Upload(bits_[gcur_], cpu_[cur_].data());
+            uploadDirty_ = false;
+            onGpu_ = true;
+        }
         FlushEdits();
 
         // ---- simulate
         int gens = 0;
         double simMs = 0;
         const bool step = !a.paused || stepReq_;
-        if (bench_.active) RunBench();
-        else if (preRun_ > 0) { gens = RunGens(preRun_, 1e9, simMs); preRun_ = 0; }
-        else if (step) {
-            double want = stepReq_ ? 1.0 : (acc_ += speed_);
+        if (!bench_.active && preRun_ > 0) { gens = RunGens(preRun_, 1e9, simMs); preRun_ = 0; }
+        else if (!bench_.active && step) {
+            double wantSteps = stepReq_ ? 1.0 : (acc_ += speed_);
             if (stepReq_) acc_ = 0;
-            want = std::min(want, 256.0);
-            const int n = (int)want;
+            wantSteps = std::min(wantSteps, 256.0);
+            const int n = (int)wantSteps;
             if (n > 0) {
                 gens = RunGens(n, 10.0, simMs);
                 if (!stepReq_) acc_ = std::min(acc_ - n, 2.0);
@@ -486,8 +312,8 @@ public:
         }
 
         // ---- upload (CPU engines) + heat + reduce + display
-        if (uploadDirty_ && engine_ != kGpu) {
-            c_.ctx->UpdateSubresource(bits_[gcur_].buf, 0, nullptr, cpu_[cur_].data(), 0, 0);
+        if (uploadDirty_) {
+            xc_.Upload(bits_[gcur_], cpu_[cur_].data());
             uploadDirty_ = false;
         }
         if (gens > 0 || heatDirty_) {
@@ -495,25 +321,22 @@ public:
             float dec = std::max(3.5f / 255.0f, std::min(1.0f, std::sqrt(n) / 14.0f)) / trail_;
             P p = BasePs();
             p.heatDec = (uint32_t)std::clamp((int)std::lround(dec * 255.0f), 1, 255);
-            cb_.Update(c_.ctx, p);
-            Demos::Dispatch(c_.ctx, csHeat_, { { bits_[gcur_].srv }, { heat_.uav }, { cb_.buf, eb_.buf } }, (UINT)(W_ / 4), (UINT)H_, 1, 64, 1, 1);
-            heatDirty_ = false;
+            p.pad2[0] = heatClear_ ? 1u : 0u;
+            xc_.Run(kHeat_, { bits_[gcur_] }, { heat_ }, &p, sizeof p, (UINT)(((W_ / 4) + 63) / 64), (UINT)H_, 1);
+            heatDirty_ = false; heatClear_ = false;
         }
         // reduced density texture: every frame (heat is cheap, and the minimap / far zoom use it)
         {
             P p = BasePs();
-            cb_.Update(c_.ctx, p);
-            Demos::Dispatch(c_.ctx, csReduce_, { { nullptr, heat_.srv }, { nullptr, red_.uav }, { cb_.buf, eb_.buf } }, red_.w, red_.h);
+            xc_.Run(kReduce_, { nullptr, heat_ }, { nullptr, red_ }, &p, sizeof p, (UINT)((red_.w + 7) / 8), (UINT)((red_.h + 7) / 8), 1);
         }
         UpdateHood();
         {
             P p = BasePs();
-            cb_.Update(c_.ctx, p);
-            if (engine_ == kGpu) timer_.Begin(c_.ctx);   // keeps the timer ring turning; GPU gens are timed separately
-            Demos::Dispatch(c_.ctx, csDisplay_, { { bits_[gcur_].srv, heat_.srv, red_.srv, pal_.srv }, { nullptr, nullptr, out_.uav }, { cb_.buf, eb_.buf }, { Demos::LinearClamp(c_.dev) } }, (UINT)out_.w, (UINT)out_.h);
-            if (engine_ == kGpu) timer_.End(c_.ctx);
+            xc_.Run(kDisplay_, { bits_[gcur_], heat_, red_, Pal() }, { nullptr, nullptr, out_ }, &p, sizeof p,
+                     (UINT)((out_.w + 7) / 8), (UINT)((out_.h + 7) / 8), 1, { Demos::LinearClamp(c_.dev) });
         }
-        return out_.srv;
+        return out_.Srv();
     }
 
     // ------------------------------------------------------------------ UI
@@ -605,7 +428,11 @@ public:
         } else if (pane == Glass::kEngine) {
             if (Glass::Section("ENGINE", true)) {
                 EngineButtons();
-                Demos::Readout("Engine", "%s", kEngineLong[engine_]);
+                Demos::ApiSelector(c_.gpu12, xc_.G(), &api_);
+                std::string gpuLong;
+                const char* engStr = kEngineLong[engine_];
+                if (engine_ == kGpu) { gpuLong = std::string("GPU compute (") + Demos::ApiName(xc_.G()) + ", 32-bit words)"; engStr = gpuLong.c_str(); }
+                Demos::Readout("Engine", "%s", engStr);
                 Demos::Readout("Threads", "%s", engine_ == kGpu ? "GPU (1 thread per word)" : std::to_string(EffectiveThreads()).c_str());
                 Demos::Readout("Rate", "%.1f G cell-updates/s", live_[engine_]);
                 Glass::Tip("Billions of cell updates per second, measured while this engine steps the field. Switch engines to compare.");
@@ -634,13 +461,14 @@ void Overlay(const Demos::Rect& safe) override
 
     void Settings(Demos::SettingsIO& io) override
     {
-        io.Int("engine", wantEngine_); io.Int("size", sizeIdx_); io.Int("rule", rule_); io.Int("seed", seed_);
+        io.Int("api", api_); io.Int("engine", wantEngine_); io.Int("size", sizeIdx_); io.Int("rule", rule_); io.Int("seed", seed_);
         io.Float("density", density_); io.Float("speed", speed_);
         io.Int("palette", palette_); io.Bool("reversed", reversed_); io.Color("alive", aliveCol_);
         io.Float("glow", glow_); io.Float("bright", intensity_); io.Float("trail", trail_); io.Float("rscale", renderScale_);
         io.Bool("gridlines", gridLines_); io.Bool("minimap", minimap_); io.Bool("hood", hood_); io.Bool("single", singleThread_);
         io.Int("brush", brush_); io.Int("tool", tool_);
         if (io.Loading()) {
+            api_ = std::clamp(api_, 0, 1);
             palette_ = std::clamp(palette_, 0, Demos::kPaletteCount - 1); palDirty_ = true;
             sizeIdx_ = std::clamp(sizeIdx_, 0, 3); customW_ = 0; rule_ = std::clamp(rule_, 0, kRuleCount - 2); seed_ = std::clamp(seed_, 0, kSeedCount - 1);
             wantEngine_ = std::clamp(wantEngine_, 0, 3);
@@ -659,14 +487,14 @@ void Overlay(const Demos::Rect& safe) override
         s.cards[0] = { "CELL UPDATES", b, "G/s", "Billions of cell updates per second on the active engine." };
         std::snprintf(b, sizeof b, "%.0f", gensPerSec_);
         s.cards[1] = { "GENERATIONS", b, "/s", "Generations simulated per second." };
-        s.cards[2] = { "ENGINE", kEngineNames[engine_], "", "Active engine. Scalar, AVX2 and AVX-512 run on CPU threads; GPU is a D3D11 compute shader." };
-        unitBuf_ = engine_ == kGpu ? std::string("GPU") : std::to_string(EffectiveThreads()) + (EffectiveThreads() == 1 ? " thread" : " threads");
+        s.cards[2] = { "ENGINE", kEngineNames[engine_], "", "Active engine. Scalar, AVX2 and AVX-512 run on CPU threads; GPU is a D3D11 or D3D12 SM 6.6 compute shader." };
+        unitBuf_ = engine_ == kGpu ? std::string(Demos::ApiName(xc_.G())) : std::to_string(EffectiveThreads()) + (EffectiveThreads() == 1 ? " thread" : " threads");
         s.cards[2].unit = unitBuf_.c_str();
         s.cards[3] = { "GRID", std::to_string(W_) + "x" + std::to_string(H_), "", "Torus size in cells; one bit each." };
         s.history = (float)live_[engine_];
         char g[48]; std::snprintf(g, sizeof g, "%llu", (unsigned long long)gen_);
         s.capsule = std::string(kRules[rule_].name) + " " + RuleText() + "  -  gen " + g;
-        s.subtitle = std::string("Bit-packed Life  \xC2\xB7  ") + kEngineNames[engine_] + "  \xC2\xB7  " + std::to_string(W_) + " x " + std::to_string(H_);
+        s.subtitle = std::string("Bit-packed Life  \xC2\xB7  ") + (engine_ == kGpu ? std::string(Demos::ApiName(xc_.G())) : kEngineNames[engine_]) + "  \xC2\xB7  " + std::to_string(W_) + " x " + std::to_string(H_);
     }
 
     void Reset() override { needSeed_ = true; }
@@ -678,7 +506,9 @@ void Overlay(const Demos::Rect& safe) override
         const std::string k = kv.substr(0, eq), v = kv.substr(eq + 1);
         auto lower = [](std::string s) { for (char& c : s) c = (char)std::tolower((unsigned char)c); return s; };
         const std::string lv = lower(v);
-        if (k == "engine") {
+        if (k == "api") {
+            api_ = (lv == "12" || lv == "d3d12") ? 1 : 0;
+        } else if (k == "engine") {
             int e = lv == "scalar" ? kScalar : lv == "avx2" ? kAvx2 : (lv == "avx512" || lv == "avx-512") ? kAvx512 : lv == "gpu" ? kGpu : -1;
             if (e >= 0 && avail_[e]) wantEngine_ = e;
         } else if (k == "seed") {
@@ -751,27 +581,68 @@ private:
         const int tiles = std::clamp(std::min(wantTiles, maxTilesByWork), 1, maxTilesByRows);
         return tiles <= 1 ? 1 : std::min(t, tiles);
     }
+    bool Want12() const { return api_ == 1 && c_.gpu12 && !c_.gpu12->Lost(); }
+    void MakePalette()
+    {
+        if (!xc_.D3D12()) { Demos::PaletteTexture(c_.dev, c_.ctx, pal_, palette_, reversed_); return; }
+        uint32_t px[256];
+        for (int x = 0; x < 256; ++x) {
+            float c[3]; Demos::PaletteColor(palette_, (reversed_ ? 255 - x : x) / 255.0f, c);
+            const auto u8 = [](float v) { return (uint32_t)std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f); };
+            px[x] = u8(c[0]) | (u8(c[1]) << 8) | (u8(c[2]) << 16) | 0xFF000000u;
+        }
+        if (!pal12_.w && !xc_.Create(pal12_, 256, 1, DXGI_FORMAT_R8G8B8A8_UNORM)) return;
+        xc_.UploadTexture(pal12_, px, sizeof(px));
+    }
+    Demos::XRef Pal() { Demos::XRef x; x.srv = pal_.srv; x.r = &pal12_.b; return x; }
+
+    void ReleaseGpuResources()
+    {
+        for (auto& b : bits_) xc_.Release(b);
+        xc_.Release(heat_); xc_.Release(red_); xc_.Release(out_);
+        pal_.Release(); xc_.Release(pal12_);
+        if (xc_.G()) xc_.G()->Release(rbHood_);
+        for (auto*& s : stage_) Demos::SafeRelease(s);
+        stageValid_[0] = stageValid_[1] = false;
+    }
+    void SwitchApi(Demos::Gpu12* g)
+    {
+        if (onGpu_ && bits_[gcur_].count) {
+            if (!xc_.D3D12()) Readback(bits_[gcur_].a.buf, (UINT)(cpu_[cur_].size() * 8), cpu_[cur_].data());
+            else if (!xc_.G()->Lost()) xc_.G()->ReadNow(bits_[gcur_].b, cpu_[cur_].data(), cpu_[cur_].size() * 8);
+        }
+        log_.Flush("life", Demos::ApiName(xc_.G()));
+        ReleaseGpuResources();
+        xc_.Use(g);
+        palDirty_ = true; onGpu_ = false; uploadDirty_ = true; heatDirty_ = true; heatClear_ = true;
+        gpuChecked_ = false; gpuMsPerGen_ = 0; lastGpuGens_ = 0; live_[kGpu] = 0;
+    }
     void FreeGrid()
     {
-        for (auto& b : bits_) b.Release();
-        heat_.Release(); red_.Release();
+        ReleaseGpuResources();
         for (auto& v : cpu_) { v.clear(); v.shrink_to_fit(); }
         allocW_ = 0;
+    }
+    bool AllocGpuBuffers()
+    {
+        for (auto& b : bits_) xc_.Release(b);
+        xc_.Release(heat_); xc_.Release(red_);
+        const UINT n = (UINT)wpr32_ * (UINT)H_;
+        if (!xc_.Create(bits_[0], 4, n) || !xc_.Create(bits_[1], 4, n)) return false;
+        if (!xc_.Create(heat_, 4, (UINT)((size_t)W_ * H_ / 4))) return false;
+        const int N = std::max(1, W_ / 4096);
+        redN_ = N;
+        if (!xc_.Create(red_, W_ / N, H_ / N, DXGI_FORMAT_R32_FLOAT)) return false;
+        onGpu_ = false; uploadDirty_ = true; heatDirty_ = true; heatClear_ = true;
+        return true;
     }
     bool AllocGrid(int w)
     {
         FreeGrid();
         W_ = w; H_ = W_ / 2; wpr64_ = W_ / 64; wpr32_ = W_ / 32;
         try { for (auto& v : cpu_) v.assign((size_t)wpr64_ * H_, 0); } catch (...) { return false; }
-        const UINT n = (UINT)wpr32_ * (UINT)H_;
-        if (!bits_[0].Create(c_.dev, 4, n) || !bits_[1].Create(c_.dev, 4, n)) return false;
-        if (!heat_.Create(c_.dev, 4, (UINT)((size_t)W_ * H_ / 4))) return false;
-        const int N = std::max(1, W_ / 4096);
-        redN_ = N;
-        if (!red_.Create(c_.dev, W_ / N, H_ / N, DXGI_FORMAT_R32_FLOAT)) return false;
-        const UINT z[4] = {};
-        c_.ctx->ClearUnorderedAccessViewUint(heat_.uav, z);
-        allocW_ = w; cur_ = 0; gcur_ = 0; onGpu_ = false; uploadDirty_ = true; heatDirty_ = true;
+        if (!AllocGpuBuffers()) return false;
+        allocW_ = w; cur_ = 0; gcur_ = 0;
         gen_ = 0; viewValid_ = false;
         live_[0] = live_[1] = live_[2] = live_[3] = 0;
         return true;
@@ -797,14 +668,18 @@ private:
         st->Release();
         return ok;
     }
+    bool ReadbackXBuf(Demos::XBuf& b, UINT bytes, void* dst)
+    {
+        if (xc_.D3D12()) return xc_.G()->ReadNow(b.b, dst, bytes);
+        return Readback(b.a.buf, bytes, dst);
+    }
     void SwitchEngine(int e)
     {
         if (!avail_[e]) { wantEngine_ = engine_; return; }
         if (e == kGpu && !onGpu_) {
-            c_.ctx->UpdateSubresource(bits_[gcur_].buf, 0, nullptr, cpu_[cur_].data(), 0, 0);
-            onGpu_ = true; uploadDirty_ = false;
+            onGpu_ = true; uploadDirty_ = true;
         } else if (e != kGpu && onGpu_) {
-            if (!Readback(bits_[gcur_].buf, (UINT)(cpu_[cur_].size() * 8), cpu_[cur_].data())) { wantEngine_ = engine_; return; }
+            if (!ReadbackXBuf(bits_[gcur_], (UINT)(cpu_[cur_].size() * 8), cpu_[cur_].data())) { wantEngine_ = engine_; return; }
             onGpu_ = false; uploadDirty_ = false;
         }
         engine_ = e;
@@ -877,19 +752,17 @@ private:
             break; }
         }
         gen_ = 0;
-        if (engine_ == kGpu) { c_.ctx->UpdateSubresource(bits_[gcur_].buf, 0, nullptr, cpu_[cur_].data(), 0, 0); onGpu_ = true; uploadDirty_ = false; }
-        else uploadDirty_ = true;
-        const UINT z[4] = {};
-        c_.ctx->ClearUnorderedAccessViewUint(heat_.uav, z);
-        heatDirty_ = true;
+        onGpu_ = false;
+        uploadDirty_ = true;
+        heatDirty_ = true; heatClear_ = true;
         acc_ = 0;
     }
     void ClearField()
     {
         onGpu_ = false;
         std::fill(cpu_[cur_].begin(), cpu_[cur_].end(), 0ull);
-        if (engine_ == kGpu) { c_.ctx->UpdateSubresource(bits_[gcur_].buf, 0, nullptr, cpu_[cur_].data(), 0, 0); onGpu_ = true; }
-        else uploadDirty_ = true;
+        uploadDirty_ = true;
+        heatDirty_ = true;
     }
 
     // ------------------------------------------------------------------ view
@@ -974,13 +847,13 @@ private:
     void FlushEdits()
     {
         if (engine_ != kGpu || gpuEdits_.empty()) { gpuEdits_.clear(); return; }
-        for (size_t i = 0; i < gpuEdits_.size(); i += 64) {
-            const size_t n = std::min<size_t>(64, gpuEdits_.size() - i);
+        for (size_t i = 0; i < gpuEdits_.size(); i += 63) {
+            const size_t n = std::min<size_t>(63, gpuEdits_.size() - i);
             EditCB e = {};
+            e.editInfo[0] = (uint32_t)n;
+            e.editInfo[1] = (uint32_t)wpr32_;
             for (size_t k = 0; k < n; k++) std::memcpy(e.cells[k], gpuEdits_[i + k].data(), 16);
-            eb_.UpdateRaw(c_.ctx, &e);
-            P p = BasePs(); p.editN = (uint32_t)n; cb_.Update(c_.ctx, p);
-            Demos::Dispatch(c_.ctx, csEdit_, { {}, { bits_[gcur_].uav }, { cb_.buf, eb_.buf } }, 64, 1, 1, 64, 1, 1);
+            xc_.Run(kEdit_, {}, { bits_[gcur_] }, &e, sizeof e, 1, 1, 1, {}, 1);
         }
         gpuEdits_.clear();
         heatDirty_ = true;
@@ -1061,9 +934,9 @@ private:
         });
         c_.pool->Wait();
     }
-    void GpuGen(int src, int dst)
+    void GpuGen(int src, int dst, const P& p)
     {
-        Demos::Dispatch(c_.ctx, csStep_, { { bits_[src].srv }, { bits_[dst].uav }, { cb_.buf, eb_.buf } }, (UINT)wpr32_, (UINT)H_, 1, 64, 1, 1);
+        xc_.Run(kStep_, { bits_[src] }, { bits_[dst] }, &p, sizeof p, (UINT)((wpr32_ + 63) / 64), (UINT)H_, 1);
     }
     // Runs up to n generations of the live field within a time budget; returns how many ran.
     int RunGens(int n, double budgetMs, double& simMs)
@@ -1073,17 +946,18 @@ private:
         if (engine_ == kGpu) {
             // GPU work is asynchronous: budget by the measured time per generation.
             if (gpuMsPerGen_ > 0) n = std::min(n, std::max(1, (int)(budgetMs / gpuMsPerGen_)));
-            P p = BasePs(); cb_.Update(c_.ctx, p);
-            timer_.Begin(c_.ctx);
-            for (int i = 0; i < n; i++) { GpuGen(gcur_, gcur_ ^ 1); gcur_ ^= 1; }
-            timer_.End(c_.ctx);
+            P p = BasePs();
+            xc_.TimerBegin(0, timer_);
+            for (int i = 0; i < n; i++) { GpuGen(gcur_, gcur_ ^ 1, p); gcur_ ^= 1; }
+            xc_.TimerEnd(0, timer_);
             gpuGensInTimer_ = n;
-            const double ms = timer_.Ms();
+            const double ms = xc_.TimerMs(0, timer_);
             if (ms > 0 && lastGpuGens_ > 0) {
                 const double per = ms / lastGpuGens_;
                 gpuMsPerGen_ = gpuMsPerGen_ > 0 ? gpuMsPerGen_ * 0.7 + per * 0.3 : per;
                 const double r = (double)W_ * H_ / (gpuMsPerGen_ * 1e6);
                 live_[kGpu] = live_[kGpu] > 0 ? live_[kGpu] * 0.8 + r * 0.2 : r;
+                log_.Add(gpuMsPerGen_);
             }
             lastGpuGens_ = n;
             return n;
@@ -1135,6 +1009,23 @@ private:
             return;
         }
         // GPU: non-blocking readback of the 3x3 words around the view centre, one frame late.
+        if (xc_.D3D12()) {
+            if (!rbHood_.bytes && !xc_.G()->CreateReadback(rbHood_, 48)) return;
+            uint32_t q[12] = {};
+            if (xc_.G()->Poll(rbHood_, q)) {
+                for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++) hoodW_[r][c] = q[r * 4 + c];
+                hoodK_ = rbHoodK_; hoodY_ = rbHoodY_; hoodValid_ = true;
+            }
+            if (rbHood_.pending == 0) {
+                for (int r = 0; r < 3; r++) {
+                    const uint64_t off = ((uint64_t)(y - 1 + r) * wpr32_ + (k - 1)) * 4;
+                    xc_.G()->Copy(rbHood_, bits_[gcur_].b, off, (uint64_t)r * 16, 12);
+                }
+                rbHoodK_ = k; rbHoodY_ = y;
+                xc_.G()->Issue(rbHood_);
+            }
+            return;
+        }
         if (!stage_[0]) for (auto*& s : stage_) { D3D11_BUFFER_DESC d = {}; d.ByteWidth = 48; d.Usage = D3D11_USAGE_STAGING; d.CPUAccessFlags = D3D11_CPU_ACCESS_READ; c_.dev->CreateBuffer(&d, nullptr, &s); }
         if (!stage_[0] || !stage_[1]) return;
         const int prev = stageIdx_ ^ 1;
@@ -1150,7 +1041,7 @@ private:
         if (!stageValid_[stageIdx_]) {
             for (int r = 0; r < 3; r++) {
                 D3D11_BOX b = {}; b.left = (UINT)(((size_t)(y - 1 + r) * wpr32_ + (k - 1)) * 4); b.right = b.left + 12; b.top = 0; b.bottom = 1; b.front = 0; b.back = 1;
-                c_.ctx->CopySubresourceRegion(stage_[stageIdx_], 0, (UINT)(r * 16), 0, 0, bits_[gcur_].buf, 0, &b);
+                c_.ctx->CopySubresourceRegion(stage_[stageIdx_], 0, (UINT)(r * 16), 0, 0, bits_[gcur_].a.buf, 0, &b);
             }
             stageK_[stageIdx_] = k; stageY_[stageIdx_] = y; stageValid_[stageIdx_] = true;
             stageIdx_ ^= 1;
@@ -1243,7 +1134,7 @@ private:
                     "Scalar: one 64-bit word (64 cells) per operation, on every core. The baseline.",
                     "AVX2: 256-bit vectors, 4 words = 256 cells per VPAND/VPXOR/VPOR, on every core.",
                     "AVX-512: 512-bit vectors, 8 words = 512 cells per instruction; VPTERNLOGQ folds a full-adder into one instruction.",
-                    "GPU: the same bit-sliced rule as a D3D11 compute shader, one thread per 32-cell word.",
+                    "GPU: the same bit-sliced rule as a compute shader (D3D11 or D3D12 SM 6.6), one thread per 32-cell word.",
                 };
                 Glass::Tip(t[i]);
             }
@@ -1341,29 +1232,31 @@ private:
         const int wpr64 = 8, h = 64, wpr32 = 16;
         std::vector<uint64_t> base((size_t)wpr64 * h);
         FillSoup(base.data(), base.size(), 96, 4242);
-        Demos::Buffer A, B;
-        bool ok = A.Create(c_.dev, 4, wpr32 * h, base.data()) && B.Create(c_.dev, 4, wpr32 * h);
+        Demos::XBuf A, B;
+        bool ok = xc_.Create(A, 4, wpr32 * h, base.data()) && xc_.Create(B, 4, wpr32 * h);
         if (ok) {
             struct R { uint32_t b, s, life; } rules[2] = { { 8, 12, 1 }, { (1u << 3) | (1u << 6), 12, 0 } };
             std::vector<uint64_t> scr(LifeK::ScratchWords(wpr64));
             for (auto& r : rules) {
-                A.Release(); A.Create(c_.dev, 4, wpr32 * h, base.data());
+                if (!xc_.Create(A, 4, wpr32 * h, base.data())) { ok = false; break; }
                 std::vector<uint64_t> ref = base, nx(base.size());
                 P p = {}; p.wpr = wpr32; p.H = h; p.birth = r.b; p.survive = r.s; p.life = r.life;
-                cb_.Update(c_.ctx, p);
-                Demos::Buffer* src = &A; Demos::Buffer* dst = &B;
+                Demos::XBuf* src = &A; Demos::XBuf* dst = &B;
+                if (!xc_.Begin()) { ok = false; break; }
                 for (int g = 0; g < 7; g++) {
-                    Demos::Dispatch(c_.ctx, csStep_, { { src->srv }, { dst->uav }, { cb_.buf, eb_.buf } }, wpr32, h, 1, 64, 1, 1);
+                    xc_.Run(kStep_, { *src }, { *dst }, &p, sizeof p, (UINT)((wpr32 + 63) / 64), (UINT)h, 1);
                     std::swap(src, dst);
                     LifeK::Job j; j.cur = ref.data(); j.next = nx.data(); j.wpr = wpr64; j.h = h; j.birth = r.b; j.survive = r.s; j.life = r.life != 0;
                     LifeK::StepScalar(j, 0, h, scr.data()); ref.swap(nx);
                 }
+                xc_.End();
                 std::vector<uint64_t> got(base.size());
-                if (!Readback(src->buf, (UINT)(got.size() * 8), got.data()) || got != ref) { ok = false; break; }
+                if (!ReadbackXBuf(*src, (UINT)(got.size() * 8), got.data()) || got != ref) { ok = false; break; }
             }
         }
-        A.Release(); B.Release();
-        if (ok) checkText_ += ", GPU";
+        xc_.Release(A); xc_.Release(B);
+        checkText_ = cpuCheckText_;
+        if (ok) { checkText_ += xc_.D3D12() ? ", GPU (D3D12)" : ", GPU (D3D11)"; avail_[kGpu] = true; }
         else { checkText_ += " (GPU shader MISMATCH, disabled)"; avail_[kGpu] = false; if (wantEngine_ == kGpu) wantEngine_ = BestCpu(); }
     }
 
@@ -1393,8 +1286,8 @@ private:
             if (GetEnvironmentVariableA("SIMD_GPU_LOG", path, MAX_PATH)) {
                 FILE* f = nullptr;
                 if (!fopen_s(&f, path, "a") && f) {
-                    std::fprintf(f, "life,bench,grid=%dx%d,threads=%d,eff_threads=%d,scalar=%.2f,avx2=%.2f,avx512=%.2f,gpu=%.2f\n",
-                                 W_, H_, Threads(), EffectiveThreads(), b.rate[0], b.rate[1], b.rate[2], b.rate[3]);
+                    std::fprintf(f, "life,bench,grid=%dx%d,threads=%d,eff_threads=%d,scalar=%.2f,avx2=%.2f,avx512=%.2f,gpu=%.2f,api=%s\n",
+                                 W_, H_, Threads(), EffectiveThreads(), b.rate[0], b.rate[1], b.rate[2], b.rate[3], Demos::ApiName(xc_.G()));
                     std::fclose(f);
                 }
             }
@@ -1408,19 +1301,26 @@ private:
             b.gensDone = 0; b.warm = 2; b.ms = 0;
         }
         if (e == kGpu) {
-            Demos::Buffer A, B;
-            if (!A.Create(c_.dev, 4, (UINT)((size_t)wpr32_ * H_), b.a.data()) || !B.Create(c_.dev, 4, (UINT)((size_t)wpr32_ * H_))) { A.Release(); B.Release(); b.stage++; b.gensDone = -1; return; }
-            P p = BasePs(); cb_.Update(c_.ctx, p);
-            Demos::Buffer* s = &A; Demos::Buffer* d = &B;
-            for (int i = 0; i < 2; i++) { Demos::Dispatch(c_.ctx, csStep_, { { s->srv }, { d->uav }, { cb_.buf, eb_.buf } }, (UINT)wpr32_, (UINT)H_, 1, 64, 1, 1); std::swap(s, d); }
-            WaitGpu();
+            Demos::XBuf A, B;
+            if (!xc_.Create(A, 4, (UINT)((size_t)wpr32_ * H_), b.a.data()) || !xc_.Create(B, 4, (UINT)((size_t)wpr32_ * H_))) { xc_.Release(A); xc_.Release(B); b.stage++; b.gensDone = -1; return; }
+            P p = BasePs();
+            Demos::XBuf* s = &A; Demos::XBuf* d = &B;
+            const UINT gx = (UINT)((wpr32_ + 63) / 64), gy = (UINT)H_;
+            if (xc_.Begin()) {
+                for (int i = 0; i < 2; i++) { xc_.Run(kStep_, { *s }, { *d }, &p, sizeof p, gx, gy, 1); std::swap(s, d); }
+                xc_.End();
+            }
+            if (xc_.D3D12()) xc_.G()->WaitIdle(); else WaitGpu();
             const double t0 = NowMs();
-            for (int i = 0; i < kBenchGens; i++) { Demos::Dispatch(c_.ctx, csStep_, { { s->srv }, { d->uav }, { cb_.buf, eb_.buf } }, (UINT)wpr32_, (UINT)H_, 1, 64, 1, 1); std::swap(s, d); }
-            WaitGpu();
+            if (xc_.Begin()) {
+                for (int i = 0; i < kBenchGens; i++) { xc_.Run(kStep_, { *s }, { *d }, &p, sizeof p, gx, gy, 1); std::swap(s, d); }
+                xc_.End();
+            }
+            if (xc_.D3D12()) xc_.G()->WaitIdle(); else WaitGpu();
             const double ms = NowMs() - t0;
             b.rate[kGpu] = (double)kBenchGens * W_ * H_ / (ms * 1e6);
             live_[kGpu] = b.rate[kGpu];
-            A.Release(); B.Release();
+            xc_.Release(A); xc_.Release(B);
             b.stage++; b.gensDone = -1;
             return;
         }
@@ -1457,24 +1357,24 @@ private:
     struct StampReq { std::string name; int x, y, rot; };
 
     Demos::Context c_;
-    Demos::AsyncShaders shaders_;
-    ID3D11ComputeShader *csStep_ = nullptr, *csEdit_ = nullptr, *csHeat_ = nullptr, *csReduce_ = nullptr, *csDisplay_ = nullptr;
-    Demos::ConstBuf<P> cb_;
-    struct EditBuf {
-        ID3D11Buffer* buf = nullptr;
-        bool Create(ID3D11Device* dev) { D3D11_BUFFER_DESC d = {}; d.ByteWidth = sizeof(EditCB); d.Usage = D3D11_USAGE_DYNAMIC; d.BindFlags = D3D11_BIND_CONSTANT_BUFFER; d.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE; return SUCCEEDED(dev->CreateBuffer(&d, nullptr, &buf)); }
-        void UpdateRaw(ID3D11DeviceContext* ctx, const EditCB* v) { D3D11_MAPPED_SUBRESOURCE m; if (SUCCEEDED(ctx->Map(buf, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) { std::memcpy(m.pData, v, sizeof(EditCB)); ctx->Unmap(buf, 0); } }
-        void Release() { Demos::SafeRelease(buf); }
-    } eb_;
+    Demos::XCompute xc_;
+    Demos::XShaders shaders_;
+    Demos::XKernel kStep_, kEdit_, kHeat_, kReduce_, kDisplay_;
+    Demos::GpuLog log_;
+    int api_ = 1;
     Demos::GpuTimer timer_;
-    Demos::Buffer bits_[2], heat_;
-    Demos::Tex2D red_, out_, pal_;
+    Demos::XBuf bits_[2], heat_;
+    Demos::XTex red_, pal12_;
+    Demos::XOut out_;
+    Demos::Tex2D pal_;
+    Demos::Readback12 rbHood_;
+    int rbHoodK_ = 1, rbHoodY_ = 1;
     ID3D11Buffer* stage_[2] = {};
     bool stageValid_[2] = {}; int stageK_[2] = {}, stageY_[2] = {}, stageIdx_ = 0;
     std::vector<uint64_t> cpu_[2];
     std::vector<std::vector<uint64_t>> scratch_;
     int cur_ = 0, gcur_ = 0;
-    bool onGpu_ = false, uploadDirty_ = true, heatDirty_ = true, gpuFailed_ = false, gpuChecked_ = false;
+    bool onGpu_ = false, uploadDirty_ = true, heatDirty_ = true, heatClear_ = true, gpuFailed_ = false, gpuChecked_ = false;
     bool avail_[4] = {};
     int engine_ = kAvx2, wantEngine_ = kAvx2;
     int sizeIdx_ = 1, customW_ = 0, allocW_ = 0, W_ = 4096, H_ = 2048, wpr64_ = 64, wpr32_ = 128, redN_ = 1;
@@ -1511,7 +1411,7 @@ private:
     uint32_t hoodW_[3][3] = {}; int hoodK_ = 1, hoodY_ = 1; bool hoodValid_ = false;
     // misc
     Bench bench_; bool benchRequested_ = false;
-    std::string checkText_;
+    std::string cpuCheckText_, checkText_;
     mutable std::string unitBuf_;
 };
 

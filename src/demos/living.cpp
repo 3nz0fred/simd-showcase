@@ -13,299 +13,12 @@
 
 #include "demo.h"
 #include "demo_gpu.h"
+#include "demo_gpu12.h"
+#include "demo_shaders.h"
 #include "demo_ui.h"
 #include "../glass_ui.h"
 
 namespace {
-
-// ------------------------------------------------------------------------------------------ HLSL
-const char* kHlslA = R"HLSL(
-cbuffer P : register(b0)
-{
-    float2 res; uint nAgents; uint frame;
-    float sa; float sd; float turn; float speed;
-    float swirl; float dep; float decay; float diff;
-    uint nSpec; uint heading; uint initMode; uint mode;
-    float jitter; float depBoost; float foodAmt; float time;
-    float4 w0; float4 w1; float4 w2;
-    float4 brushA; float4 brushB; float4 brushC;
-    float exposure; float glow; float kick; float treble;
-    float3 bg; float invert;
-    float3 invMean; float bump;
-    float spec; float lightAng; float rdF; float rdK;
-    float rdDu; float rdDv; float rdDt; float grad;
-    float4 specT;
-    float aspect; uint seed; float p0; float p1;
-};
-
-struct Agent { float2 p; float a; uint s; };
-
-RWStructuredBuffer<Agent> agents : register(u0);
-RWStructuredBuffer<uint> depb : register(u1);
-Texture2D<float4> trail : register(t0);
-Texture2D<float4> palTex : register(t1);
-SamplerState sClamp : register(s0);
-SamplerState sWrap : register(s1);
-
-uint hsh(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16; return x; }
-float rnd(inout uint s) { s = hsh(s); return (s & 0xffffffu) / 16777216.0; }
-float hash21(float2 p) { return frac(sin(dot(p, float2(12.9898, 78.233))) * 43758.5453); }
-float3 pal(float t) { return palTex.SampleLevel(sClamp, float2(saturate(t), 0.5), 0).rgb; }
-
-[numthreads(256, 1, 1)]
-void CSAgentInit(uint3 id : SV_DispatchThreadID)
-{
-    if (id.x >= nAgents) return;
-    uint s = hsh(id.x * 747796405u + seed * 2891336453u + 17u);
-    float x = rnd(s), y = rnd(s), a = rnd(s) * 6.2831853;
-    float2 p = float2(x, y) * res;
-    if (initMode == 1) {            // galaxy disc, orbiting
-        float th = rnd(s) * 6.2831853, rr = 0.05 + 0.34 * sqrt(rnd(s));
-        p = float2(0.5 + rr * cos(th) / aspect, 0.5 + rr * sin(th)) * res;
-        a = th + 1.5707963 + (rnd(s) - 0.5) * 0.6;
-    } else if (initMode == 2) {     // ring facing inwards
-        float th = rnd(s) * 6.2831853, rr = 0.30 + 0.03 * rnd(s);
-        p = float2(0.5 + rr * cos(th) / aspect, 0.5 + rr * sin(th)) * res;
-        a = th + 3.1415927 + (rnd(s) - 0.5) * 0.5;
-    } else if (initMode == 3) {     // central blob
-        float th = rnd(s) * 6.2831853, rr = 0.12 * sqrt(rnd(s));
-        p = float2(0.5 + rr * cos(th) / aspect, 0.5 + rr * sin(th)) * res;
-    }
-    Agent g; g.p = p; g.a = a; g.s = (nSpec > 1) ? (id.x % nSpec) : 0;
-    agents[id.x] = g;
-}
-
-float sense(float2 p, float a, float4 wv)
-{
-    float4 t = trail.SampleLevel(sWrap, (p + float2(cos(a), sin(a)) * sd) / res, 0);
-    return dot(t.rgb, wv.xyz) - t.a * 40.0;
-}
-
-[numthreads(256, 1, 1)]
-void CSAgent(uint3 id : SV_DispatchThreadID)
-{
-    if (id.x >= nAgents) return;
-    Agent g = agents[id.x];
-    float2 p = g.p; float ang = g.a;
-    uint h = hsh(id.x * 1973u + frame * 26699u + 1u);
-    float r = (h & 0xffffu) / 65535.0;
-    float r2 = (hsh(h) & 0xffffu) / 65535.0;
-    float4 wv = (g.s == 0) ? w0 : ((g.s == 1) ? w1 : w2);
-    float f = sense(p, ang, wv), fl = sense(p, ang + sa, wv), fr = sense(p, ang - sa, wv);
-    if (f > fl && f > fr) { }
-    else if (f < fl && f < fr) ang += ((r < 0.5) ? -1.0 : 1.0) * turn * (0.5 + 0.5 * r2);
-    else if (fl > fr) ang += turn * (0.6 + 0.4 * r2);
-    else if (fr > fl) ang -= turn * (0.6 + 0.4 * r2);
-    ang += jitter * (r2 - 0.5) * 2.0;
-    if (swirl > 0.0) {
-        float2 c = (p / res - 0.5) * float2(aspect, 1.0);
-        float tg = atan2(c.y, c.x) + 1.5707963;
-        ang += swirl * sin(tg - ang);
-    }
-    float2 np = p + float2(cos(ang), sin(ang)) * speed;
-    np -= floor(np / res) * res;
-    if (trail.SampleLevel(sWrap, np / res, 0).a > 0.35) { np = p; ang = r * 6.2831853; }
-    ang = ang - floor(ang / 6.2831853) * 6.2831853;
-    g.p = np; g.a = ang;
-    agents[id.x] = g;
-
-    int2 ip = clamp(int2(np), int2(0, 0), int2(res) - 1);
-    uint b = (uint(ip.y) * uint(res.x) + uint(ip.x)) * 4u;
-    uint amt = (uint)(dep * depBoost * 256.0);
-    if (mode == 1) {
-        InterlockedAdd(depb[b + g.s], amt);
-    } else {
-        InterlockedAdd(depb[b], amt);
-        if (heading != 0) {
-            InterlockedAdd(depb[b + 1], (uint)(amt * (0.5 + 0.5 * cos(ang))));
-            InterlockedAdd(depb[b + 2], (uint)(amt * (0.5 + 0.5 * sin(ang))));
-        }
-    }
-}
-
-RWTexture2D<float4> trailOut : register(u2);
-
-[numthreads(8, 8, 1)]
-void CSDiffuse(uint3 id : SV_DispatchThreadID)
-{
-    if (id.x >= (uint)res.x || id.y >= (uint)res.y) return;
-    int2 sz = int2(res), ip = int2(id.xy);
-    float4 c = trail.Load(int3(ip, 0));
-    float3 s = 0;
-    [unroll] for (int dy = -1; dy <= 1; dy++)
-        [unroll] for (int dx = -1; dx <= 1; dx++)
-            s += trail.Load(int3((ip + int2(dx, dy) + sz) % sz, 0)).rgb;
-    s /= 9.0;
-    uint b = (uint(ip.y) * uint(sz.x) + uint(ip.x)) * 4u;
-    float3 d = float3(depb[b], depb[b + 1], depb[b + 2]) * (1.0 / 256.0);
-    depb[b] = 0; depb[b + 1] = 0; depb[b + 2] = 0;
-    float3 v = lerp(c.rgb, s, diff) * (1.0 - decay) + d;
-    float a = c.a;
-    if (brushB.w > 0.5) {
-        float2 pc = float2(ip) + 0.5, A = brushA.xy, ab = brushA.zw - brushA.xy;
-        float t = saturate(dot(pc - A, ab) / max(dot(ab, ab), 1e-4));
-        float w = 1.0 - smoothstep(0.55, 1.0, length(pc - (A + ab * t)) / brushB.x);
-        int tool = (int)brushB.y;
-        if (tool == 0) v += brushC.xyz * foodAmt * w;
-        else if (tool == 1) { if (w > 0.3) { a = 1.0; v = 0; } }
-        else { v *= 1.0 - w; if (w > 0.3) a = 0.0; }
-    }
-    v *= (1.0 - a);
-    trailOut[ip] = float4(max(v, 0.0), a);
-}
-)HLSL";
-
-const char* kHlslB = R"HLSL(
-RWTexture2D<float4> outImg : register(u3);
-
-[numthreads(8, 8, 1)]
-void CSSlimeDisp(uint3 id : SV_DispatchThreadID)
-{
-    if (id.x >= (uint)res.x || id.y >= (uint)res.y) return;
-    float2 uv = (float2(id.xy) + 0.5) / res, px = 1.0 / res;
-    float4 t = trail.SampleLevel(sWrap, uv, 0);
-    float3 bl = 0;
-    [unroll] for (int i = 0; i < 8; i++) {
-        float an = float(i) * 0.785398;
-        float2 d = float2(cos(an), sin(an)) * px;
-        bl += trail.SampleLevel(sWrap, uv + d * 4.0, 0).rgb + trail.SampleLevel(sWrap, uv + d * 11.0, 0).rgb * 0.8;
-    }
-    bl *= 1.0 / 14.4;
-    float K = exposure * (1.0 + 0.35 * kick);
-    float3 col = 0, bcol = 0;
-    float xmax = 0;
-    if (mode == 1) {
-        for (uint s = 0; s < nSpec; s++) {
-            float3 cs = pal(specT[s]);
-            float x = 1.0 - exp(-t[s] * invMean[s] * K);
-            float xb = 1.0 - exp(-bl[s] * invMean[s] * K * 0.9);
-            col += cs * (x * 1.25) + float3(1.0, 0.97, 0.95) * pow(x, 4.0) * 0.30;
-            bcol += cs * xb * xb * 0.9;
-            xmax = max(xmax, x);
-        }
-    } else {
-        float x = 1.0 - exp(-t.r * invMean.x * K);
-        float xb = 1.0 - exp(-bl.r * invMean.x * K * 0.9);
-        float3 base;
-        if (heading != 0) {
-            float r1 = max(t.r, 1e-4);
-            float2 hv = float2(2.0 * t.g / r1 - 1.0, 2.0 * t.b / r1 - 1.0);
-            base = pal(0.12 + 0.88 * (atan2(hv.y, hv.x) / 6.2831853 + 0.5));
-            col = base * (pow(x, 0.85) * 1.5) + float3(1.0, 0.97, 0.95) * smoothstep(0.8, 1.0, x) * 0.3;
-            bcol = base * xb * xb * 0.9;
-        } else {
-            base = pal(x);
-            col = base * (pow(x, 0.7) * 1.35) + float3(1.0, 0.97, 0.95) * smoothstep(0.82, 1.0, x) * 0.35;
-            bcol = pal(xb * 0.9) * xb * xb * 0.9;
-        }
-        xmax = x;
-    }
-    col += bcol * glow;
-    col *= 1.0 + treble * 0.45 * (hash21(float2(id.xy) + frame * 0.37) - 0.35) * saturate(xmax * 2.0);
-    float3 wallCol = pal(0.35) * 0.18 + 0.045;
-    float edge = saturate(t.a - trail.SampleLevel(sWrap, uv + px * float2(2.0, 2.0), 0).a) * 1.5;
-    col = lerp(col, wallCol + pal(0.8) * edge * 0.5, t.a);
-    float2 q = uv - 0.5; col *= 1.0 - 0.55 * dot(q, q);
-    col *= 1.0 + 0.3 * kick;
-    col = col / (1.0 + 0.15 * col);
-    col += bg;
-    if (invert > 0.5) col = 1.0 - saturate(col);
-    col += (hash21(float2(id.xy)) - 0.5) / 255.0;
-    outImg[id.xy] = float4(max(col, 0.0), 1);
-}
-)HLSL";
-
-const char* kHlslC = R"HLSL(
-Texture2D<float2> rdSrc : register(t2);
-RWTexture2D<float2> rdOut : register(u4);
-
-[numthreads(8, 8, 1)]
-void CSRdInit(uint3 id : SV_DispatchThreadID)
-{
-    if (id.x >= (uint)res.x || id.y >= (uint)res.y) return;
-    float u = 1, v = 0;
-    uint2 cell = id.xy / 24u;
-    uint s = hsh(cell.x * 92837111u ^ (cell.y * 689287499u) ^ (seed * 2654435761u));
-    if (rnd(s) < 0.6) {
-        float2 c = (float2(cell) + 0.2 + 0.6 * float2(rnd(s), rnd(s))) * 24.0;
-        float r = 3.0 + rnd(s) * 5.0;
-        if (length(float2(id.xy) + 0.5 - c) < r) { u = 0.5 + 0.05 * rnd(s); v = 1; }
-    }
-    rdOut[id.xy] = float2(u, v);
-}
-
-[numthreads(8, 8, 1)]
-void CSRdStep(uint3 id : SV_DispatchThreadID)
-{
-    if (id.x >= (uint)res.x || id.y >= (uint)res.y) return;
-    int2 sz = int2(res), ip = int2(id.xy);
-#define T(dx, dy) rdSrc.Load(int3((ip + int2(dx, dy) + sz) % sz, 0))
-    float2 c = T(0, 0);
-    float2 lap = (T(1, 0) + T(-1, 0) + T(0, 1) + T(0, -1)) * 0.2 + (T(1, 1) + T(-1, 1) + T(1, -1) + T(-1, -1)) * 0.05 - c;
-    float2 uv = (float2(ip) + 0.5) / res;
-    float F = rdF + grad * (uv.x - 0.5) * 0.03, Kk = rdK + grad * (uv.y - 0.5) * 0.012;
-    float r = c.x * c.y * c.y;
-    float du = rdDu * lap.x - r + F * (1.0 - c.x);
-    float dv = rdDv * lap.y + r - (F + Kk) * c.y;
-    float2 n = clamp(c + rdDt * float2(du, dv), 0.0, 1.0);
-    if (brushB.w > 0.5) {
-        float2 pc = float2(ip) + 0.5, A = brushA.xy, ab = brushA.zw - brushA.xy;
-        float t = saturate(dot(pc - A, ab) / max(dot(ab, ab), 1e-4));
-        float w = 1.0 - smoothstep(0.55, 1.0, length(pc - (A + ab * t)) / brushB.x);
-        float2 tgt = (brushB.y > 0.5) ? float2(1.0, 0.0) : float2(0.5, 1.0);
-        n = lerp(n, tgt, w);
-    }
-    rdOut[id.xy] = n;
-}
-
-static int2 SZ;
-float vAt(int2 i) { return rdSrc.Load(int3(((i % SZ) + SZ) % SZ, 0)).y; }
-float hgt(float2 p)
-{
-    float2 q = p - 0.5; int2 i = (int2)floor(q); float2 f = frac(q);
-    float a = vAt(i), b = vAt(i + int2(1, 0)), c = vAt(i + int2(0, 1)), d = vAt(i + int2(1, 1));
-    return smoothstep(0.0, 0.4, lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y));
-}
-
-[numthreads(8, 8, 1)]
-void CSRdDisp(uint3 id : SV_DispatchThreadID)
-{
-    if (id.x >= (uint)res.x || id.y >= (uint)res.y) return;
-    SZ = int2(res);
-    float2 p = float2(id.xy) + 0.5, uv = p / res;
-    float h = hgt(p);
-    float2 g = float2(hgt(p + float2(1, 0)) - hgt(p - float2(1, 0)), hgt(p + float2(0, 1)) - hgt(p - float2(0, 1))) * 0.5;
-    float3 n = normalize(float3(-g * bump * (1.0 + 0.7 * kick), 1.0));
-    float3 L = normalize(float3(cos(lightAng) * 0.62, -sin(lightAng) * 0.62, 0.7));
-    float3 V = float3(0, 0, 1), Hv = normalize(L + V);
-    float diffz = max(dot(n, L), 0.0);
-    float sp = pow(max(dot(n, Hv), 0.0), 70.0), sp2 = pow(max(dot(n, Hv), 0.0), 12.0);
-    float3 dark = bg * 0.6 + 0.012;
-    float3 base = lerp(dark, pal(0.12 + 0.88 * h), smoothstep(0.0, 0.45, h));
-    float edge = smoothstep(0.0, 0.22, length(g) * bump * 0.5);
-    float3 rr = reflect(-V, n);
-    float3 env = lerp(pal(0.12) * 0.5, pal(0.95), smoothstep(-0.5, 0.8, rr.y)) + pal(0.4) * pow(max(rr.x, 0.0), 2.0);
-    float fres = pow(1.0 - max(n.z, 0.0), 1.5);
-    float3 col = base * (0.28 + diffz);
-    col += pal(0.3) * edge * 0.45;
-    col += env * fres * 0.9;
-    float shim = 1.0 + treble * 0.8 * hash21(float2(id.xy) * 0.37 + frame * 0.11);
-    col += float3(1.0, 0.97, 1.0) * sp * 1.3 * spec * shim + pal(0.7) * sp2 * 0.12 * h * spec;
-    float halo = 0;
-    [unroll] for (int i = 0; i < 8; i++) {
-        float an = float(i) * 0.785398;
-        halo += hgt(p + float2(cos(an), sin(an)) * 7.0) + hgt(p + float2(cos(an), sin(an)) * 16.0) * 0.6;
-    }
-    col += pal(0.6) * (halo / 12.8) * glow * 0.35;
-    col *= exposure;
-    float2 q = uv - 0.5; col *= 1.0 - 0.5 * dot(q, q);
-    col *= 1.0 + 0.3 * kick;
-    col = col / (1.0 + 0.12 * col);
-    if (invert > 0.5) col = 1.0 - saturate(col);
-    col += (hash21(float2(id.xy)) - 0.5) / 255.0;
-    outImg[id.xy] = float4(max(col, 0.0), 1);
-}
-)HLSL";
 
 // ------------------------------------------------------------------------------------------ data
 struct CB {
@@ -366,6 +79,18 @@ bool IEq(const std::string& a, const char* b)
     return true;
 }
 
+struct XPingPong {
+    Demos::XTex t[2];
+    int cur = 0;
+    bool Create(Demos::XCompute& xc, int w, int h, DXGI_FORMAT fmt) { cur = 0; return xc.Create(t[0], w, h, fmt) && xc.Create(t[1], w, h, fmt); }
+    void Release(Demos::XCompute& xc) { xc.Release(t[0]); xc.Release(t[1]); }
+    Demos::XTex& Src() { return t[cur]; }
+    Demos::XTex& Dst() { return t[cur ^ 1]; }
+    void Swap() { cur ^= 1; }
+    int W() const { return t[0].w; }
+    int H() const { return t[0].h; }
+};
+
 class LivingDemo : public Demos::Demo {
 public:
     const Demos::Info& GetInfo() const override
@@ -376,30 +101,43 @@ public:
         return i;
     }
 
+    bool WantsGpu12() const override { return true; }
+
     void Init(const Demos::Context& c) override
     {
         c_ = c;
-        cb_.Create(c.dev);
+        xc_.Init(c);
         timer_.Create(c.dev);
         ApplySlimePreset(0, false);
         ApplyMultiPreset(0, false);
         ApplyRd(0);
-        shaders_.Start(c.dev, std::string(kHlslA) + kHlslB + kHlslC, "living.hlsl",
-            { { "CSAgentInit", &csInit_ }, { "CSAgent", &csAgent_ }, { "CSDiffuse", &csDiff_ }, { "CSSlimeDisp", &csSlimeDisp_ },
-              { "CSRdInit", &csRdInit_ }, { "CSRdStep", &csRdStep_ }, { "CSRdDisp", &csRdDisp_ } });
+        shaders_.Start(c.dev, c.gpu12, "living",
+            { { "CSClearDep", &kClearDep_ }, { "CSAgentInit", &kInit_ }, { "CSAgent", &kAgent_ },
+              { "CSDiffuse", &kDiff_ }, { "CSSlimeDisp", &kSlimeDisp_ },
+              { "CSRdInit", &kRdInit_ }, { "CSRdStep", &kRdStep_ }, { "CSRdDisp", &kRdDisp_ } });
     }
     void Shutdown() override
     {
         shaders_.Join();
-        Demos::SafeRelease(csInit_); Demos::SafeRelease(csAgent_); Demos::SafeRelease(csDiff_); Demos::SafeRelease(csSlimeDisp_);
-        Demos::SafeRelease(csRdInit_); Demos::SafeRelease(csRdStep_); Demos::SafeRelease(csRdDisp_);
-        trail_.Release(); dep_.Release(); agents_.Release(); out_.Release(); rd_.Release(); pal_.Release();
-        cb_.Release(); timer_.Release();
+        log_.Flush("living", Demos::ApiName(xc_.G()));
+        for (Demos::XKernel* k : { &kClearDep_, &kInit_, &kAgent_, &kDiff_, &kSlimeDisp_, &kRdInit_, &kRdStep_, &kRdDisp_ })
+            Demos::XShaders::Release(*k);
+        ReleaseAll();
+        xc_.Shutdown();
+        timer_.Release();
     }
-    bool Ready() const override { return shaders_.Ready(); }
+    bool Ready() const override
+    {
+        if (gpuFailed_) return false;
+        if (Want12()) {
+            if (!shaders_.Done12()) return false;
+            if (shaders_.Ready12()) return true;
+        }
+        return shaders_.Ready11();
+    }
     const char* Status() const override
     {
-        if (shaders_.Failed()) return "Shader compile failed";
+        if (shaders_.Failed11()) return "Shader compile failed";
         if (gpuFailed_) return "GPU resource creation failed";
         return "Compiling shaders...";
     }
@@ -407,8 +145,9 @@ public:
     // ------------------------------------------------------------------------------ frame
     ID3D11ShaderResourceView* Frame(const Demos::FrameArgs& a) override
     {
-        if (!Ready() || gpuFailed_) return nullptr;
-        if (palDirty_) { Demos::PaletteTexture(c_.dev, c_.ctx, pal_, palette_, reversed_); palDirty_ = false; }
+        if (!Ready()) return nullptr;
+        Demos::Gpu12* want = Want12() && shaders_.Ready12() ? c_.gpu12 : nullptr;
+        if (want != xc_.G()) SwitchApi(want);
 
         // audio / synthetic beat
         float bass = 0, kickV = 0, treb = 0, slow = 0;
@@ -429,12 +168,37 @@ public:
         // painting
         Stroke stroke = ReadStroke(a);
 
-        ID3D11ShaderResourceView* out = nullptr;
-        timer_.Begin(c_.ctx);
-        if (mode_ == kReaction) out = FrameRd(a, stroke);
-        else out = FrameSlime(a, stroke);
-        timer_.End(c_.ctx);
-        return out;
+        // allocate before Begin() so a D3D12 failure can fall back cleanly to D3D11
+        int W = 0, H = 0, N = 0;
+        if (mode_ == kReaction) {
+            W = std::clamp((int)(a.width * rdRes_), 128, 2560);
+            H = std::clamp((int)(a.height * rdRes_), 96, 1440);
+            if (!EnsureRd(W, H)) {
+                if (!xc_.D3D12()) { gpuFailed_ = true; return nullptr; }
+                api_ = 0; SwitchApi(nullptr);
+                if (!EnsureRd(W, H)) { gpuFailed_ = true; return nullptr; }
+            }
+        } else {
+            W = std::clamp((int)(a.width * gridRes_), 128, 3840);
+            H = std::clamp((int)(a.height * gridRes_), 96, 2160);
+            N = agentsK_ * 1000;
+            if (!EnsureSlime(W, H, N)) {
+                if (!xc_.D3D12()) { gpuFailed_ = true; return nullptr; }
+                api_ = 0; SwitchApi(nullptr);
+                if (!EnsureSlime(W, H, N)) { gpuFailed_ = true; return nullptr; }
+            }
+        }
+
+        if (!xc_.Begin()) return out_.Srv();
+        struct Submit { Demos::XCompute& x; ~Submit() { x.End(); } } submit{ xc_ };
+        if (palDirty_ || (!xc_.D3D12() && !pal_.srv) || (xc_.D3D12() && !pal12_.w)) { MakePalette(); palDirty_ = false; }
+
+        xc_.TimerBegin(0, timer_);
+        if (mode_ == kReaction) FrameRd(a, stroke, rd_.W(), rd_.H());
+        else FrameSlime(a, stroke, trail_.W(), trail_.H());
+        xc_.TimerEnd(0, timer_);
+        log_.Add(xc_.TimerMs(0, timer_));
+        return out_.Srv();
     }
 
     // ------------------------------------------------------------------------------ UI
@@ -549,6 +313,7 @@ public:
             }
         } else if (pane == Glass::kEngine) {
             if (Glass::Section("QUALITY", true)) {
+                Demos::ApiSelector(c_.gpu12, xc_.G(), &api_);
                 if (rd) {
                     Glass::SliderFloat("Resolution", &rdRes_, 0.2f, 1.0f, "%.2fx");
                     Glass::Tip("Grid size relative to the window. Higher shows finer detail but changes the pattern scale. Applied when released.");
@@ -562,7 +327,7 @@ public:
 
     void Settings(Demos::SettingsIO& io) override
     {
-        io.Int("mode", mode_); io.Int("preset_s", preset_[0]); io.Int("preset_r", preset_[1]); io.Int("preset_m", preset_[2]);
+        io.Int("api", api_); io.Int("mode", mode_); io.Int("preset_s", preset_[0]); io.Int("preset_r", preset_[1]); io.Int("preset_m", preset_[2]);
         io.Int("agentsk", agentsK_); io.Float("gridres", gridRes_); io.Int("steps", steps_); io.Int("species", nSpec_);
         io.Bool("heading", heading_);
         SaveSP(io, "s_", sp_[0]); SaveSP(io, "m_", sp_[1]);
@@ -574,6 +339,7 @@ public:
         io.Int("tool", tool_); io.Float("brush", brush_);
         io.Bool("audio", audioOn_); io.Float("audioamt", audioAmt_); io.Bool("synth", synth_);
         if (io.Loading()) {
+            api_ = std::clamp(api_, 0, 1);
             mode_ = std::clamp(mode_, 0, 2);
             preset_[0] = std::clamp(preset_[0], 0, kNSlime - 1); preset_[1] = std::clamp(preset_[1], 0, kNRd - 1); preset_[2] = std::clamp(preset_[2], 0, kNMulti - 1);
             agentsK_ = std::clamp(agentsK_, 50, 6000); steps_ = std::clamp(steps_, 20, 900); nSpec_ = std::clamp(nSpec_, 2, 3);
@@ -585,7 +351,7 @@ public:
 
     void GetStats(Demos::Stats& s) const override
     {
-        const double ms = timer_.Ms();
+        const double ms = xc_.TimerMs(0, timer_);
         char b[48];
         std::snprintf(b, sizeof b, "%.2f", ms); s.cards[0] = { "GPU TIME", b, "ms", "GPU time for the whole frame." };
         if (mode_ == kReaction) {
@@ -601,7 +367,7 @@ public:
         s.history = (float)ms;
         static const char* nm[] = { "Slime", "Reaction", "Multi-species slime" };
         s.capsule = std::string(nm[mode_]) + "  -  " + (mode_ == kReaction ? kRdPresets[preset_[1]].name : mode_ == kMulti ? kMultiPresets[preset_[2]].name : kSlimePresets[preset_[0]].name);
-        s.subtitle = std::string("Living Patterns  \xC2\xB7  D3D11 compute");
+        s.subtitle = std::string("Living Patterns  \xC2\xB7  ") + (xc_.D3D12() ? Demos::ApiName(xc_.G()) : "D3D11 compute");
     }
 
     void Reset() override { needReset_ = true; }
@@ -612,7 +378,9 @@ public:
         if (eq == std::string::npos) return;
         const std::string k = kv.substr(0, eq), v = kv.substr(eq + 1);
         auto eqv = [&](const char* s) { return IEq(k, s); };
-        if (eqv("mode")) {
+        if (eqv("api")) {
+            api_ = (IEq(v, "12") || IEq(v, "d3d12")) ? 1 : 0;
+        } else if (eqv("mode")) {
             if (IEq(v, "slime")) SetMode(kSlime); else if (IEq(v, "reaction") || IEq(v, "rd")) SetMode(kReaction); else if (IEq(v, "multi")) SetMode(kMulti);
         } else if (eqv("preset")) {
             const int n = Mode2Count();
@@ -743,17 +511,49 @@ private:
         if (foodMask) std::memcpy(cb.brushC, foodMask, 3 * sizeof(float));
     }
 
-    // ------------------------------------------------------------------ slime
-    bool AllocSlime(int W, int H, int nAgents)
+    // ------------------------------------------------------------------ API + palette
+    bool Want12() const { return api_ == 1 && c_.gpu12 && !c_.gpu12->Lost(); }
+    void ReleaseAll()
     {
-        agents_.Release(); dep_.Release(); trail_.Release(); out_.Release();
-        const bool ok = trail_.Create(c_.dev, W, H, DXGI_FORMAT_R16G16B16A16_FLOAT)
-            && dep_.Create(c_.dev, 4, (UINT)W * H * 4)
-            && agents_.Create(c_.dev, 16, (UINT)nAgents)
-            && out_.Create(c_.dev, W, H, DXGI_FORMAT_R16G16B16A16_FLOAT);
-        if (!ok) { trail_.Release(); dep_.Release(); agents_.Release(); out_.Release(); gpuFailed_ = true; return false; }
-        const UINT z[4] = {};
-        c_.ctx->ClearUnorderedAccessViewUint(dep_.uav, z);
+        trail_.Release(xc_); rd_.Release(xc_);
+        xc_.Release(dep_); xc_.Release(agents_);
+        xc_.Release(out_); xc_.Release(pal12_); pal_.Release();
+    }
+    void SwitchApi(Demos::Gpu12* g)
+    {
+        log_.Flush("living", Demos::ApiName(xc_.G()));
+        ReleaseAll();
+        xc_.Use(g);
+        palDirty_ = true; needReset_ = true;
+    }
+    void MakePalette()
+    {
+        if (!xc_.D3D12()) { Demos::PaletteTexture(c_.dev, c_.ctx, pal_, palette_, reversed_); return; }
+        uint32_t px[256];
+        for (int x = 0; x < 256; ++x) {
+            float c[3]; Demos::PaletteColor(palette_, (reversed_ ? 255 - x : x) / 255.0f, c);
+            const auto u8 = [](float v) { return (uint32_t)std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f); };
+            px[x] = u8(c[0]) | (u8(c[1]) << 8) | (u8(c[2]) << 16) | 0xFF000000u;
+        }
+        if (!pal12_.w && !xc_.Create(pal12_, 256, 1, DXGI_FORMAT_R8G8B8A8_UNORM)) return;
+        xc_.UploadTexture(pal12_, px, sizeof(px));
+    }
+    Demos::XRef Pal() { Demos::XRef x; x.srv = pal_.srv; x.r = &pal12_.b; return x; }
+
+    // ------------------------------------------------------------------ slime
+    bool EnsureSlime(int W, int H, int nAgents)
+    {
+        const bool held = ImGui::IsMouseDown(0);
+        const bool wantAlloc = !agents_.count || W != trail_.W() || H != trail_.H() || (nAgents != (int)agents_.count && !held);
+        if (!wantAlloc) return true;
+        rd_.Release(xc_);
+        xc_.Release(agents_); xc_.Release(dep_); trail_.Release(xc_); xc_.Release(out_);
+        const bool ok = trail_.Create(xc_, W, H, DXGI_FORMAT_R16G16B16A16_FLOAT)
+            && xc_.Create(dep_, 4, (UINT)W * H * 4)
+            && xc_.Create(agents_, 16, (UINT)nAgents)
+            && xc_.Create(out_, W, H, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        if (!ok) { trail_.Release(xc_); xc_.Release(dep_); xc_.Release(agents_); xc_.Release(out_); return false; }
+        needReset_ = true;
         return true;
     }
 
@@ -787,12 +587,17 @@ private:
         std::memcpy(cb.specT, t[n == 2 ? 0 : 1], sizeof cb.specT);
     }
 
+    void ClearDep(int W, int H)
+    {
+        CB cb; FillCommon(cb, W, H);
+        xc_.Run(kClearDep_, {}, { nullptr, dep_ }, &cb, sizeof cb, ((UINT)W * H * 4 + 255) / 256, 1, 1);
+    }
+
     void InitAgents(int W, int H)
     {
         CB cb; SlimeCB(cb, W, H, 1);
         cb.seed = ++seed_;
-        cb_.Update(c_.ctx, cb);
-        Demos::Dispatch(c_.ctx, csInit_, { {}, { agents_.uav }, { cb_.buf }, {} }, agents_.count, 1, 1, 256, 1, 1);
+        xc_.Run(kInit_, {}, { agents_ }, &cb, sizeof cb, (agents_.count + 255) / 256, 1, 1);
     }
 
     void SlimeStep(int W, int H, const Stroke& st, float stepsPerFrame, bool allowBrush)
@@ -804,40 +609,21 @@ private:
             if (mode_ == kMulti) { mask[0] = mask[1] = mask[2] = 0; mask[std::min(paintSpecies_, 2)] = 1; }
             SetBrush(cb, st, W, H, (float)st.tool, mask);
         }
-        cb_.Update(c_.ctx, cb);
-        ID3D11SamplerState* sc = Demos::LinearClamp(c_.dev); ID3D11SamplerState* sw = Demos::LinearWrap(c_.dev);
+        ID3D11SamplerState* sc = Demos::LinearClamp(c_.dev);
+        ID3D11SamplerState* sp = Demos::PointClamp(c_.dev);
+        ID3D11SamplerState* sw = Demos::LinearWrap(c_.dev);
         // agents: UAV0 agents, UAV1 deposit
-        Demos::Dispatch(c_.ctx, csAgent_, { { trail_.Src().srv }, { agents_.uav, dep_.uav }, { cb_.buf }, { sc, sw } }, agents_.count, 1, 1, 256, 1, 1);
+        xc_.Run(kAgent_, { trail_.Src() }, { agents_, dep_ }, &cb, sizeof cb, (agents_.count + 255) / 256, 1, 1, { sc, sp, sw });
         // diffuse: reads trail src, writes dst (UAV slot 2), clears deposit (UAV1)
-        {
-            ID3D11UnorderedAccessView* uavs[3] = { nullptr, dep_.uav, trail_.Dst().uav };
-            ID3D11ShaderResourceView* srvs[1] = { trail_.Src().srv };
-            c_.ctx->CSSetShader(csDiff_, nullptr, 0);
-            c_.ctx->CSSetConstantBuffers(0, 1, &cb_.buf);
-            c_.ctx->CSSetShaderResources(0, 1, srvs);
-            c_.ctx->CSSetUnorderedAccessViews(0, 3, uavs, nullptr);
-            c_.ctx->Dispatch((UINT)(W + 7) / 8, (UINT)(H + 7) / 8, 1);
-            ID3D11UnorderedAccessView* nu[3] = {}; ID3D11ShaderResourceView* ns[1] = {};
-            c_.ctx->CSSetUnorderedAccessViews(0, 3, nu, nullptr);
-            c_.ctx->CSSetShaderResources(0, 1, ns);
-        }
+        xc_.Run(kDiff_, { trail_.Src() }, { nullptr, dep_, trail_.Dst() }, &cb, sizeof cb, (UINT)(W + 7) / 8, (UINT)(H + 7) / 8, 1);
         trail_.Swap();
     }
 
-    ID3D11ShaderResourceView* FrameSlime(const Demos::FrameArgs& a, const Stroke& stroke)
+    void FrameSlime(const Demos::FrameArgs& a, const Stroke& stroke, int W, int H)
     {
-        const int W = std::clamp((int)(a.width * gridRes_), 128, 3840), H = std::clamp((int)(a.height * gridRes_), 96, 2160);
-        const int N = agentsK_ * 1000;
-        const bool held = ImGui::IsMouseDown(0);
-        const bool wantAlloc = !agents_.buf || W != trail_.W() || H != trail_.H() || (N != (int)agents_.count && !held);
-        if (wantAlloc) {
-            if (!AllocSlime(W, H, N)) return nullptr;
-            needReset_ = true;
-        }
         if (needReset_) {
-            const UINT z[4] = {};
-            c_.ctx->ClearUnorderedAccessViewUint(dep_.uav, z);
-            trail_.Src().Clear(c_.ctx); trail_.Dst().Clear(c_.ctx);
+            ClearDep(W, H);
+            xc_.Clear(trail_.Src()); xc_.Clear(trail_.Dst());
             InitAgents(W, H);
             for (int i = 0; i < 50; i++) SlimeStep(W, H, Stroke(), 1, false);
             needReset_ = false;
@@ -852,12 +638,27 @@ private:
         // display
         CB cb; SlimeCB(cb, W, H, 1);
         cb.frame = frame_;
-        cb_.Update(c_.ctx, cb);
-        Demos::Dispatch(c_.ctx, csSlimeDisp_, { { trail_.Src().srv, pal_.srv }, { nullptr, nullptr, nullptr, out_.uav }, { cb_.buf }, { Demos::LinearClamp(c_.dev), Demos::LinearWrap(c_.dev) } }, W, H);
-        return out_.srv;
+        xc_.Run(kSlimeDisp_, { trail_.Src(), Pal() }, { nullptr, nullptr, nullptr, out_ }, &cb, sizeof cb,
+                (UINT)(W + 7) / 8, (UINT)(H + 7) / 8, 1,
+                { Demos::LinearClamp(c_.dev), Demos::PointClamp(c_.dev), Demos::LinearWrap(c_.dev) });
     }
 
     // ------------------------------------------------------------------ reaction-diffusion
+    bool EnsureRd(int W, int H)
+    {
+        const bool held = ImGui::IsMouseDown(0);
+        const bool alloc = !rd_.W() || (!held && (W != rd_.W() || H != rd_.H()));
+        if (!alloc) return true;
+        trail_.Release(xc_); xc_.Release(dep_); xc_.Release(agents_);
+        rd_.Release(xc_); xc_.Release(out_);
+        if (!rd_.Create(xc_, W, H, DXGI_FORMAT_R32G32_FLOAT) || !xc_.Create(out_, W, H, DXGI_FORMAT_R16G16B16A16_FLOAT)) {
+            rd_.Release(xc_); xc_.Release(out_);
+            return false;
+        }
+        needReset_ = true;
+        return true;
+    }
+
     void RdStep(int W, int H, const Stroke& st, bool allowBrush)
     {
         CB cb; FillCommon(cb, W, H);
@@ -865,39 +666,17 @@ private:
         cb.rdF = rf_ + 0.0016f * kick_ + 0.0012f * bass_ + 0.0005f * slow_;
         cb.rdK = rk_; cb.rdDu = rdu_; cb.rdDv = rdv_; cb.rdDt = rdt_; cb.grad = grad_;
         if (allowBrush) SetBrush(cb, st, W, H, (float)st.tool, nullptr);
-        cb_.Update(c_.ctx, cb);
-        ID3D11ShaderResourceView* srvs[3] = { nullptr, nullptr, rd_.Src().srv };
-        ID3D11UnorderedAccessView* uavs[5] = { nullptr, nullptr, nullptr, nullptr, rd_.Dst().uav };
-        c_.ctx->CSSetShader(csRdStep_, nullptr, 0);
-        c_.ctx->CSSetConstantBuffers(0, 1, &cb_.buf);
-        c_.ctx->CSSetShaderResources(0, 3, srvs);
-        c_.ctx->CSSetUnorderedAccessViews(0, 5, uavs, nullptr);
-        c_.ctx->Dispatch((UINT)(W + 7) / 8, (UINT)(H + 7) / 8, 1);
-        ID3D11UnorderedAccessView* nu[5] = {}; ID3D11ShaderResourceView* ns[3] = {};
-        c_.ctx->CSSetUnorderedAccessViews(0, 5, nu, nullptr);
-        c_.ctx->CSSetShaderResources(0, 3, ns);
+        xc_.Run(kRdStep_, { nullptr, nullptr, rd_.Src() }, { nullptr, nullptr, nullptr, nullptr, rd_.Dst() },
+                &cb, sizeof cb, (UINT)(W + 7) / 8, (UINT)(H + 7) / 8, 1);
         rd_.Swap();
     }
 
-    ID3D11ShaderResourceView* FrameRd(const Demos::FrameArgs& a, const Stroke& stroke)
+    void FrameRd(const Demos::FrameArgs& a, const Stroke& stroke, int gw, int gh)
     {
-        const int W = std::clamp((int)(a.width * rdRes_), 128, 2560), H = std::clamp((int)(a.height * rdRes_), 96, 1440);
-        const bool held = ImGui::IsMouseDown(0);
-        bool alloc = !rd_.t[0].tex || (!held && (W != rd_.W() || H != rd_.H()));
-        if (alloc) {
-            rd_.Release(); out_.Release(); trail_.Release();
-            if (!rd_.Create(c_.dev, W, H, DXGI_FORMAT_R32G32_FLOAT) || !out_.Create(c_.dev, W, H, DXGI_FORMAT_R16G16B16A16_FLOAT)) { gpuFailed_ = true; rd_.Release(); out_.Release(); return nullptr; }
-            needReset_ = true;
-        }
-        const int gw = rd_.W(), gh = rd_.H();
         if (needReset_) {
-            CB cb; FillCommon(cb, gw, gh); cb.seed = ++seed_; cb_.Update(c_.ctx, cb);
-            ID3D11UnorderedAccessView* uavs[5] = { nullptr, nullptr, nullptr, nullptr, rd_.Src().uav };
-            c_.ctx->CSSetShader(csRdInit_, nullptr, 0);
-            c_.ctx->CSSetConstantBuffers(0, 1, &cb_.buf);
-            c_.ctx->CSSetUnorderedAccessViews(0, 5, uavs, nullptr);
-            c_.ctx->Dispatch((UINT)(gw + 7) / 8, (UINT)(gh + 7) / 8, 1);
-            ID3D11UnorderedAccessView* nu[5] = {}; c_.ctx->CSSetUnorderedAccessViews(0, 5, nu, nullptr);
+            CB cb; FillCommon(cb, gw, gh); cb.seed = ++seed_;
+            xc_.Run(kRdInit_, {}, { nullptr, nullptr, nullptr, nullptr, rd_.Src() }, &cb, sizeof cb,
+                    (UINT)(gw + 7) / 8, (UINT)(gh + 7) / 8, 1);
             for (int i = 0; i < 250; i++) RdStep(gw, gh, Stroke(), false);
             needReset_ = false;
         }
@@ -909,33 +688,25 @@ private:
             if (a.dt > 0) { const float sps = steps / a.dt; stepsPerSec_ += (sps - stepsPerSec_) * 0.1f; }
         } else if (stroke.active) { RdStep(gw, gh, stroke, true); }
         CB cb; FillCommon(cb, gw, gh);
-        cb.exposure = rdExp_; cb.bump = bump_; cb.spec = spec_ * (1.0f + 0.0f); cb.lightAng = lightAng_;
+        cb.exposure = rdExp_; cb.bump = bump_; cb.spec = spec_; cb.lightAng = lightAng_;
         cb.glow = glow_;
-        cb_.Update(c_.ctx, cb);
-        ID3D11SamplerState* sc = Demos::LinearClamp(c_.dev);
-        ID3D11ShaderResourceView* srvs[3] = { nullptr, pal_.srv, rd_.Src().srv };
-        ID3D11UnorderedAccessView* uavs[5] = { nullptr, nullptr, nullptr, out_.uav, nullptr };
-        c_.ctx->CSSetShader(csRdDisp_, nullptr, 0);
-        c_.ctx->CSSetConstantBuffers(0, 1, &cb_.buf);
-        c_.ctx->CSSetSamplers(0, 1, &sc);
-        c_.ctx->CSSetShaderResources(0, 3, srvs);
-        c_.ctx->CSSetUnorderedAccessViews(0, 5, uavs, nullptr);
-        c_.ctx->Dispatch((UINT)(gw + 7) / 8, (UINT)(gh + 7) / 8, 1);
-        ID3D11UnorderedAccessView* nu[5] = {}; ID3D11ShaderResourceView* ns[3] = {};
-        c_.ctx->CSSetUnorderedAccessViews(0, 5, nu, nullptr);
-        c_.ctx->CSSetShaderResources(0, 3, ns);
-        return out_.srv;
+        xc_.Run(kRdDisp_, { nullptr, Pal(), rd_.Src() }, { nullptr, nullptr, nullptr, out_ }, &cb, sizeof cb,
+                (UINT)(gw + 7) / 8, (UINT)(gh + 7) / 8, 1, { Demos::LinearClamp(c_.dev) });
     }
 
     // ------------------------------------------------------------------ members
     Demos::Context c_;
-    Demos::AsyncShaders shaders_;
-    ID3D11ComputeShader *csInit_ = nullptr, *csAgent_ = nullptr, *csDiff_ = nullptr, *csSlimeDisp_ = nullptr;
-    ID3D11ComputeShader *csRdInit_ = nullptr, *csRdStep_ = nullptr, *csRdDisp_ = nullptr;
-    Demos::PingPong trail_, rd_;
-    Demos::Buffer agents_, dep_;
-    Demos::Tex2D out_, pal_;
-    Demos::ConstBuf<CB> cb_;
+    Demos::XCompute xc_;
+    Demos::XShaders shaders_;
+    Demos::XKernel kClearDep_, kInit_, kAgent_, kDiff_, kSlimeDisp_;
+    Demos::XKernel kRdInit_, kRdStep_, kRdDisp_;
+    Demos::GpuLog log_;
+    int api_ = 1;
+    XPingPong trail_, rd_;
+    Demos::XBuf agents_, dep_;
+    Demos::XTex pal12_;
+    Demos::XOut out_;
+    Demos::Tex2D pal_;
     Demos::GpuTimer timer_;
 
     int mode_ = kSlime;
