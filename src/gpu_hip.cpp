@@ -4,6 +4,7 @@
 // load the resulting code object. Mirrors the CUDA driver-API backend. If no HIP
 // runtime is present the tier simply reports unsupported.
 #include "gpu_backend.h"
+#include "gpu_adapter.h"
 #include "shader_cache.h"
 #include "fractal_shader.h"
 
@@ -422,16 +423,35 @@ private:
         int count = 0;
         if (api_.hipGetDeviceCount(&count) != hipSuccess || count <= 0) { error_ = "No AMD HIP device"; return false; }
         devIndex_ = 0;
-        if (count > 1 && api_.hipDeviceGetAttribute) {
+        const GpuAdapterTarget target = GpuAdapter::Get();
+        if (count > 1) {
+            bool bestMatched = false;
             bool bestDiscrete = false;
             int bestMp = -1;
             for (int i = 0; i < count; ++i) {
+                bool matched = false;
+                if (target.valid) {
+                    hipDevice_t cand = 0;
+                    if (api_.hipDeviceGet(&cand, i) == hipSuccess) {
+                        char candName[256] = {};
+                        if (api_.hipDeviceGetName(candName, sizeof(candName) - 1, cand) == hipSuccess) {
+                            matched = GpuAdapter::NameMatches(candName, target.name);
+                        }
+                    }
+                }
                 int integrated = 0, mp = 0;
-                api_.hipDeviceGetAttribute(&integrated, kHipDeviceAttributeIntegrated, i);
-                api_.hipDeviceGetAttribute(&mp, kHipDeviceAttributeMultiprocessorCount, i);
+                if (api_.hipDeviceGetAttribute) {
+                    api_.hipDeviceGetAttribute(&integrated, kHipDeviceAttributeIntegrated, i);
+                    api_.hipDeviceGetAttribute(&mp, kHipDeviceAttributeMultiprocessorCount, i);
+                }
                 const bool discrete = (integrated == 0);
-                if (i == 0 || (discrete != bestDiscrete ? discrete : mp > bestMp)) {
-                    devIndex_ = i; bestDiscrete = discrete; bestMp = mp;
+                const bool better = (i == 0) ||
+                    (matched != bestMatched ? matched : (discrete != bestDiscrete ? discrete : mp > bestMp));
+                if (better) {
+                    devIndex_ = i;
+                    bestMatched = matched;
+                    bestDiscrete = discrete;
+                    bestMp = mp;
                 }
             }
         }

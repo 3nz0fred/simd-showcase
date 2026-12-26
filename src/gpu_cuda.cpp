@@ -3,6 +3,7 @@
 // virtual GPU assembly) and let the driver JIT-compile it for whatever GPU is
 // installed. If there's no NVIDIA driver the tier simply reports unsupported.
 #include "gpu_backend.h"
+#include "gpu_adapter.h"
 #include "cuda_cache.h"
 
 #include <windows.h>
@@ -641,6 +642,8 @@ constexpr int CU_JIT_ERROR_LOG_BUFFER = 5, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES = 
 struct CudaApi {
     CUresult (__stdcall* cuInit)(unsigned);
     CUresult (__stdcall* cuDeviceGet)(CUdevice*, int);
+    CUresult (__stdcall* cuDeviceGetCount)(int*);
+    CUresult (__stdcall* cuDeviceGetLuid)(char*, unsigned int*, CUdevice);
     CUresult (__stdcall* cuDeviceGetName)(char*, int, CUdevice);
     CUresult (__stdcall* cuDevicePrimaryCtxRetain)(CUcontext*, CUdevice);
     CUresult (__stdcall* cuDevicePrimaryCtxRelease)(CUdevice);
@@ -849,8 +852,28 @@ private:
               Load(api_.cuEventElapsedTime, "cuEventElapsedTime") && Load(api_.cuLaunchKernel, "cuLaunchKernel")))
             return false;
 
+        api_.cuDeviceGetCount = reinterpret_cast<decltype(api_.cuDeviceGetCount)>(GetProcAddress(lib_, "cuDeviceGetCount"));
+        api_.cuDeviceGetLuid = reinterpret_cast<decltype(api_.cuDeviceGetLuid)>(GetProcAddress(lib_, "cuDeviceGetLuid"));
+
         if (api_.cuInit(0) != CUDA_SUCCESS) { error_ = "cuInit failed"; return false; }
         if (api_.cuDeviceGet(&dev_, 0) != CUDA_SUCCESS) { error_ = "No CUDA device"; return false; }
+        const GpuAdapterTarget target = GpuAdapter::Get();
+        if (target.valid && api_.cuDeviceGetCount && api_.cuDeviceGetLuid) {
+            int count = 0;
+            if (api_.cuDeviceGetCount(&count) == CUDA_SUCCESS && count > 0) {
+                for (int i = 0; i < count; ++i) {
+                    CUdevice cand = 0;
+                    char luid[8] = {};
+                    unsigned int nodeMask = 0;
+                    if (api_.cuDeviceGet(&cand, i) == CUDA_SUCCESS &&
+                        api_.cuDeviceGetLuid(luid, &nodeMask, cand) == CUDA_SUCCESS &&
+                        GpuAdapter::MatchesLuid(reinterpret_cast<const uint8_t*>(luid), target.luid)) {
+                        dev_ = cand;
+                        break;
+                    }
+                }
+            }
+        }
         char name[128] = {};
         api_.cuDeviceGetName(name, sizeof(name) - 1, dev_);
         name_ = name;

@@ -2,6 +2,7 @@
 // we load it at runtime, declare the tiny slice of the API we need ourselves
 // and compile the kernels from source with the driver's own compiler.
 #include "gpu_backend.h"
+#include "gpu_adapter.h"
 #include "shader_cache.h"
 #include "fractal_shader.h"
 
@@ -81,6 +82,7 @@ using cl_mem = struct _cl_mem*; using cl_program = struct _cl_program*;
 using cl_kernel = struct _cl_kernel*; using cl_event = struct _cl_event*;
 constexpr cl_int CL_SUCCESS = 0;
 constexpr cl_uint CL_DEVICE_TYPE_GPU = 1 << 2;
+constexpr cl_uint CL_DEVICE_VENDOR_ID = 0x1001;
 constexpr cl_uint CL_DEVICE_MAX_COMPUTE_UNITS = 0x1002, CL_DEVICE_MAX_WORK_GROUP_SIZE = 0x1004;
 constexpr cl_uint CL_DEVICE_GLOBAL_MEM_SIZE = 0x101F;
 constexpr cl_uint CL_DEVICE_NAME = 0x102B, CL_DEVICE_EXTENSIONS = 0x1030, CL_DEVICE_HOST_UNIFIED_MEMORY = 0x1035;
@@ -388,7 +390,9 @@ private:
         std::vector<cl_platform_id> plats(np);
         api_.clGetPlatformIDs(np, plats.data(), nullptr);
 
+        const GpuAdapterTarget target = GpuAdapter::Get();
         cl_platform_id bestPlat = nullptr;
+        int bestMatchTier = -1;
         bool bestDiscrete = false;
         cl_ulong bestMem = 0;
         cl_uint bestCu = 0;
@@ -405,9 +409,24 @@ private:
                 api_.clGetDeviceInfo(d, CL_DEVICE_GLOBAL_MEM_SIZE, sizeof(mem), &mem, nullptr);
                 cl_uint cu = 0;
                 api_.clGetDeviceInfo(d, CL_DEVICE_MAX_COMPUTE_UNITS, sizeof(cu), &cu, nullptr);
+                int matchTier = 0;
+                if (target.valid) {
+                    cl_uint vendorId = 0;
+                    api_.clGetDeviceInfo(d, CL_DEVICE_VENDOR_ID, sizeof(vendorId), &vendorId, nullptr);
+                    const std::string devName = GetStr(d, CL_DEVICE_NAME);
+                    const bool vendorMatch = (target.vendorId != 0 && vendorId == target.vendorId);
+                    const bool nameMatch = GpuAdapter::NameMatches(devName, target.name);
+                    if (vendorMatch && nameMatch) matchTier = 3;
+                    else if (vendorMatch)         matchTier = 2;
+                    else if (nameMatch)           matchTier = 1;
+                }
                 const bool better = !dev_ ||
-                    (discrete != bestDiscrete ? discrete : (mem != bestMem ? mem > bestMem : cu > bestCu));
-                if (better) { dev_ = d; bestPlat = p; bestDiscrete = discrete; bestMem = mem; bestCu = cu; }
+                    (matchTier != bestMatchTier ? matchTier > bestMatchTier :
+                     (discrete != bestDiscrete ? discrete : (mem != bestMem ? mem > bestMem : cu > bestCu)));
+                if (better) {
+                    dev_ = d; bestPlat = p; bestMatchTier = matchTier;
+                    bestDiscrete = discrete; bestMem = mem; bestCu = cu;
+                }
             }
         }
         if (!dev_) { error_ = "No OpenCL GPU device found"; return false; }

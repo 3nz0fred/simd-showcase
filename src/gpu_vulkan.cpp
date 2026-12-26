@@ -3,6 +3,7 @@
 // words from a tiny assembler below (no glslc, no glslang). If there is no Vulkan loader or no suitable
 // device the tier simply reports unavailable.
 #include "gpu_backend.h"
+#include "gpu_adapter.h"
 #include "shader_cache.h"
 #include <cstdio>
 
@@ -367,6 +368,8 @@ constexpr uint32_t VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT = 2;
 constexpr uint32_t VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT = 1;
 constexpr uint32_t VK_PIPELINE_BIND_POINT_COMPUTE = 1;
 constexpr uint64_t VK_WHOLE_SIZE = ~0ull;
+constexpr uint32_t kVkApiVersion10 = (1u << 22) | (0u << 12);
+constexpr uint32_t kVkApiVersion11 = (1u << 22) | (1u << 12);
 
 enum VkStructureType : int32_t {
     VK_STRUCTURE_TYPE_APPLICATION_INFO = 0, VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO = 1,
@@ -380,7 +383,9 @@ enum VkStructureType : int32_t {
     VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO = 33, VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO = 34,
     VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET = 35, VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO = 39,
     VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO = 40, VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO = 42,
-    VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER = 44
+    VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER = 44,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 = 1000059001,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES = 1000071004
 };
 
 struct VkApplicationInfo {
@@ -484,8 +489,23 @@ struct VkMappedMemoryRange {
 
 // VkPhysicalDeviceProperties: apiVersion, driverVersion, vendorID, deviceID, deviceType (5 x u32), deviceName[256],
 // pipelineCacheUUID[16] at offset 276, then VkPhysicalDeviceLimits at offset 296 (8-aligned); timestampPeriod sits at +424.
-constexpr size_t kPropsDeviceType = 16, kPropsDeviceName = 20, kPropsPipelineCacheUUID = 276,
-                 kPropsTimestampPeriod = 296 + 424, kPropsSize = 1024;
+constexpr size_t kPropsVendorId = 8, kPropsDeviceId = 12, kPropsDeviceType = 16, kPropsDeviceName = 20,
+                 kPropsPipelineCacheUUID = 276, kPropsTimestampPeriod = 296 + 424, kPropsSize = 1024;
+
+struct VkPhysicalDeviceIDProperties {
+    VkStructureType sType;
+    void* pNext;
+    uint8_t deviceUUID[16];
+    uint8_t driverUUID[16];
+    uint8_t deviceLUID[8];
+    uint32_t deviceNodeMask;
+    VkBool32 deviceLUIDValid;
+};
+struct VkPhysicalDeviceProperties2 {
+    VkStructureType sType;
+    void* pNext;
+    alignas(8) uint8_t properties[kPropsSize];
+};
 
 #define VK_FNS_INSTANCE(X) \
     X(vkDestroyInstance, void (VKAPI*)(VkInstance, const void*)) \
@@ -707,9 +727,21 @@ private:
         auto createInstance = reinterpret_cast<VkResult (VKAPI*)(const VkInstanceCreateInfo*, const void*, VkInstance*)>(getInst(nullptr, "vkCreateInstance"));
         if (!createInstance) return Fail("vkCreateInstance not found");
 
-        VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "SIMD Showcase", 1, "none", 0, (1u << 22) | (0u << 12) };
+        uint32_t reqApiVersion = kVkApiVersion10;
+        auto enumInstVer = reinterpret_cast<VkResult (VKAPI*)(uint32_t*)>(getInst(nullptr, "vkEnumerateInstanceVersion"));
+        if (enumInstVer) {
+            uint32_t loaderVer = 0;
+            if (enumInstVer(&loaderVer) == VK_SUCCESS && loaderVer >= kVkApiVersion11) {
+                reqApiVersion = kVkApiVersion11;
+            }
+        }
+        VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "SIMD Showcase", 1, "none", 0, reqApiVersion };
         VkInstanceCreateInfo ici = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &app, 0, nullptr, 0, nullptr };
         VkResult r = createInstance(&ici, nullptr, &instance_);
+        if (r != VK_SUCCESS && reqApiVersion > kVkApiVersion10) {
+            app.apiVersion = kVkApiVersion10;
+            r = createInstance(&ici, nullptr, &instance_);
+        }
         if (r != VK_SUCCESS) { instance_ = nullptr; return Fail("vkCreateInstance failed (" + std::to_string(r) + ")"); }
 
 #define X(name, ...) \
@@ -717,6 +749,8 @@ private:
         if (!fn_.name) return Fail(std::string("Vulkan loader lacks ") + #name);
         VK_FNS_INSTANCE(X)
 #undef X
+        auto getProps2 = reinterpret_cast<void (VKAPI*)(VkPhysicalDevice, VkPhysicalDeviceProperties2*)>(
+            getInst(instance_, "vkGetPhysicalDeviceProperties2"));
 
         uint32_t n = 0;
         fn_.vkEnumeratePhysicalDevices(instance_, &n, nullptr);
@@ -725,23 +759,43 @@ private:
         fn_.vkEnumeratePhysicalDevices(instance_, &n, devs.data());
         devs.resize(n);
 
-        // Prefer a discrete GPU with a compute queue, otherwise any device with one.
-        VkPhysicalDevice best = nullptr; uint32_t bestQ = 0, bestTs = 0; bool bestDiscrete = false;
+        // Prefer matching the D3D11 adapter LUID (or vendor/device ID), then discrete GPU with a compute queue.
+        const GpuAdapterTarget target = GpuAdapter::Get();
+        VkPhysicalDevice best = nullptr; uint32_t bestQ = 0, bestTs = 0; int bestRank = -1;
         std::vector<char> props(kPropsSize);
         std::string bestName; float bestPeriod = 1.0f;
         for (VkPhysicalDevice d : devs) {
             memset(props.data(), 0, props.size());
             fn_.vkGetPhysicalDeviceProperties(d, props.data());
+            uint32_t devApi = 0, vendorId = 0, deviceId = 0, type = 0;
+            memcpy(&devApi, props.data(), 4);
+            memcpy(&vendorId, props.data() + kPropsVendorId, 4);
+            memcpy(&deviceId, props.data() + kPropsDeviceId, 4);
+            memcpy(&type, props.data() + kPropsDeviceType, 4);
+
+            bool luidMatched = false;
+            if (target.valid && getProps2 && devApi >= kVkApiVersion11) {
+                VkPhysicalDeviceIDProperties idProps = {};
+                idProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+                VkPhysicalDeviceProperties2 props2 = {};
+                props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+                props2.pNext = &idProps;
+                getProps2(d, &props2);
+                luidMatched = idProps.deviceLUIDValid && GpuAdapter::MatchesLuid(idProps.deviceLUID, target.luid);
+            }
+
+            const bool idMatched = target.valid && vendorId == target.vendorId && deviceId == target.deviceId;
+            const bool discrete = type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+            const int rank = luidMatched ? 3 : (idMatched ? 2 : (discrete ? 1 : 0));
+
             uint32_t qn = 0;
             fn_.vkGetPhysicalDeviceQueueFamilyProperties(d, &qn, nullptr);
             std::vector<VkQueueFamilyProperties> qf(qn);
             fn_.vkGetPhysicalDeviceQueueFamilyProperties(d, &qn, qf.data());
             for (uint32_t i = 0; i < qn; ++i) {
                 if (!(qf[i].queueFlags & VK_QUEUE_COMPUTE_BIT)) continue;
-                uint32_t type; memcpy(&type, props.data() + kPropsDeviceType, 4);
-                const bool discrete = type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
-                if (!best || (discrete && !bestDiscrete)) {
-                    best = d; bestQ = i; bestDiscrete = discrete; bestTs = qf[i].timestampValidBits;
+                if (!best || rank > bestRank) {
+                    best = d; bestQ = i; bestRank = rank; bestTs = qf[i].timestampValidBits;
                     // apiVersion, driverVersion, vendorID, deviceID (16 B) + pipelineCacheUUID (16 B)
                     cacheId_.resize(32);
                     memcpy(cacheId_.data(), props.data(), 16);

@@ -2,6 +2,7 @@
 // a root signature with 32-bit root constants + a root UAV, one command list,
 // a fence, timestamp queries and a readback heap.
 #include "gpu_backend.h"
+#include "gpu_adapter.h"
 #include "shader_cache.h"
 #include "fractal_shader.h"
 
@@ -206,24 +207,44 @@ private:
     {
         IDXGIFactory6* factory = nullptr;
         if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)))) return Fail("No DXGI 1.6 factory");
-        IDXGIAdapter1* adapter = nullptr;
-        for (UINT i = 0; factory->EnumAdapterByGpuPreference(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter)) != DXGI_ERROR_NOT_FOUND; ++i) {
-            DXGI_ADAPTER_DESC1 d; adapter->GetDesc1(&d);
-            if (!(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) && SUCCEEDED(D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device_)))) {
-                char buf[128] = {};
-                WideCharToMultiByte(CP_UTF8, 0, d.Description, -1, buf, sizeof(buf) - 1, nullptr, nullptr);
-                name_ = buf;
-                LARGE_INTEGER umd = {};
-                adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &umd);   // user-mode driver version
-                char id[160];
-                std::snprintf(id, sizeof(id), "%04x:%04x:%04x:%02x:%llx", d.VendorId, d.DeviceId, d.SubSysId, d.Revision,
-                              (unsigned long long)umd.QuadPart);   // no LUID: it changes every boot
-                adapterId_ = id;
-                adapter->Release();
-                break;
+        const GpuAdapterTarget target = GpuAdapter::Get();
+        auto tryAdapter = [&](IDXGIAdapter1* adapter) -> bool {
+            if (!adapter) return false;
+            DXGI_ADAPTER_DESC1 d = {};
+            if (FAILED(adapter->GetDesc1(&d))) return false;
+            if ((d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) ||
+                FAILED(D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device_)))) {
+                return false;
             }
-            adapter->Release();
-            adapter = nullptr;
+            char buf[256] = {};
+            WideCharToMultiByte(CP_UTF8, 0, d.Description, -1, buf, sizeof(buf) - 1, nullptr, nullptr);
+            name_ = buf;
+            LARGE_INTEGER umd = {};
+            adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &umd);   // user-mode driver version
+            char id[160];
+            std::snprintf(id, sizeof(id), "%04x:%04x:%04x:%02x:%llx", d.VendorId, d.DeviceId, d.SubSysId, d.Revision,
+                          (unsigned long long)umd.QuadPart);   // no LUID: it changes every boot
+            adapterId_ = id;
+            return true;
+        };
+
+        IDXGIAdapter1* adapter = nullptr;
+        if (target.valid) {
+            LUID luid = {};
+            std::memcpy(&luid, target.luid, sizeof(luid));
+            if (SUCCEEDED(factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adapter)))) {
+                tryAdapter(adapter);
+                adapter->Release();
+                adapter = nullptr;
+            }
+        }
+        if (!device_) {
+            for (UINT i = 0; factory->EnumAdapterByGpuPreference(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter)) != DXGI_ERROR_NOT_FOUND; ++i) {
+                const bool ok = tryAdapter(adapter);
+                adapter->Release();
+                adapter = nullptr;
+                if (ok) break;
+            }
         }
         factory->Release();
         if (!device_) return Fail("No D3D12 hardware device");
