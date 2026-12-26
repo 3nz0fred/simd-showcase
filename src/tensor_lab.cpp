@@ -1,6 +1,7 @@
 // Low-Precision Lab: warp-level tensor-core `mma.sync` in every format the GPU
-// accepts (TF32..FP4), via the CUDA driver API + hand-written PTX (no toolkit).
-// Each format is its own PTX module so one driver rejection doesn't stop the rest.
+// accepts (TF32..FP4) via CUDA driver API + hand-written PTX, plus Vulkan
+// Cooperative Matrix (`VK_KHR_cooperative_matrix`) via dynamic `vulkan-1.dll`
+// and hand-assembled SPIR-V (no CUDA toolkit, no Vulkan SDK).
 // Fragment layout (lane = 4*g + t, K = instruction K, epr = elements per 32-bit reg):
 //   A reg i (0..3): row g + 8*(i&1), k = epr*t + (K/2)*(i>>1) + e
 //   B reg i (0..1): k = epr*t + (K/2)*i + e, col g
@@ -18,6 +19,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -70,7 +73,11 @@ const std::vector<TensorFormat> kFormats = {
     { "FP4 E2M1",    4, 2,  1, "Blackwell 4-bit: 16 values (+-0.5..6); for quantised LLM inference, normally block-scaled" },
     { "MXFP4",       4, 2,  1, "OCP microscaling FP4: 32-element blocks sharing a power-of-two (E8M0) scale" },
     { "NVFP4",       4, 2,  1, "NVIDIA FP4: 16-element blocks with an FP8 (E4M3) scale; Blackwell's flagship inference format" },
+    { "VK FP16",    16, 5, 10, "Vulkan VK_KHR_cooperative_matrix FP16 subgroup matrix multiply-add" },
+    { "VK BF16",    16, 8,  7, "Vulkan VK_KHR_cooperative_matrix BF16 subgroup matrix multiply-add" },
+    { "VK INT8",     8, 0,  7, "Vulkan VK_KHR_cooperative_matrix INT8 subgroup matrix multiply-add (TOPS)" },
 };
+constexpr size_t kCudaFormatCount = 10;
 
 enum Mode { kIeee = 0, kE4M3 = 1, kFinite = 2, kTf32 = 3 };
 struct Attempt { const char* ver; const char* target; };
@@ -92,7 +99,7 @@ const std::vector<Attempt> kA120 = { { "8.7", "sm_120a" }, { "8.8", "sm_120a" },
 
 std::vector<Spec> MakeSpecs()
 {
-    std::vector<Spec> s(kFormats.size());
+    std::vector<Spec> s(kCudaFormatCount);
     s[0] = { 8, 32, 0, 8, 10, 127, kTf32, "m16n8k8.row.col.f32.tf32.tf32.f32", false, 0, 0, 0, 0, 0, 0, 0, kA80 };
     s[1] = { 16, 16, 0, 5, 10, 15, kIeee, "m16n8k16.row.col.f32.f16.f16.f32", false, 0, 0, 0, 0, 0, 0, 0, kA80 };
     s[2] = { 16, 16, 0, 8, 7, 127, kIeee, "m16n8k16.row.col.f32.bf16.bf16.f32", false, 0, 0, 0, 0, 0, 0, 0, kA80 };
@@ -520,6 +527,1397 @@ void RunFormat(Lab& lab, size_t idx, const Spec& sp, TensorResult& res, const st
     api.cuModuleUnload(mod);
 }
 
+// ---------------------------------------------------------------------------------------------
+// Vulkan Cooperative Matrix (VK_KHR_cooperative_matrix) benchmark & verification
+// ---------------------------------------------------------------------------------------------
+namespace vk_coop {
+
+#define VKAPI __stdcall
+using VkResult = int32_t;
+using VkBool32 = uint32_t;
+using VkFlags = uint32_t;
+using VkDeviceSize = uint64_t;
+using VkInstance = void*;
+using VkPhysicalDevice = void*;
+using VkDevice = void*;
+using VkQueue = void*;
+using VkCommandBuffer = void*;
+using VkBuffer = uint64_t;
+using VkDeviceMemory = uint64_t;
+using VkShaderModule = uint64_t;
+using VkDescriptorSetLayout = uint64_t;
+using VkPipelineLayout = uint64_t;
+using VkPipeline = uint64_t;
+using VkDescriptorPool = uint64_t;
+using VkDescriptorSet = uint64_t;
+using VkCommandPool = uint64_t;
+using VkFence = uint64_t;
+using VkQueryPool = uint64_t;
+using VkPipelineCache = uint64_t;
+using VkSemaphore = uint64_t;
+using PFN_vkVoidFunction = void (VKAPI*)();
+
+constexpr VkResult VK_SUCCESS = 0;
+constexpr uint32_t VK_QUEUE_COMPUTE_BIT = 2;
+constexpr uint32_t VK_QUEUE_FAMILY_IGNORED = ~0u;
+constexpr uint32_t VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU = 2;
+constexpr uint32_t VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT = 1;
+constexpr uint32_t VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT = 2;
+constexpr uint32_t VK_MEMORY_PROPERTY_HOST_COHERENT_BIT = 4;
+constexpr uint32_t VK_BUFFER_USAGE_TRANSFER_SRC_BIT = 0x1;
+constexpr uint32_t VK_BUFFER_USAGE_TRANSFER_DST_BIT = 0x2;
+constexpr uint32_t VK_BUFFER_USAGE_STORAGE_BUFFER_BIT = 0x20;
+constexpr uint32_t VK_DESCRIPTOR_TYPE_STORAGE_BUFFER = 7;
+constexpr uint32_t VK_SHADER_STAGE_COMPUTE_BIT = 0x20;
+constexpr uint32_t VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT = 1;
+constexpr uint32_t VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT = 0x800;
+constexpr uint32_t VK_PIPELINE_STAGE_TRANSFER_BIT = 0x1000;
+constexpr uint32_t VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT = 0x2000;
+constexpr uint32_t VK_PIPELINE_STAGE_HOST_BIT = 0x4000;
+constexpr uint32_t VK_ACCESS_SHADER_READ_BIT = 0x20;
+constexpr uint32_t VK_ACCESS_SHADER_WRITE_BIT = 0x40;
+constexpr uint32_t VK_ACCESS_TRANSFER_READ_BIT = 0x800;
+constexpr uint32_t VK_ACCESS_TRANSFER_WRITE_BIT = 0x1000;
+constexpr uint32_t VK_ACCESS_HOST_READ_BIT = 0x2000;
+constexpr uint32_t VK_QUERY_TYPE_TIMESTAMP = 2;
+constexpr uint32_t VK_QUERY_RESULT_64_BIT = 1;
+constexpr uint32_t VK_QUERY_RESULT_WAIT_BIT = 2;
+constexpr uint32_t VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT = 2;
+constexpr uint32_t VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT = 1;
+constexpr uint32_t VK_PIPELINE_BIND_POINT_COMPUTE = 1;
+constexpr uint64_t VK_WHOLE_SIZE = ~0ull;
+
+enum VkStructureType : int32_t {
+    VK_STRUCTURE_TYPE_APPLICATION_INFO = 0,
+    VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO = 1,
+    VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO = 2,
+    VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO = 3,
+    VK_STRUCTURE_TYPE_SUBMIT_INFO = 4,
+    VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO = 5,
+    VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE = 6,
+    VK_STRUCTURE_TYPE_FENCE_CREATE_INFO = 8,
+    VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO = 11,
+    VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO = 12,
+    VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO = 16,
+    VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO = 18,
+    VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO = 29,
+    VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO = 30,
+    VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO = 32,
+    VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO = 33,
+    VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO = 34,
+    VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET = 35,
+    VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO = 39,
+    VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO = 40,
+    VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO = 42,
+    VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER = 44,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 = 1000059000,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 = 1000059001,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES = 1000082000,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES = 1000083000,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES = 1000094000,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR = 1000141000,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES = 1000177000,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES = 1000211000,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR = 1000506000,
+    VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR = 1000506001,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR = 1000506002,
+};
+
+enum VkComponentTypeKHR : int32_t {
+    VK_COMPONENT_TYPE_FLOAT16_KHR = 0,
+    VK_COMPONENT_TYPE_FLOAT32_KHR = 1,
+    VK_COMPONENT_TYPE_SINT8_KHR = 3,
+    VK_COMPONENT_TYPE_SINT32_KHR = 5,
+    VK_COMPONENT_TYPE_BFLOAT16_KHR = 1000141000,
+};
+constexpr int32_t VK_SCOPE_SUBGROUP_KHR = 3;
+
+struct VkApplicationInfo {
+    VkStructureType sType; const void* pNext; const char* pApplicationName; uint32_t applicationVersion;
+    const char* pEngineName; uint32_t engineVersion; uint32_t apiVersion;
+};
+struct VkInstanceCreateInfo {
+    VkStructureType sType; const void* pNext; VkFlags flags; const VkApplicationInfo* pApplicationInfo;
+    uint32_t enabledLayerCount; const char* const* ppEnabledLayerNames;
+    uint32_t enabledExtensionCount; const char* const* ppEnabledExtensionNames;
+};
+struct VkExtensionProperties { char extensionName[256]; uint32_t specVersion; };
+struct VkExtent3D { uint32_t width, height, depth; };
+struct VkQueueFamilyProperties {
+    VkFlags queueFlags; uint32_t queueCount; uint32_t timestampValidBits; VkExtent3D minImageTransferGranularity;
+};
+struct VkMemoryType { VkFlags propertyFlags; uint32_t heapIndex; };
+struct VkMemoryHeap { VkDeviceSize size; VkFlags flags; };
+struct VkPhysicalDeviceMemoryProperties {
+    uint32_t memoryTypeCount; VkMemoryType memoryTypes[32]; uint32_t memoryHeapCount; VkMemoryHeap memoryHeaps[16];
+};
+struct VkMemoryRequirements { VkDeviceSize size; VkDeviceSize alignment; uint32_t memoryTypeBits; };
+struct VkPhysicalDeviceFeatures { VkBool32 f[55]; };
+struct VkPhysicalDeviceFeatures2 { VkStructureType sType; void* pNext; VkPhysicalDeviceFeatures features; };
+struct VkPhysicalDeviceProperties2 { VkStructureType sType; void* pNext; uint8_t properties[1024]; };
+struct VkPhysicalDeviceSubgroupProperties {
+    VkStructureType sType; void* pNext; uint32_t subgroupSize; VkFlags supportedStages;
+    VkFlags supportedOperations; VkBool32 quadOperationsInAllStages;
+};
+struct VkPhysicalDeviceCooperativeMatrixPropertiesKHR {
+    VkStructureType sType; void* pNext; VkFlags cooperativeMatrixSupportedStages;
+};
+struct VkPhysicalDeviceCooperativeMatrixFeaturesKHR {
+    VkStructureType sType; void* pNext; VkBool32 cooperativeMatrix; VkBool32 cooperativeMatrixRobustBufferAccess;
+};
+struct VkPhysicalDeviceVulkanMemoryModelFeatures {
+    VkStructureType sType; void* pNext; VkBool32 vulkanMemoryModel;
+    VkBool32 vulkanMemoryModelDeviceScope; VkBool32 vulkanMemoryModelAvailabilityVisibilityChains;
+};
+struct VkPhysicalDeviceShaderFloat16Int8Features {
+    VkStructureType sType; void* pNext; VkBool32 shaderFloat16; VkBool32 shaderInt8;
+};
+struct VkPhysicalDevice16BitStorageFeatures {
+    VkStructureType sType; void* pNext; VkBool32 storageBuffer16BitAccess;
+    VkBool32 uniformAndStorageBuffer16BitAccess; VkBool32 storagePushConstant16; VkBool32 storageInputOutput16;
+};
+struct VkPhysicalDevice8BitStorageFeatures {
+    VkStructureType sType; void* pNext; VkBool32 storageBuffer8BitAccess;
+    VkBool32 uniformAndStorageBuffer8BitAccess; VkBool32 storagePushConstant8;
+};
+struct VkPhysicalDeviceShaderBfloat16FeaturesKHR {
+    VkStructureType sType; void* pNext; VkBool32 shaderBFloat16Type;
+    VkBool32 shaderBFloat16DotProduct; VkBool32 shaderBFloat16CooperativeMatrix;
+};
+struct VkCooperativeMatrixPropertiesKHR {
+    VkStructureType sType; void* pNext;
+    uint32_t MSize, NSize, KSize;
+    int32_t AType, BType, CType, ResultType;
+    VkBool32 saturatingAccumulation;
+    int32_t scope;
+};
+struct VkDeviceQueueCreateInfo {
+    VkStructureType sType; const void* pNext; VkFlags flags; uint32_t queueFamilyIndex; uint32_t queueCount;
+    const float* pQueuePriorities;
+};
+struct VkDeviceCreateInfo {
+    VkStructureType sType; const void* pNext; VkFlags flags; uint32_t queueCreateInfoCount;
+    const VkDeviceQueueCreateInfo* pQueueCreateInfos; uint32_t enabledLayerCount; const char* const* ppEnabledLayerNames;
+    uint32_t enabledExtensionCount; const char* const* ppEnabledExtensionNames;
+    const VkPhysicalDeviceFeatures* pEnabledFeatures;
+};
+struct VkBufferCreateInfo {
+    VkStructureType sType; const void* pNext; VkFlags flags; VkDeviceSize size; VkFlags usage; uint32_t sharingMode;
+    uint32_t queueFamilyIndexCount; const uint32_t* pQueueFamilyIndices;
+};
+struct VkMemoryAllocateInfo { VkStructureType sType; const void* pNext; VkDeviceSize allocationSize; uint32_t memoryTypeIndex; };
+struct VkShaderModuleCreateInfo {
+    VkStructureType sType; const void* pNext; VkFlags flags; size_t codeSize; const uint32_t* pCode;
+};
+struct VkDescriptorSetLayoutBinding {
+    uint32_t binding; uint32_t descriptorType; uint32_t descriptorCount; VkFlags stageFlags; const void* pImmutableSamplers;
+};
+struct VkDescriptorSetLayoutCreateInfo {
+    VkStructureType sType; const void* pNext; VkFlags flags; uint32_t bindingCount; const VkDescriptorSetLayoutBinding* pBindings;
+};
+struct VkPipelineLayoutCreateInfo {
+    VkStructureType sType; const void* pNext; VkFlags flags; uint32_t setLayoutCount; const VkDescriptorSetLayout* pSetLayouts;
+    uint32_t pushConstantRangeCount; const void* pPushConstantRanges;
+};
+struct VkPipelineShaderStageCreateInfo {
+    VkStructureType sType; const void* pNext; VkFlags flags; VkFlags stage; VkShaderModule module; const char* pName;
+    const void* pSpecializationInfo;
+};
+struct VkComputePipelineCreateInfo {
+    VkStructureType sType; const void* pNext; VkFlags flags; VkPipelineShaderStageCreateInfo stage; VkPipelineLayout layout;
+    VkPipeline basePipelineHandle; int32_t basePipelineIndex;
+};
+struct VkDescriptorPoolSize { uint32_t type; uint32_t descriptorCount; };
+struct VkDescriptorPoolCreateInfo {
+    VkStructureType sType; const void* pNext; VkFlags flags; uint32_t maxSets; uint32_t poolSizeCount;
+    const VkDescriptorPoolSize* pPoolSizes;
+};
+struct VkDescriptorSetAllocateInfo {
+    VkStructureType sType; const void* pNext; VkDescriptorPool descriptorPool; uint32_t descriptorSetCount;
+    const VkDescriptorSetLayout* pSetLayouts;
+};
+struct VkDescriptorBufferInfo { VkBuffer buffer; VkDeviceSize offset; VkDeviceSize range; };
+struct VkWriteDescriptorSet {
+    VkStructureType sType; const void* pNext; VkDescriptorSet dstSet; uint32_t dstBinding; uint32_t dstArrayElement;
+    uint32_t descriptorCount; uint32_t descriptorType; const void* pImageInfo; const VkDescriptorBufferInfo* pBufferInfo;
+    const void* pTexelBufferView;
+};
+struct VkCommandPoolCreateInfo { VkStructureType sType; const void* pNext; VkFlags flags; uint32_t queueFamilyIndex; };
+struct VkCommandBufferAllocateInfo {
+    VkStructureType sType; const void* pNext; VkCommandPool commandPool; uint32_t level; uint32_t commandBufferCount;
+};
+struct VkCommandBufferBeginInfo { VkStructureType sType; const void* pNext; VkFlags flags; const void* pInheritanceInfo; };
+struct VkQueryPoolCreateInfo {
+    VkStructureType sType; const void* pNext; VkFlags flags; uint32_t queryType; uint32_t queryCount; VkFlags pipelineStatistics;
+};
+struct VkFenceCreateInfo { VkStructureType sType; const void* pNext; VkFlags flags; };
+struct VkSubmitInfo {
+    VkStructureType sType; const void* pNext; uint32_t waitSemaphoreCount; const VkSemaphore* pWaitSemaphores;
+    const VkFlags* pWaitDstStageMask; uint32_t commandBufferCount; const VkCommandBuffer* pCommandBuffers;
+    uint32_t signalSemaphoreCount; const VkSemaphore* pSignalSemaphores;
+};
+struct VkBufferMemoryBarrier {
+    VkStructureType sType; const void* pNext; VkFlags srcAccessMask; VkFlags dstAccessMask; uint32_t srcQueueFamilyIndex;
+    uint32_t dstQueueFamilyIndex; VkBuffer buffer; VkDeviceSize offset; VkDeviceSize size;
+};
+struct VkBufferCopy { VkDeviceSize srcOffset; VkDeviceSize dstOffset; VkDeviceSize size; };
+struct VkMappedMemoryRange {
+    VkStructureType sType; const void* pNext; VkDeviceMemory memory; VkDeviceSize offset; VkDeviceSize size;
+};
+
+constexpr size_t kPropsDeviceType = 16, kPropsDeviceName = 20, kPropsTimestampPeriod = 296 + 424;
+
+#define VK_COOP_FNS_INST(X) \
+    X(vkDestroyInstance, void (VKAPI*)(VkInstance, const void*)) \
+    X(vkEnumeratePhysicalDevices, VkResult (VKAPI*)(VkInstance, uint32_t*, VkPhysicalDevice*)) \
+    X(vkEnumerateDeviceExtensionProperties, VkResult (VKAPI*)(VkPhysicalDevice, const char*, uint32_t*, VkExtensionProperties*)) \
+    X(vkGetPhysicalDeviceProperties, void (VKAPI*)(VkPhysicalDevice, void*)) \
+    X(vkGetPhysicalDeviceProperties2, void (VKAPI*)(VkPhysicalDevice, VkPhysicalDeviceProperties2*)) \
+    X(vkGetPhysicalDeviceFeatures2, void (VKAPI*)(VkPhysicalDevice, VkPhysicalDeviceFeatures2*)) \
+    X(vkGetPhysicalDeviceQueueFamilyProperties, void (VKAPI*)(VkPhysicalDevice, uint32_t*, VkQueueFamilyProperties*)) \
+    X(vkGetPhysicalDeviceMemoryProperties, void (VKAPI*)(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties*)) \
+    X(vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR, VkResult (VKAPI*)(VkPhysicalDevice, uint32_t*, VkCooperativeMatrixPropertiesKHR*)) \
+    X(vkCreateDevice, VkResult (VKAPI*)(VkPhysicalDevice, const VkDeviceCreateInfo*, const void*, VkDevice*)) \
+    X(vkGetDeviceProcAddr, PFN_vkVoidFunction (VKAPI*)(VkDevice, const char*))
+
+#define VK_COOP_FNS_DEV(X) \
+    X(vkDestroyDevice, void (VKAPI*)(VkDevice, const void*)) \
+    X(vkGetDeviceQueue, void (VKAPI*)(VkDevice, uint32_t, uint32_t, VkQueue*)) \
+    X(vkDeviceWaitIdle, VkResult (VKAPI*)(VkDevice)) \
+    X(vkCreateBuffer, VkResult (VKAPI*)(VkDevice, const VkBufferCreateInfo*, const void*, VkBuffer*)) \
+    X(vkDestroyBuffer, void (VKAPI*)(VkDevice, VkBuffer, const void*)) \
+    X(vkGetBufferMemoryRequirements, void (VKAPI*)(VkDevice, VkBuffer, VkMemoryRequirements*)) \
+    X(vkAllocateMemory, VkResult (VKAPI*)(VkDevice, const VkMemoryAllocateInfo*, const void*, VkDeviceMemory*)) \
+    X(vkFreeMemory, void (VKAPI*)(VkDevice, VkDeviceMemory, const void*)) \
+    X(vkMapMemory, VkResult (VKAPI*)(VkDevice, VkDeviceMemory, VkDeviceSize, VkDeviceSize, VkFlags, void**)) \
+    X(vkUnmapMemory, void (VKAPI*)(VkDevice, VkDeviceMemory)) \
+    X(vkFlushMappedMemoryRanges, VkResult (VKAPI*)(VkDevice, uint32_t, const VkMappedMemoryRange*)) \
+    X(vkInvalidateMappedMemoryRanges, VkResult (VKAPI*)(VkDevice, uint32_t, const VkMappedMemoryRange*)) \
+    X(vkBindBufferMemory, VkResult (VKAPI*)(VkDevice, VkBuffer, VkDeviceMemory, VkDeviceSize)) \
+    X(vkCreateShaderModule, VkResult (VKAPI*)(VkDevice, const VkShaderModuleCreateInfo*, const void*, VkShaderModule*)) \
+    X(vkDestroyShaderModule, void (VKAPI*)(VkDevice, VkShaderModule, const void*)) \
+    X(vkCreateDescriptorSetLayout, VkResult (VKAPI*)(VkDevice, const VkDescriptorSetLayoutCreateInfo*, const void*, VkDescriptorSetLayout*)) \
+    X(vkDestroyDescriptorSetLayout, void (VKAPI*)(VkDevice, VkDescriptorSetLayout, const void*)) \
+    X(vkCreatePipelineLayout, VkResult (VKAPI*)(VkDevice, const VkPipelineLayoutCreateInfo*, const void*, VkPipelineLayout*)) \
+    X(vkDestroyPipelineLayout, void (VKAPI*)(VkDevice, VkPipelineLayout, const void*)) \
+    X(vkCreateComputePipelines, VkResult (VKAPI*)(VkDevice, VkPipelineCache, uint32_t, const VkComputePipelineCreateInfo*, const void*, VkPipeline*)) \
+    X(vkDestroyPipeline, void (VKAPI*)(VkDevice, VkPipeline, const void*)) \
+    X(vkCreateDescriptorPool, VkResult (VKAPI*)(VkDevice, const VkDescriptorPoolCreateInfo*, const void*, VkDescriptorPool*)) \
+    X(vkDestroyDescriptorPool, void (VKAPI*)(VkDevice, VkDescriptorPool, const void*)) \
+    X(vkAllocateDescriptorSets, VkResult (VKAPI*)(VkDevice, const VkDescriptorSetAllocateInfo*, VkDescriptorSet*)) \
+    X(vkUpdateDescriptorSets, void (VKAPI*)(VkDevice, uint32_t, const VkWriteDescriptorSet*, uint32_t, const void*)) \
+    X(vkCreateCommandPool, VkResult (VKAPI*)(VkDevice, const VkCommandPoolCreateInfo*, const void*, VkCommandPool*)) \
+    X(vkDestroyCommandPool, void (VKAPI*)(VkDevice, VkCommandPool, const void*)) \
+    X(vkAllocateCommandBuffers, VkResult (VKAPI*)(VkDevice, const VkCommandBufferAllocateInfo*, VkCommandBuffer*)) \
+    X(vkBeginCommandBuffer, VkResult (VKAPI*)(VkCommandBuffer, const VkCommandBufferBeginInfo*)) \
+    X(vkEndCommandBuffer, VkResult (VKAPI*)(VkCommandBuffer)) \
+    X(vkResetCommandBuffer, VkResult (VKAPI*)(VkCommandBuffer, VkFlags)) \
+    X(vkCmdBindPipeline, void (VKAPI*)(VkCommandBuffer, uint32_t, VkPipeline)) \
+    X(vkCmdBindDescriptorSets, void (VKAPI*)(VkCommandBuffer, uint32_t, VkPipelineLayout, uint32_t, uint32_t, const VkDescriptorSet*, uint32_t, const uint32_t*)) \
+    X(vkCmdDispatch, void (VKAPI*)(VkCommandBuffer, uint32_t, uint32_t, uint32_t)) \
+    X(vkCmdCopyBuffer, void (VKAPI*)(VkCommandBuffer, VkBuffer, VkBuffer, uint32_t, const VkBufferCopy*)) \
+    X(vkCmdPipelineBarrier, void (VKAPI*)(VkCommandBuffer, VkFlags, VkFlags, VkFlags, uint32_t, const void*, uint32_t, const VkBufferMemoryBarrier*, uint32_t, const void*)) \
+    X(vkCmdResetQueryPool, void (VKAPI*)(VkCommandBuffer, VkQueryPool, uint32_t, uint32_t)) \
+    X(vkCmdWriteTimestamp, void (VKAPI*)(VkCommandBuffer, VkFlags, VkQueryPool, uint32_t)) \
+    X(vkCreateQueryPool, VkResult (VKAPI*)(VkDevice, const VkQueryPoolCreateInfo*, const void*, VkQueryPool*)) \
+    X(vkDestroyQueryPool, void (VKAPI*)(VkDevice, VkQueryPool, const void*)) \
+    X(vkGetQueryPoolResults, VkResult (VKAPI*)(VkDevice, VkQueryPool, uint32_t, uint32_t, size_t, void*, VkDeviceSize, VkFlags)) \
+    X(vkCreateFence, VkResult (VKAPI*)(VkDevice, const VkFenceCreateInfo*, const void*, VkFence*)) \
+    X(vkDestroyFence, void (VKAPI*)(VkDevice, VkFence, const void*)) \
+    X(vkWaitForFences, VkResult (VKAPI*)(VkDevice, uint32_t, const VkFence*, VkBool32, uint64_t)) \
+    X(vkResetFences, VkResult (VKAPI*)(VkDevice, uint32_t, const VkFence*)) \
+    X(vkQueueSubmit, VkResult (VKAPI*)(VkQueue, uint32_t, const VkSubmitInfo*, VkFence))
+
+// ---------------------------------------------------------------------------------------------
+// Minimal SPIR-V 1.5/1.6 assembler for Cooperative Matrix compute shaders
+// ---------------------------------------------------------------------------------------------
+using Id = uint32_t;
+
+class Spv {
+public:
+    Id NewId() { return ++bound_; }
+
+    static void Op(std::vector<uint32_t>& s, uint32_t op, std::initializer_list<uint32_t> w)
+    {
+        s.push_back(((uint32_t)(w.size() + 1) << 16) | op);
+        s.insert(s.end(), w.begin(), w.end());
+    }
+    static void OpVec(std::vector<uint32_t>& s, uint32_t op, const std::vector<uint32_t>& w)
+    {
+        s.push_back(((uint32_t)(w.size() + 1) << 16) | op);
+        s.insert(s.end(), w.begin(), w.end());
+    }
+    static void OpStr(std::vector<uint32_t>& s, uint32_t op, std::initializer_list<uint32_t> pre, const char* str,
+                      std::initializer_list<uint32_t> post)
+    {
+        const size_t n = std::strlen(str) + 1;
+        std::vector<uint32_t> lit((n + 3) / 4, 0);
+        std::memcpy(lit.data(), str, n);
+        s.push_back(((uint32_t)(pre.size() + lit.size() + post.size() + 1) << 16) | op);
+        s.insert(s.end(), pre.begin(), pre.end());
+        s.insert(s.end(), lit.begin(), lit.end());
+        s.insert(s.end(), post.begin(), post.end());
+    }
+
+    std::vector<uint32_t> caps, exts, mem, entry, exec, deco, types, code;
+
+    std::vector<uint32_t> Finish(uint32_t spvVer) const
+    {
+        std::vector<uint32_t> m = { 0x07230203u, spvVer, 0u, bound_ + 1, 0u };
+        for (auto* v : { &caps, &exts, &mem, &entry, &exec, &deco, &types, &code })
+            m.insert(m.end(), v->begin(), v->end());
+        return m;
+    }
+private:
+    Id bound_ = 0;
+};
+
+enum : uint32_t {
+    opExtension = 10, opMemoryModel = 14, opEntryPoint = 15, opExecutionMode = 16, opCapability = 17,
+    opTypeVoid = 19, opTypeBool = 20, opTypeInt = 21, opTypeFloat = 22, opTypeVector = 23,
+    opTypeRuntimeArray = 29, opTypeStruct = 30, opTypePointer = 32, opTypeFunction = 33,
+    opConstant = 43, opFunction = 54, opFunctionEnd = 56, opVariable = 59, opLoad = 61,
+    opAccessChain = 65, opDecorate = 71, opMemberDecorate = 72, opCompositeExtract = 81,
+    opIAdd = 128, opFAdd = 129, opIMul = 132, opUDiv = 134, opIEqual = 170, opULessThan = 176,
+    opPhi = 245, opLoopMerge = 246, opSelectionMerge = 247, opLabel = 248, opBranch = 249,
+    opBranchConditional = 250, opReturn = 253,
+    opTypeCooperativeMatrixKHR = 4456, opCooperativeMatrixLoadKHR = 4457,
+    opCooperativeMatrixStoreKHR = 4458, opCooperativeMatrixMulAddKHR = 4459
+};
+enum : uint32_t { scInput = 1, scStorageBuffer = 12 };
+
+enum class ElemKind { F16, BF16, F32, I8, I32 };
+
+ElemKind ToElemKind(int32_t vkCompType)
+{
+    switch (vkCompType) {
+    case VK_COMPONENT_TYPE_FLOAT16_KHR:  return ElemKind::F16;
+    case VK_COMPONENT_TYPE_BFLOAT16_KHR: return ElemKind::BF16;
+    case VK_COMPONENT_TYPE_FLOAT32_KHR:  return ElemKind::F32;
+    case VK_COMPONENT_TYPE_SINT8_KHR:    return ElemKind::I8;
+    case VK_COMPONENT_TYPE_SINT32_KHR:   return ElemKind::I32;
+    default: return ElemKind::F32;
+    }
+}
+
+uint32_t ElemBytes(ElemKind k)
+{
+    switch (k) {
+    case ElemKind::I8: return 1;
+    case ElemKind::F16: case ElemKind::BF16: return 2;
+    case ElemKind::F32: case ElemKind::I32: return 4;
+    }
+    return 4;
+}
+
+const char* ElemLabel(ElemKind k)
+{
+    switch (k) {
+    case ElemKind::F16: return "f16";
+    case ElemKind::BF16: return "bf16";
+    case ElemKind::F32: return "f32";
+    case ElemKind::I8: return "i8";
+    case ElemKind::I32: return "i32";
+    }
+    return "?";
+}
+
+struct CoopMatShaderDesc {
+    uint32_t spvVer;
+    uint32_t wgSizeX;
+    uint32_t subgroupSize;
+    uint32_t mTile, nTile, kTile;
+    uint32_t mTot, nTot, kTot;   // GEMM dims
+    uint32_t iters;              // throughput loop iters
+    ElemKind kA, kB, kC;
+    uint32_t mulAddOps;          // CooperativeMatrixOperands bitmask
+};
+
+struct SpvTypes {
+    Id tVoid = 0, tFn = 0, tBool = 0, tU32 = 0, tUvec3 = 0;
+    std::map<ElemKind, Id> scalar;
+    std::map<ElemKind, Id> bufStruct;
+    std::map<ElemKind, Id> ptrElem;
+    std::map<uint32_t, Id> u32Const;
+    Id tMatA = 0, tMatB = 0, tMatC = 0;
+    Id vBuf[4] = {};
+
+    Id U32(Spv& s, uint32_t v)
+    {
+        auto it = u32Const.find(v);
+        if (it != u32Const.end()) return it->second;
+        const Id id = s.NewId();
+        Spv::Op(s.types, opConstant, { tU32, id, v });
+        u32Const[v] = id;
+        return id;
+    }
+
+    Id Scalar(Spv& s, ElemKind k)
+    {
+        auto it = scalar.find(k);
+        if (it != scalar.end()) return it->second;
+        const Id id = s.NewId();
+        switch (k) {
+        case ElemKind::F16:  Spv::Op(s.types, opTypeFloat, { id, 16 }); break;
+        case ElemKind::BF16: Spv::Op(s.types, opTypeFloat, { id, 16, 0 }); break; // BFloat16KHR = 0
+        case ElemKind::F32:  Spv::Op(s.types, opTypeFloat, { id, 32 }); break;
+        case ElemKind::I8:   Spv::Op(s.types, opTypeInt, { id, 8, 1 }); break;
+        case ElemKind::I32:  Spv::Op(s.types, opTypeInt, { id, 32, 1 }); break;
+        }
+        scalar[k] = id;
+        return id;
+    }
+
+    void EnsureStorageTypes(Spv& s, ElemKind k)
+    {
+        if (bufStruct.count(k)) return;
+        const Id tE = Scalar(s, k);
+        const Id tRA = s.NewId(), tS = s.NewId(), pE = s.NewId();
+        Spv::Op(s.types, opTypeRuntimeArray, { tRA, tE });
+        Spv::Op(s.deco, opDecorate, { tRA, 6, ElemBytes(k) });   // ArrayStride
+        Spv::Op(s.types, opTypeStruct, { tS, tRA });
+        Spv::Op(s.deco, opDecorate, { tS, 2 });                   // Block
+        Spv::Op(s.deco, opMemberDecorate, { tS, 0, 35, 0 });      // Offset 0
+        Spv::Op(s.types, opTypePointer, { pE, scStorageBuffer, tE });
+        bufStruct[k] = tS;
+        ptrElem[k] = pE;
+    }
+
+    void EmitCommon(Spv& s, const CoopMatShaderDesc& d)
+    {
+        const bool needF16 = (d.kA == ElemKind::F16 || d.kB == ElemKind::F16 || d.kC == ElemKind::F16);
+        const bool needBF16 = (d.kA == ElemKind::BF16 || d.kB == ElemKind::BF16 || d.kC == ElemKind::BF16);
+        const bool needI8 = (d.kA == ElemKind::I8 || d.kB == ElemKind::I8 || d.kC == ElemKind::I8);
+        const bool need16BitStorage = needF16 || needBF16;
+
+        Spv::Op(s.caps, opCapability, { 1 });       // Shader
+        Spv::Op(s.caps, opCapability, { 5345 });    // VulkanMemoryModel
+        Spv::Op(s.caps, opCapability, { 6022 });    // CooperativeMatrixKHR
+        if (needF16) Spv::Op(s.caps, opCapability, { 9 });                 // Float16
+        if (needBF16) {
+            Spv::Op(s.caps, opCapability, { 5116 }); // BFloat16TypeKHR
+            Spv::Op(s.caps, opCapability, { 5118 }); // BFloat16CooperativeMatrixKHR
+        }
+        if (need16BitStorage) Spv::Op(s.caps, opCapability, { 4433 });     // StorageBuffer16BitAccess
+        if (needI8) {
+            Spv::Op(s.caps, opCapability, { 39 });   // Int8
+            Spv::Op(s.caps, opCapability, { 4448 }); // StorageBuffer8BitAccess
+        }
+
+        Spv::OpStr(s.exts, opExtension, {}, "SPV_KHR_vulkan_memory_model", {});
+        Spv::OpStr(s.exts, opExtension, {}, "SPV_KHR_cooperative_matrix", {});
+        if (needBF16) Spv::OpStr(s.exts, opExtension, {}, "SPV_KHR_bfloat16", {});
+
+        Spv::Op(s.mem, opMemoryModel, { 0, 3 });    // Logical, Vulkan
+
+        tVoid = s.NewId(); tFn = s.NewId(); tBool = s.NewId(); tU32 = s.NewId(); tUvec3 = s.NewId();
+        Spv::Op(s.types, opTypeVoid, { tVoid });
+        Spv::Op(s.types, opTypeFunction, { tFn, tVoid });
+        Spv::Op(s.types, opTypeBool, { tBool });
+        Spv::Op(s.types, opTypeInt, { tU32, 32, 0 });
+        Spv::Op(s.types, opTypeVector, { tUvec3, tU32, 3 });
+
+        const Id cScope = U32(s, 3); // Subgroup
+        const Id cUseA = U32(s, 0), cUseB = U32(s, 1), cUseC = U32(s, 2);
+        const Id cM = U32(s, d.mTile), cN = U32(s, d.nTile), cK = U32(s, d.kTile);
+        const Id tA = Scalar(s, d.kA), tB = Scalar(s, d.kB), tC = Scalar(s, d.kC);
+
+        tMatA = s.NewId(); tMatB = s.NewId(); tMatC = s.NewId();
+        Spv::Op(s.types, opTypeCooperativeMatrixKHR, { tMatA, tA, cScope, cM, cK, cUseA });
+        Spv::Op(s.types, opTypeCooperativeMatrixKHR, { tMatB, tB, cScope, cK, cN, cUseB });
+        Spv::Op(s.types, opTypeCooperativeMatrixKHR, { tMatC, tC, cScope, cM, cN, cUseC });
+
+        EnsureStorageTypes(s, d.kA);
+        EnsureStorageTypes(s, d.kB);
+        EnsureStorageTypes(s, d.kC);
+        const ElemKind bKinds[4] = { d.kA, d.kB, d.kC, d.kC };
+        for (uint32_t i = 0; i < 4; ++i) {
+            const Id pS = s.NewId();
+            Spv::Op(s.types, opTypePointer, { pS, scStorageBuffer, bufStruct[bKinds[i]] });
+            vBuf[i] = s.NewId();
+            Spv::Op(s.types, opVariable, { pS, vBuf[i], scStorageBuffer });
+            Spv::Op(s.deco, opDecorate, { vBuf[i], 34, 0 });   // DescriptorSet 0
+            Spv::Op(s.deco, opDecorate, { vBuf[i], 33, i });   // Binding i
+        }
+    }
+};
+
+void EmitMulAdd(Spv& s, Id tMatC, Id dst, Id mA, Id mB, Id mC, uint32_t ops)
+{
+    if (ops != 0) Spv::Op(s.code, opCooperativeMatrixMulAddKHR, { tMatC, dst, mA, mB, mC, ops });
+    else Spv::Op(s.code, opCooperativeMatrixMulAddKHR, { tMatC, dst, mA, mB, mC });
+}
+
+std::vector<uint32_t> BuildCoopMatGemmSpirv(const CoopMatShaderDesc& d)
+{
+    Spv s;
+    SpvTypes ty;
+    ty.EmitCommon(s, d);
+
+    const Id pInUvec3 = s.NewId(), vWgid = s.NewId();
+    Spv::Op(s.types, opTypePointer, { pInUvec3, scInput, ty.tUvec3 });
+    Spv::Op(s.types, opVariable, { pInUvec3, vWgid, scInput });
+    Spv::Op(s.deco, opDecorate, { vWgid, 11, 26 }); // BuiltIn WorkgroupId
+
+    const Id fMain = s.NewId();
+    Spv::OpStr(s.entry, opEntryPoint, { 5, fMain }, "main", { ty.vBuf[0], ty.vBuf[1], ty.vBuf[2], ty.vBuf[3], vWgid });
+    Spv::Op(s.exec, opExecutionMode, { fMain, 17, d.subgroupSize, 1, 1 });
+
+    const Id c0 = ty.U32(s, 0), c1 = ty.U32(s, 1), cRowMajor = ty.U32(s, 0);
+    const Id cM = ty.U32(s, d.mTile), cN = ty.U32(s, d.nTile), cK = ty.U32(s, d.kTile);
+    const Id cNtot = ty.U32(s, d.nTot), cKtot = ty.U32(s, d.kTot), cKs = ty.U32(s, d.kTot / d.kTile);
+    const Id pA = ty.ptrElem[d.kA], pB = ty.ptrElem[d.kB], pC = ty.ptrElem[d.kC];
+
+    const Id lEntry = s.NewId(), lHead = s.NewId(), lBody = s.NewId(), lCont = s.NewId(), lMerge = s.NewId();
+    auto id = [&] { return s.NewId(); };
+    auto C = [&](uint32_t op, std::initializer_list<uint32_t> w) { Spv::Op(s.code, op, w); };
+
+    C(opFunction, { ty.tVoid, fMain, 0, ty.tFn });
+    C(opLabel, { lEntry });
+    const Id wg = id(); C(opLoad, { ty.tUvec3, wg, vWgid });
+    const Id wgX = id(); C(opCompositeExtract, { ty.tU32, wgX, wg, 0 });
+    const Id wgY = id(); C(opCompositeExtract, { ty.tU32, wgY, wg, 1 });
+    const Id baseRow = id(); C(opIMul, { ty.tU32, baseRow, wgY, cM });
+    const Id baseCol = id(); C(opIMul, { ty.tU32, baseCol, wgX, cN });
+    const Id cRowOff = id(); C(opIMul, { ty.tU32, cRowOff, baseRow, cNtot });
+    const Id cBase = id(); C(opIAdd, { ty.tU32, cBase, cRowOff, baseCol });
+    const Id aRowOff = id(); C(opIMul, { ty.tU32, aRowOff, baseRow, cKtot });
+    const Id ptrC0 = id(); C(opAccessChain, { pC, ptrC0, ty.vBuf[2], c0, cBase });
+    const Id acc0 = id(); C(opCooperativeMatrixLoadKHR, { ty.tMatC, acc0, ptrC0, cRowMajor, cNtot });
+    C(opBranch, { lHead });
+
+    const Id iNext = id(), accNext = id();
+    C(opLabel, { lHead });
+    const Id i = id(); C(opPhi, { ty.tU32, i, c0, lEntry, iNext, lCont });
+    const Id acc = id(); C(opPhi, { ty.tMatC, acc, acc0, lEntry, accNext, lCont });
+    const Id cond = id(); C(opULessThan, { ty.tBool, cond, i, cKs });
+    C(opLoopMerge, { lMerge, lCont, 0 });
+    C(opBranchConditional, { cond, lBody, lMerge });
+
+    C(opLabel, { lBody });
+    const Id kBase = id(); C(opIMul, { ty.tU32, kBase, i, cK });
+    const Id aIdx = id(); C(opIAdd, { ty.tU32, aIdx, aRowOff, kBase });
+    const Id bRowOff = id(); C(opIMul, { ty.tU32, bRowOff, kBase, cNtot });
+    const Id bIdx = id(); C(opIAdd, { ty.tU32, bIdx, bRowOff, baseCol });
+    const Id ptrA = id(); C(opAccessChain, { pA, ptrA, ty.vBuf[0], c0, aIdx });
+    const Id ptrB = id(); C(opAccessChain, { pB, ptrB, ty.vBuf[1], c0, bIdx });
+    const Id matA = id(); C(opCooperativeMatrixLoadKHR, { ty.tMatA, matA, ptrA, cRowMajor, cKtot });
+    const Id matB = id(); C(opCooperativeMatrixLoadKHR, { ty.tMatB, matB, ptrB, cRowMajor, cNtot });
+    EmitMulAdd(s, ty.tMatC, accNext, matA, matB, acc, d.mulAddOps);
+    C(opBranch, { lCont });
+
+    C(opLabel, { lCont });
+    C(opIAdd, { ty.tU32, iNext, i, c1 });
+    C(opBranch, { lHead });
+
+    C(opLabel, { lMerge });
+    const Id ptrD = id(); C(opAccessChain, { pC, ptrD, ty.vBuf[3], c0, cBase });
+    C(opCooperativeMatrixStoreKHR, { ptrD, acc, cRowMajor, cNtot });
+    C(opReturn, {});
+    C(opFunctionEnd, {});
+    return s.Finish(d.spvVer);
+}
+
+std::vector<uint32_t> BuildCoopMatTpSpirv(const CoopMatShaderDesc& d)
+{
+    Spv s;
+    SpvTypes ty;
+    ty.EmitCommon(s, d);
+
+    const Id pInUvec3 = s.NewId(), vWgid = s.NewId(), pInU32 = s.NewId(), vLid = s.NewId();
+    Spv::Op(s.types, opTypePointer, { pInUvec3, scInput, ty.tUvec3 });
+    Spv::Op(s.types, opVariable, { pInUvec3, vWgid, scInput });
+    Spv::Op(s.deco, opDecorate, { vWgid, 11, 26 }); // BuiltIn WorkgroupId
+    Spv::Op(s.types, opTypePointer, { pInU32, scInput, ty.tU32 });
+    Spv::Op(s.types, opVariable, { pInU32, vLid, scInput });
+    Spv::Op(s.deco, opDecorate, { vLid, 11, 29 });  // BuiltIn LocalInvocationIndex
+
+    const Id fMain = s.NewId();
+    Spv::OpStr(s.entry, opEntryPoint, { 5, fMain }, "main",
+               { ty.vBuf[0], ty.vBuf[1], ty.vBuf[2], ty.vBuf[3], vWgid, vLid });
+    Spv::Op(s.exec, opExecutionMode, { fMain, 17, d.wgSizeX, 1, 1 });
+
+    const Id c0 = ty.U32(s, 0), c1 = ty.U32(s, 1), cRowMajor = ty.U32(s, 0);
+    const Id cN = ty.U32(s, d.nTile), cK = ty.U32(s, d.kTile);
+    const Id cMN = ty.U32(s, d.mTile * d.nTile);
+    const Id cSgSize = ty.U32(s, d.subgroupSize);
+    const Id cSgPerWg = ty.U32(s, d.wgSizeX / d.subgroupSize);
+    const Id cIters = ty.U32(s, d.iters);
+    const Id pA = ty.ptrElem[d.kA], pB = ty.ptrElem[d.kB], pC = ty.ptrElem[d.kC];
+
+    const Id lEntry = s.NewId(), lHead = s.NewId(), lBody = s.NewId(), lCont = s.NewId(), lMerge = s.NewId();
+    auto id = [&] { return s.NewId(); };
+    auto C = [&](uint32_t op, std::initializer_list<uint32_t> w) { Spv::Op(s.code, op, w); };
+
+    C(opFunction, { ty.tVoid, fMain, 0, ty.tFn });
+    C(opLabel, { lEntry });
+    const Id ptrA = id(); C(opAccessChain, { pA, ptrA, ty.vBuf[0], c0, c0 });
+    const Id ptrB = id(); C(opAccessChain, { pB, ptrB, ty.vBuf[1], c0, c0 });
+    const Id matA = id(); C(opCooperativeMatrixLoadKHR, { ty.tMatA, matA, ptrA, cRowMajor, cK });
+    const Id matB = id(); C(opCooperativeMatrixLoadKHR, { ty.tMatB, matB, ptrB, cRowMajor, cN });
+    Id initAcc[8] = {};
+    for (uint32_t j = 0; j < 8; ++j) {
+        const Id cOff = ty.U32(s, j * d.mTile * d.nTile);
+        const Id ptrCj = id(); C(opAccessChain, { pC, ptrCj, ty.vBuf[2], c0, cOff });
+        initAcc[j] = id(); C(opCooperativeMatrixLoadKHR, { ty.tMatC, initAcc[j], ptrCj, cRowMajor, cN });
+    }
+    C(opBranch, { lHead });
+
+    const Id iNext = id();
+    Id acc[8] = {}, nextAcc[8] = {};
+    for (int j = 0; j < 8; ++j) nextAcc[j] = id();
+
+    C(opLabel, { lHead });
+    const Id i = id(); C(opPhi, { ty.tU32, i, c0, lEntry, iNext, lCont });
+    for (int j = 0; j < 8; ++j) {
+        acc[j] = id();
+        C(opPhi, { ty.tMatC, acc[j], initAcc[j], lEntry, nextAcc[j], lCont });
+    }
+    const Id cond = id(); C(opULessThan, { ty.tBool, cond, i, cIters });
+    C(opLoopMerge, { lMerge, lCont, 0 });
+    C(opBranchConditional, { cond, lBody, lMerge });
+
+    C(opLabel, { lBody });
+    for (int j = 0; j < 8; ++j) EmitMulAdd(s, ty.tMatC, nextAcc[j], matA, matB, acc[j], d.mulAddOps);
+    C(opBranch, { lCont });
+
+    C(opLabel, { lCont });
+    C(opIAdd, { ty.tU32, iNext, i, c1 });
+    C(opBranch, { lHead });
+
+    C(opLabel, { lMerge });
+    const uint32_t addOp = (d.kC == ElemKind::I32) ? opIAdd : opFAdd;
+    Id sum = acc[0];
+    for (int j = 1; j < 8; ++j) {
+        const Id nextSum = id();
+        C(addOp, { ty.tMatC, nextSum, sum, acc[j] });
+        sum = nextSum;
+    }
+    const Id wg = id(); C(opLoad, { ty.tUvec3, wg, vWgid });
+    const Id wgX = id(); C(opCompositeExtract, { ty.tU32, wgX, wg, 0 });
+    const Id lid = id(); C(opLoad, { ty.tU32, lid, vLid });
+    const Id sgId = id(); C(opUDiv, { ty.tU32, sgId, lid, cSgSize });
+    const Id wgBase = id(); C(opIMul, { ty.tU32, wgBase, wgX, cSgPerWg });
+    const Id globalSg = id(); C(opIAdd, { ty.tU32, globalSg, wgBase, sgId });
+    const Id outIdx = id(); C(opIMul, { ty.tU32, outIdx, globalSg, cMN });
+    const Id ptrOut = id(); C(opAccessChain, { pC, ptrOut, ty.vBuf[3], c0, outIdx });
+    C(opCooperativeMatrixStoreKHR, { ptrOut, sum, cRowMajor, cN });
+    C(opReturn, {});
+    C(opFunctionEnd, {});
+    return s.Finish(d.spvVer);
+}
+
+// ---------------------------------------------------------------------------------------------
+// FP16 / BF16 CPU conversion helpers (IEEE 754 round-to-nearest-even)
+// ---------------------------------------------------------------------------------------------
+uint16_t FloatToFp16(float f)
+{
+    uint32_t x; std::memcpy(&x, &f, 4);
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    const int exp = (int)((x >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = x & 0x7FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return (uint16_t)sign;
+        mant = (mant | 0x800000u) >> (1 - exp);
+        return (uint16_t)(sign | ((mant + 0x1000u + ((mant >> 13) & 1u)) >> 13));
+    }
+    if (exp >= 31) return (uint16_t)(sign | 0x7C00u);
+    uint32_t res = sign | ((uint32_t)exp << 10) | ((mant + 0x1000u + ((mant >> 13) & 1u)) >> 13);
+    return (uint16_t)res;
+}
+
+double Fp16ToDouble(uint16_t h)
+{
+    const uint32_t sign = (h >> 15) & 1u;
+    const uint32_t exp = (h >> 10) & 0x1Fu;
+    const uint32_t man = h & 0x3FFu;
+    if (exp == 31) return man ? std::nan("") : (sign ? -INFINITY : INFINITY);
+    const double v = exp == 0 ? std::ldexp((double)man, -24) : std::ldexp(1.0 + man / 1024.0, (int)exp - 15);
+    return sign ? -v : v;
+}
+
+uint16_t FloatToBf16(float f)
+{
+    uint32_t x; std::memcpy(&x, &f, 4);
+    if ((x & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t)((x >> 16) | 0x0040u);
+    const uint32_t roundBit = (x >> 16) & 1u;
+    x += 0x7FFFu + roundBit;
+    return (uint16_t)(x >> 16);
+}
+
+double Bf16ToDouble(uint16_t b)
+{
+    const uint32_t x = (uint32_t)b << 16;
+    float f; std::memcpy(&f, &x, 4);
+    return (double)f;
+}
+
+struct VkLab {
+    struct Fns {
+#define X(name, ...) using PFN_##name = __VA_ARGS__; PFN_##name name = nullptr;
+        VK_COOP_FNS_INST(X)
+        VK_COOP_FNS_DEV(X)
+#undef X
+    };
+
+    HMODULE lib = nullptr;
+    Fns fn = {};
+    VkInstance instance = nullptr;
+    VkPhysicalDevice phys = nullptr;
+    VkDevice device = nullptr;
+    VkQueue queue = nullptr;
+    uint32_t queueFamily = 0, tsBits = 0, subgroupSize = 32, spvVer = 0x00010500u;
+    float tsPeriod = 1.0f;
+    VkPhysicalDeviceMemoryProperties memProps = {};
+    VkDescriptorSetLayout dsl = 0;
+    VkPipelineLayout pipeLayout = 0;
+    VkDescriptorPool dpool = 0;
+    VkDescriptorSet dset = 0;
+    VkCommandPool cpool = 0;
+    VkCommandBuffer cb = nullptr;
+    VkQueryPool qp = 0;
+    VkFence fence = 0;
+
+    bool hasF16 = false, hasI8 = false, has16BitStorage = false, has8BitStorage = false;
+    bool hasBF16 = false, hasMemModel = false;
+    uint32_t supportedStages = 0;
+    std::vector<VkCooperativeMatrixPropertiesKHR> matProps;
+    std::string devName, error;
+
+    struct Buf {
+        VkLab* lab = nullptr;
+        VkBuffer buf = 0;
+        VkDeviceMemory mem = 0;
+        VkDeviceSize size = 0;
+        bool coherent = true;
+        void* mapped = nullptr;
+
+        ~Buf() { Destroy(); }
+        void Destroy()
+        {
+            if (!lab || !lab->device) return;
+            if (mapped && lab->fn.vkUnmapMemory) { lab->fn.vkUnmapMemory(lab->device, mem); mapped = nullptr; }
+            if (buf && lab->fn.vkDestroyBuffer) { lab->fn.vkDestroyBuffer(lab->device, buf, nullptr); buf = 0; }
+            if (mem && lab->fn.vkFreeMemory) { lab->fn.vkFreeMemory(lab->device, mem, nullptr); mem = 0; }
+            size = 0;
+        }
+        bool Create(VkLab& owner, VkDeviceSize bytes, VkFlags usage, uint32_t prefMemFlags, uint32_t fallbackMemFlags, bool mapIt)
+        {
+            Destroy();
+            lab = &owner;
+            size = bytes;
+            VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, bytes, usage, 0, 0, nullptr };
+            if (lab->fn.vkCreateBuffer(lab->device, &bci, nullptr, &buf) != VK_SUCCESS) { buf = 0; return false; }
+            VkMemoryRequirements req = {};
+            lab->fn.vkGetBufferMemoryRequirements(lab->device, buf, &req);
+            uint32_t mtype = lab->FindMemType(req.memoryTypeBits, prefMemFlags);
+            if (mtype == ~0u) mtype = lab->FindMemType(req.memoryTypeBits, fallbackMemFlags);
+            if (mtype == ~0u) mtype = lab->FindMemType(req.memoryTypeBits, 0);
+            if (mtype == ~0u) { Destroy(); return false; }
+            coherent = (lab->memProps.memoryTypes[mtype].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+            VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, req.size, mtype };
+            if (lab->fn.vkAllocateMemory(lab->device, &mai, nullptr, &mem) != VK_SUCCESS) { mem = 0; Destroy(); return false; }
+            if (lab->fn.vkBindBufferMemory(lab->device, buf, mem, 0) != VK_SUCCESS) { Destroy(); return false; }
+            if (mapIt && lab->fn.vkMapMemory(lab->device, mem, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS) {
+                mapped = nullptr; Destroy(); return false;
+            }
+            return true;
+        }
+    };
+
+    uint32_t FindMemType(uint32_t typeBits, uint32_t requiredFlags) const
+    {
+        for (uint32_t i = 0; i < memProps.memoryTypeCount; ++i)
+            if ((typeBits & (1u << i)) && (memProps.memoryTypes[i].propertyFlags & requiredFlags) == requiredFlags)
+                return i;
+        return ~0u;
+    }
+
+    bool Fail(const std::string& msg) { error = msg; return false; }
+
+    bool Init()
+    {
+        static HMODULE s_vkLib = LoadLibraryW(L"vulkan-1.dll");
+        lib = s_vkLib;
+        if (!lib) return Fail("No Vulkan loader (vulkan-1.dll not found)");
+        auto getInst = reinterpret_cast<PFN_vkVoidFunction (VKAPI*)(VkInstance, const char*)>(GetProcAddress(lib, "vkGetInstanceProcAddr"));
+        if (!getInst) return Fail("vulkan-1.dll lacks vkGetInstanceProcAddr");
+        auto createInstance = reinterpret_cast<VkResult (VKAPI*)(const VkInstanceCreateInfo*, const void*, VkInstance*)>(getInst(nullptr, "vkCreateInstance"));
+        if (!createInstance) return Fail("vkCreateInstance not found");
+        auto enumInstVer = reinterpret_cast<VkResult (VKAPI*)(uint32_t*)>(getInst(nullptr, "vkEnumerateInstanceVersion"));
+        uint32_t instVer = (1u << 22);
+        if (enumInstVer) enumInstVer(&instVer);
+        const uint32_t appApi = std::min(instVer, (1u << 22) | (3u << 12));
+
+        VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "SIMD Showcase", 1, "none", 0, appApi };
+        VkInstanceCreateInfo ici = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &app, 0, nullptr, 0, nullptr };
+        if (createInstance(&ici, nullptr, &instance) != VK_SUCCESS) { instance = nullptr; return Fail("vkCreateInstance failed"); }
+
+#define X(name, ...) \
+        fn.name = reinterpret_cast<Fns::PFN_##name>(getInst(instance, #name));
+        VK_COOP_FNS_INST(X)
+#undef X
+        if (!fn.vkDestroyInstance || !fn.vkEnumeratePhysicalDevices || !fn.vkEnumerateDeviceExtensionProperties ||
+            !fn.vkGetPhysicalDeviceProperties || !fn.vkGetPhysicalDeviceQueueFamilyProperties ||
+            !fn.vkGetPhysicalDeviceMemoryProperties || !fn.vkCreateDevice || !fn.vkGetDeviceProcAddr)
+            return Fail("Vulkan loader lacks required instance entry points");
+        if (!fn.vkGetPhysicalDeviceProperties2 || !fn.vkGetPhysicalDeviceFeatures2 || !fn.vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR)
+            return Fail("VK_KHR_cooperative_matrix not supported (Vulkan 1.1+ / extension missing)");
+
+        uint32_t devCount = 0;
+        fn.vkEnumeratePhysicalDevices(instance, &devCount, nullptr);
+        if (devCount == 0) return Fail("No Vulkan physical devices");
+        std::vector<VkPhysicalDevice> devs(devCount);
+        fn.vkEnumeratePhysicalDevices(instance, &devCount, devs.data());
+        devs.resize(devCount);
+
+        auto hasExt = [](const std::vector<VkExtensionProperties>& exts, const char* name) {
+            for (const auto& e : exts) if (std::strcmp(e.extensionName, name) == 0) return true;
+            return false;
+        };
+
+        VkPhysicalDevice best = nullptr;
+        uint32_t bestQ = 0, bestTs = 0, bestApi = 0;
+        bool bestDiscrete = false;
+        float bestPeriod = 1.0f;
+        std::string bestName;
+        std::vector<VkExtensionProperties> bestExts;
+        std::vector<uint8_t> rawProps(1024);
+
+        for (VkPhysicalDevice d : devs) {
+            uint32_t extCount = 0;
+            fn.vkEnumerateDeviceExtensionProperties(d, nullptr, &extCount, nullptr);
+            std::vector<VkExtensionProperties> exts(extCount);
+            if (extCount) fn.vkEnumerateDeviceExtensionProperties(d, nullptr, &extCount, exts.data());
+            if (!hasExt(exts, "VK_KHR_cooperative_matrix")) continue;
+
+            std::memset(rawProps.data(), 0, rawProps.size());
+            fn.vkGetPhysicalDeviceProperties(d, rawProps.data());
+            uint32_t qn = 0;
+            fn.vkGetPhysicalDeviceQueueFamilyProperties(d, &qn, nullptr);
+            std::vector<VkQueueFamilyProperties> qf(qn);
+            fn.vkGetPhysicalDeviceQueueFamilyProperties(d, &qn, qf.data());
+            for (uint32_t i = 0; i < qn; ++i) {
+                if (!(qf[i].queueFlags & VK_QUEUE_COMPUTE_BIT)) continue;
+                uint32_t type = 0, api = 0;
+                std::memcpy(&api, rawProps.data(), 4);
+                std::memcpy(&type, rawProps.data() + kPropsDeviceType, 4);
+                const bool discrete = (type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
+                if (!best || (discrete && !bestDiscrete)) {
+                    best = d; bestQ = i; bestTs = qf[i].timestampValidBits; bestDiscrete = discrete; bestApi = api;
+                    bestName.assign((const char*)(rawProps.data() + kPropsDeviceName),
+                                    strnlen((const char*)(rawProps.data() + kPropsDeviceName), 256));
+                    std::memcpy(&bestPeriod, rawProps.data() + kPropsTimestampPeriod, 4);
+                    bestExts = std::move(exts);
+                }
+                break;
+            }
+        }
+        if (!best) return Fail("No Vulkan compute GPU advertising VK_KHR_cooperative_matrix");
+        phys = best; queueFamily = bestQ; tsBits = bestTs; devName = bestName;
+        tsPeriod = (bestPeriod > 0.0f && bestPeriod < 1e6f) ? bestPeriod : 1.0f;
+        spvVer = (bestApi >= ((1u << 22) | (3u << 12))) ? 0x00010600u : 0x00010500u;
+
+        VkPhysicalDeviceSubgroupProperties sgProps = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES, nullptr, 32, 0, 0, 0 };
+        VkPhysicalDeviceCooperativeMatrixPropertiesKHR cmProps = {
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR, &sgProps, 0
+        };
+        VkPhysicalDeviceProperties2 p2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &cmProps, {} };
+        fn.vkGetPhysicalDeviceProperties2(phys, &p2);
+        subgroupSize = sgProps.subgroupSize ? sgProps.subgroupSize : 32;
+        supportedStages = cmProps.cooperativeMatrixSupportedStages;
+        if (!(supportedStages & VK_SHADER_STAGE_COMPUTE_BIT))
+            return Fail("VK_KHR_cooperative_matrix does not support compute stage on " + devName);
+
+        const bool advBF16 = hasExt(bestExts, "VK_KHR_shader_bfloat16");
+        VkPhysicalDeviceShaderBfloat16FeaturesKHR bf16Feat = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR, nullptr, 0, 0, 0 };
+        VkPhysicalDevice8BitStorageFeatures s8Feat = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES, advBF16 ? &bf16Feat : nullptr, 0, 0, 0 };
+        VkPhysicalDevice16BitStorageFeatures s16Feat = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES, &s8Feat, 0, 0, 0, 0 };
+        VkPhysicalDeviceShaderFloat16Int8Features f16i8Feat = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES, &s16Feat, 0, 0 };
+        VkPhysicalDeviceVulkanMemoryModelFeatures mmFeat = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES, &f16i8Feat, 0, 0, 0 };
+        VkPhysicalDeviceCooperativeMatrixFeaturesKHR cmFeat = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR, &mmFeat, 0, 0 };
+        VkPhysicalDeviceFeatures2 f2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &cmFeat, {} };
+        fn.vkGetPhysicalDeviceFeatures2(phys, &f2);
+
+        if (!cmFeat.cooperativeMatrix) return Fail("cooperativeMatrix feature disabled on " + devName);
+        hasMemModel = (mmFeat.vulkanMemoryModel != 0);
+        if (!hasMemModel) return Fail("vulkanMemoryModel feature unsupported on " + devName);
+        hasF16 = (f16i8Feat.shaderFloat16 != 0);
+        hasI8 = (f16i8Feat.shaderInt8 != 0);
+        has16BitStorage = (s16Feat.storageBuffer16BitAccess != 0);
+        has8BitStorage = (s8Feat.storageBuffer8BitAccess != 0);
+        hasBF16 = advBF16 && bf16Feat.shaderBFloat16Type && bf16Feat.shaderBFloat16CooperativeMatrix && has16BitStorage;
+
+        uint32_t propCount = 0;
+        fn.vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(phys, &propCount, nullptr);
+        if (propCount == 0) return Fail("No cooperative matrix properties reported on " + devName);
+        matProps.assign(propCount, { VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR, nullptr, 0, 0, 0, 0, 0, 0, 0, 0, 0 });
+        fn.vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(phys, &propCount, matProps.data());
+        matProps.resize(propCount);
+
+        std::vector<const char*> enableExts = { "VK_KHR_cooperative_matrix" };
+        for (const char* opt : { "VK_KHR_vulkan_memory_model", "VK_KHR_shader_float16_int8",
+                                 "VK_KHR_16bit_storage", "VK_KHR_8bit_storage", "VK_KHR_storage_buffer_storage_class" }) {
+            if (hasExt(bestExts, opt)) enableExts.push_back(opt);
+        }
+        if (hasBF16) enableExts.push_back("VK_KHR_shader_bfloat16");
+
+        VkPhysicalDeviceShaderBfloat16FeaturesKHR enBf16 = {
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR, nullptr, 1, 0, 1
+        };
+        VkPhysicalDevice8BitStorageFeatures enS8 = {
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES, hasBF16 ? &enBf16 : nullptr, has8BitStorage ? 1u : 0u, 0, 0
+        };
+        VkPhysicalDevice16BitStorageFeatures enS16 = {
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES, &enS8, has16BitStorage ? 1u : 0u, 0, 0, 0
+        };
+        VkPhysicalDeviceShaderFloat16Int8Features enF16I8 = {
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES, &enS16, hasF16 ? 1u : 0u, hasI8 ? 1u : 0u
+        };
+        VkPhysicalDeviceVulkanMemoryModelFeatures enMm = {
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES, &enF16I8, 1, 0, 0
+        };
+        VkPhysicalDeviceCooperativeMatrixFeaturesKHR enCm = {
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR, &enMm, 1, 0
+        };
+
+        const float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, queueFamily, 1, &prio };
+        VkDeviceCreateInfo dci = {
+            VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &enCm, 0, 1, &qci, 0, nullptr,
+            (uint32_t)enableExts.size(), enableExts.data(), nullptr
+        };
+        if (fn.vkCreateDevice(phys, &dci, nullptr, &device) != VK_SUCCESS) {
+            device = nullptr; return Fail("vkCreateDevice failed for VK_KHR_cooperative_matrix");
+        }
+
+#define X(name, ...) \
+        fn.name = reinterpret_cast<Fns::PFN_##name>(fn.vkGetDeviceProcAddr(device, #name)); \
+        if (!fn.name) return Fail(std::string("Vulkan device lacks ") + #name);
+        VK_COOP_FNS_DEV(X)
+#undef X
+
+        fn.vkGetDeviceQueue(device, queueFamily, 0, &queue);
+        fn.vkGetPhysicalDeviceMemoryProperties(phys, &memProps);
+
+        VkDescriptorSetLayoutBinding bindings[4] = {};
+        for (uint32_t i = 0; i < 4; ++i)
+            bindings[i] = { i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+        VkDescriptorSetLayoutCreateInfo dlci = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 4, bindings };
+        if (fn.vkCreateDescriptorSetLayout(device, &dlci, nullptr, &dsl) != VK_SUCCESS)
+            return Fail("vkCreateDescriptorSetLayout failed");
+        VkPipelineLayoutCreateInfo plci = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &dsl, 0, nullptr };
+        if (fn.vkCreatePipelineLayout(device, &plci, nullptr, &pipeLayout) != VK_SUCCESS)
+            return Fail("vkCreatePipelineLayout failed");
+        VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4 };
+        VkDescriptorPoolCreateInfo dpci = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 1, 1, &ps };
+        if (fn.vkCreateDescriptorPool(device, &dpci, nullptr, &dpool) != VK_SUCCESS)
+            return Fail("vkCreateDescriptorPool failed");
+        VkDescriptorSetAllocateInfo dsai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, dpool, 1, &dsl };
+        if (fn.vkAllocateDescriptorSets(device, &dsai, &dset) != VK_SUCCESS)
+            return Fail("vkAllocateDescriptorSets failed");
+
+        VkCommandPoolCreateInfo cpci = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, queueFamily };
+        if (fn.vkCreateCommandPool(device, &cpci, nullptr, &cpool) != VK_SUCCESS) return Fail("vkCreateCommandPool failed");
+        VkCommandBufferAllocateInfo cbai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, cpool, 0, 1 };
+        if (fn.vkAllocateCommandBuffers(device, &cbai, &cb) != VK_SUCCESS) return Fail("vkAllocateCommandBuffers failed");
+        VkQueryPoolCreateInfo qpci = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, nullptr, 0, VK_QUERY_TYPE_TIMESTAMP, 2, 0 };
+        if (fn.vkCreateQueryPool(device, &qpci, nullptr, &qp) != VK_SUCCESS) return Fail("vkCreateQueryPool failed");
+        VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0 };
+        if (fn.vkCreateFence(device, &fci, nullptr, &fence) != VK_SUCCESS) return Fail("vkCreateFence failed");
+        return true;
+    }
+
+    ~VkLab()
+    {
+        if (device) {
+            if (fn.vkDeviceWaitIdle) fn.vkDeviceWaitIdle(device);
+            if (fence && fn.vkDestroyFence) fn.vkDestroyFence(device, fence, nullptr);
+            if (qp && fn.vkDestroyQueryPool) fn.vkDestroyQueryPool(device, qp, nullptr);
+            if (cpool && fn.vkDestroyCommandPool) fn.vkDestroyCommandPool(device, cpool, nullptr);
+            if (dpool && fn.vkDestroyDescriptorPool) fn.vkDestroyDescriptorPool(device, dpool, nullptr);
+            if (pipeLayout && fn.vkDestroyPipelineLayout) fn.vkDestroyPipelineLayout(device, pipeLayout, nullptr);
+            if (dsl && fn.vkDestroyDescriptorSetLayout) fn.vkDestroyDescriptorSetLayout(device, dsl, nullptr);
+            if (fn.vkDestroyDevice) fn.vkDestroyDevice(device, nullptr);
+        }
+        if (instance && fn.vkDestroyInstance) fn.vkDestroyInstance(instance, nullptr);
+    }
+
+    bool CreatePipeline(const std::vector<uint32_t>& spv, VkPipeline& outPipe, std::string& err)
+    {
+        VkShaderModuleCreateInfo smci = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, spv.size() * 4, spv.data() };
+        VkShaderModule mod = 0;
+        VkResult r = fn.vkCreateShaderModule(device, &smci, nullptr, &mod);
+        if (r != VK_SUCCESS) { err = "vkCreateShaderModule failed (" + std::to_string(r) + ")"; return false; }
+        VkComputePipelineCreateInfo cpci = {
+            VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0,
+            { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, mod, "main", nullptr },
+            pipeLayout, 0, -1
+        };
+        r = fn.vkCreateComputePipelines(device, 0, 1, &cpci, nullptr, &outPipe);
+        fn.vkDestroyShaderModule(device, mod, nullptr);
+        if (r != VK_SUCCESS) { outPipe = 0; err = "vkCreateComputePipelines failed (" + std::to_string(r) + ")"; return false; }
+        return true;
+    }
+
+    void BindBuffers(const Buf& a, const Buf& b, const Buf& c, const Buf& d)
+    {
+        VkDescriptorBufferInfo info[4] = {
+            { a.buf, 0, VK_WHOLE_SIZE }, { b.buf, 0, VK_WHOLE_SIZE },
+            { c.buf, 0, VK_WHOLE_SIZE }, { d.buf, 0, VK_WHOLE_SIZE }
+        };
+        VkWriteDescriptorSet writes[4] = {};
+        for (uint32_t i = 0; i < 4; ++i)
+            writes[i] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dset, i, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &info[i], nullptr };
+        fn.vkUpdateDescriptorSets(device, 4, writes, 0, nullptr);
+    }
+
+    bool CopyBuffer(VkBuffer src, VkBuffer dst, VkDeviceSize bytes, VkFlags dstStage, VkFlags dstAccess)
+    {
+        fn.vkResetFences(device, 1, &fence);
+        if (fn.vkResetCommandBuffer(cb, 0) != VK_SUCCESS) return false;
+        VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr };
+        if (fn.vkBeginCommandBuffer(cb, &bi) != VK_SUCCESS) return false;
+        VkBufferCopy region = { 0, 0, bytes };
+        fn.vkCmdCopyBuffer(cb, src, dst, 1, &region);
+        VkBufferMemoryBarrier bar = {
+            VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr,
+            VK_ACCESS_TRANSFER_WRITE_BIT, dstAccess, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, dst, 0, bytes
+        };
+        fn.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, dstStage, 0, 0, nullptr, 1, &bar, 0, nullptr);
+        if (fn.vkEndCommandBuffer(cb) != VK_SUCCESS) return false;
+        VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cb, 0, nullptr };
+        if (fn.vkQueueSubmit(queue, 1, &si, fence) != VK_SUCCESS) return false;
+        return fn.vkWaitForFences(device, 1, &fence, 1, 5000000000ull) == VK_SUCCESS;
+    }
+
+    bool Upload(Buf& dst, const void* src, size_t bytes)
+    {
+        Buf stg;
+        if (!stg.Create(*this, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, true))
+            return false;
+        std::memcpy(stg.mapped, src, bytes);
+        if (!stg.coherent) {
+            VkMappedMemoryRange rng = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, stg.mem, 0, VK_WHOLE_SIZE };
+            fn.vkFlushMappedMemoryRanges(device, 1, &rng);
+        }
+        return CopyBuffer(stg.buf, dst.buf, bytes, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+    }
+
+    bool Download(const Buf& src, void* dst, size_t bytes)
+    {
+        Buf stg;
+        if (!stg.Create(*this, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, true))
+            return false;
+        if (!CopyBuffer(src.buf, stg.buf, bytes, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT)) return false;
+        if (!stg.coherent) {
+            VkMappedMemoryRange rng = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, stg.mem, 0, VK_WHOLE_SIZE };
+            fn.vkInvalidateMappedMemoryRanges(device, 1, &rng);
+        }
+        std::memcpy(dst, stg.mapped, bytes);
+        return true;
+    }
+
+    bool DispatchTimed(VkPipeline pipe, uint32_t gx, uint32_t gy, uint32_t gz, VkBuffer outBuf, VkDeviceSize outBytes,
+                       double& outMs, uint64_t* outDt = nullptr)
+    {
+        fn.vkResetFences(device, 1, &fence);
+        if (fn.vkResetCommandBuffer(cb, 0) != VK_SUCCESS) return false;
+        VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr };
+        if (fn.vkBeginCommandBuffer(cb, &bi) != VK_SUCCESS) return false;
+        fn.vkCmdResetQueryPool(cb, qp, 0, 2);
+        fn.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+        fn.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLayout, 0, 1, &dset, 0, nullptr);
+        fn.vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qp, 0);
+        fn.vkCmdDispatch(cb, gx, gy, gz);
+        VkBufferMemoryBarrier toRead = {
+            VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr,
+            VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+            outBuf, 0, outBytes
+        };
+        fn.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                0, 0, nullptr, 1, &toRead, 0, nullptr);
+        fn.vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, 1);
+        if (fn.vkEndCommandBuffer(cb) != VK_SUCCESS) return false;
+
+        LARGE_INTEGER q0, q1, qf;
+        QueryPerformanceFrequency(&qf);
+        QueryPerformanceCounter(&q0);
+        VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cb, 0, nullptr };
+        if (fn.vkQueueSubmit(queue, 1, &si, fence) != VK_SUCCESS) return false;
+        if (fn.vkWaitForFences(device, 1, &fence, 1, 5000000000ull) != VK_SUCCESS) return false;
+        QueryPerformanceCounter(&q1);
+
+        outMs = (qf.QuadPart > 0 && q1.QuadPart > q0.QuadPart) ? double(q1.QuadPart - q0.QuadPart) * 1000.0 / double(qf.QuadPart) : 0.0;
+        if (tsBits > 0) {
+            uint64_t ts[2] = {};
+            if (fn.vkGetQueryPoolResults(device, qp, 0, 2, sizeof(ts), ts, sizeof(uint64_t),
+                                         VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
+                const uint64_t mask = (tsBits >= 64) ? ~0ull : ((1ull << tsBits) - 1ull);
+                const uint64_t t0 = ts[0] & mask, t1 = ts[1] & mask;
+                if (outDt) *outDt = (t1 > t0) ? (t1 - t0) : 0;
+                if (t1 > t0) outMs = double(t1 - t0) * double(tsPeriod) * 1e-6;
+            }
+        }
+        return true;
+    }
+
+    const VkCooperativeMatrixPropertiesKHR* FindProp(int32_t abType, int32_t prefC, int32_t altC) const
+    {
+        auto score = [](const VkCooperativeMatrixPropertiesKHR& p, int32_t targetC) -> int {
+            int s = 0;
+            if (p.CType == targetC) s += 1000000;
+            if (p.MSize == 16 && p.NSize == 16 && p.KSize == 16) s += 100000;
+            s += (int)(p.MSize * p.NSize * p.KSize);
+            return s;
+        };
+        const VkCooperativeMatrixPropertiesKHR* best = nullptr;
+        int bestScore = -1;
+        for (const auto& p : matProps) {
+            if (p.scope != VK_SCOPE_SUBGROUP_KHR) continue;
+            if (p.AType != abType || p.BType != abType) continue;
+            if (p.CType != p.ResultType) continue;
+            if (p.CType != prefC && p.CType != altC) continue;
+            const int sc = score(p, prefC);
+            if (!best || sc > bestScore) { best = &p; bestScore = sc; }
+        }
+        return best;
+    }
+};
+
+uint32_t NextLcg(uint32_t& s) { s = s * 1664525u + 1013904223u; return s >> 8; }
+
+void RunVkCoopFormat(VkLab& lab, size_t vkIdx, TensorResult& res, const std::atomic<bool>* cancel)
+{
+    auto cancelled = [&] { return cancel && cancel->load(std::memory_order_relaxed); };
+    if (cancelled()) { res.note = "cancelled"; return; }
+
+    const VkCooperativeMatrixPropertiesKHR* prop = nullptr;
+    if (vkIdx == 0) {
+        if (!lab.hasF16 || !lab.has16BitStorage) { res.note = "shaderFloat16 / storageBuffer16BitAccess unsupported on " + lab.devName; return; }
+        prop = lab.FindProp(VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR);
+        if (!prop) { res.note = "no FP16 subgroup coopmat property on " + lab.devName; return; }
+    } else if (vkIdx == 1) {
+        if (!lab.hasBF16) { res.note = "VK_KHR_shader_bfloat16 coopmat unsupported on " + lab.devName; return; }
+        prop = lab.FindProp(VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_BFLOAT16_KHR);
+        if (!prop) { res.note = "no BF16 subgroup coopmat property on " + lab.devName; return; }
+    } else {
+        if (!lab.hasI8 || !lab.has8BitStorage) { res.note = "shaderInt8 / storageBuffer8BitAccess unsupported on " + lab.devName; return; }
+        prop = lab.FindProp(VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT32_KHR, VK_COMPONENT_TYPE_SINT32_KHR);
+        if (!prop) { res.note = "no INT8 subgroup coopmat property on " + lab.devName; return; }
+    }
+
+    const ElemKind kA = ToElemKind(prop->AType), kB = ToElemKind(prop->BType), kC = ToElemKind(prop->CType);
+    uint32_t mulAddOps = (kA == ElemKind::I8) ? 0x0Fu : 0u; // MatrixA/B/C/ResultSignedComponentsKHR
+    if (prop->saturatingAccumulation) mulAddOps |= 0x10u;   // SaturatingAccumulationKHR
+
+    char shapeBuf[96];
+    std::snprintf(shapeBuf, sizeof(shapeBuf), "OpCooperativeMatrixMulAddKHR %ux%ux%u (%s*%s+%s)",
+                  prop->MSize, prop->NSize, prop->KSize, ElemLabel(kA), ElemLabel(kB), ElemLabel(kC));
+    res.instruction = shapeBuf;
+
+    const uint32_t mT = prop->MSize, nT = prop->NSize, kT = prop->KSize;
+    const uint32_t mTot = ((64u + mT - 1u) / mT) * mT;
+    const uint32_t nTot = ((64u + nT - 1u) / nT) * nT;
+    const uint32_t kTot = ((128u + kT - 1u) / kT) * kT;
+
+    CoopMatShaderDesc gd = { lab.spvVer, lab.subgroupSize, lab.subgroupSize, mT, nT, kT, mTot, nTot, kTot, 1, kA, kB, kC, mulAddOps };
+    std::string pipeErr;
+    VkPipeline gemmPipe = 0;
+    if (!lab.CreatePipeline(BuildCoopMatGemmSpirv(gd), gemmPipe, pipeErr)) {
+        res.note = pipeErr;
+        return;
+    }
+    res.supported = true;
+    char noteBuf[128];
+    std::snprintf(noteBuf, sizeof(noteBuf), "%ux%ux%u subgroup coopmat (%s%s, Vulkan)",
+                  mT, nT, kT, (kA == ElemKind::I8) ? "TOPS, " : "", lab.devName.c_str());
+    res.note = noteBuf;
+
+    // 1. Verification pass: D = A * B + C
+    if (!cancelled()) {
+        const size_t nA = (size_t)mTot * kTot, nB = (size_t)kTot * nTot, nC = (size_t)mTot * nTot;
+        const size_t szA = nA * ElemBytes(kA), szB = nB * ElemBytes(kB), szC = nC * ElemBytes(kC);
+        std::vector<double> refA(nA), refB(nB), refC(nC);
+        std::vector<uint8_t> rawA(szA), rawB(szB), rawC(szC), rawD(szC);
+        uint32_t rng = 54321u + (uint32_t)vkIdx * 7919u;
+
+        auto fillInputs = [&](std::vector<uint8_t>& raw, std::vector<double>& ref, ElemKind k, double scale) {
+            for (size_t idx = 0; idx < ref.size(); ++idx) {
+                if (k == ElemKind::I8) {
+                    const int8_t v = (int8_t)((int)(NextLcg(rng) % 65u) - 32);
+                    std::memcpy(raw.data() + idx, &v, 1);
+                    ref[idx] = (double)v;
+                } else if (k == ElemKind::I32) {
+                    const int32_t v = (int32_t)((int)(NextLcg(rng) % 2001u) - 1000);
+                    std::memcpy(raw.data() + idx * 4, &v, 4);
+                    ref[idx] = (double)v;
+                } else if (k == ElemKind::F16) {
+                    const float fv = (float)((int)(NextLcg(rng) % 4001u) - 2000) / (1000.0f * (float)scale);
+                    const uint16_t h = FloatToFp16(fv);
+                    std::memcpy(raw.data() + idx * 2, &h, 2);
+                    ref[idx] = Fp16ToDouble(h);
+                } else if (k == ElemKind::BF16) {
+                    const float fv = (float)((int)(NextLcg(rng) % 4001u) - 2000) / (1000.0f * (float)scale);
+                    const uint16_t b = FloatToBf16(fv);
+                    std::memcpy(raw.data() + idx * 2, &b, 2);
+                    ref[idx] = Bf16ToDouble(b);
+                } else {
+                    const float fv = (float)((int)(NextLcg(rng) % 4001u) - 2000) / 1000.0f;
+                    std::memcpy(raw.data() + idx * 4, &fv, 4);
+                    ref[idx] = (double)fv;
+                }
+            }
+        };
+        fillInputs(rawA, refA, kA, 1.0);
+        fillInputs(rawB, refB, kB, 1.0);
+        fillInputs(rawC, refC, kC, 1.0);
+
+        VkLab::Buf dA, dB, dC, dD;
+        const VkFlags devUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        const bool allocOk = dA.Create(lab, szA, devUsage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, false) &&
+                             dB.Create(lab, szB, devUsage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, false) &&
+                             dC.Create(lab, szC, devUsage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, false) &&
+                             dD.Create(lab, szC, devUsage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, false);
+        double gemmMs = 0.0;
+        if (!allocOk || !lab.Upload(dA, rawA.data(), szA) || !lab.Upload(dB, rawB.data(), szB) || !lab.Upload(dC, rawC.data(), szC)) {
+            res.note += "; verify upload failed";
+            lab.fn.vkDestroyPipeline(lab.device, gemmPipe, nullptr);
+            return;
+        }
+        lab.BindBuffers(dA, dB, dC, dD);
+        if (!lab.DispatchTimed(gemmPipe, nTot / nT, mTot / mT, 1, dD.buf, szC, gemmMs) || !lab.Download(dD, rawD.data(), szC)) {
+            res.note += "; verify dispatch/readback failed";
+            lab.fn.vkDestroyPipeline(lab.device, gemmPipe, nullptr);
+            return;
+        }
+
+        double maxErr = 0.0;
+        for (uint32_t r = 0; r < mTot; ++r) {
+            for (uint32_t c = 0; c < nTot; ++c) {
+                double ref = refC[(size_t)r * nTot + c];
+                double mag = std::fabs(ref);
+                for (uint32_t k = 0; k < kTot; ++k) {
+                    const double prod = refA[(size_t)r * kTot + k] * refB[(size_t)k * nTot + c];
+                    ref += prod;
+                    mag += std::fabs(prod);
+                }
+                double got = 0.0;
+                const size_t idx = (size_t)r * nTot + c;
+                if (kC == ElemKind::I32) { int32_t v; std::memcpy(&v, rawD.data() + idx * 4, 4); got = (double)v; }
+                else if (kC == ElemKind::F16) { uint16_t h; std::memcpy(&h, rawD.data() + idx * 2, 2); got = Fp16ToDouble(h); }
+                else if (kC == ElemKind::BF16) { uint16_t b; std::memcpy(&b, rawD.data() + idx * 2, 2); got = Bf16ToDouble(b); }
+                else { float v; std::memcpy(&v, rawD.data() + idx * 4, 4); got = (double)v; }
+
+                const double err = std::fabs(got - ref) / std::max(mag, 1e-30);
+                if (std::isnan(err)) maxErr = 1e9; else maxErr = std::max(maxErr, err);
+            }
+        }
+        res.maxRelErr = maxErr;
+        const double tol = (kC == ElemKind::F32 || kC == ElemKind::I32) ? 1e-4 : 1e-2;
+        res.verified = (maxErr <= tol);
+        if (!res.verified) res.note += "; MISMATCH vs CPU reference";
+    }
+    lab.fn.vkDestroyPipeline(lab.device, gemmPipe, nullptr);
+    if (cancelled()) { res.note += "; cancelled"; return; }
+
+    // 2. Throughput pass: register-resident 8-accumulator coopmat loop in DEVICE_LOCAL buffers
+    {
+        const uint32_t sgPerWg = std::clamp(256u / lab.subgroupSize, 1u, 8u);
+        const uint32_t wgSizeX = sgPerWg * lab.subgroupSize;
+        const uint32_t numWg = 1024u;
+        const size_t tileA = (size_t)mT * kT, tileB = (size_t)kT * nT, tileC = (size_t)mT * nT;
+        const size_t szA = tileA * ElemBytes(kA), szB = tileB * ElemBytes(kB);
+        const size_t szC = 8u * tileC * ElemBytes(kC), szOut = (size_t)numWg * sgPerWg * tileC * ElemBytes(kC);
+
+        std::vector<uint8_t> initA(szA), initB(szB), initC(szC);
+        uint32_t prng = 0xBEEFu + (uint32_t)vkIdx * 131u;
+        auto fillTp = [&](std::vector<uint8_t>& buf, size_t count, ElemKind k, double amp) {
+            for (size_t i = 0; i < count; ++i) {
+                const int s = (NextLcg(prng) & 1u) ? 1 : -1;
+                const double v = s * amp * (0.25 + (double)(NextLcg(prng) % 75u) / 100.0);
+                if (k == ElemKind::I8) {
+                    const int8_t iv = (int8_t)(s * (1 + (int)(NextLcg(prng) % 3u)));
+                    std::memcpy(buf.data() + i, &iv, 1);
+                } else if (k == ElemKind::I32) {
+                    const int32_t iv = (int32_t)(s * (1 + (int)(NextLcg(prng) % 17u)));
+                    std::memcpy(buf.data() + i * 4, &iv, 4);
+                } else if (k == ElemKind::F16) {
+                    const uint16_t h = FloatToFp16((float)v);
+                    std::memcpy(buf.data() + i * 2, &h, 2);
+                } else if (k == ElemKind::BF16) {
+                    const uint16_t b = FloatToBf16((float)v);
+                    std::memcpy(buf.data() + i * 2, &b, 2);
+                } else {
+                    const float fv = (float)v;
+                    std::memcpy(buf.data() + i * 4, &fv, 4);
+                }
+            }
+        };
+        fillTp(initA, tileA, kA, 0.25);
+        fillTp(initB, tileB, kB, 0.25);
+        fillTp(initC, 8u * tileC, kC, 0.5);
+
+        VkLab::Buf dA, dB, dC, dOut;
+        const VkFlags devUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        if (!dA.Create(lab, szA, devUsage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, false) ||
+            !dB.Create(lab, szB, devUsage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, false) ||
+            !dC.Create(lab, szC, devUsage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, false) ||
+            !dOut.Create(lab, szOut, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, false) ||
+            !lab.Upload(dA, initA.data(), szA) || !lab.Upload(dB, initB.data(), szB) || !lab.Upload(dC, initC.data(), szC)) {
+            res.note += "; throughput buffer setup failed";
+            return;
+        }
+        lab.BindBuffers(dA, dB, dC, dOut);
+
+        // Warmup with small iteration count to size the timed dispatch safely (< 25 ms)
+        const uint32_t warmIters = 64u;
+        CoopMatShaderDesc tdWarm = { lab.spvVer, wgSizeX, lab.subgroupSize, mT, nT, kT, mT, nT, kT, warmIters, kA, kB, kC, mulAddOps };
+        VkPipeline warmPipe = 0;
+        if (!lab.CreatePipeline(BuildCoopMatTpSpirv(tdWarm), warmPipe, pipeErr)) {
+            res.note += "; throughput shader failed: " + pipeErr;
+            return;
+        }
+        double warmMs = 0.0;
+        const bool warmOk = lab.DispatchTimed(warmPipe, numWg, 1, 1, dOut.buf, szOut, warmMs);
+        lab.fn.vkDestroyPipeline(lab.device, warmPipe, nullptr);
+        if (!warmOk || cancelled()) { if (cancelled()) res.note += "; cancelled"; return; }
+
+        uint32_t timedIters = 1024u;
+        if (warmMs > 0.01) {
+            const double target = (double)warmIters * (15.0 / warmMs);
+            timedIters = (uint32_t)std::clamp(target, 256.0, 8192.0);
+        }
+
+        CoopMatShaderDesc td = { lab.spvVer, wgSizeX, lab.subgroupSize, mT, nT, kT, mT, nT, kT, timedIters, kA, kB, kC, mulAddOps };
+        VkPipeline tpPipe = 0;
+        if (!lab.CreatePipeline(BuildCoopMatTpSpirv(td), tpPipe, pipeErr)) {
+            res.note += "; throughput shader failed: " + pipeErr;
+            return;
+        }
+        double bestMs = 1e30;
+        for (int rep = 0; rep < 3 && !cancelled(); ++rep) {
+            double ms = 0.0;
+            if (lab.DispatchTimed(tpPipe, numWg, 1, 1, dOut.buf, szOut, ms) && ms > 0.0 && rep > 0)
+                bestMs = std::min(bestMs, ms);
+        }
+        lab.fn.vkDestroyPipeline(lab.device, tpPipe, nullptr);
+        if (cancelled()) { res.note += "; cancelled"; return; }
+        if (bestMs < 1e29 && bestMs > 0.0) {
+            const double subgroups = (double)numWg * sgPerWg;
+            const double mmas = subgroups * (double)timedIters * 8.0;
+            res.tflops = 2.0 * (double)mT * (double)nT * (double)kT * mmas / (bestMs * 1e-3) / 1e12;
+        }
+    }
+}
+
+} // namespace vk_coop
+
 } // namespace
 
 const std::vector<TensorFormat>& TensorFormats() { return kFormats; }
@@ -530,18 +1928,37 @@ std::vector<TensorResult> RunTensorLab(const std::atomic<bool>* cancel)
 {
     std::vector<TensorResult> out(kFormats.size());
     const std::vector<Spec> specs = MakeSpecs();
-    for (size_t i = 0; i < kFormats.size(); i++) {
+    for (size_t i = 0; i < kCudaFormatCount; i++) {
         out[i].format = kFormats[i];
         out[i].instruction = std::string("mma.sync.aligned.") + specs[i].op;
     }
-    Lab lab;
-    if (!lab.Init()) {
-        for (auto& r : out) r.note = lab.error;
-        return out;
+    for (size_t i = kCudaFormatCount; i < kFormats.size(); i++) {
+        out[i].format = kFormats[i];
+        out[i].instruction = "VK_KHR_cooperative_matrix";
     }
-    for (size_t i = 0; i < kFormats.size(); i++) {
-        if (cancel && cancel->load(std::memory_order_relaxed)) break;   // return what's done so far
-        RunFormat(lab, i, specs[i], out[i], cancel);
+
+    {
+        Lab lab;
+        if (!lab.Init()) {
+            for (size_t i = 0; i < kCudaFormatCount; i++) out[i].note = lab.error;
+        } else {
+            for (size_t i = 0; i < kCudaFormatCount; i++) {
+                if (cancel && cancel->load(std::memory_order_relaxed)) break;
+                RunFormat(lab, i, specs[i], out[i], cancel);
+            }
+        }
+    }
+
+    if (!cancel || !cancel->load(std::memory_order_relaxed)) {
+        vk_coop::VkLab vkl;
+        if (!vkl.Init()) {
+            for (size_t i = kCudaFormatCount; i < kFormats.size(); i++) out[i].note = vkl.error;
+        } else {
+            for (size_t i = kCudaFormatCount; i < kFormats.size(); i++) {
+                if (cancel && cancel->load(std::memory_order_relaxed)) break;
+                vk_coop::RunVkCoopFormat(vkl, i - kCudaFormatCount, out[i], cancel);
+            }
+        }
     }
     return out;
 }

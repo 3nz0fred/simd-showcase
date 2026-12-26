@@ -1,8 +1,8 @@
 #pragma once
-// Low-Precision Lab: tensor-core matrix multiplies on NVIDIA GPUs in every
-// format the hardware supports, from TF32 down to FP4, via hand-written PTX
-// `mma` instructions JIT-compiled by the driver (no CUDA toolkit). Each result
-// is checked against a CPU reference that applies the same format rounding.
+// Low-Precision Lab: tensor-core matrix multiplies on NVIDIA GPUs (hand-written
+// PTX `mma` from TF32 down to FP4) and Vulkan Cooperative Matrix benchmarks
+// (`VK_KHR_cooperative_matrix` via hand-assembled SPIR-V, no Vulkan SDK). Each
+// result is checked against a CPU reference that applies the same format rounding.
 #include <atomic>
 #include <string>
 #include <vector>
