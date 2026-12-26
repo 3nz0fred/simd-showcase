@@ -6,7 +6,11 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <map>
 
+#include "app_paths.h"
+#include "bench_profile.h"
 #include "glass_ui.h"
 #include "updater.h"
 #include "imgui.h"
@@ -456,11 +460,339 @@ void App::UiFeatureWallBody()
 // ---------------------------------------------------------------------------
 // Benchmark
 // ---------------------------------------------------------------------------
+namespace {
+
+struct BenchUiState {
+    ScalingRunner scaling;
+    std::vector<BenchProfile> jsonProfiles;
+    int ilpScope = 0;            // 0 = 1 thread (latency hiding), 1 = all threads
+    int compareProfileIdx = -1;  // -1 = none, >= 0 = overlay imported JSON profile on scaling chart
+};
+
+BenchUiState& GetBenchUiState()
+{
+    static BenchUiState state;
+    return state;
+}
+
+int TierIndexByName(const std::string& name)
+{
+    for (int i = 0; i < kTierCount; ++i) {
+        if (name == GetTier((Tier)i).name) return i;
+    }
+    return -1;
+}
+
+std::string FormatGpuDeviceName(const GpuCardData& gpu)
+{
+    if (gpu.vendor.empty()) return gpu.model;
+    if (gpu.model.empty()) return gpu.vendor;
+    if (gpu.model.find(gpu.vendor) != std::string::npos) return gpu.model;
+    return gpu.vendor + " " + gpu.model;
+}
+
+void DrawDashedLine(ImDrawList* dl, ImVec2 a, ImVec2 b, ImU32 col, float thickness, float dashLen, float gapLen)
+{
+    const float dx = b.x - a.x, dy = b.y - a.y;
+    const float len = std::sqrt(dx * dx + dy * dy);
+    if (len < 1.0f) return;
+    const float ux = dx / len, uy = dy / len;
+    const float step = dashLen + gapLen;
+    for (float t = 0.0f; t < len; t += step) {
+        const float t1 = std::min(len, t + dashLen);
+        dl->AddLine(ImVec2(a.x + ux * t, a.y + uy * t), ImVec2(a.x + ux * t1, a.y + uy * t1), col, thickness);
+    }
+}
+
+void DrawThreadScalingChart(const std::vector<BenchProfile::ThreadPoint>& pts,
+                            const std::vector<BenchProfile::ThreadPoint>* overlayPts,
+                            const char* overlayLabel,
+                            int physicalCores,
+                            float width)
+{
+    const float em = Glass::Em();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    if (pts.empty()) {
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        const float h = em * 5.2f;
+        const ImVec2 b(p.x + width, p.y + h);
+        dl->AddRectFilled(p, b, Glass::HighContrast() ? IM_COL32(14, 16, 22, 215) : IM_COL32(255, 255, 255, 10), em * 0.6f);
+        dl->AddRect(p, b, IM_COL32(255, 255, 255, 24), em * 0.6f);
+        const char* msg = "Click \"Run scaling sweep\" to measure thread & ILP scaling (640x360).";
+        const ImVec2 ts = ImGui::CalcTextSize(msg);
+        dl->AddText(ImVec2(p.x + std::max(em * 0.6f, (width - ts.x) * 0.5f), p.y + (h - ts.y) * 0.5f),
+                    IM_COL32(255, 255, 255, 130), msg);
+        ImGui::Dummy(ImVec2(width, h));
+        return;
+    }
+
+    // Legend row
+    {
+        const ImVec2 lp = ImGui::GetCursorScreenPos();
+        const float cy = lp.y + em * 0.5f;
+        dl->AddLine(ImVec2(lp.x, cy), ImVec2(lp.x + em * 1.1f, cy), Glass::kTeal, 2.2f);
+        dl->AddText(nullptr, em * 0.8f, ImVec2(lp.x + em * 1.4f, lp.y), IM_COL32(255, 255, 255, 210), "Actual");
+        float ox = lp.x + em * 5.2f;
+        DrawDashedLine(dl, ImVec2(ox, cy), ImVec2(ox + em * 1.3f, cy), IM_COL32(255, 255, 255, 120), 1.4f, 4.0f, 3.0f);
+        dl->AddText(nullptr, em * 0.8f, ImVec2(ox + em * 1.6f, lp.y), IM_COL32(255, 255, 255, 150), "Ideal linear");
+        if (overlayPts && !overlayPts->empty() && overlayLabel) {
+            ox += em * 7.8f;
+            if (ox + em * 3.0f < lp.x + width) {
+                dl->AddLine(ImVec2(ox, cy), ImVec2(ox + em * 1.1f, cy), Glass::kOrange, 2.0f);
+                dl->PushClipRect(ImVec2(ox + em * 1.3f, lp.y - 2.0f), ImVec2(lp.x + width, lp.y + em * 1.4f), true);
+                dl->AddText(nullptr, em * 0.8f, ImVec2(ox + em * 1.4f, lp.y), Glass::Alpha(Glass::kOrange, 0.95f), overlayLabel);
+                dl->PopClipRect();
+            }
+        }
+        ImGui::Dummy(ImVec2(width, em * 1.25f));
+    }
+
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const float H = em * 11.2f;
+    const ImVec2 b(p.x + width, p.y + H);
+    dl->AddRectFilled(p, b, Glass::HighContrast() ? IM_COL32(14, 16, 22, 215) : IM_COL32(255, 255, 255, 10), em * 0.6f);
+    dl->AddRect(p, b, IM_COL32(255, 255, 255, Glass::HighContrast() ? 90 : 24), em * 0.6f);
+
+    const float padL = em * 3.2f, padR = em * 1.1f, padT = em * 1.0f, padB = em * 1.75f;
+    const float px0 = p.x + padL, py0 = p.y + padT;
+    const float px1 = std::max(px0 + 16.0f, b.x - padR), py1 = std::max(py0 + 16.0f, b.y - padB);
+
+    int maxThreads = 2;
+    double actualMax = 0.0;
+    for (const auto& pt : pts) {
+        maxThreads = std::max(maxThreads, pt.threads);
+        actualMax = std::max(actualMax, pt.giter);
+    }
+    if (overlayPts) {
+        for (const auto& pt : *overlayPts) {
+            maxThreads = std::max(maxThreads, pt.threads);
+            actualMax = std::max(actualMax, pt.giter);
+        }
+    }
+    const double g1 = (pts.front().threads == 1) ? pts.front().giter : 0.0;
+    double maxY = std::max(0.1, actualMax * 1.15);
+    if (g1 > 0.0 && maxThreads > 1) {
+        maxY = std::max(maxY, std::min(actualMax * 1.4, g1 * (double)maxThreads * 1.04));
+    }
+
+    auto mapX = [&](int t) -> float {
+        if (maxThreads <= 1) return (px0 + px1) * 0.5f;
+        return px0 + (px1 - px0) * (float)(t - 1) / (float)(maxThreads - 1);
+    };
+    auto mapY = [&](double g) -> float {
+        return py1 - (py1 - py0) * (float)(g / maxY);
+    };
+
+    // Y-axis gridlines & labels
+    for (int g = 0; g <= 3; ++g) {
+        const float frac = (float)g / 3.0f;
+        const float gy = py1 - (py1 - py0) * frac;
+        dl->AddLine(ImVec2(px0, gy), ImVec2(px1, gy), IM_COL32(255, 255, 255, g == 0 ? 45 : 18), 1.0f);
+        const double val = maxY * frac;
+        char lbl[24];
+        if (val >= 100.0) std::snprintf(lbl, sizeof(lbl), "%.0f", val);
+        else std::snprintf(lbl, sizeof(lbl), "%.1f", val);
+        const ImVec2 ts = ImGui::CalcTextSize(lbl);
+        const float fs = em * 0.75f, k = fs / ImGui::GetFontSize();
+        dl->AddText(nullptr, fs, ImVec2(px0 - em * 0.35f - ts.x * k, gy - ts.y * k * 0.5f),
+                    IM_COL32(255, 255, 255, 130), lbl);
+    }
+
+    // X-axis labels for measured points (avoid overlapping adjacent labels)
+    float lastLblRight = -1e9f;
+    for (size_t i = 0; i < pts.size(); ++i) {
+        const float x = mapX(pts[i].threads);
+        dl->AddLine(ImVec2(x, py1), ImVec2(x, py1 + 3.0f), IM_COL32(255, 255, 255, 70), 1.0f);
+        char lbl[16];
+        std::snprintf(lbl, sizeof(lbl), "%d", pts[i].threads);
+        const ImVec2 ts = ImGui::CalcTextSize(lbl);
+        const float fs = em * 0.75f, k = fs / ImGui::GetFontSize();
+        const float lw = ts.x * k;
+        const float lx = std::clamp(x - lw * 0.5f, px0 - lw * 0.5f, px1 - lw * 0.5f);
+        const bool isLast = (i + 1 == pts.size());
+        if (lx > lastLblRight + em * 0.35f || isLast) {
+            dl->AddText(nullptr, fs, ImVec2(lx, py1 + em * 0.3f), IM_COL32(255, 255, 255, 145), lbl);
+            lastLblRight = lx + lw;
+        }
+    }
+
+    // Physical-core / SMT boundary marker when applicable
+    if (physicalCores > 1 && physicalCores < maxThreads) {
+        const float sx = mapX(physicalCores);
+        DrawDashedLine(dl, ImVec2(sx, py0), ImVec2(sx, py1), IM_COL32(255, 255, 255, 38), 1.0f, 3.0f, 4.0f);
+        const char* smtTag = "SMT";
+        const float tagX = (sx + em * 2.2f < px1) ? (sx + 3.0f) : (sx - em * 1.8f);
+        dl->AddText(nullptr, em * 0.68f, ImVec2(tagX, py0 + 1.0f), IM_COL32(255, 255, 255, 95), smtTag);
+    }
+
+    dl->PushClipRect(ImVec2(px0 - 3.0f, py0 - 3.0f), ImVec2(px1 + 3.0f, py1 + 3.0f), true);
+
+    // Ideal linear reference line: y = t * g1
+    if (g1 > 0.0 && maxThreads > 1) {
+        const ImVec2 idealA(mapX(1), mapY(g1));
+        const ImVec2 idealB(mapX(maxThreads), mapY(g1 * (double)maxThreads));
+        DrawDashedLine(dl, idealA, idealB, IM_COL32(255, 255, 255, 100), 1.4f, 6.0f, 5.0f);
+    }
+
+    // Optional imported JSON comparison curve
+    if (overlayPts && !overlayPts->empty()) {
+        std::vector<ImVec2> ov;
+        ov.reserve(overlayPts->size());
+        for (const auto& pt : *overlayPts) ov.emplace_back(mapX(pt.threads), mapY(pt.giter));
+        if (ov.size() >= 2) dl->AddPolyline(ov.data(), (int)ov.size(), Glass::Alpha(Glass::kOrange, 0.8f), ImDrawFlags_None, 1.8f);
+        for (const ImVec2& pt : ov) dl->AddCircleFilled(pt, 2.8f, Glass::kOrange);
+    }
+
+    // Actual cyan scaling curve + gradient area fill
+    std::vector<ImVec2> screenPts;
+    screenPts.reserve(pts.size());
+    for (const auto& pt : pts) screenPts.emplace_back(mapX(pt.threads), mapY(pt.giter));
+
+    if (screenPts.size() >= 2) {
+        const int v0 = dl->VtxBuffer.Size;
+        const ImVec2 uv = dl->_Data->TexUvWhitePixel;
+        for (size_t i = 0; i + 1 < screenPts.size(); ++i) {
+            const ImVec2 a0 = screenPts[i], a1 = screenPts[i + 1];
+            dl->PrimReserve(6, 4);
+            const ImDrawIdx idx = (ImDrawIdx)dl->_VtxCurrentIdx;
+            dl->PrimWriteIdx(idx); dl->PrimWriteIdx(idx + 1); dl->PrimWriteIdx(idx + 2);
+            dl->PrimWriteIdx(idx); dl->PrimWriteIdx(idx + 2); dl->PrimWriteIdx(idx + 3);
+            dl->PrimWriteVtx(a0, uv, IM_COL32_WHITE);
+            dl->PrimWriteVtx(a1, uv, IM_COL32_WHITE);
+            dl->PrimWriteVtx(ImVec2(a1.x, py1), uv, IM_COL32_WHITE);
+            dl->PrimWriteVtx(ImVec2(a0.x, py1), uv, IM_COL32_WHITE);
+        }
+        ImGui::ShadeVertsLinearColorGradientKeepAlpha(dl, v0, dl->VtxBuffer.Size,
+            ImVec2(px0, py0), ImVec2(px0, py1),
+            Glass::Alpha(Glass::kTeal, 0.30f), Glass::Alpha(Glass::kTeal, 0.0f));
+
+        dl->AddPolyline(screenPts.data(), (int)screenPts.size(), Glass::Alpha(Glass::kTeal, 0.24f), ImDrawFlags_None, 5.5f);
+        dl->AddPolyline(screenPts.data(), (int)screenPts.size(), Glass::kTeal, ImDrawFlags_None, 2.2f);
+    }
+
+    for (const ImVec2& sp : screenPts) {
+        dl->AddCircleFilled(sp, 3.8f, Glass::kTeal);
+        dl->AddCircleFilled(sp, 1.9f, IM_COL32_WHITE);
+    }
+    dl->PopClipRect();
+
+    // Interactive hover over data points
+    ImGui::InvisibleButton("##thread_scaling_chart", ImVec2(width, H));
+    if (ImGui::IsItemHovered() && !pts.empty()) {
+        const ImVec2 mp = ImGui::GetIO().MousePos;
+        int bestIdx = -1;
+        float bestDist = em * 3.0f;
+        for (size_t i = 0; i < screenPts.size(); ++i) {
+            const float dx = mp.x - screenPts[i].x, dy = mp.y - screenPts[i].y;
+            const float d = std::sqrt(dx * dx + dy * dy * 0.35f);
+            if (d < bestDist) {
+                bestDist = d;
+                bestIdx = (int)i;
+            }
+        }
+        if (bestIdx >= 0) {
+            const ImVec2 sp = screenPts[(size_t)bestIdx];
+            const auto& pt = pts[(size_t)bestIdx];
+            dl->AddLine(ImVec2(sp.x, py0), ImVec2(sp.x, py1), IM_COL32(255, 255, 255, 65), 1.0f);
+            dl->AddCircleFilled(sp, 7.5f, Glass::Alpha(Glass::kTeal, 0.32f));
+            dl->AddCircle(sp, 5.2f, IM_COL32_WHITE, 0, 1.5f);
+            if (Glass::TipBegin()) {
+                ImGui::Text("%d thread%s%s", pt.threads, pt.threads == 1 ? "" : "s",
+                            (physicalCores > 0 && pt.threads > physicalCores) ? "  (SMT)" : "");
+                ImGui::Text("Throughput: %.2f Giter/s", pt.giter);
+                ImGui::Text("Frame time: %.2f ms", pt.ms);
+                ImGui::Text("Scaling efficiency: %.1f%%", pt.efficiency * 100.0);
+                Glass::TipEnd();
+            }
+        }
+    }
+}
+
+void DrawIlpBarChart(const std::vector<BenchProfile::IlpPoint>& ilpPts, int& ilpScope, float width)
+{
+    if (ilpPts.empty()) return;
+    const float em = Glass::Em();
+
+    std::vector<BenchProfile::IlpPoint> singleT, allT;
+    for (const auto& pt : ilpPts) {
+        if (pt.threads <= 1) singleT.push_back(pt);
+        else allT.push_back(pt);
+    }
+
+    if (!singleT.empty() && !allT.empty()) {
+        static const char* kScopeLabels[] = { "1 Thread", "All Threads" };
+        Glass::Segmented("##ilp_scope", &ilpScope, kScopeLabels, 2, std::min(width, em * 13.0f),
+                         "1 Thread isolates pure instruction-level parallelism (FMA/ALU latency hiding); All Threads shows full-chip throughput.");
+    } else if (singleT.empty()) {
+        ilpScope = 1;
+    } else {
+        ilpScope = 0;
+    }
+
+    std::vector<BenchProfile::IlpPoint> active = (ilpScope == 1 && !allT.empty()) ? allT : singleT;
+    if (active.empty()) active = allT;
+    std::sort(active.begin(), active.end(), [](const auto& a, const auto& b) { return a.unroll < b.unroll; });
+
+    double baseGiter = active.front().giter;
+    double maxGiter = 0.0;
+    for (const auto& pt : active) {
+        if (pt.unroll == 1) baseGiter = pt.giter;
+        maxGiter = std::max(maxGiter, pt.giter);
+    }
+
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    for (const auto& pt : active) {
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        const float H = em * 1.85f;
+        const ImU32 acc = pt.unroll == 1 ? Glass::kPurple : (pt.unroll == 2 ? Glass::kTeal : Glass::kGreen);
+
+        char title[24];
+        std::snprintf(title, sizeof(title), "ILP x%d", pt.unroll);
+        dl->AddText(Glass::GetFonts().semibold, em * 0.92f, ImVec2(p.x, p.y + em * 0.12f), IM_COL32_WHITE, title);
+        char sub[24];
+        std::snprintf(sub, sizeof(sub), "%d chain%s  \xC2\xB7  %dT", pt.unroll, pt.unroll == 1 ? "" : "s", pt.threads);
+        dl->AddText(nullptr, em * 0.74f, ImVec2(p.x, p.y + em * 1.02f), IM_COL32(255, 255, 255, 120), sub);
+
+        const float bx = p.x + em * 6.8f;
+        const float bw = std::max(0.0f, width - em * 6.8f - em * 3.4f);
+        const float frac = maxGiter > 0.0 ? (float)(pt.giter / maxGiter) : 0.0f;
+        if (bw > 0.0f) {
+            dl->AddRectFilled(ImVec2(bx, p.y + em * 0.32f), ImVec2(bx + bw, p.y + H - em * 0.32f),
+                              IM_COL32(255, 255, 255, 14), em);
+            const ImVec2 fa(bx, p.y + em * 0.32f);
+            const ImVec2 fb(bx + std::min(bw, std::max(em * 1.1f, bw * frac)), p.y + H - em * 0.32f);
+            const int v0 = dl->VtxBuffer.Size;
+            dl->AddRectFilled(fa, fb, IM_COL32_WHITE, em);
+            ImGui::ShadeVertsLinearColorGradientKeepAlpha(dl, v0, dl->VtxBuffer.Size, fa, ImVec2(fb.x, fa.y),
+                                                          Glass::Mix(acc, IM_COL32_BLACK, 0.3f), acc);
+            char val[64];
+            std::snprintf(val, sizeof(val), "%.2f G/s  \xC2\xB7  %.2f ms", pt.giter, pt.ms);
+            dl->AddText(nullptr, em * 0.78f, ImVec2(bx + em * 0.55f, p.y + (H - em * 0.78f) * 0.5f - 1.0f),
+                        IM_COL32_WHITE, val);
+        }
+        if (baseGiter > 0.0) {
+            char sp[24];
+            std::snprintf(sp, sizeof(sp), "%.2fx", pt.giter / baseGiter);
+            const ImVec2 ss = Glass::GetFonts().bold->CalcTextSizeA(em * 1.02f, FLT_MAX, 0, sp);
+            dl->AddText(Glass::GetFonts().bold, em * 1.02f, ImVec2(p.x + width - ss.x, p.y + (H - ss.y) * 0.5f), acc, sp);
+        }
+        ImGui::Dummy(ImVec2(width, H + em * 0.18f));
+        Glass::Tip("Interleaving independent pixel chains per loop lets the CPU hide FMA/ALU instruction latency.");
+    }
+}
+
+} // namespace
+
 void App::UiBenchmarkBody()
 {
     const float em = Glass::Em();
+    BenchUiState& ui = GetBenchUiState();
+    const bool scalingRunning = ui.scaling.IsRunning();
+
     if (!benchRunning_) {
+        ImGui::BeginDisabled(scalingRunning);
         if (Glass::Button("Run all modes", true, em * 9, Glass::kOrange)) BenchStart();
+        ImGui::EndDisabled();
         Glass::Tip("Renders one fixed scene in every supported mode, best of several runs, and ranks them against scalar code. Results are comparable across machines.");
     } else {
         if (Glass::Button("Stop", true, em * 9, Glass::kRed)) { benchRunning_ = false; benchStatus_ = "Stopped."; appliedThreads_ = -1; }
@@ -508,24 +840,114 @@ void App::UiBenchmarkBody()
         ImGui::Dummy(ImVec2(W, H + em * 0.2f));
         Glass::Tip("Bar: throughput in billions of iterations per second (log scale). Right: speed-up over single-thread scalar code.");
     }
-    if (!imported_.empty()) {
+
+    if (Glass::Section("THREAD & ILP SCALING", true)) {
+        if (!scalingRunning) {
+            ImGui::BeginDisabled(benchRunning_);
+            if (Glass::Button("Run scaling sweep", false, em * 11, Glass::kTeal)) ui.scaling.Start(cpu_);
+            ImGui::EndDisabled();
+            Glass::Tip("Measures thread scaling (1 to logical threads) and ILP unrolling (x1, x2, x4) on a 640x360 Mandelbrot scene.");
+            const std::string status = ui.scaling.StatusText();
+            if (!status.empty()) {
+                ImGui::SameLine();
+                ImGui::SetCursorPosY(ImGui::GetCursorPosY() + em * 0.3f);
+                Glass::Capsule(status.c_str(), Glass::kTeal);
+            }
+        } else {
+            if (Glass::Button("Stop sweep", false, em * 11, Glass::kRed)) ui.scaling.Cancel();
+            Glass::Tip("Cancel the running thread and ILP scaling sweep.");
+            ImGui::SameLine();
+            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + em * 0.3f);
+            Glass::Capsule(ui.scaling.ProgressText().c_str(), Glass::kTeal);
+        }
+
+        // Collect imported JSON profiles that contain scaling data for optional chart overlay
+        std::vector<int> jsonWithScaling;
+        for (size_t i = 0; i < ui.jsonProfiles.size(); ++i) {
+            if (!ui.jsonProfiles[i].threadScaling.empty()) jsonWithScaling.push_back((int)i);
+        }
+        if (ui.compareProfileIdx >= (int)ui.jsonProfiles.size() ||
+            (ui.compareProfileIdx >= 0 && ui.jsonProfiles[(size_t)ui.compareProfileIdx].threadScaling.empty())) {
+            ui.compareProfileIdx = -1;
+        }
+        if (!jsonWithScaling.empty()) {
+            ImGui::SetNextItemWidth(em * 16.0f);
+            const char* preview = ui.compareProfileIdx >= 0 ? ui.jsonProfiles[(size_t)ui.compareProfileIdx].cpuBrand.c_str() : "None (local only)";
+            if (ImGui::BeginCombo("Compare scaling", preview)) {
+                if (ImGui::Selectable("None (local only)", ui.compareProfileIdx < 0)) ui.compareProfileIdx = -1;
+                for (int idx : jsonWithScaling) {
+                    const bool sel = (ui.compareProfileIdx == idx);
+                    if (ImGui::Selectable(ui.jsonProfiles[(size_t)idx].cpuBrand.c_str(), sel)) ui.compareProfileIdx = idx;
+                }
+                ImGui::EndCombo();
+            }
+        }
+
+        const auto liveThreadPts = ui.scaling.ThreadScaling();
+        const auto liveIlpPts = ui.scaling.IlpScaling();
+        const std::vector<BenchProfile::ThreadPoint>* mainThreadPts = &liveThreadPts;
+        const std::vector<BenchProfile::IlpPoint>* mainIlpPts = &liveIlpPts;
+        const std::vector<BenchProfile::ThreadPoint>* overlayThreadPts = nullptr;
+        const char* overlayLabel = nullptr;
+        int chartPhysCores = cpu_.physicalCores;
+
+        if (mainThreadPts->empty() && ui.compareProfileIdx >= 0) {
+            const BenchProfile& jp = ui.jsonProfiles[(size_t)ui.compareProfileIdx];
+            mainThreadPts = &jp.threadScaling;
+            if (mainIlpPts->empty()) mainIlpPts = &jp.ilpScaling;
+            chartPhysCores = jp.physicalCores;
+        } else if (ui.compareProfileIdx >= 0) {
+            const BenchProfile& jp = ui.jsonProfiles[(size_t)ui.compareProfileIdx];
+            overlayThreadPts = &jp.threadScaling;
+            overlayLabel = jp.cpuBrand.c_str();
+        }
+
+        const float availW = std::max(em * 12.0f, ImGui::GetContentRegionAvail().x);
+        DrawThreadScalingChart(*mainThreadPts, overlayThreadPts, overlayLabel, chartPhysCores, availW);
+        if (!mainIlpPts->empty()) {
+            ImGui::Spacing();
+            Glass::Secondary("ILP INTERLEAVE (UNROLL X1 / X2 / X4)");
+            DrawIlpBarChart(*mainIlpPts, ui.ilpScope, availW);
+        }
+    }
+
+    // Merge CSV imports (imported_) and loaded JSON profiles cleanly for side-by-side comparison.
+    std::map<std::string, std::map<int, double>> combined = imported_;
+    for (const BenchProfile& jp : ui.jsonProfiles) {
+        const std::string label = jp.cpuBrand.empty() ? "Unknown CPU" : jp.cpuBrand;
+        for (const BenchProfile::Mode& m : jp.modes) {
+            const int ti = TierIndexByName(m.tier);
+            if (ti < 0) continue;
+            double& bestVal = combined[label][ti];
+            bestVal = std::max(bestVal, m.giter);
+        }
+        if (jp.modes.empty() && !jp.threadScaling.empty() && !jp.scalingTier.empty()) {
+            const int ti = TierIndexByName(jp.scalingTier);
+            if (ti >= 0) {
+                double& bestVal = combined[label][ti];
+                for (const auto& tp : jp.threadScaling) bestVal = std::max(bestVal, tp.giter);
+            }
+        }
+    }
+
+    if (!combined.empty()) {
         Glass::Section("BEST G ITER/S PER MACHINE");
-        const int cols = std::min<int>(1 + (int)imported_.size(), IMGUI_TABLE_MAX_COLUMNS);
+        const int cols = std::min<int>(1 + (int)combined.size(), IMGUI_TABLE_MAX_COLUMNS);
         const int maxMachines = cols - 1;
         if (ImGui::BeginTable("cmp", cols, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_ScrollX)) {
             ImGui::TableSetupColumn("Mode");
             int mc = 0;
-            for (auto& [cpu, _] : imported_) { if (mc++ >= maxMachines) break; ImGui::TableSetupColumn(cpu.c_str()); }
+            for (auto& [cpu, _] : combined) { if (mc++ >= maxMachines) break; ImGui::TableSetupColumn(cpu.c_str()); }
             ImGui::TableHeadersRow();
             for (int i = 0; i < kTierCount; ++i) {
                 bool any = false;
                 mc = 0;
-                for (auto& [cpu, m] : imported_) { if (mc++ >= maxMachines) break; if (m.count(i)) any = true; }
+                for (auto& [cpu, m] : combined) { if (mc++ >= maxMachines) break; if (m.count(i)) any = true; }
                 if (!any) continue;
                 ImGui::TableNextRow();
                 ImGui::TableNextColumn(); ImGui::TextUnformatted(GetTier((Tier)i).name);
                 mc = 0;
-                for (auto& [cpu, m] : imported_) {
+                for (auto& [cpu, m] : combined) {
                     if (mc++ >= maxMachines) break;
                     ImGui::TableNextColumn();
                     auto it = m.find(i);
@@ -536,13 +958,52 @@ void App::UiBenchmarkBody()
         }
     }
     ImGui::EndChild();
+
+    const bool hasAnyData = !benchResults_.empty() || ui.scaling.HasResults();
     ImGui::BeginDisabled(benchRunning_ || benchResults_.empty());
     if (Glass::Button("Export CSV")) BenchExport();
     Glass::Tip("Save these results to a CSV file so you can compare machines later.");
     ImGui::EndDisabled();
     ImGui::SameLine();
+    ImGui::BeginDisabled(benchRunning_ || scalingRunning || !hasAnyData);
+    if (Glass::Button("Export JSON")) {
+        BenchProfile profile;
+        profile.schemaVersion = 1;
+        profile.appVersion = SIMD_SHOWCASE_VERSION;
+        profile.gitHash = SIMD_SHOWCASE_GIT_HASH;
+        profile.timestampUtc = CurrentUtcTimestampIso8601();
+        profile.cpuBrand = cpu_.brand.empty() ? "Unknown CPU" : cpu_.brand;
+        profile.physicalCores = cpu_.physicalCores > 0 ? cpu_.physicalCores : (int)cpu_.logical.size();
+        profile.logicalThreads = !cpu_.logical.empty() ? (int)cpu_.logical.size() : 1;
+        profile.gpuName = FormatGpuDeviceName(gpuCard_);
+        if (ui.scaling.HasResults()) profile.scalingTier = GetTier(ui.scaling.ActiveScalingTier()).name;
+        for (const auto& r : benchResults_) {
+            profile.modes.push_back({ GetTier(r.tier).name, r.threads, r.unroll, r.ms, r.giter });
+        }
+        profile.threadScaling = ui.scaling.ThreadScaling();
+        profile.ilpScaling = ui.scaling.IlpScaling();
+
+        const std::filesystem::path dir(AppPaths::ResultsDir());
+        const std::filesystem::path file = dir / (SanitizeProfileFilename(profile.cpuBrand) + ".json");
+        std::string err;
+        if (SaveBenchProfileJson(file, profile, &err)) {
+            benchStatus_ = "Saved " + file.string();
+        } else {
+            benchStatus_ = "Error: " + err;
+        }
+    }
+    Glass::Tip("Save benchmark modes and Thread/ILP scaling sweeps to a JSON profile.");
+    ImGui::EndDisabled();
+    ImGui::SameLine();
     if (Glass::Button("Compare machines")) BenchImport();
     Glass::Tip("Load CSVs exported on other computers and show their best results side by side.");
+    ImGui::SameLine();
+    if (Glass::Button("Import JSON")) {
+        const std::filesystem::path dir(AppPaths::ResultsDir());
+        ui.jsonProfiles = LoadAllBenchProfiles(dir);
+        benchStatus_ = "Loaded " + std::to_string(ui.jsonProfiles.size()) + " JSON profile(s) from " + dir.string();
+    }
+    Glass::Tip("Load JSON benchmark profiles from your results folder into the comparison table and scaling overlay.");
 }
 
 // ---------------------------------------------------------------------------
