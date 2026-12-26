@@ -27,6 +27,12 @@
 #include <string>
 #include <vector>
 
+// Request discrete GPU on hybrid NVIDIA Optimus / AMD PowerXpress laptops.
+extern "C" {
+__declspec(dllexport) unsigned long NvOptimusEnablement = 0x00000001;
+__declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
+}
+
 int RunSelfTest();
 
 // Saves the current back buffer as PNG (used by --capture for screenshots).

@@ -398,6 +398,9 @@ void App::ApplyArgs(const wchar_t* cmd)
 // ---------------------------------------------------------------------------
 // --modeflip: debug repro for blank / solid-colour frames on mode switches
 // ---------------------------------------------------------------------------
+static double g_flipJobSpan = 3.5;
+static double g_flipShownSpan = 3.5;
+
 static void FlipLog(const std::string& line)
 {
     wchar_t buf[MAX_PATH];
@@ -432,6 +435,14 @@ void App::ModeFlipStep()
         manualTier_ = nt; autoTier_ = false; t = b;
     }
     if (s % 23 == 22) { resScale_ = resScale_ > 0.75f ? 0.5f : 1.0f; t += " +resScale"; }
+    if (s % 7 == 6) {
+        static constexpr double kFlipSpans[] = { 3.5, 1e-5, 1e-9 };
+        static int spanIdx = 0;
+        spanIdx = (spanIdx + 1) % 3;
+        span_ = kFlipSpans[spanIdx];
+        std::snprintf(b, sizeof b, " +span=%.0e", span_);
+        t += b;
+    }
     if (s % 11 == 10) {                                      // resize the window (new display textures everywhere)
         static bool shrunk = false; shrunk = !shrunk;
         if (HWND h = (HWND)ImGui::GetMainViewport()->PlatformHandle)
@@ -490,8 +501,12 @@ void App::ModeFlipCheck(ID3D11ShaderResourceView* srv)
                 if (v == 0xFFC8C800u) ++poisoned;
             }
     ctx_->Unmap(flipStaging_, 0);
+    const bool fractalSrv = (srv == cpuSrv_ || srv == gpu_.Srv());
+    const double mag = std::max({ std::fabs(cx_), std::fabs(cy_), 0.5 });
+    const double tierLimit = (shownTier_ == Tier::MMX) ? GetTier(shownTier_).epsilon : GetTier(shownTier_).epsilon * mag;
+    const bool precisionCollapsed = fractalSrv && g_flipShownSpan <= tierLimit * 2.0;
     if (poisoned) bad("uninitialised", std::to_string(poisoned) + "/576 samples are the turquoise creation fill; tex=" + std::to_string(d.Width) + "x" + std::to_string(d.Height));
-    else if (uniform) bad("uniform", px);
+    else if (uniform && !precisionCollapsed) bad("uniform", px);
 }
 
 void App::Shutdown()
@@ -704,6 +719,7 @@ void App::StartJob()
     }
     jobSimple_ = !look.supersample && !look.histogram;
     jobParams_ = p;
+    if (!benchRunning_) g_flipJobSpan = span_;
     jobVariant_ = { jobFx_.formula, look.smooth ? 1 : 0, jobFx_.jx, jobFx_.jy };
     const bool plain = IsPlain(jobVariant_);
     colors_.Build(look, phase, p.maxIter);
@@ -1003,6 +1019,7 @@ void App::GpuJobFailed(GpuApi api, const std::string& why)
 void App::RecordResult(double ms, uint64_t iterations)
 {
     shownTier_ = jobTier_;
+    g_flipShownSpan = g_flipJobSpan;
     const bool validMs = std::isfinite(ms) && ms > 0.0;
     if (validMs) {
         lastMs_ = ms;

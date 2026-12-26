@@ -29,6 +29,20 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
 
 set(IMGUI_DIR ${CMAKE_SOURCE_DIR}/third_party/imgui)
 
+add_library(dear_imgui STATIC
+  ${IMGUI_DIR}/imgui.cpp
+  ${IMGUI_DIR}/imgui_draw.cpp
+  ${IMGUI_DIR}/imgui_tables.cpp
+  ${IMGUI_DIR}/imgui_widgets.cpp
+  ${IMGUI_DIR}/backends/imgui_impl_win32.cpp
+  ${IMGUI_DIR}/backends/imgui_impl_dx11.cpp
+)
+target_include_directories(dear_imgui PUBLIC ${IMGUI_DIR} ${IMGUI_DIR}/backends)
+target_compile_definitions(dear_imgui PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+if(MSVC)
+  target_compile_options(dear_imgui PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W0 /utf-8 /EHsc /Zi>)
+endif()
+
 set(KERNEL_SOURCES
   src/kernels/k_scalar.cpp
   src/kernels/k_mmx.cpp
@@ -85,12 +99,6 @@ add_executable(simd_showcase WIN32
   src/logo_export.cpp
   ${CMAKE_BINARY_DIR}/generated/version.rc
   ${KERNEL_SOURCES}
-  ${IMGUI_DIR}/imgui.cpp
-  ${IMGUI_DIR}/imgui_draw.cpp
-  ${IMGUI_DIR}/imgui_tables.cpp
-  ${IMGUI_DIR}/imgui_widgets.cpp
-  ${IMGUI_DIR}/backends/imgui_impl_win32.cpp
-  ${IMGUI_DIR}/backends/imgui_impl_dx11.cpp
 )
 
 # Demos mode: every .cpp under src/demos registers itself (REGISTER_DEMO), so new demos need no list edits.
@@ -132,10 +140,13 @@ simd_shader(galaxy_render FILES bind.hlsli galaxy_render.hlsl ENTRIES CSSplat:cs
 simd_shader(galaxy_post FILES bind.hlsli galaxy_post.hlsl ENTRIES CSDown:cs CSBlur:cs CSTone:cs)
 simd_shader_table(simd_showcase)
 
-target_include_directories(simd_showcase PRIVATE src ${CMAKE_BINARY_DIR}/generated ${IMGUI_DIR} ${IMGUI_DIR}/backends)
+target_include_directories(simd_showcase PRIVATE src ${CMAKE_BINARY_DIR}/generated)
 target_compile_definitions(simd_showcase PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_compile_options(simd_showcase PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W3 /utf-8 /permissive- /EHsc>)
-target_link_libraries(simd_showcase PRIVATE d3d11 d3d12 dxgi d3dcompiler windowscodecs ole32 pdh winmm winhttp crypt32 bcrypt shell32)
+if(MSVC)
+  target_compile_options(simd_showcase PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W3 /utf-8 /permissive- /EHsc /Zi>)
+  target_link_options(simd_showcase PRIVATE /DEBUG $<$<NOT:$<CONFIG:Debug>>:/OPT:REF> $<$<NOT:$<CONFIG:Debug>>:/OPT:ICF>)
+endif()
+target_link_libraries(simd_showcase PRIVATE dear_imgui d3d11 d3d12 dxgi d3dcompiler windowscodecs ole32 pdh winmm winhttp crypt32 bcrypt shell32)
 
 # Each ISA tier lives in its own translation unit with its own /arch flag, so the
 # compiler can never leak wider instructions into the narrower tiers. Kernel TUs

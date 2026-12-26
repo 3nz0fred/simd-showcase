@@ -686,6 +686,44 @@ void App::UiHud()
     if (!gpuFault_.empty() && chip("GPU fault", Glass::kRed, gpuFault_.c_str())) statsOpen_ = true;
     if (!benchRunning_ && !visMode_ && !demoMode_ && ssGuarded_ && fx_.look.supersample)
         chip("1x1 guard", Glass::kYellow, "2x2 supersampling stepped back to 1x1 because the last frame took over 450 ms. Lower iterations/resolution, zoom out, or switch tiers to re-enable.");
+    if (!benchRunning_ && !visMode_ && !demoMode_) {
+        const Tier t = ActiveTier();
+        const TierInfo& ti = GetTier(t);
+        const double pixelStep = span_ / std::max(64.0f, winW_ * resScale_);
+        if (ti.epsilon > 0.0 && pixelStep < ti.epsilon * 2.0) {
+            char tip[256];
+            if (ti.epsilon >= 1e-12) {
+                std::snprintf(tip, sizeof(tip),
+                    "%s (%s) numeric precision exceeded at this zoom (pixel step %.2e < 2 * %.2e). "
+                    "Switch to an FP64 tier or click to jump to Auto / FP64.",
+                    ti.name, ti.precision, pixelStep, ti.epsilon);
+                if (chip("Zoom limit", Glass::kOrange, tip)) {
+                    autoTier_ = true;
+                    if (GetTier(ActiveTier()).epsilon >= 1e-12) {
+                        static const Tier kFp64Fallback[] = {
+                            Tier::CudaFP64, Tier::HipFP64, Tier::VulkanFP64, Tier::D3D12FP64,
+                            Tier::OpenCLFP64, Tier::OpenGLFP64, Tier::D3D11FP64,
+                            Tier::AVX10_2, Tier::AVX10_1, Tier::AVX512, Tier::AVX512VL,
+                            Tier::AVX2, Tier::FMA4, Tier::AVX, Tier::SSE41, Tier::SSE3, Tier::SSE2, Tier::Scalar
+                        };
+                        for (Tier cand : kFp64Fallback) {
+                            if (TierSupported(cand, cpu_, caps_) && !TierFormulaReason(cand, fx_.formula)) {
+                                manualTier_ = cand;
+                                autoTier_ = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else {
+                std::snprintf(tip, sizeof(tip),
+                    "%s (%s) numeric precision limit reached at this zoom (pixel step %.2e). "
+                    "Click to reset zoom and restore detail.",
+                    ti.name, ti.precision, pixelStep);
+                if (chip("Zoom limit", Glass::kOrange, tip)) span_ = 3.5;
+            }
+        }
+    }
 
     // Two headline numbers for the current subject.
     auto stat = [&](const char* label, const char* value, const char* unit, const char* tip) {
