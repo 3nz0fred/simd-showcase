@@ -70,6 +70,7 @@ add_executable(simd_showcase WIN32
   src/cpu_features.cpp
   src/thread_pool.cpp
   src/gpu_fractal.cpp
+  src/gpu_adapter.cpp
   src/gpu_d3d12.cpp
   src/gpu_d3d9.cpp
   src/gpu_d3d10.cpp
@@ -89,7 +90,9 @@ add_executable(simd_showcase WIN32
   src/glass_ui.cpp
   src/app_ui.cpp
   src/app_shell.cpp
+  src/bench_profile.cpp
   src/command_palette.cpp
+  src/perturb.cpp
   src/fractal_ui.cpp
   src/fractal_color.cpp
   src/tiers.cpp

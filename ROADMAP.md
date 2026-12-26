@@ -53,7 +53,7 @@ them off or move them to "Done" when they ship.
 - [ ] Adopt `Microsoft::WRL::ComPtr` in the older D3D9/10/11/12, DXGI, WIC and WASAPI code (the new demo layer already uses it); extract a shared `CudaDriver` loader and `ComputeBackend` base helper.
 - [x] Separate Dear ImGui into its own CMake static library target so `/W4` (working toward `/W4 /WX`) and Release PDBs can be enabled cleanly on project sources.
 - [x] Expand `--selftest` to cover `ThreadPool`, `ShaderCache`, and a fixed-point Q3.12 MMX reference check; add an optional Intel SDE CI matrix job for AVX-512 / AVX10.1 / AVX10.2 / AMX (self-test checks done; optional SDE CI job pending).
-- [ ] Unify GPU adapter selection across all 9 GPU APIs via a shared DXGI LUID/Vendor/Device target (including `NvOptimusEnablement` / `AmdPowerXpressRequestHighPerformance`).
+- [x] Unify GPU adapter selection across all 9 GPU APIs via a shared DXGI LUID/Vendor/Device target (including `NvOptimusEnablement` / `AmdPowerXpressRequestHighPerformance`).
 - [x] Double-buffer `GpuFractal` (`tex_[2]`) and replace its 256-way `groupshared InterlockedAdd` with a shared-memory tree reduction.
 - [ ] Test P/E-core styling and SMT-off hatching on a hybrid Intel CPU, and test the HIP shader cache on an AMD GPU.
 - [x] Add live `WM_DPICHANGED` handling for multi-monitor mixed-DPI setups.
@@ -66,8 +66,8 @@ them off or move them to "Done" when they ship.
 - [ ] **HIP WMMA** in the Low-Precision Lab for AMD RDNA 3/4.
 - [ ] **More x86:** native AVX10.2 lab benchmarks, APX, and a true dual-chain `ADCX`/`ADOX` MASM kernel for `BigMulAdx`.
 - [x] **Settings search** (`Ctrl+K`) across every mode and demo.
-- [x] **Accessibility & UX:** high-contrast Glass mode (WCAG AA) and reduced motion (`Settings > General`); JSON benchmark profiles with thread/ILP scaling charts remain open.
-- [ ] **Perturbation / arbitrary-precision deep zoom tier:** showcase life past FP64's `~1e-15` wall.
+- [x] **Accessibility & UX:** high-contrast Glass mode (WCAG AA), reduced motion (`Settings > General`), and JSON benchmark profiles with thread/ILP scaling charts.
+- [x] **Perturbation / arbitrary-precision deep zoom tier:** showcase life past FP64's `~1e-15` wall (`Perturb 256`, 256-bit `BigReal` reference orbit + Zhuoran rebasing).
 
 ## Done
 _Moved here when shipped (see the changelog for details)._

@@ -11,6 +11,9 @@ self-tests the exe, and publishes the release with this section as its notes.
 ## [Unreleased]
 
 ### Added
+- **Perturbation deep-zoom fractal tier (`Perturb 256`):** zero-dependency 256-bit `BigReal` reference orbit + FP64 perturbation delta loop with Zhuoran automatic rebasing (`epsilon = 1e-75`, zooming past FP64's `~1e-15` wall), badge, and `--selftest` deep-zoom verification.
+- **JSON benchmark profiles & Thread/ILP scaling charts:** RFC-8259 JSON export/import (`Export JSON` / `Import JSON`) plus an asynchronous `THREAD & ILP SCALING` sweep in the Benchmark sheet with a custom scaling curve (actual vs ideal linear + efficiency %) and `ILP x1 / x2 / x4` comparison bars.
+- **Unified GPU adapter selection (`gpu_adapter.*`):** captures the primary D3D11 adapter's DXGI LUID, vendor/device IDs, and name and matches them across D3D12, Vulkan (`VkPhysicalDeviceIDProperties`), CUDA (`cuDeviceGetLuid`), OpenCL, and HIP so multi-GPU systems target the same discrete GPU consistently.
 - **Neural Physics Surrogate demo (`--demo=surrogate`):** live split-screen PDE vs online-trained `16 -> 48 -> 2` residual neural surrogate MLP across Direct3D 11 compute (`0.017 ms` inference, `38.1 dB` FP32 PSNR vs `16.6 dB` FP4) and CPU SIMD (Scalar, AVX2 + FMA, AVX-512; ~4.4x AVX2 speedup), with selectable `FP32 / FP16 / FP8 E4M3 / FP4 E2M1` quantization, 5× magnified Error Heatmap, Autoregressive Rollout, and five presets (`Wave Tank`, `Vortex Mixing`, `Thermal Plume`, `Double Slit Wave`, `Precision Drift`).
 - **Command Palette (`Ctrl+K`):** fuzzy subsequence/substring search across all fractal modes, demos, visualizer scenes, sheets, actions, and settings.
 - **Accessibility (`Settings > General`):** added WCAG AA **High-contrast glass** mode and **Reduced motion** toggle, persisted across sessions.

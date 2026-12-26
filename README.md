@@ -111,6 +111,7 @@ The demos run on Direct3D 11 compute shaders. Ocean, Neural Paint and Galaxy Col
 | AVX-512 FP16 | 32 x FP16 | Native half-precision vector maths (`VFMADD213PH`, Sapphire Rapids+), counts-only |
 | AVX10.1 | 8 x FP64 | Same instructions as AVX-512, enumerated through CPUID leaf 0x24 |
 | AVX10.2 | 8 x FP64 | Uses the AVX10.2-only `VCVTTPD2QQS` saturating convert |
+| Perturb 256 | 256-bit ref + FP64 | Perturbation theory with 256-bit `BigReal` reference orbit and Zhuoran automatic rebasing — zooms past FP64's `1e-15` wall |
 | D3D11 FP32 / FP64 | per pixel | Direct3D 11 compute shader |
 | D3D9 PS3 / D3D10 PS4 | per pixel | Graphics-pipeline modes: no compute shaders in these APIs, so a pixel shader (`-O3` + IEEE strictness) on a full-screen quad |
 | OpenGL FP32 / FP64 | per pixel | GLSL 4.3 compute shader, driver-compiled |
@@ -214,10 +215,10 @@ One-time setup (done for this repository; key id `7a2a44041b25ded2`):
 
 <p align="center"><img src="docs/images/benchmark.jpg" width="80%" alt="Benchmark sheet comparing scalar, MMX, SSE and AVX speed on one and 48 threads"></p>
 
-1. Run the **Benchmark** on each machine (a fixed 1280x720 scene, so results are comparable).
-2. Click **Export CSV**. The results land in `Documents\SimdShowcase\results\<cpu>.csv` (portable: `SimdShowcaseData\results`).
-3. Copy all the CSVs into that `results` folder on one machine.
-4. Click **Compare machines** to see them side by side.
+1. Run the **Benchmark** on each machine (a fixed 1280x720 scene, so results are comparable) and optionally run **Thread & ILP Scaling** to chart multi-core efficiency and ILP `x1/x2/x4` speedups.
+2. Click **Export CSV** or **Export JSON**. The results land in `Documents\SimdShowcase\results\<cpu>.{csv,json}` (portable: `SimdShowcaseData\results`).
+3. Copy all the CSV/JSON files into that `results` folder on one machine.
+4. Click **Compare machines** or **Import JSON** to see them side by side (including overlaid scaling curves).
 
 ## Testing modes your CPU lacks
 

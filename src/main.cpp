@@ -18,6 +18,7 @@
 #include "updater.h"
 #include "glass_ui.h"
 #include "shader_cache.h"
+#include "gpu_adapter.h"
 #include "startup.h"
 #include "version.h"
 #include "app_icon.h"
@@ -238,6 +239,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
         if (smallIcon) DestroyIcon(smallIcon);
         return 1;
     }
+    GpuAdapter::SetFromD3D11(g_device);
     ShowWindow(hwnd, SW_SHOWDEFAULT);
     UpdateWindow(hwnd);
 
