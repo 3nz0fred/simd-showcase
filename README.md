@@ -83,6 +83,7 @@ Press `D`, or pick **Demos** on the left rail. Each demo has its own presets, pa
 | **Neural Paint** | A small neural network learns an image live, in FP32, FP16, BF16 or FP8, on the GPU or the CPU |
 | **Ocean** | Tessendorf FFT waves with foam and a dawn-to-night sky |
 | **Black Hole** | Curved-spacetime Kerr geodesic ray tracing with a Novikov-Thorne accretion disc, Doppler beaming and lensed starfield on scalar, AVX2, AVX-512 and the GPU |
+| **Material Lab** | 2D Moving Least Squares Material Point Method (MLS-MPM) simulating water, snow, sand and elastic jelly together on scalar, AVX2, AVX-512 and D3D11 compute |
 
 The demos run on Direct3D 11 compute shaders. Ocean, Neural Paint and Galaxy Collider can also use Direct3D 12 with Shader Model 6.6 (**Engine > Compute API**) and fall back to Direct3D 11 if it is unavailable.
 
@@ -102,6 +103,7 @@ The demos run on Direct3D 11 compute shaders. Ocean, Neural Paint and Galaxy Col
 | AVX2 + FMA3 | 4 x FP64 | |
 | AVX-512/256 | 4 x FP64 | AVX-512VL: opmasks on YMM, avoiding the old 512-bit downclock |
 | AVX-512 | 8 x FP64 | Opmask escape test, masked adds, `VPMOVQW` |
+| AVX-512 FP16 | 32 x FP16 | Native half-precision vector maths (`VFMADD213PH`, Sapphire Rapids+), counts-only |
 | AVX10.1 | 8 x FP64 | Same instructions as AVX-512, enumerated through CPUID leaf 0x24 |
 | AVX10.2 | 8 x FP64 | Uses the AVX10.2-only `VCVTTPD2QQS` saturating convert |
 | D3D11 FP32 / FP64 | per pixel | Direct3D 11 compute shader |
@@ -138,10 +140,10 @@ The **Quality** slider runs up to 2.0 ("extreme"), which allows up to 36 samples
 A table of micro-benchmarks for the "little" extensions. Each one does the job its instruction was designed for, runs a plain C++ version of the same job, and checks that both give the same answer. The extensions covered are:
 - **Bit manipulation:** POPCNT, LZCNT, BMI1, BMI2 (`PDEP`/`PEXT`), ADX + MULX, MOVBE.
 - **AMD-only:** SSE4a, XOP.
-- **Checksums and crypto:** SSE4.2 CRC-32C, PCLMULQDQ, AES-NI, SHA-256, VAES, VPCLMULQDQ, GFNI.
+- **Checksums and crypto:** SSE4.2 CRC-32C, PCLMULQDQ, AES-NI, SHA-256, SHA-512, SM3, SM4, VAES, VPCLMULQDQ, GFNI.
 - **Number formats:** F16C, AVX512-BF16, AVX512-FP16.
 - **Random numbers:** RDRAND, RDSEED.
-- **Integer dot products:** AVX-VNNI, AVX512-VNNI.
+- **Integer dot products:** AVX-VNNI, AVX-VNNI-INT8, AVX-VNNI-INT16, AVX512-VNNI.
 - **Other AVX-512:** VPOPCNTDQ, BITALG, compress-store, conflict detection, IFMA52, VBMI.
 - **AMX:** INT8 and BF16 tile matrix multiplies (Sapphire Rapids and later, with Windows XFD optional-XState opt-in).
 
@@ -231,7 +233,7 @@ Replace `-<cpu>` with the flag for a CPU that has the feature (see `sde64 -help`
 | `--updatetest` | Check both update channels and exit (`--offline` runs offline crypto/JSON/ZIP security unit tests; developer: `--download`, `--install`, `--pretend-version=X.Y.Z`; `--sigfile=F.sig --zipfile=F.zip [--tag=vX.Y.Z]` verifies a local signature) |
 | `--tier=NAME` | Start in a mode, e.g. `AVX2`, `MMX`, `D3D11`, `CUDA` |
 | `--vis=N` | Start in visualizer scene N |
-| `--demo=ID` | Start in a demo: `windtunnel`, `pathtracer`, `living`, `galaxy`, `life`, `neural`, `ocean` or `blackhole`. `--demoarg=key=value` sets one of its options (repeat it for more) |
+| `--demo=ID` | Start in a demo: `windtunnel`, `pathtracer`, `living`, `galaxy`, `life`, `neural`, `ocean`, `blackhole` or `mpm`. `--demoarg=key=value` sets one of its options (repeat it for more) |
 | `--formula=`, `--julia=re,im`, `--preset=`, `--palette=` | Fractal formula, Julia constant, preset and palette. Also `--offset=`, `--density=`, `--reverse`, `--cycle`, `--histogram`, `--smooth`, `--ss`, `--interior=`, `--view=`, `--iters=` |
 | `--benchout=FILE` | Run the benchmark, write a CSV and exit |
 | `--paused` | Start with the picture paused |

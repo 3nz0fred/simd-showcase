@@ -100,8 +100,10 @@ target_sources(simd_showcase PRIVATE ${DEMO_SOURCES} src/app_demos.cpp)
 set_source_files_properties(src/demos/life_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
 set_source_files_properties(src/demos/neural_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
 set_source_files_properties(src/demos/blackhole_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+set_source_files_properties(src/demos/mpm_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
 set_source_files_properties(src/demos/life_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
 set_source_files_properties(src/demos/blackhole_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+set_source_files_properties(src/demos/mpm_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
 
 # Demo shaders: HLSL text for the D3D11 path and, when dxc.exe is available, DXIL for the D3D12 path.
 include(cmake/demo_shaders.cmake)

@@ -29,12 +29,12 @@ them off or move them to "Done" when they ship.
 
 ### Next: new demos
 - [x] **Black hole:** ray-traced gravitational lensing on every CPU mode and the GPU.
-- [ ] **Material simulation (MLS-MPM):** sand, snow and water.
+- [x] **Material simulation (MLS-MPM):** sand, snow and water.
 - [ ] **3D smoke or air flow** with a lattice Boltzmann solver.
 
 ### Next: architecture support
-- [ ] Extensions Lab tests for AVX-VNNI-INT8/INT16, SHA-512, SM3 and SM4.
-- [ ] An AVX-512 FP16 fractal kernel (32 pixels per instruction).
+- [x] Extensions Lab tests for AVX-VNNI-INT8/INT16, SHA-512, SM3 and SM4.
+- [x] An AVX-512 FP16 fractal kernel (32 pixels per instruction).
 - [ ] Vulkan cooperative matrix (`VK_KHR_cooperative_matrix`) in the Low-Precision Lab, for AMD and Intel matrix units.
 - [ ] A Windows on ARM (ARM64, NEON) build.
 

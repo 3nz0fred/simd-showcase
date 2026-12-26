@@ -11,6 +11,9 @@ self-tests the exe, and publishes the release with this section as its notes.
 ## [Unreleased]
 
 ### Added
+- **Material Lab (MLS-MPM) demo** (`--demo=mpm`): 2D Moving Least Squares Material Point Method simulating water (weakly compressible fluid), snow (elastoplastic SVD fracture), sand (Drucker-Prager granular plasticity), and elastic jelly simultaneously on a shared Eulerian grid across Direct3D 11 compute and multi-threaded CPU SIMD (Scalar, AVX2 + FMA, and AVX-512), with 5 presets (`Snowball Smash`, `Dam Break`, `Sand & Water`, `Jelly Drop`, `Avalanche`) and interactive stir/spawn tools.
+- **AVX-512 FP16 fractal mode** (`32 x FP16`): native half-precision 512-bit ZMM fractal kernel (`k_avx512_fp16.cpp`, `VFMADD213PH`) for all six fractal formulas (counts-only) with badge, `--tier=AVX512FP16` support, and self-test integration.
+- **Extensions Lab & CPUID:** added detection, feature-wall chips, and reference-verified micro-benchmarks for `AVX-VNNI-INT8`, `AVX-VNNI-INT16`, `SHA-512`, `SM3`, and `SM4`.
 - **Black Hole demo** (`--demo=blackhole`): relativistic Kerr / Schwarzschild geodesic ray tracing with a Novikov-Thorne accretion disc, Doppler beaming, gravitational redshift, photon-ring corona and Einstein-lensed starfield across Direct3D 11 compute and multi-threaded CPU SIMD engines (Scalar, AVX2 + FMA, and AVX-512), with five presets (Gargantua, EHT M87* Ring, Schwarzschild, Einstein Ring and Retrograde Spin).
 - **Galaxy Collider:** two new scenarios, The Antennae and The Mice, set up after Toomre & Toomre (1972), with long tidal tails.
 - **Direct3D 12 for the demos:** Ocean, Neural Paint and Galaxy Collider can run on Direct3D 12 with Shader Model 6.6 (Engine tab, "Compute API"), and fall back to Direct3D 11 if it is missing or the device is lost. On an RTX 5090 Neural Paint trains 12-20% faster per step; Ocean takes about the same time; Galaxy is no faster, so it stays on Direct3D 11 by default.
