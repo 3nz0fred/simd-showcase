@@ -2,10 +2,12 @@
 // against the scalar reference. Useful on new hardware and under Intel SDE
 // (e.g.  sde64 -dmr -- simd_showcase.exe --selftest  to emulate AVX10.2).
 #include <windows.h>
+#include <d3dcompiler.h>
 #include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <cmath>
+#include <cstring>
 #include <functional>
 #include <chrono>
 #include <cstdio>
@@ -20,8 +22,10 @@
 #include "ext_lab.h"
 #include "gpu_backend.h"
 #include "gpu_fractal.h"
+#include "shader_cache.h"
 #include "tensor_lab.h"
 #include "startup.h"
+#include "thread_pool.h"
 #include "tiers.h"
 #include "version.h"
 
@@ -495,6 +499,100 @@ int RunSelfTest()
         const bool ok = ran == 2 && ready == 1 && failed == 1;
         if (!ok) ++failures;
         Out("\nStart-up jobs: %d of 2 ran (%d ready, %d failed)   %s\n", ran.load(), ready, failed, ok ? "OK" : "FAIL");
+
+        // ThreadPool: 4,096 tiles across worker threads, each tile runs once and worker index in [0, Threads()).
+        {
+            ThreadPool pool;
+            const int nThreads = std::clamp((int)cpu.logical.size(), 2, 16);
+            pool.Resize(nThreads, {});
+            constexpr int kTiles = 4096;
+            std::vector<std::atomic<int>> hits(kTiles);
+            std::atomic<int> badWorker{ 0 };
+            const int activeThreads = pool.Threads();
+            pool.Start(kTiles, [&](int tile, int worker) {
+                if (tile >= 0 && tile < kTiles) hits[tile].fetch_add(1, std::memory_order_relaxed);
+                if (worker < 0 || worker >= activeThreads) badWorker.fetch_add(1, std::memory_order_relaxed);
+            });
+            pool.Wait();
+            pool.Stop();
+            int badTiles = 0;
+            for (int i = 0; i < kTiles; ++i) if (hits[i].load(std::memory_order_relaxed) != 1) ++badTiles;
+            const bool poolOk = activeThreads == nThreads && badTiles == 0 && badWorker.load() == 0;
+            if (!poolOk) ++failures;
+            Out("ThreadPool: %d tiles on %d threads (%d bad tiles, %d bad workers)   %s\n",
+                kTiles, activeThreads, badTiles, badWorker.load(), poolOk ? "OK" : "FAIL");
+        }
+
+        // ShaderCache: compile a trivial HLSL compute shader twice, verify valid bytecode and identical bytes on cache hit.
+        {
+            static const char kTrivialCs[] =
+                "RWStructuredBuffer<uint> outBuf : register(u0);\n"
+                "[numthreads(1, 1, 1)] void CSMain(uint3 id : SV_DispatchThreadID) { outBuf[id.x] = id.x; }\n";
+            ID3DBlob* b1 = nullptr; ID3DBlob* e1 = nullptr;
+            ID3DBlob* b2 = nullptr; ID3DBlob* e2 = nullptr;
+            const HRESULT hr1 = ShaderCache::CompileHlsl(kTrivialCs, sizeof(kTrivialCs) - 1, "selftest_cache.hlsl",
+                                                         "CSMain", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, &b1, &e1);
+            const int hitsBefore2 = ShaderCache::ThreadCounters().hits;
+            const HRESULT hr2 = ShaderCache::CompileHlsl(kTrivialCs, sizeof(kTrivialCs) - 1, "selftest_cache.hlsl",
+                                                         "CSMain", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, &b2, &e2);
+            const int hitsAfter2 = ShaderCache::ThreadCounters().hits;
+            const bool validBlobs = SUCCEEDED(hr1) && SUCCEEDED(hr2) && b1 && b2 && b1->GetBufferSize() > 0 &&
+                                    b1->GetBufferSize() == b2->GetBufferSize() &&
+                                    std::memcmp(b1->GetBufferPointer(), b2->GetBufferPointer(), b1->GetBufferSize()) == 0;
+            const bool cacheHit = !ShaderCache::Enabled() || hitsAfter2 == hitsBefore2 + 1;
+            const bool cacheOk = validBlobs && cacheHit;
+            if (!cacheOk) ++failures;
+            Out("ShaderCache: %zu bytes (%s)   %s\n", b1 ? b1->GetBufferSize() : 0,
+                cacheHit ? "cache hit verified" : "cache hit mismatch", cacheOk ? "OK" : "FAIL");
+            if (b1) b1->Release();
+            if (e1) e1->Release();
+            if (b2) b2->Release();
+            if (e2) e2->Release();
+        }
+
+        // MMX Q3.12 fixed-point reference: verify kernel_mmx is bit-exact against scalar Q3.12 arithmetic matching k_mmx.asm.
+        if (!cpu.mmx) {
+            Out("MMX Q3.12 reference: skipped (no MMX)\n");
+        } else {
+            auto toQ24 = [](double v) -> int32_t {
+                if (v > 3.99) v = 3.99;
+                if (v < -3.99) v = -3.99;
+                return (int32_t)(v * 16777216.0);
+            };
+            auto mmxRefPixel = [](int32_t cr24, int32_t ci24, int maxIter) -> uint16_t {
+                int16_t zr = 0, zi = 0;
+                uint16_t count = 0;
+                for (int iter = 0; iter < maxIter; ++iter) {
+                    const int32_t mag2 = (int32_t)((int64_t)zr * zr + (int64_t)zi * zi);
+                    if (mag2 > 0x04000000) break;
+                    ++count;
+                    const int16_t negZi = (int16_t)(-(int32_t)zi);
+                    const int32_t nr = ((int32_t)((int64_t)zr * zr + (int64_t)negZi * zi) + cr24) >> 12;
+                    const int32_t ni = ((int32_t)((int64_t)zi * zr + (int64_t)zr * zi) + ci24) >> 12;
+                    zr = (int16_t)std::clamp<int32_t>(nr, -32768, 32767);
+                    zi = (int16_t)std::clamp<int32_t>(ni, -32768, 32767);
+                }
+                return count;
+            };
+            FractalParams mp{};
+            mp.cx = -0.65; mp.cy = 0.0; mp.width = 160; mp.height = 90; mp.scale = 3.2 / mp.width; mp.maxIter = 256; mp.unroll = 1;
+            constexpr int tx = 13, ty = 7, tw = 97, th = 53;   // odd width exercises tail pixel handling
+            std::vector<uint16_t> mmxOut((size_t)mp.width * mp.height, 0xFFFF);
+            kernel_mmx(mp, tx, ty, tw, th, mmxOut.data());
+            size_t mismatches = 0;
+            const double halfW = mp.width * 0.5, halfH = mp.height * 0.5;
+            for (int y = ty; y < ty + th; ++y) {
+                const int32_t ci24 = toQ24(mp.cy - (y - halfH) * mp.scale);
+                for (int x = tx; x < tx + tw; ++x) {
+                    const int32_t cr24 = toQ24(mp.cx + (x - halfW) * mp.scale);
+                    const uint16_t expected = mmxRefPixel(cr24, ci24, mp.maxIter);
+                    if (mmxOut[(size_t)y * mp.width + x] != expected) ++mismatches;
+                }
+            }
+            const bool mmxOk = mismatches == 0;
+            if (!mmxOk) ++failures;
+            Out("MMX Q3.12 reference (%dx%d tile): %zu mismatched pixels   %s\n", tw, th, mismatches, mmxOk ? "OK" : "FAIL");
+        }
     }
 
     if (only.empty()) failures += Demos::Gpu12SelfTest(Out);

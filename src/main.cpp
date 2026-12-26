@@ -3,6 +3,7 @@
 #include <d3d11.h>
 #include <dxgi1_6.h>
 #include <shellapi.h>
+#include <cmath>
 #include <cstring>
 #include <cwchar>
 
@@ -96,6 +97,8 @@ static IDXGISwapChain* g_swap = nullptr;
 static ID3D11RenderTargetView* g_rtv = nullptr;
 static UINT g_resizeW = 0, g_resizeH = 0;
 static bool g_occluded = false;
+static float g_dpi = 1.0f;
+static float g_pendingDpi = 0.0f;
 
 static bool CreateRenderTarget()
 {
@@ -162,6 +165,15 @@ static LRESULT WINAPI WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (wp == SIZE_MINIMIZED) return 0;
         g_resizeW = LOWORD(lp); g_resizeH = HIWORD(lp);
         return 0;
+    case WM_DPICHANGED: {
+        const float newDpi = (float)HIWORD(wp) / 96.0f;
+        if (newDpi > 0.0f) g_pendingDpi = newDpi;
+        if (const RECT* r = reinterpret_cast<const RECT*>(lp)) {
+            SetWindowPos(hwnd, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        return 0;
+    }
     case WM_SYSCOMMAND:
         if ((wp & 0xfff0) == SC_KEYMENU) return 0;
         break;
@@ -200,6 +212,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
     ImGui_ImplWin32_EnableDpiAwareness();   // before any window exists (Startup::Begin creates hidden ones)
     Startup::Begin(useCache);   // GPU backends compile their shaders on worker threads from here on
     const float dpi = ImGui_ImplWin32_GetDpiScaleForMonitor(MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY));
+    g_dpi = dpi;
 
     // Taskbar / Alt-Tab icon and title-bar icon, picked from the multi-size .ico embedded in the exe.
     HICON bigIcon = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(IDI_APPICON), IMAGE_ICON, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR);
@@ -273,6 +286,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
                 const HRESULT rhr = g_swap->ResizeBuffers(0, g_resizeW, g_resizeH, DXGI_FORMAT_UNKNOWN, 0);
                 g_resizeW = g_resizeH = 0;
                 if (SUCCEEDED(rhr)) CreateRenderTarget();
+            }
+            if (g_pendingDpi > 0.0f) {
+                if (std::fabs(g_pendingDpi - g_dpi) > 0.001f) {
+                    g_dpi = g_pendingDpi;
+                    Glass::ApplyStyle(g_dpi);
+                }
+                g_pendingDpi = 0.0f;
             }
 
             ImGui_ImplDX11_NewFrame();

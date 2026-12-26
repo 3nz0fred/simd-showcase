@@ -4,7 +4,9 @@
 #include <cstdint>
 #include <atomic>
 #include <map>
+#include <mutex>
 #include <string>
+#include <thread>
 
 #include "kernels/kernels.h"
 
@@ -38,11 +40,12 @@ public:
 
     // The last COMPLETE image (nullptr until the first dispatch has finished). While a resized
     // texture is being rendered for the first time the previous one stays here.
-    ID3D11ShaderResourceView* Srv() const { return valid_ ? srv_ : oldSrv_; }
+    ID3D11ShaderResourceView* Srv() const { return valid_ ? srv_[front_] : oldSrv_; }
     int Width() const { return w_; }
     int Height() const { return h_; }
 
 private:
+    void PrewarmVariants(ID3D11Device* dev, bool hasDoubles);
     bool Resize(int w, int h);
     bool EnsureCounts(int width, int height);
     bool BeginImpl(ID3D11ComputeShader* cs, const void* constants, size_t bytes, int width, int height, const uint32_t* lut, int maxIter);
@@ -59,19 +62,25 @@ private:
     ID3D11Buffer* countsBuf_ = nullptr;
     ID3D11UnorderedAccessView* countsUav_ = nullptr;
     ID3D11Buffer* countsStaging_ = nullptr;
-    struct Variant { ID3D11ComputeShader* cs = nullptr; bool failed = false; };
-    std::map<int, Variant> variants_;   // compiled on first use
+    struct Variant { ID3D11ComputeShader* cs = nullptr; bool failed = false; std::string error; };
+    mutable std::mutex variantsMu_;
+    std::map<int, Variant> variants_;   // prewarmed in background or compiled on first use
+    std::mutex prewarmMu_;
+    std::thread prewarmThread_;
+    std::atomic<bool> stopPrewarm_{ false };
     std::string error_;
     size_t countsCap_ = 0, pixels_ = 0;
     bool countsMode_ = false;
     std::vector<uint32_t> host_;
     ID3D11Buffer* cb_ = nullptr;
-    ID3D11Texture2D* tex_ = nullptr;
-    ID3D11UnorderedAccessView* uav_ = nullptr;
-    ID3D11ShaderResourceView* srv_ = nullptr;
-    ID3D11Texture2D* oldTex_ = nullptr;            // previous image, kept until srv_'s first frame completes
+    ID3D11Texture2D* tex_[2] = {};
+    ID3D11UnorderedAccessView* uav_[2] = {};
+    ID3D11ShaderResourceView* srv_[2] = {};
+    int front_ = 0;                                // last completed frame (returned by Srv() when valid_)
+    int back_ = 1;                                 // next dispatch writes here (front_ ^ 1); swapped in Poll()
+    ID3D11Texture2D* oldTex_ = nullptr;            // previous image, kept until srv_[front_] holds a complete frame
     ID3D11ShaderResourceView* oldSrv_ = nullptr;
-    bool valid_ = false;                           // srv_ holds a complete image
+    bool valid_ = false;                           // srv_[front_] holds a complete image
     ID3D11Buffer* sums_ = nullptr;
     ID3D11UnorderedAccessView* sumsUav_ = nullptr;
     ID3D11Buffer* sumsStaging_ = nullptr;

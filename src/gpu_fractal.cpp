@@ -22,18 +22,20 @@ void Finish(uint3 id, uint3 gid, uint gi, uint i, bool inside) {
 RWTexture2D<unorm float4> outTex : register(u0);
 RWStructuredBuffer<uint> groupSums : register(u1);
 StructuredBuffer<uint> lut : register(t0);
-groupshared uint gsum;
+groupshared uint ssum[256];
 
 void Finish(uint3 id, uint3 gid, uint gi, uint i, bool inside) {
-    if (gi == 0) gsum = 0;
-    GroupMemoryBarrierWithGroupSync();
+    ssum[gi] = inside ? i : 0;
     if (inside) {
-        InterlockedAdd(gsum, i);
         uint c = lut[min(i, maxIter)];
         outTex[id.xy] = float4((c & 255) / 255.0, ((c >> 8) & 255) / 255.0, ((c >> 16) & 255) / 255.0, 1);
     }
     GroupMemoryBarrierWithGroupSync();
-    if (gi == 0) groupSums[gid.y * groupsX + gid.x] = gsum;
+    for (uint s = 128; s > 0; s >>= 1) {
+        if (gi < s) ssum[gi] += ssum[gi + s];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (gi == 0) groupSums[gid.y * groupsX + gid.x] = ssum[0];
 }
 #endif
 
@@ -103,10 +105,35 @@ static ID3D11ComputeShader* Compile(ID3D11Device* dev, const char* entry, bool c
     return cs;
 }
 
+static ID3D11ComputeShader* CompileVariant(ID3D11Device* dev, const FractalVariant& v, bool fp64, std::string& errOut)
+{
+    const std::string src = FractalHlsl(v.formula, v.smooth != 0, fp64);
+    ID3DBlob* blob = nullptr; ID3DBlob* err = nullptr;
+    const HRESULT hr = ShaderCache::CompileHlsl(src.c_str(), src.size(), "fractal.hlsl", "CSMain", "cs_5_0",
+        fp64 ? (D3DCOMPILE_IEEE_STRICTNESS | D3DCOMPILE_SKIP_OPTIMIZATION) : D3DCOMPILE_OPTIMIZATION_LEVEL3, &blob, &err);
+    if (err) {
+        const char* msg = (const char*)err->GetBufferPointer();
+        OutputDebugStringA(msg);
+        if (FAILED(hr)) errOut = msg;
+        err->Release();
+    }
+    if (FAILED(hr)) {
+        if (errOut.empty()) errOut = "D3D11 variant shader compile failed";
+        return nullptr;
+    }
+    ID3D11ComputeShader* cs = nullptr;
+    dev->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &cs);
+    blob->Release();
+    if (!cs) errOut = "D3D11 CreateComputeShader (variant) failed";
+    return cs;
+}
+
 bool GpuFractal::Init(ID3D11Device* dev, ID3D11DeviceContext* ctx)
 {
     dev_ = dev; ctx_ = ctx;
     if (!dev_ || !ctx_) return false;
+    done_.store(false, std::memory_order_relaxed);
+    stopPrewarm_.store(false, std::memory_order_relaxed);
     D3D11_FEATURE_DATA_DOUBLES d = {};
     if (SUCCEEDED(dev->CheckFeatureSupport(D3D11_FEATURE_DOUBLES, &d, sizeof(d))))
         doubles_ = d.DoublePrecisionFloatShaderOps != FALSE;
@@ -131,20 +158,76 @@ bool GpuFractal::Init(ID3D11Device* dev, ID3D11DeviceContext* ctx)
         if (doubles_) csD_ = Compile(dev, "CSMainD", false);
         doubles_ = doubles_ && csD_;
         done_.store(true, std::memory_order_release);
+        if (csF_ && !stopPrewarm_.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lk(prewarmMu_);
+            if (!stopPrewarm_.load(std::memory_order_acquire) && !prewarmThread_.joinable()) {
+                const bool hasDoubles = doubles_;
+                prewarmThread_ = std::thread([this, dev, hasDoubles] { PrewarmVariants(dev, hasDoubles); });
+            }
+        }
         return csF_ != nullptr;
     });
     return true;
 }
 
+void GpuFractal::PrewarmVariants(ID3D11Device* dev, bool hasDoubles)
+{
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    for (bool fp64 : { false, true }) {
+        if (fp64 && !hasDoubles) continue;
+        for (int f = 0; f < kFormulaCount; ++f) {
+            for (int s = 0; s < 2; ++s) {
+                if (stopPrewarm_.load(std::memory_order_acquire)) return;
+                const FractalVariant v{ f, s, 0.0, 0.0 };
+                if (IsPlain(v)) continue;
+                const int key = FractalVariantKey(v, fp64);
+                {
+                    std::lock_guard<std::mutex> lk(variantsMu_);
+                    const auto it = variants_.find(key);
+                    if (it != variants_.end() && (it->second.cs || it->second.failed)) continue;
+                }
+                std::string errMsg;
+                ID3D11ComputeShader* cs = CompileVariant(dev, v, fp64, errMsg);
+                if (stopPrewarm_.load(std::memory_order_acquire)) {
+                    if (cs) cs->Release();
+                    return;
+                }
+                std::lock_guard<std::mutex> lk(variantsMu_);
+                Variant& vk = variants_[key];
+                if (vk.cs || vk.failed) {
+                    if (cs) cs->Release();
+                } else if (!cs) {
+                    vk.failed = true;
+                    vk.error = std::move(errMsg);
+                } else {
+                    vk.cs = cs;
+                }
+            }
+        }
+    }
+}
+
 void GpuFractal::Shutdown()
 {
+    stopPrewarm_.store(true, std::memory_order_release);
+    std::thread th;
+    {
+        std::lock_guard<std::mutex> lk(prewarmMu_);
+        th = std::move(prewarmThread_);
+    }
+    if (th.joinable()) th.join();
+
     SafeRelease(csF_); SafeRelease(csD_); SafeRelease(cb_);
     SafeRelease(countsF_); SafeRelease(countsD_); SafeRelease(lutBuf_); SafeRelease(lutSrv_);
     SafeRelease(countsUav_); SafeRelease(countsBuf_); SafeRelease(countsStaging_); countsCap_ = 0;
-    for (auto& [key, vk] : variants_) SafeRelease(vk.cs);
-    variants_.clear();
-    SafeRelease(srv_); SafeRelease(uav_); SafeRelease(tex_);
+    {
+        std::lock_guard<std::mutex> lk(variantsMu_);
+        for (auto& [key, vk] : variants_) SafeRelease(vk.cs);
+        variants_.clear();
+    }
+    for (int i = 0; i < 2; ++i) { SafeRelease(srv_[i]); SafeRelease(uav_[i]); SafeRelease(tex_[i]); }
     SafeRelease(oldSrv_); SafeRelease(oldTex_);
+    valid_ = false; front_ = 0; back_ = 1;
     SafeRelease(sumsUav_); SafeRelease(sums_); SafeRelease(sumsStaging_);
     SafeRelease(disjoint_); SafeRelease(tsBegin_); SafeRelease(tsEnd_);
 }
@@ -152,18 +235,23 @@ void GpuFractal::Shutdown()
 bool GpuFractal::Resize(int w, int h)
 {
     if (w <= 0 || h <= 0) return false;
-    if (w == w_ && h == h_ && tex_) return true;
-    // Keep the previous complete image on screen until the new texture has had its first full
+    if (w == w_ && h == h_ && tex_[0] && tex_[1]) return true;
+    // Keep the previous complete image on screen until the new double-buffered pair has had its first full
     // dispatch; a brand-new texture holds undefined memory until then.
-    SafeRelease(uav_);
-    if (valid_) { SafeRelease(oldSrv_); SafeRelease(oldTex_); oldSrv_ = srv_; oldTex_ = tex_; srv_ = nullptr; tex_ = nullptr; }
-    else { SafeRelease(srv_); SafeRelease(tex_); }
+    SafeRelease(uav_[0]); SafeRelease(uav_[1]);
+    if (valid_) {
+        SafeRelease(oldSrv_); SafeRelease(oldTex_);
+        oldSrv_ = srv_[front_]; oldTex_ = tex_[front_];
+        srv_[front_] = nullptr; tex_[front_] = nullptr;
+    }
+    for (int i = 0; i < 2; ++i) { SafeRelease(srv_[i]); SafeRelease(tex_[i]); }
     valid_ = false;
+    front_ = 0; back_ = 1;
     SafeRelease(sumsUav_); SafeRelease(sums_); SafeRelease(sumsStaging_);
     w_ = 0; h_ = 0; groups_ = 0;
 
     auto failResize = [&] {
-        SafeRelease(uav_); SafeRelease(srv_); SafeRelease(tex_);
+        for (int i = 0; i < 2; ++i) { SafeRelease(uav_[i]); SafeRelease(srv_[i]); SafeRelease(tex_[i]); }
         SafeRelease(sumsUav_); SafeRelease(sums_); SafeRelease(sumsStaging_);
         w_ = 0; h_ = 0; groups_ = 0;
         return false;
@@ -178,12 +266,14 @@ bool GpuFractal::Resize(int w, int h)
     std::vector<uint32_t> poison;
     D3D11_SUBRESOURCE_DATA sd = {};
     if (g_poisonNewTextures) { poison.assign((size_t)w * h, 0xFFC8C800u); sd.pSysMem = poison.data(); sd.SysMemPitch = w * 4; }
-    if (FAILED(dev_->CreateTexture2D(&td, g_poisonNewTextures ? &sd : nullptr, &tex_)) || !tex_) return failResize();
-    if (FAILED(dev_->CreateUnorderedAccessView(tex_, nullptr, &uav_)) || !uav_) return failResize();
-    if (FAILED(dev_->CreateShaderResourceView(tex_, nullptr, &srv_)) || !srv_) return failResize();
-    if (!g_poisonNewTextures) {
-        const float black[4] = { 0, 0, 0, 1 };
-        ctx_->ClearUnorderedAccessViewFloat(uav_, black);   // defined contents from the start
+    for (int i = 0; i < 2; ++i) {
+        if (FAILED(dev_->CreateTexture2D(&td, g_poisonNewTextures ? &sd : nullptr, &tex_[i])) || !tex_[i]) return failResize();
+        if (FAILED(dev_->CreateUnorderedAccessView(tex_[i], nullptr, &uav_[i])) || !uav_[i]) return failResize();
+        if (FAILED(dev_->CreateShaderResourceView(tex_[i], nullptr, &srv_[i])) || !srv_[i]) return failResize();
+        if (!g_poisonNewTextures) {
+            const float black[4] = { 0, 0, 0, 1 };
+            ctx_->ClearUnorderedAccessViewFloat(uav_[i], black);   // defined contents from the start
+        }
     }
 
     const int gx = (w + 15) / 16, gy = (h + 15) / 16;
@@ -256,6 +346,7 @@ bool GpuFractal::SupportsVariant(const FractalVariant& v, bool fp64) const
 {
     if (!Ok() || (fp64 && !csD_)) return false;
     if (IsPlain(v)) return true;
+    std::lock_guard<std::mutex> lk(variantsMu_);
     const auto it = variants_.find(FractalVariantKey(v, fp64));
     return it == variants_.end() || !it->second.failed;
 }
@@ -263,34 +354,43 @@ bool GpuFractal::SupportsVariant(const FractalVariant& v, bool fp64) const
 bool GpuFractal::BeginVariant(const FractalVariant& v, double cx, double cy, double scale, int width, int height, int maxIter, bool fp64)
 {
     if (busy_ || !Ok() || (fp64 && !csD_)) return false;
-    Variant& vk = variants_[FractalVariantKey(v, fp64)];
-    if (vk.failed) return false;
-    if (!vk.cs) {
-        const std::string src = FractalHlsl(v.formula, v.smooth != 0, fp64);
-        ID3DBlob* blob = nullptr; ID3DBlob* err = nullptr;
-        const HRESULT hr = ShaderCache::CompileHlsl(src.c_str(), src.size(), "fractal.hlsl", "CSMain", "cs_5_0",
-            fp64 ? (D3DCOMPILE_IEEE_STRICTNESS | D3DCOMPILE_SKIP_OPTIMIZATION) : D3DCOMPILE_OPTIMIZATION_LEVEL3, &blob, &err);
-        if (err) {
-            const char* msg = (const char*)err->GetBufferPointer();
-            OutputDebugStringA(msg);
-            if (FAILED(hr)) error_ = msg;
-            err->Release();
+    const int key = FractalVariantKey(v, fp64);
+    ID3D11ComputeShader* cs = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(variantsMu_);
+        const auto it = variants_.find(key);
+        if (it != variants_.end()) {
+            if (it->second.failed) {
+                if (!it->second.error.empty()) error_ = it->second.error;
+                return false;
+            }
+            cs = it->second.cs;
         }
-        if (FAILED(hr)) {
-            if (error_.empty()) error_ = "D3D11 variant shader compile failed";
-            vk.failed = true;
+    }
+    if (!cs) {
+        std::string errMsg;
+        ID3D11ComputeShader* compiled = CompileVariant(dev_, v, fp64, errMsg);
+        std::lock_guard<std::mutex> lk(variantsMu_);
+        Variant& vk = variants_[key];
+        if (vk.cs) {
+            if (compiled) compiled->Release();
+            cs = vk.cs;
+        } else if (vk.failed) {
+            if (compiled) compiled->Release();
+            if (!vk.error.empty()) error_ = vk.error;
             return false;
-        }
-        dev_->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &vk.cs);
-        blob->Release();
-        if (!vk.cs) {
-            error_ = "D3D11 CreateComputeShader (variant) failed";
+        } else if (!compiled) {
             vk.failed = true;
+            vk.error = errMsg;
+            error_ = std::move(errMsg);
             return false;
+        } else {
+            vk.cs = compiled;
+            cs = compiled;
         }
     }
     const FractalShaderParams p = MakeFractalShaderParams(v, cx, cy, scale, width, height, maxIter);
-    return BeginImpl(vk.cs, &p, sizeof(p), width, height, nullptr, maxIter);
+    return BeginImpl(cs, &p, sizeof(p), width, height, nullptr, maxIter);
 }
 
 bool GpuFractal::BeginImpl(ID3D11ComputeShader* cs, const void* constants, size_t bytes, int width, int height, const uint32_t* lut, int maxIter)
@@ -316,7 +416,7 @@ bool GpuFractal::BeginImpl(ID3D11ComputeShader* cs, const void* constants, size_
     ctx_->CSSetConstantBuffers(0, 1, &cb_);
     // Variant shaders write their counts to u0; the Mandelbrot shader's counts build uses u2.
     const bool variant = cs != csF_ && cs != csD_ && cs != countsF_ && cs != countsD_;
-    ID3D11UnorderedAccessView* uavs[3] = { variant ? countsUav_ : (countsMode_ ? nullptr : uav_), countsMode_ ? nullptr : sumsUav_,
+    ID3D11UnorderedAccessView* uavs[3] = { variant ? countsUav_ : (countsMode_ ? nullptr : uav_[back_]), countsMode_ ? nullptr : sumsUav_,
                                            countsMode_ && !variant ? countsUav_ : nullptr };
     ctx_->CSSetUnorderedAccessViews(0, 3, uavs, nullptr);
     if (!countsMode_) ctx_->CSSetShaderResources(0, 1, &lutSrv_);
@@ -376,7 +476,9 @@ bool GpuFractal::Poll(double& gpuMs, uint64_t& iterations, const uint32_t*& coun
     ctx_->Unmap(staging, 0);
     busy_ = false;
     if (!countsMode_) {
-        valid_ = true;                   // the dispatch has finished: this texture is now a complete image
+        front_ = back_;
+        back_ = front_ ^ 1;
+        valid_ = true;                   // the dispatch has finished: srv_[front_] is now a complete image
         SafeRelease(oldSrv_); SafeRelease(oldTex_);
     }
     iterations = sum;
