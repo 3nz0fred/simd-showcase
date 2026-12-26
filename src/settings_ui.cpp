@@ -295,6 +295,7 @@ void App::UiSettingsBody(int tab)
             Glass::tooltipsEnabled = true; Glass::SetHighContrast(false); Glass::SetReducedMotion(false); gpuCard_.dieView = false;
             vsync_ = true; fpsCap_ = 0; priority_ = 0; hiResTimer_ = false;
             showCacheHud_ = false;
+            ShaderCache::SetDisabledMask(0);
             checkUpdates_ = true; updateChannel_ = 0;
             dirty = true;
         }
@@ -332,9 +333,11 @@ void App::UiSettingsBody(int tab)
         Glass::Section("SHADER CACHE");
         {
             bool cacheOn = ShaderCache::Enabled();
-            if (Glass::ToggleRow("Enable shader disk cache", &cacheOn, true,
+            if (Glass::ToggleRow("Enable shader disk cache", &cacheOn, !ShaderCache::ForcedOff(),
+                                 ShaderCache::ForcedOff() ? "Disabled for this session by --nocache." :
                                  "Master switch for reading and writing compiled shaders on disk. Turning off bypasses the cache without deleting stored files.")) {
                 ShaderCache::SetEnabled(cacheOn);
+                dirty = true;
             }
 
             struct CacheBackendBtn { const char* kind; const char* label; };
@@ -353,6 +356,7 @@ void App::UiSettingsBody(int tab)
                 std::snprintf(btnId, sizeof(btnId), "%s##sc_%s", kBackends[i].label, kBackends[i].kind);
                 if (Glass::Button(btnId, cacheOn && kindOn, kbw, Glass::kBlue) && cacheOn) {
                     ShaderCache::SetKindEnabled(kBackends[i].kind, !kindOn);
+                    dirty = true;
                 }
                 char tipBuf[96];
                 std::snprintf(tipBuf, sizeof(tipBuf), "%s disk cache: %s. Click to %s.",
@@ -415,8 +419,8 @@ void App::UiSettingsBody(int tab)
 
             if (cacheScanT_ <= 0) { ScanShaderCache(); cacheScanT_ = 2.0f; }
             cacheScanT_ -= ImGui::GetIO().DeltaTime;
-            Glass::Secondary("%d compiled shaders, %s, in %%LOCALAPPDATA%%\\SimdShowcase\\shadercache.",
-                             cacheFiles_, Bytes(cacheBytes_).c_str());
+            Glass::Secondary("%d compiled shaders, %s, in %s.", cacheFiles_, Bytes(cacheBytes_).c_str(),
+                             AppPaths::Portable() ? "SimdShowcaseData\\shadercache" : "%LOCALAPPDATA%\\SimdShowcase\\shadercache");
             const float bw3 = std::floor((availW - sp * 2.0f) / 3.0f);
             const std::wstring cacheDir = ShaderCache::Directory();
             if (Glass::Button("Open folder", false, bw3) && !cacheDir.empty()) OpenPath(cacheDir);

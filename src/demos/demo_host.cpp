@@ -161,10 +161,7 @@ Demo* Host::Cur()
     if (!s.demo) s.demo = Registry()[cur_].make();
     if (!s.inited) {
         Context c = ctx_;
-        if (s.demo->WantsGpu12()) {
-            if (!gpu12Tried_) { gpu12Tried_ = true; gpu12_ = Gpu12::Create(ctx_.dev, ctx_.ctx); }
-            c.gpu12 = gpu12_.get();
-        }
+        if (s.demo->WantsGpu12()) c.gpu12 = D3D12();
         s.demo->Init(c);
         s.inited = true;
         Load(s, id);

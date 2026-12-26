@@ -65,7 +65,7 @@ enum : uint32_t {
     opTypePointer = 32, opTypeFunction = 33, opConstant = 43, opFunction = 54, opFunctionEnd = 56,
     opVariable = 59, opLoad = 61, opStore = 62, opAccessChain = 65, opDecorate = 71, opMemberDecorate = 72,
     opCompositeExtract = 81, opConvertUToF = 112, opIAdd = 128, opFAdd = 129, opFSub = 131, opIMul = 132,
-    opFMul = 133, opLogicalAnd = 167, opULessThan = 176, opFOrdGreaterThan = 186, opLoopMerge = 246,
+    opFMul = 133, opLogicalAnd = 167, opULessThan = 176, opFOrdGreaterThan = 186, opFUnordGreaterThan = 187, opLoopMerge = 246,
     opSelectionMerge = 247, opLabel = 248, opBranch = 249, opBranchConditional = 250, opReturn = 253,
     opExtInstImport = 11, opExtInst = 12, opConvertFToU = 109, opFConvert = 115, opSelect = 169,
     opShiftLeftLogical = 196, opBitwiseOr = 197
@@ -79,10 +79,14 @@ enum : uint32_t { scInput = 1, scUniform = 2, scFunction = 7, scPushConstant = 9
 // following the kernel contract in gpu_backend.h / the PTX in gpu_cuda.cpp.
 // A variant (another formula, Julia, smooth) adds the Julia constant to the push constants; with no
 // variant the module produced is exactly the plain Mandelbrot one.
-std::vector<uint32_t> BuildMandelSpirv(bool fp64, uint32_t& pushSize, const FractalVariant* var = nullptr)
+// FP16 uses 32-bit float push constants converted to FP16 in the shader so only OpCapability Float16
+// (VK_KHR_shader_float16_int8) is required, without needing VK_KHR_16bit_storage.
+std::vector<uint32_t> BuildMandelSpirv(GpuPrecision prec, uint32_t& pushSize, const FractalVariant* var = nullptr)
 {
+    const bool fp64 = prec == GpuPrecision::FP64;
+    const bool fp16 = prec == GpuPrecision::FP16;
     const int formula = var ? var->formula : kMandelbrot;
-    const bool smooth = var && var->smooth;
+    const bool smooth = var && var->smooth && !fp16;
     const bool julia = formula == kJulia;
     Spv s;
     auto T = [&](uint32_t op, std::initializer_list<uint32_t> w) { Spv::Op(s.types, op, w); };
@@ -90,6 +94,8 @@ std::vector<uint32_t> BuildMandelSpirv(bool fp64, uint32_t& pushSize, const Frac
 
     Spv::Op(s.caps, opCapability, { 1 });                 // Shader
     if (fp64) Spv::Op(s.caps, opCapability, { 10 });      // Float64
+    if (fp16) Spv::Op(s.caps, opCapability, { 9 });       // Float16
+
     const Id glsl = var ? s.NewId() : 0;
     if (var) Spv::OpStr(s.mem, opExtInstImport, { glsl }, "GLSL.std.450", {});
     Spv::Op(s.mem, opMemoryModel, { 0, 1 });              // Logical, GLSL450
@@ -103,16 +109,19 @@ std::vector<uint32_t> BuildMandelSpirv(bool fp64, uint32_t& pushSize, const Frac
     T(opTypeFunction, { tFn, tVoid });
     T(opTypeBool, { tBool });
     T(opTypeInt, { tUint, 32, 0 });
-    T(opTypeFloat, { tF, fp64 ? 64u : 32u });
+    T(opTypeFloat, { tF, fp64 ? 64u : (fp16 ? 16u : 32u) });
+    const Id tF32 = (!fp64 && !fp16) ? tF : s.NewId();
+    if (tF32 != tF) T(opTypeFloat, { tF32, 32u });
+    const Id tPushF = fp64 ? tF : tF32;
     T(opTypeVector, { tUvec3, tUint, 3 });
     T(opTypeRuntimeArray, { tRA, tUint });
     T(opTypeStruct, { tBuf, tRA });
-    if (var) T(opTypeStruct, { tPush, tF, tF, tF, tUint, tUint, tUint, tF, tF });
-    else T(opTypeStruct, { tPush, tF, tF, tF, tUint, tUint, tUint });
+    if (var) T(opTypeStruct, { tPush, tPushF, tPushF, tPushF, tUint, tUint, tUint, tPushF, tPushF });
+    else T(opTypeStruct, { tPush, tPushF, tPushF, tPushF, tUint, tUint, tUint });
     T(opTypePointer, { pBuf, scUniform, tBuf });
     T(opTypePointer, { pBufElem, scUniform, tUint });
     T(opTypePointer, { pPush, scPushConstant, tPush });
-    T(opTypePointer, { pPushF, scPushConstant, tF });
+    T(opTypePointer, { pPushF, scPushConstant, tPushF });
     T(opTypePointer, { pPushU, scPushConstant, tUint });
     T(opTypePointer, { pIn, scInput, tUvec3 });
     T(opTypePointer, { pFnF, scFunction, tF });
@@ -121,23 +130,34 @@ std::vector<uint32_t> BuildMandelSpirv(bool fp64, uint32_t& pushSize, const Frac
     // ---- constants
     Id u[8] = {};
     for (uint32_t i = 0; i < (var ? 8u : 6u); ++i) { u[i] = s.NewId(); T(opConstant, { tUint, u[i], i }); }
-    const Id cF0 = s.NewId(), cFhalf = s.NewId(), cF4 = s.NewId();
-    auto fconst = [&](Id id, double d, float f) {
+    const Id cF0 = s.NewId(), cF4 = s.NewId();
+    auto fconst = [&](Id id, double d, float f, uint16_t h) {
         if (fp64) {
             uint64_t b; memcpy(&b, &d, 8);
             T(opConstant, { tF, id, (uint32_t)(b & 0xFFFFFFFFu), (uint32_t)(b >> 32) });
+        } else if (fp16) {
+            T(opConstant, { tF, id, (uint32_t)h });
         } else {
             uint32_t b; memcpy(&b, &f, 4);
             T(opConstant, { tF, id, b });
         }
     };
-    fconst(cF0, 0.0, 0.0f); fconst(cFhalf, 0.5, 0.5f);
-    if (smooth) fconst(cF4, 65536.0, 65536.0f); else fconst(cF4, 4.0, 4.0f);   // the bailout
+    fconst(cF0, 0.0, 0.0f, 0x0000u);
+    if (smooth) fconst(cF4, 65536.0, 65536.0f, 0x7BFFu); else fconst(cF4, 4.0, 4.0f, 0x4400u);   // the bailout
+    Id cPushHalf = 0;
+    if (fp64) {
+        cPushHalf = s.NewId();
+        double d = 0.5; uint64_t b; memcpy(&b, &d, 8);
+        T(opConstant, { tPushF, cPushHalf, (uint32_t)(b & 0xFFFFFFFFu), (uint32_t)(b >> 32) });
+    } else {
+        cPushHalf = s.NewId();
+        float f = 0.5f; uint32_t b; memcpy(&b, &f, 4);
+        T(opConstant, { tPushF, cPushHalf, b });
+    }
 
     // Smooth fraction constants are float32 even in the FP64 module (GLSL.std.450 Log2 has no double).
-    Id tF32 = tF, cSixteenth = 0, cOne = 0, cZero32 = 0, cInv = 0, cScale = 0, cRound = 0, cShift = 0;
+    Id cSixteenth = 0, cOne = 0, cZero32 = 0, cInv = 0, cScale = 0, cRound = 0, cShift = 0;
     if (smooth) {
-        if (fp64) { tF32 = s.NewId(); T(opTypeFloat, { tF32, 32u }); }
         auto f32 = [&](float f) { uint32_t b; memcpy(&b, &f, 4); const Id id = s.NewId(); T(opConstant, { tF32, id, b }); return id; };
         cSixteenth = f32(0.0625f); cOne = f32(1.0f); cZero32 = f32(0.0f);
         cInv = f32(formula == kMultibrot3 ? 0.63092975f : (formula == kMultibrot4 ? 0.5f : 1.0f));
@@ -198,7 +218,7 @@ std::vector<uint32_t> BuildMandelSpirv(bool fp64, uint32_t& pushSize, const Frac
         const Id v = id(); C(opLoad, { valTy, v, p });
         return v;
     };
-    const Id cx = loadPush(pPushF, tF, 0), cy = loadPush(pPushF, tF, 1), scale = loadPush(pPushF, tF, 2);
+    const Id cx = loadPush(pPushF, tPushF, 0), cy = loadPush(pPushF, tPushF, 1), scale = loadPush(pPushF, tPushF, 2);
     const Id w = loadPush(pPushU, tUint, 3), h = loadPush(pPushU, tUint, 4), maxIter = loadPush(pPushU, tUint, 5);
     const Id inX = id(); C(opULessThan, { tBool, inX, x, w });
     const Id inY = id(); C(opULessThan, { tBool, inY, y, h });
@@ -208,20 +228,22 @@ std::vector<uint32_t> BuildMandelSpirv(bool fp64, uint32_t& pushSize, const Frac
 
     // body: compute cr / ci, init state
     C(opLabel, { lBody });
-    const Id fx = id(); C(opConvertUToF, { tF, fx, x });
-    const Id fy = id(); C(opConvertUToF, { tF, fy, y });
-    const Id fw = id(); C(opConvertUToF, { tF, fw, w });
-    const Id fh = id(); C(opConvertUToF, { tF, fh, h });
-    const Id hw = id(); C(opFMul, { tF, hw, fw, cFhalf });
-    const Id hh = id(); C(opFMul, { tF, hh, fh, cFhalf });
-    const Id dx = id(); C(opFSub, { tF, dx, fx, hw });
-    const Id dy = id(); C(opFSub, { tF, dy, hh, fy });
-    const Id sx = id(); C(opFMul, { tF, sx, dx, scale });
-    const Id sy = id(); C(opFMul, { tF, sy, dy, scale });
-    const Id cr = id(); C(opFAdd, { tF, cr, sx, cx });
-    const Id ci = id(); C(opFAdd, { tF, ci, sy, cy });
+    const Id fx = id(); C(opConvertUToF, { tPushF, fx, x });
+    const Id fy = id(); C(opConvertUToF, { tPushF, fy, y });
+    const Id fw = id(); C(opConvertUToF, { tPushF, fw, w });
+    const Id fh = id(); C(opConvertUToF, { tPushF, fh, h });
+    const Id hw = id(); C(opFMul, { tPushF, hw, fw, cPushHalf });
+    const Id hh = id(); C(opFMul, { tPushF, hh, fh, cPushHalf });
+    const Id dx = id(); C(opFSub, { tPushF, dx, fx, hw });
+    const Id dy = id(); C(opFSub, { tPushF, dy, hh, fy });
+    const Id sx = id(); C(opFMul, { tPushF, sx, dx, scale });
+    const Id sy = id(); C(opFMul, { tPushF, sy, dy, scale });
+    const Id crP = id(); C(opFAdd, { tPushF, crP, sx, cx });
+    const Id ciP = id(); C(opFAdd, { tPushF, ciP, sy, cy });
+    auto toF = [&](Id v) { if (!fp16) return v; const Id r = id(); C(opFConvert, { tF, r, v }); return r; };
+    const Id cr = toF(crP), ci = toF(ciP);
     // Julia: z starts at the pixel and c is the constant.
-    const Id kr = julia ? loadPush(pPushF, tF, 6) : cr, ki = julia ? loadPush(pPushF, tF, 7) : ci;
+    const Id kr = julia ? toF(loadPush(pPushF, tPushF, 6)) : cr, ki = julia ? toF(loadPush(pPushF, tPushF, 7)) : ci;
     C(opStore, { vZr, julia ? cr : cF0 });
     C(opStore, { vZi, julia ? ci : cF0 });
     C(opStore, { vI, u[0] });
@@ -249,7 +271,7 @@ std::vector<uint32_t> BuildMandelSpirv(bool fp64, uint32_t& pushSize, const Frac
     const Id zr2 = id(); C(opFMul, { tF, zr2, zr, zr });
     const Id zi2 = id(); C(opFMul, { tF, zi2, zi, zi });
     const Id mag = id(); C(opFAdd, { tF, mag, zr2, zi2 });
-    const Id esc = id(); C(opFOrdGreaterThan, { tBool, esc, mag, cF4 });
+    const Id esc = id(); C(fp16 ? opFUnordGreaterThan : opFOrdGreaterThan, { tBool, esc, mag, cF4 });
     const Id lEsc = s.NewId();
     C(opSelectionMerge, { lTest, 0 });
     C(opBranchConditional, { esc, lEsc, lTest });
@@ -370,6 +392,7 @@ constexpr uint32_t VK_PIPELINE_BIND_POINT_COMPUTE = 1;
 constexpr uint64_t VK_WHOLE_SIZE = ~0ull;
 constexpr uint32_t kVkApiVersion10 = (1u << 22) | (0u << 12);
 constexpr uint32_t kVkApiVersion11 = (1u << 22) | (1u << 12);
+constexpr uint32_t kVkApiVersion12 = (1u << 22) | (2u << 12);
 
 enum VkStructureType : int32_t {
     VK_STRUCTURE_TYPE_APPLICATION_INFO = 0, VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO = 1,
@@ -384,8 +407,10 @@ enum VkStructureType : int32_t {
     VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET = 35, VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO = 39,
     VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO = 40, VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO = 42,
     VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER = 44,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 = 1000059000,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 = 1000059001,
-    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES = 1000071004
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES = 1000071004,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES = 1000082000
 };
 
 struct VkApplicationInfo {
@@ -409,6 +434,11 @@ struct VkPhysicalDeviceMemoryProperties {
 struct VkMemoryRequirements { VkDeviceSize size; VkDeviceSize alignment; uint32_t memoryTypeBits; };
 struct VkPhysicalDeviceFeatures { VkBool32 f[55]; };   // shaderFloat64 is member #39
 constexpr int kFeatureShaderFloat64 = 39;
+struct VkExtensionProperties { char extensionName[256]; uint32_t specVersion; };
+struct VkPhysicalDeviceFeatures2 { VkStructureType sType; void* pNext; VkPhysicalDeviceFeatures features; };
+struct VkPhysicalDeviceShaderFloat16Int8Features {
+    VkStructureType sType; void* pNext; VkBool32 shaderFloat16; VkBool32 shaderInt8;
+};
 struct VkDeviceQueueCreateInfo {
     VkStructureType sType; const void* pNext; VkFlags flags; uint32_t queueFamilyIndex; uint32_t queueCount;
     const float* pQueuePriorities;
@@ -514,6 +544,7 @@ struct VkPhysicalDeviceProperties2 {
     X(vkGetPhysicalDeviceFeatures, void (VKAPI*)(VkPhysicalDevice, VkPhysicalDeviceFeatures*)) \
     X(vkGetPhysicalDeviceQueueFamilyProperties, void (VKAPI*)(VkPhysicalDevice, uint32_t*, VkQueueFamilyProperties*)) \
     X(vkGetPhysicalDeviceMemoryProperties, void (VKAPI*)(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties*)) \
+    X(vkEnumerateDeviceExtensionProperties, VkResult (VKAPI*)(VkPhysicalDevice, const char*, uint32_t*, VkExtensionProperties*)) \
     X(vkCreateDevice, VkResult (VKAPI*)(VkPhysicalDevice, const VkDeviceCreateInfo*, const void*, VkDevice*)) \
     X(vkGetDeviceProcAddr, PFN_vkVoidFunction (VKAPI*)(VkDevice, const char*))
 
@@ -575,34 +606,53 @@ public:
 
     bool Ok() const override { return ok_; }
     bool SupportsFp64() const override { return ok_ && pipeD_ != 0; }
+    bool SupportsPrecision(GpuPrecision p) const override
+    {
+        if (!ok_) return false;
+        if (p == GpuPrecision::FP32) return true;
+        if (p == GpuPrecision::FP64) return pipeD_ != 0;
+        if (p == GpuPrecision::FP16) return pipeH_ != 0;
+        return false;
+    }
     const std::string& DeviceName() const override { return name_; }
     const std::string& Error() const override { return error_; }
     bool Busy() const override { return busy_; }
 
     bool Begin(double cx, double cy, double scale, int w, int h, int maxIter, bool fp64) override
     {
-        return Submit({}, cx, cy, scale, w, h, maxIter, fp64);
+        return Submit({}, cx, cy, scale, w, h, maxIter, fp64 ? GpuPrecision::FP64 : GpuPrecision::FP32);
+    }
+
+    bool BeginPrecision(double cx, double cy, double scale, int w, int h, int maxIter, GpuPrecision p) override
+    {
+        if (!SupportsPrecision(p)) return false;
+        return Submit({}, cx, cy, scale, w, h, maxIter, p);
     }
 
     bool SupportsVariant(const FractalVariant& v, GpuPrecision p) const override
     {
         if (!SupportsPrecision(p) || !ok_) return false;
+        if (p == GpuPrecision::FP16 && v.smooth) return false;
         if (IsPlain(v)) return true;
-        const int key = v.formula * 4 + (v.smooth ? 2 : 0) + (p == GpuPrecision::FP64 ? 1 : 0);
+        const int key = v.formula * 16 + (v.smooth ? 8 : 0) + (int)p;
         const auto it = variants_.find(key);
         return it == variants_.end() || !it->second.failed;
     }
 
     bool BeginVariant(const FractalVariant& v, double cx, double cy, double scale, int w, int h, int maxIter, GpuPrecision p) override
     {
-        if (p != GpuPrecision::FP32 && p != GpuPrecision::FP64) return false;
-        return Submit(v, cx, cy, scale, w, h, maxIter, p == GpuPrecision::FP64);
+        if (!SupportsPrecision(p)) return false;
+        if (p == GpuPrecision::FP16 && v.smooth) return false;
+        return Submit(v, cx, cy, scale, w, h, maxIter, p);
     }
 
-    bool Submit(const FractalVariant& v, double cx, double cy, double scale, int w, int h, int maxIter, bool fp64)
+    bool Submit(const FractalVariant& v, double cx, double cy, double scale, int w, int h, int maxIter, GpuPrecision prec)
     {
+        const bool fp64 = prec == GpuPrecision::FP64;
+        const bool fp16 = prec == GpuPrecision::FP16;
         if (!ok_ || busy_) return false;
         if (fp64 && !pipeD_) { error_ = "Vulkan FP64 unavailable"; return false; }
+        if (fp16 && !pipeH_) { error_ = "Vulkan FP16 unavailable"; return false; }
         if (w <= 0 || h <= 0) return false;
         const size_t bytes = (size_t)w * h * 4;
         if (bytes > capacity_ && !AllocBuffer(bytes)) return false;
@@ -613,15 +663,15 @@ public:
         struct PushD { double cx, cy, scale; uint32_t w, h, maxIter; uint32_t pad; double jx, jy; }
             pd = { cx, cy, scale, (uint32_t)w, (uint32_t)h, (uint32_t)maxIter, 0, v.jx, v.jy };
 
-        VkPipeline pipe = fp64 ? pipeD_ : pipeF_;
-        VkPipelineLayout layout = fp64 ? layoutD_ : layoutF_;
-        uint32_t pushSize = fp64 ? pushSizeD_ : pushSizeF_;
+        VkPipeline pipe = fp64 ? pipeD_ : (fp16 ? pipeH_ : pipeF_);
+        VkPipelineLayout layout = fp64 ? layoutD_ : (fp16 ? layoutH_ : layoutF_);
+        uint32_t pushSize = fp64 ? pushSizeD_ : (fp16 ? pushSizeH_ : pushSizeF_);
         if (!IsPlain(v)) {
-            Variant& vk = variants_[v.formula * 4 + (v.smooth ? 2 : 0) + (fp64 ? 1 : 0)];
+            Variant& vk = variants_[v.formula * 16 + (v.smooth ? 8 : 0) + (int)prec];
             if (vk.failed) return false;
             if (!vk.pipe) {
-                const std::vector<uint32_t> spv = BuildMandelSpirv(fp64, vk.pushSize, &v);
-                if (!MakePipeline(fp64, spv, vk.pushSize, vk.layout, vk.pipe)) { vk.failed = true; return false; }
+                const std::vector<uint32_t> spv = BuildMandelSpirv(prec, vk.pushSize, &v);
+                if (!MakePipeline(prec, spv, vk.pushSize, vk.layout, vk.pipe)) { vk.failed = true; return false; }
             }
             pipe = vk.pipe; layout = vk.layout; pushSize = vk.pushSize;
         }
@@ -732,7 +782,7 @@ private:
         if (enumInstVer) {
             uint32_t loaderVer = 0;
             if (enumInstVer(&loaderVer) == VK_SUCCESS && loaderVer >= kVkApiVersion11) {
-                reqApiVersion = kVkApiVersion11;
+                reqApiVersion = std::min(loaderVer, kVkApiVersion12);
             }
         }
         VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "SIMD Showcase", 1, "none", 0, reqApiVersion };
@@ -751,6 +801,8 @@ private:
 #undef X
         auto getProps2 = reinterpret_cast<void (VKAPI*)(VkPhysicalDevice, VkPhysicalDeviceProperties2*)>(
             getInst(instance_, "vkGetPhysicalDeviceProperties2"));
+        auto getFeatures2 = reinterpret_cast<void (VKAPI*)(VkPhysicalDevice, VkPhysicalDeviceFeatures2*)>(
+            getInst(instance_, "vkGetPhysicalDeviceFeatures2"));
 
         uint32_t n = 0;
         fn_.vkEnumeratePhysicalDevices(instance_, &n, nullptr);
@@ -761,7 +813,7 @@ private:
 
         // Prefer matching the D3D11 adapter LUID (or vendor/device ID), then discrete GPU with a compute queue.
         const GpuAdapterTarget target = GpuAdapter::Get();
-        VkPhysicalDevice best = nullptr; uint32_t bestQ = 0, bestTs = 0; int bestRank = -1;
+        VkPhysicalDevice best = nullptr; uint32_t bestQ = 0, bestTs = 0, bestApi = 0; int bestRank = -1;
         std::vector<char> props(kPropsSize);
         std::string bestName; float bestPeriod = 1.0f;
         for (VkPhysicalDevice d : devs) {
@@ -795,7 +847,7 @@ private:
             for (uint32_t i = 0; i < qn; ++i) {
                 if (!(qf[i].queueFlags & VK_QUEUE_COMPUTE_BIT)) continue;
                 if (!best || rank > bestRank) {
-                    best = d; bestQ = i; bestRank = rank; bestTs = qf[i].timestampValidBits;
+                    best = d; bestQ = i; bestRank = rank; bestTs = qf[i].timestampValidBits; bestApi = devApi;
                     // apiVersion, driverVersion, vendorID, deviceID (16 B) + pipelineCacheUUID (16 B)
                     cacheId_.resize(32);
                     memcpy(cacheId_.data(), props.data(), 16);
@@ -816,10 +868,46 @@ private:
         VkPhysicalDeviceFeatures enable = {};
         if (wantF64) enable.f[kFeatureShaderFloat64] = 1;
 
+        bool hasF16Ext = false, wantF16 = false;
+        const uint32_t api = std::min(app.apiVersion, bestApi);
+        if (api >= kVkApiVersion11 && getFeatures2) {
+            uint32_t extCount = 0;
+            if (fn_.vkEnumerateDeviceExtensionProperties(phys_, nullptr, &extCount, nullptr) == VK_SUCCESS && extCount > 0) {
+                std::vector<VkExtensionProperties> exts(extCount);
+                if (fn_.vkEnumerateDeviceExtensionProperties(phys_, nullptr, &extCount, exts.data()) == VK_SUCCESS) {
+                    for (const auto& e : exts)
+                        if (std::strcmp(e.extensionName, "VK_KHR_shader_float16_int8") == 0) { hasF16Ext = true; break; }
+                }
+            }
+            if (api >= kVkApiVersion12 || hasF16Ext) {
+                VkPhysicalDeviceShaderFloat16Int8Features f16have = {
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES, nullptr, 0, 0
+                };
+                VkPhysicalDeviceFeatures2 feats2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f16have, {} };
+                getFeatures2(phys_, &feats2);
+                wantF16 = f16have.shaderFloat16 != 0;
+            }
+        }
+
+        const char* devExts[1] = { "VK_KHR_shader_float16_int8" };
+        VkPhysicalDeviceShaderFloat16Int8Features f16enable = {
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES, nullptr, 1, 0
+        };
         const float prio = 1.0f;
         VkDeviceQueueCreateInfo qci = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, queueFamily_, 1, &prio };
-        VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, nullptr, 0, 1, &qci, 0, nullptr, 0, nullptr, &enable };
+        VkDeviceCreateInfo dci = {
+            VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, wantF16 ? &f16enable : nullptr, 0, 1, &qci,
+            0, nullptr, wantF16 && api < kVkApiVersion12 ? 1u : 0u, devExts, &enable
+        };
         r = fn_.vkCreateDevice(phys_, &dci, nullptr, &device_);
+        if (r != VK_SUCCESS && wantF16) {
+            // A failed optional feature must not take down FP32 and FP64.
+            wantF16 = false;
+            dci.pNext = nullptr;
+            dci.enabledExtensionCount = 0;
+            device_ = nullptr;
+            r = fn_.vkCreateDevice(phys_, &dci, nullptr, &device_);
+        }
         if (r != VK_SUCCESS) { device_ = nullptr; return Fail("vkCreateDevice failed (" + std::to_string(r) + ")"); }
 
 #define X(name, ...) \
@@ -841,10 +929,12 @@ private:
         if (fn_.vkAllocateDescriptorSets(device_, &dsai, &set_) != VK_SUCCESS) return Fail("vkAllocateDescriptorSets failed");
 
         // Build SPIR-V modules up front so their hashes are part of the pipeline cache key.
-        const std::vector<uint32_t> spvF = BuildMandelSpirv(false, pushSizeF_);
-        const std::vector<uint32_t> spvD = wantF64 ? BuildMandelSpirv(true, pushSizeD_) : std::vector<uint32_t>{};
+        const std::vector<uint32_t> spvF = BuildMandelSpirv(GpuPrecision::FP32, pushSizeF_);
+        const std::vector<uint32_t> spvD = wantF64 ? BuildMandelSpirv(GpuPrecision::FP64, pushSizeD_) : std::vector<uint32_t>{};
+        const std::vector<uint32_t> spvH = wantF16 ? BuildMandelSpirv(GpuPrecision::FP16, pushSizeH_) : std::vector<uint32_t>{};
         uint64_t spvHash = ShaderCache::Hash64(spvF.data(), spvF.size() * 4);
         if (!spvD.empty()) spvHash = ShaderCache::Hash64(spvD.data(), spvD.size() * 4, spvHash);
+        if (!spvH.empty()) spvHash = ShaderCache::Hash64(spvH.data(), spvH.size() * 4, spvHash);
         char spvHex[20];
         std::snprintf(spvHex, sizeof(spvHex), "%016llx", (unsigned long long)spvHash);
 
@@ -855,13 +945,20 @@ private:
         VkPipelineCacheCreateInfo pcci = { (VkStructureType)17, nullptr, 0, cacheHit ? cacheBlob.size() : 0, cacheHit ? cacheBlob.data() : nullptr };
         if (fn_.vkCreatePipelineCache(device_, &pcci, nullptr, &pcache_) != VK_SUCCESS) pcache_ = 0;
 
-        // FP32 pipeline is mandatory; FP64 is optional.
-        if (!MakePipeline(false, spvF, pushSizeF_, layoutF_, pipeF_)) return false;
+        // FP32 pipeline is mandatory; FP64 and FP16 are optional.
+        if (!MakePipeline(GpuPrecision::FP32, spvF, pushSizeF_, layoutF_, pipeF_)) return false;
         if (wantF64) {
             const std::string keep = error_;
-            if (!MakePipeline(true, spvD, pushSizeD_, layoutD_, pipeD_)) {
+            if (!MakePipeline(GpuPrecision::FP64, spvD, pushSizeD_, layoutD_, pipeD_)) {
                 // Not fatal: leave FP64 unsupported.
                 pipeD_ = 0;
+                error_ = keep;
+            }
+        }
+        if (wantF16) {
+            const std::string keep = error_;
+            if (!MakePipeline(GpuPrecision::FP16, spvH, pushSizeH_, layoutH_, pipeH_)) {
+                pipeH_ = 0;
                 error_ = keep;
             }
         }
@@ -888,9 +985,9 @@ private:
         return true;
     }
 
-    bool MakePipeline(bool fp64, const std::vector<uint32_t>& spv, uint32_t pushSize, VkPipelineLayout& layout, VkPipeline& pipe)
+    bool MakePipeline(GpuPrecision prec, const std::vector<uint32_t>& spv, uint32_t pushSize, VkPipelineLayout& layout, VkPipeline& pipe)
     {
-        const char* tag = fp64 ? "FP64" : "FP32";
+        const char* tag = (prec == GpuPrecision::FP64) ? "FP64" : ((prec == GpuPrecision::FP16) ? "FP16" : "FP32");
         VkShaderModuleCreateInfo smci = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, spv.size() * 4, spv.data() };
         VkShaderModule mod = 0;
         VkResult r = fn_.vkCreateShaderModule(device_, &smci, nullptr, &mod);
@@ -997,9 +1094,11 @@ private:
             }
             if (pipeF_ && fn_.vkDestroyPipeline) fn_.vkDestroyPipeline(device_, pipeF_, nullptr);
             if (pipeD_ && fn_.vkDestroyPipeline) fn_.vkDestroyPipeline(device_, pipeD_, nullptr);
+            if (pipeH_ && fn_.vkDestroyPipeline) fn_.vkDestroyPipeline(device_, pipeH_, nullptr);
             if (pcache_ && fn_.vkDestroyPipelineCache) fn_.vkDestroyPipelineCache(device_, pcache_, nullptr);
             if (layoutF_ && fn_.vkDestroyPipelineLayout) fn_.vkDestroyPipelineLayout(device_, layoutF_, nullptr);
             if (layoutD_ && fn_.vkDestroyPipelineLayout) fn_.vkDestroyPipelineLayout(device_, layoutD_, nullptr);
+            if (layoutH_ && fn_.vkDestroyPipelineLayout) fn_.vkDestroyPipelineLayout(device_, layoutH_, nullptr);
             if (dpool_ && fn_.vkDestroyDescriptorPool) fn_.vkDestroyDescriptorPool(device_, dpool_, nullptr);
             if (dsl_ && fn_.vkDestroyDescriptorSetLayout) fn_.vkDestroyDescriptorSetLayout(device_, dsl_, nullptr);
             if (fn_.vkDestroyDevice) fn_.vkDestroyDevice(device_, nullptr);
@@ -1025,9 +1124,9 @@ private:
     long long submitTicks_ = 0;
     VkPhysicalDeviceMemoryProperties memProps_ = {};
     VkDescriptorSetLayout dsl_ = 0; VkDescriptorPool dpool_ = 0; VkDescriptorSet set_ = 0;
-    VkPipelineLayout layoutF_ = 0, layoutD_ = 0; VkPipeline pipeF_ = 0, pipeD_ = 0;
+    VkPipelineLayout layoutF_ = 0, layoutD_ = 0, layoutH_ = 0; VkPipeline pipeF_ = 0, pipeD_ = 0, pipeH_ = 0;
     VkPipelineCache pcache_ = 0; std::string cacheKey_; std::vector<char> cacheId_;
-    uint32_t pushSizeF_ = 0, pushSizeD_ = 0;
+    uint32_t pushSizeF_ = 0, pushSizeD_ = 0, pushSizeH_ = 0;
     struct Variant { VkPipeline pipe = 0; VkPipelineLayout layout = 0; uint32_t pushSize = 0; bool failed = false; };
     std::map<int, Variant> variants_;   // built on first use
     VkCommandPool cpool_ = 0; VkCommandBuffer cb_ = nullptr; VkQueryPool qp_ = 0; VkFence fence_ = 0;

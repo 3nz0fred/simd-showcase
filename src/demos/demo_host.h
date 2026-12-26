@@ -25,6 +25,13 @@ public:
     void Select(int i);
     bool SelectById(const std::string& id);
     Demo* Cur();                         // creates + Init()s + loads settings on first use
+    Gpu12* D3D12() {                     // initializes the shared device on demand for Info > This machine
+        if (!gpu12Tried_ && ctx_.dev && ctx_.ctx) {
+            gpu12Tried_ = true;
+            gpu12_ = Gpu12::Create(ctx_.dev, ctx_.ctx);
+        }
+        return gpu12_.get();
+    }
 
     void QueueArg(const std::string& kv) { args_.push_back(kv); }   // --demoarg=..., applied after Init
     void ForceId(const std::string& id) { forcedId_ = id; }          // --demo=<id>: wins over the ini's saved choice

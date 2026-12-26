@@ -1,5 +1,6 @@
 // All of the app's panels, drawn with the Glass widget set.
 #include "app.h"
+#include "shader_cache.h"
 
 #include <windows.h>
 #include <algorithm>
@@ -111,6 +112,7 @@ struct CardSettingsAccess {
         else if (sscanf_s(line, "FpsCap=%d", &v) == 1) app->fpsCap_ = std::clamp(v, 0, 1000);
         else if (sscanf_s(line, "Priority=%d", &v) == 1) app->priority_ = std::clamp(v, 0, 2);
         else if (sscanf_s(line, "HiResTimer=%d", &v) == 1) app->hiResTimer_ = v != 0;
+        else if (sscanf_s(line, "ShowCacheHud=%d", &v) == 1) app->showCacheHud_ = v != 0;
         else if (sscanf_s(line, "CheckUpdates=%d", &v) == 1) app->checkUpdates_ = v != 0;
         else if (sscanf_s(line, "UpdateChannel=%d", &v) == 1) app->updateChannel_ = std::clamp(v, 0, 1);
         else if (sscanf_s(line, "Inspector=%d", &v) == 1) app->inspectorOpen_ = v != 0;
@@ -122,8 +124,9 @@ struct CardSettingsAccess {
     {
         const App* app = static_cast<const App*>(h->UserData);
         out->appendf("[%s][Cards]\nGpuDie=%d\n\n", h->TypeName, app->gpuCard_.dieView ? 1 : 0);
-        out->appendf("[%s][Settings]\nVSync=%d\nFpsCap=%d\nPriority=%d\nHiResTimer=%d\nCheckUpdates=%d\nUpdateChannel=%d\n\n", h->TypeName,
-                     app->vsync_ ? 1 : 0, app->fpsCap_, app->priority_, app->hiResTimer_ ? 1 : 0, app->checkUpdates_ ? 1 : 0, app->updateChannel_);
+        out->appendf("[%s][Settings]\nVSync=%d\nFpsCap=%d\nPriority=%d\nHiResTimer=%d\nCheckUpdates=%d\nUpdateChannel=%d\nShowCacheHud=%d\nShaderCacheDisabled=%u\n\n", h->TypeName,
+                     app->vsync_ ? 1 : 0, app->fpsCap_, app->priority_, app->hiResTimer_ ? 1 : 0, app->checkUpdates_ ? 1 : 0, app->updateChannel_,
+                     app->showCacheHud_ ? 1 : 0, ShaderCache::DisabledMask());
         out->appendf("[%s][UI]\nInspector=%d\nTab=%d\nThroughput=%d\nPinWall=%d\n\n", h->TypeName, app->inspectorOpen_ ? 1 : 0,
                      std::clamp(app->pane_, (int)Glass::kMain, (int)Glass::kEngine), app->statsOpen_ ? 1 : 0, app->pinWall_ ? 1 : 0);
     }

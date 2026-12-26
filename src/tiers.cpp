@@ -89,6 +89,9 @@ static const TierInfo kTiers[kTierCount] = {
     { Tier::VulkanFP64, "Vulkan FP64", "2016", "GPU", "1000s x FP64", "FP64",
       "The SPIR-V kernel with the Float64 capability.",
       nullptr, 2.2e-16, {} },
+    { Tier::VulkanFP16, "Vulkan FP16", "2018", "GPU", "1000s x FP16", "FP16",
+      "Vulkan SPIR-V compute with native Float16 (VK_KHR_shader_float16_int8): half precision across AMD, Intel and NVIDIA.",
+      nullptr, 9.8e-4, {} },
     { Tier::CudaFP32, "CUDA FP32", "2007", "GPU", "1000s x FP32", "FP32",
       "Hand-written PTX, JIT-compiled by the NVIDIA driver at startup. No CUDA toolkit needed.",
       nullptr, 1.19e-7, {} },
@@ -131,7 +134,7 @@ GpuApi TierGpuApi(Tier t)
     case Tier::D3D12FP32: case Tier::D3D12FP64: return GpuApi::D3D12;
     case Tier::OpenGLFP32: case Tier::OpenGLFP64: return GpuApi::OpenGL;
     case Tier::OpenCLFP32: case Tier::OpenCLFP64: return GpuApi::OpenCL;
-    case Tier::VulkanFP32: case Tier::VulkanFP64: return GpuApi::Vulkan;
+    case Tier::VulkanFP32: case Tier::VulkanFP64: case Tier::VulkanFP16: return GpuApi::Vulkan;
     case Tier::CudaFP32:  case Tier::CudaFP64:  return GpuApi::Cuda;
     case Tier::CudaFP16: case Tier::CudaBF16: case Tier::CudaFP8: case Tier::CudaFP6: case Tier::CudaFP4: return GpuApi::Cuda;
     case Tier::HipFP32:   case Tier::HipFP64:   return GpuApi::Hip;
@@ -152,6 +155,7 @@ int TierGpuPrecision(Tier t)
 {
     // Values match GpuPrecision: FP64 0, FP32 1, FP16 2, BF16 3, FP8 4, FP6 5, FP4 6.
     switch (t) {
+    case Tier::VulkanFP16: return 2;
     case Tier::CudaFP16: return 2; case Tier::CudaBF16: return 3; case Tier::CudaFP8: return 4;
     case Tier::CudaFP6: return 5;  case Tier::CudaFP4: return 6;
     default: return TierIsFp64Gpu(t) ? 0 : 1;
@@ -215,7 +219,8 @@ bool TierSupported(Tier t, const CpuFeatures& f, const GpuCaps& g)
     if (api != GpuApi::None) {
         const int i = (int)api;
         const int p = TierGpuPrecision(t);
-        if (p >= 2) return g.ok[i] && g.cudaLowp[p];
+        if (api == GpuApi::Cuda && p >= 2) return g.ok[i] && g.cudaLowp[p];
+        if (t == Tier::VulkanFP16) return g.ok[i] && g.vulkanFP16;
         return g.ok[i] && (!TierIsFp64Gpu(t) || g.fp64[i]);
     }
     switch (t) {

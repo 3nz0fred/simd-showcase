@@ -14,7 +14,11 @@
 
 namespace ShaderCache {
 
-void SetEnabled(bool on);   // --nocache turns the cache off entirely (no reads, no writes)
+void LoadPreferences(bool forceOff);
+bool ForcedOff();
+unsigned DisabledMask();
+void SetDisabledMask(unsigned mask);
+void SetEnabled(bool on);
 bool Enabled();
 // Per-backend toggles ("d3d", "vk", "gl", "cl", "cuda", "hip"). Unknown kinds default to Enabled().
 void SetKindEnabled(const char* kind, bool on);

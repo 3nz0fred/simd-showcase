@@ -13,7 +13,7 @@
 namespace Startup {
 
 // Call first thing in WinMain (main thread). Spawns the worker threads.
-void Begin(bool useCache);
+void Begin();
 
 // Backends that own a window (D3D9, OpenGL) must create it on a thread that outlives them, because Windows
 // destroys a window with its creating thread. Begin() pre-creates those on the main thread; the backends

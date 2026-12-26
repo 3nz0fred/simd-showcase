@@ -593,6 +593,35 @@ void App::UiSheet()
 void App::UiThisMachineBody()
 {
     DrawHardwareCards(ImGui::GetContentRegionAvail().x, true);
+    if (Demos::Gpu12* gpu = demos_.D3D12()) {
+        const Demos::Caps12& c = gpu->Caps();
+        auto tier = [](int value, int one, int two, const char* label, const char* second = nullptr) {
+            if (value >= two && second) return second;
+            if (value >= one) return label;
+            return "Not supported";
+        };
+        ImGui::Dummy(ImVec2(0, Glass::Em() * 1.3f));
+        Glass::Secondary("DIRECT3D 12 ULTIMATE CAPABILITIES");
+        if (ImGui::BeginTable("##d3d12caps", 2, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg)) {
+            ImGui::TableSetupColumn("Capability", ImGuiTableColumnFlags_WidthFixed, Glass::Em() * 12.0f);
+            ImGui::TableSetupColumn("Support", ImGuiTableColumnFlags_WidthStretch);
+            auto row = [](const char* name, const char* value) {
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0); ImGui::TextUnformatted(name);
+                ImGui::TableSetColumnIndex(1); ImGui::TextUnformatted(value);
+            };
+            row("Feature level", c.fl12_2 ? "12_2 (Direct3D 12 Ultimate)" : "Below 12_2");
+            row("DXR", c.raytracingTier >= 12 ? "1.2" : c.raytracingTier >= 11 ? "1.1" : c.raytracingTier >= 10 ? "1.0" : "Not supported");
+            row("Mesh shaders", c.meshShaderTier >= 10 ? "Tier 1" : "Not supported");
+            row("Variable rate shading", tier(c.vrsTier, 1, 2, "Tier 1", "Tier 2"));
+            row("Sampler feedback", tier(c.samplerFeedbackTier, 90, 100, "0.9", "1.0"));
+            row("Work graphs", c.workGraphsTier >= 10 ? "Tier 1.0" : "Not supported or unavailable in this SDK");
+            ImGui::EndTable();
+        }
+    } else {
+        ImGui::Dummy(ImVec2(0, Glass::Em() * 1.3f));
+        Glass::Secondary("Direct3D 12 capability details are unavailable on this adapter.");
+    }
     ImGui::Dummy(ImVec2(0, Glass::Em() * 3.0f));   // room for the cards' reflections
     ImGui::PushTextWrapPos(0);
     Glass::Secondary("Hover a card to tilt it. The pill on the GPU card switches between fans and the die (also in Settings > General).");

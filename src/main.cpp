@@ -217,7 +217,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
     if (cmdLine && std::wcsstr(cmdLine, L"--rendericon=")) return RenderLogoIcons(std::wcsstr(cmdLine, L"--rendericon=") + 13);   // offscreen: writes the PNGs and app.ico
 
     ImGui_ImplWin32_EnableDpiAwareness();   // before any window exists (Startup::Begin creates hidden ones)
-    Startup::Begin(useCache);   // GPU backends compile their shaders on worker threads from here on
+    ShaderCache::LoadPreferences(!useCache);
+    Startup::Begin();   // GPU backends compile their shaders on worker threads from here on
     const float dpi = ImGui_ImplWin32_GetDpiScaleForMonitor(MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY));
     g_dpi = dpi;
 

@@ -462,7 +462,7 @@ void DrawBadge(ImDrawList* dl, Tier t, ImVec2 c, float s, float A, float shine, 
     case Tier::D3D12FP32: case Tier::D3D12FP64:
     case Tier::OpenGLFP32: case Tier::OpenGLFP64:
     case Tier::OpenCLFP32: case Tier::OpenCLFP64:
-    case Tier::VulkanFP32: case Tier::VulkanFP64:
+    case Tier::VulkanFP32: case Tier::VulkanFP64: case Tier::VulkanFP16:
     case Tier::HipFP32:   case Tier::HipFP64:
     case Tier::CudaFP16:  case Tier::CudaBF16: case Tier::CudaFP8: case Tier::CudaFP6: case Tier::CudaFP4:
     case Tier::CudaFP32:  case Tier::CudaFP64: {
@@ -577,7 +577,7 @@ ImU32 TierAccent(Tier t)
     case Tier::D3D10FP32: return IM_COL32(255, 170, 60, 255);
     case Tier::OpenGLFP32: case Tier::OpenGLFP64: return IM_COL32(90, 160, 255, 255);
     case Tier::OpenCLFP32: case Tier::OpenCLFP64: return IM_COL32(255, 90, 90, 255);
-    case Tier::VulkanFP32: case Tier::VulkanFP64: return IM_COL32(230, 50, 70, 255);
+    case Tier::VulkanFP32: case Tier::VulkanFP64: case Tier::VulkanFP16: return IM_COL32(230, 50, 70, 255);
     case Tier::HipFP32:   case Tier::HipFP64:   return IM_COL32(255, 100, 50, 255);
     case Tier::D3D11FP32: case Tier::D3D11FP64: return IM_COL32(32, 224, 160, 255);
     case Tier::D3D12FP32: case Tier::D3D12FP64: return IM_COL32(150, 120, 255, 255);

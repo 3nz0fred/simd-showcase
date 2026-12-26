@@ -5,7 +5,7 @@
 enum class Tier : int {
     Scalar, MMX, AMD3DNow, SSE, SSE2, SSE3, SSE41, AVX, FMA4, AVX2, AVX512VL, AVX512, AVX512FP16, AVX10_1, AVX10_2, Perturb,
     D3D9FP32, D3D10FP32, D3D11FP32, D3D11FP64, D3D12FP32, D3D12FP64,
-    OpenGLFP32, OpenGLFP64, OpenCLFP32, OpenCLFP64, VulkanFP32, VulkanFP64,
+    OpenGLFP32, OpenGLFP64, OpenCLFP32, OpenCLFP64, VulkanFP32, VulkanFP64, VulkanFP16,
     CudaFP32, CudaFP64, CudaFP16, CudaBF16, CudaFP8, CudaFP6, CudaFP4, HipFP32, HipFP64,
     Count
 };
@@ -33,6 +33,7 @@ struct TierInfo {
 struct GpuCaps {
     bool ok[kGpuApiCount] = {};
     bool fp64[kGpuApiCount] = {};
+    bool vulkanFP16 = false;
     bool cudaLowp[8] = {};   // indexed by GpuPrecision (FP16, BF16, FP8, FP6, FP4 on CUDA)
     bool Has(GpuApi a) const { return ok[(int)a]; }
 };

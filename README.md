@@ -77,6 +77,7 @@ Press `D`, or pick **Demos** on the left rail. Each demo has its own presets, pa
 |---|---|
 | **Wind Tunnel** | Draw wings, cars and cities into a 2D airflow and watch dye, vortices and pressure respond, with drag and lift readouts |
 | **Path Tracer** | Progressive GPU path tracing: glass with dispersion, metals, depth of field, a Mandelbulb and a Menger sponge. Click an object to change its material |
+| **Vulkan Compute Lab** | Switch between Vulkan SPIR-V and Direct3D 11 HLSL in four procedural 3D scenes. The Engine tab shows GPU timings. |
 | **Living Patterns** | Millions of slime-mould agents or reaction-diffusion chemistry. Paint food and walls, or let music drive it |
 | **Galaxy Collider** | Millions of stars under all-pairs gravity, including models of the Antennae and Mice galaxies, with an FP32 vs FP16 comparison |
 | **Bit-packed Life** | Game of Life at one bit per cell on scalar, AVX2, AVX-512 and the GPU, up to 134 million cells |
@@ -116,7 +117,7 @@ The demos run on Direct3D 11 compute shaders. Ocean, Neural Paint and Galaxy Col
 | D3D9 PS3 / D3D10 PS4 | per pixel | Graphics-pipeline modes: no compute shaders in these APIs, so a pixel shader (`-O3` + IEEE strictness) on a full-screen quad |
 | OpenGL FP32 / FP64 | per pixel | GLSL 4.3 compute shader, driver-compiled |
 | OpenCL FP32 / FP64 | per pixel | OpenCL C kernel built by the vendor's driver at runtime (prefers discrete GPUs) |
-| Vulkan FP32 / FP64 | per pixel | Hand-assembled SPIR-V (`DEVICE_LOCAL` compute buffer + `HOST_CACHED` staging + GPU timestamps): no SDK, no shader compiler |
+| Vulkan FP16 / FP32 / FP64 | per pixel | Hand-assembled SPIR-V (`DEVICE_LOCAL` compute buffer + `HOST_CACHED` staging + GPU timestamps): no SDK, no shader compiler |
 | HIP FP32 / FP64 | per pixel | AMD HIP + hipRTC when AMD's runtime is installed (prefers discrete GPUs; untested on NVIDIA) |
 | D3D12 FP32 / FP64 | per pixel | Direct3D 12: root constants, root UAV, fences, timestamp queries, readback heap |
 | CUDA FP32 / FP64 | per pixel | Hand-written PTX loaded through `nvcuda.dll` on a non-blocking stream and JIT-compiled by the driver, so no CUDA toolkit is needed |
@@ -191,6 +192,10 @@ The mouse wheel zooms and dragging pans. Right-click the Mandelbrot set to see t
 
 ## Settings and updates
 
+**Bit-packed Life** and **Living Patterns** support Direct3D 12 Shader Model 6.6 with a Direct3D 11 fallback. Open **Info > This machine** to see feature level 12_2, DXR, mesh shaders, variable rate shading, sampler feedback and Work Graphs support.
+
+**Settings > Performance** saves the shader cache master switch, individual backend switches and optional HUD counter. The hit rate counts hits and misses only. Bypassed lookups are listed separately. Reset counters leaves the cached files in place.
+
 **Settings** at the bottom of the left rail (or `S`) has VSync, a frame-rate cap, process priority, the shader cache and a background self-test. **Info > About** has the credits and a "Copy system info" button for bug reports.
 
 The app can update itself from this repository's releases. It checks at start-up (you can turn that off), shows an **Update available** chip, then downloads the release zip, verifies its SHA-256, swaps the files in and restarts. The old files are kept as `.old` until the next launch. Choose **Stable** for tagged releases or **Nightly** for the latest build of `main`.
@@ -240,7 +245,7 @@ Replace `-<cpu>` with the flag for a CPU that has the feature (see `sde64 -help`
 | `--updatetest` | Check both update channels and exit (`--offline` runs offline crypto/JSON/ZIP security unit tests; developer: `--download`, `--install`, `--pretend-version=X.Y.Z`; `--sigfile=F.sig --zipfile=F.zip [--tag=vX.Y.Z]` verifies a local signature) |
 | `--tier=NAME` | Start in a mode, e.g. `AVX2`, `MMX`, `D3D11`, `CUDA` |
 | `--vis=N` | Start in visualizer scene N |
-| `--demo=ID` | Start in a demo: `windtunnel`, `pathtracer`, `living`, `galaxy`, `life`, `neural`, `ocean`, `blackhole`, `mpm`, `lbm3d`, `rigidbody`, `cloth`, `fdtd` or `surrogate`. `--demoarg=key=value` sets one of its options (repeat it for more) |
+| `--demo=ID` | Start in a demo: `windtunnel`, `pathtracer`, `living`, `galaxy`, `life`, `neural`, `ocean`, `blackhole`, `mpm`, `lbm3d`, `rigidbody`, `cloth`, `fdtd`, `surrogate` or `vkcompute`. `--demoarg=key=value` sets one of its options (repeat it for more) |
 | `--formula=`, `--julia=re,im`, `--preset=`, `--palette=` | Fractal formula, Julia constant, preset and palette. Also `--offset=`, `--density=`, `--reverse`, `--cycle`, `--histogram`, `--smooth`, `--ss`, `--interior=`, `--view=`, `--iters=` |
 | `--benchout=FILE` | Run the benchmark, write a CSV and exit |
 | `--paused` | Start with the picture paused |
@@ -248,7 +253,8 @@ Replace `-<cpu>` with the flag for a CPU that has the feature (see `sde64 -help`
 | `--bench`, `--lab`, `--lowp`, `--gallery`, `--settings` | Open (and run) that panel; `--settingstab=0..3` picks a Settings tab |
 | `--tiles`, `--nowall`, `--gpudie`, `--nosmt` | Tile heatmap on, feature wall off, GPU die view, SMT off |
 | `--threads=N` | Set the worker thread count for CPU modes |
-| `--nocache` | Compile shaders without the disk cache |
+| `--nocache` | Bypass the shader disk cache for this launch and preserve saved cache preferences |
+| `--tier=VULKAN-FP16` | Start in half precision on a Vulkan device with shaderFloat16 support |
 | `--capture=out.png --at=SECONDS` | Save a screenshot after N seconds and exit (no update check; add `--checkupdates` to allow one) |
 | `--picker`, `--pinwall`, `--statscard`, `--uiexpand`, `--rendericon=DIR` | Developer/screenshot switches: open the mode picker, pin the feature wall, open the Throughput card, expand "More" sections, or export logo PNGs and `.ico` |
 | `--modeflip` | Stress test: flip modes, scenes and sizes quickly and log any bad frame to `modeflip.txt` |

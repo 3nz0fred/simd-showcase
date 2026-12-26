@@ -524,7 +524,7 @@ void Overlay(const Demos::Rect& safe) override
             uint32_t b, s;
             if (rule_ != kCustomRule && ParseRule(v, b, s)) { customB_ = b; customS_ = s; rule_ = kCustomRule; ApplyRule(); }
         } else if (k == "zoom") { reqZoom_ = (float)std::atof(v.c_str()); haveReqZoom_ = true; }
-        else if (k == "center") { float x = 0, y = 0; if (std::sscanf(v.c_str(), "%f,%f", &x, &y) == 2) { reqCx_ = x; reqCy_ = y; haveReqCenter_ = true; } }
+        else if (k == "center") { float x = 0, y = 0; if (sscanf_s(v.c_str(), "%f,%f", &x, &y) == 2) { reqCx_ = x; reqCy_ = y; haveReqCenter_ = true; } }
         else if (k == "threads") singleThread_ = std::atoi(v.c_str()) == 1;
         else if (k == "hood") hood_ = std::atoi(v.c_str()) != 0;
         else if (k == "gens") preRun_ = std::clamp(std::atoi(v.c_str()), 0, 100000);
@@ -536,10 +536,10 @@ void Overlay(const Demos::Rect& safe) override
         else if (k == "glow") glow_ = std::clamp((float)std::atof(v.c_str()), 0.0f, 2.0f);
         else if (k == "density") density_ = std::clamp((float)std::atof(v.c_str()), 0.05f, 0.6f);
         else if (k == "pen") {   // pen=x0,y0,x1,y1 (cells): a scripted stroke, replayed on the first frames
-            int q[4] = {}; if (std::sscanf(v.c_str(), "%d,%d,%d,%d", &q[0], &q[1], &q[2], &q[3]) == 4) penLines_.push_back({ q[0], q[1], q[2], q[3] });
+            int q[4] = {}; if (sscanf_s(v.c_str(), "%d,%d,%d,%d", &q[0], &q[1], &q[2], &q[3]) == 4) penLines_.push_back({ q[0], q[1], q[2], q[3] });
         } else if (k == "stamp") {   // stamp=name,x,y,rot
             char nm[16] = {}; int x = 0, y = 0, r = 0;
-            if (std::sscanf(v.c_str(), "%15[^,],%d,%d,%d", nm, &x, &y, &r) >= 3) stamps_.push_back({ lower(nm), x, y, r });
+            if (sscanf_s(v.c_str(), "%15[^,],%d,%d,%d", nm, (unsigned)sizeof(nm), &x, &y, &r) >= 3) stamps_.push_back({ lower(nm), x, y, r });
         }
     }
 

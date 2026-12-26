@@ -464,8 +464,8 @@ int RunSelfTest()
             }
         };
         lowPrecision(p, refF, "");
-        // Odd size: the 2-pixel FP16/BF16 kernels must write the final column.
-        if (std::string(b.name) == "CUDA") {
+        // Odd size: verify tail-column handling on FP16/BF16 kernels (including Vulkan FP16).
+        if (std::string(b.name) == "CUDA" || std::string(b.name) == "Vulkan") {
             FractalParams q = p;
             q.width = 641; q.height = 363;
             std::vector<uint16_t> refQ((size_t)q.width * q.height);

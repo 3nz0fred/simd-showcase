@@ -19,7 +19,7 @@ inline const char* TierGlyph(Tier t)
     case Tier::D3D9FP32: return "9";      case Tier::D3D10FP32: return "10";
     case Tier::OpenGLFP32: case Tier::OpenGLFP64: return "GL";
     case Tier::OpenCLFP32: case Tier::OpenCLFP64: return "CL";
-    case Tier::VulkanFP32: case Tier::VulkanFP64: return "VK";
+    case Tier::VulkanFP32: case Tier::VulkanFP64: case Tier::VulkanFP16: return "VK";
     case Tier::HipFP32: case Tier::HipFP64: return "HIP";
     case Tier::D3D11FP32: case Tier::D3D11FP64: return "11";
     case Tier::D3D12FP32: case Tier::D3D12FP64: return "12";

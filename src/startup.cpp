@@ -144,9 +144,8 @@ void Summary(double& totalMs, int& cached, int& ready)
 
 } // namespace
 
-void Begin(bool useCache)
+void Begin()
 {
-    ShaderCache::SetEnabled(useCache);
 
     // Pre-create the hidden windows the D3D9 and OpenGL backends need (see AcquireHiddenWindow).
     HINSTANCE inst = GetModuleHandleW(nullptr);
@@ -339,7 +338,8 @@ bool SplashActive()
 void WriteTimings(const wchar_t* path)
 {
     std::lock_guard<std::mutex> lk(g_mu);
-    FILE* f = _wfopen(path, L"w");
+    FILE* f = nullptr;
+    _wfopen_s(&f, path, L"w");
     if (!f) return;
     double total; int cached, ready;
     Summary(total, cached, ready);
