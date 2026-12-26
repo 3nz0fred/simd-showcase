@@ -40,7 +40,7 @@ them off or move them to "Done" when they ship.
 - [ ] **Optional dynamic PhysX 5 GPU adapter:** plug into `RigidBodyDemo`'s `RigidBackend` when `PhysXGpu_64.dll` is present next to the exe (keeping zero bundled dependencies).
 - [ ] **Hardware Ray Tracing (`DXR` / SM 6.5 `RayQuery`) & ReSTIR GI** for dynamic real-time path tracing and caustics.
 - [ ] **D3D12 Work Graphs (SM 6.8) / Mesh Shaders** adaptive GPU-driven physics & fracture.
-- [ ] **Neural Physics Surrogate:** split-screen Blackwell FP8/FP4 Tensor-Core surrogate vs live PDE solver.
+- [x] **Neural Physics Surrogate:** split-screen Blackwell FP8/FP4 Tensor-Core surrogate vs live PDE solver (`--demo=surrogate`, online-trained MLP with FP32/FP16/FP8/FP4 quantization and autoregressive rollout).
 
 ### Next: architecture support
 - [x] Extensions Lab tests for AVX-VNNI-INT8/INT16, SHA-512, SM3 and SM4.
@@ -51,13 +51,13 @@ them off or move them to "Done" when they ship.
 ### Maintenance
 - [ ] Decompose `App` into focused subsystems (`FractalEngine`, `BenchmarkSuite`, `HardwareMonitor`, `SettingsStore`, `CliOptions`, and stateless UI views).
 - [ ] Adopt `Microsoft::WRL::ComPtr` in the older D3D9/10/11/12, DXGI, WIC and WASAPI code (the new demo layer already uses it); extract a shared `CudaDriver` loader and `ComputeBackend` base helper.
-- [ ] Separate Dear ImGui into its own CMake static library target so `/W4` (working toward `/W4 /WX`) and Release PDBs can be enabled cleanly on project sources.
+- [x] Separate Dear ImGui into its own CMake static library target so `/W4` (working toward `/W4 /WX`) and Release PDBs can be enabled cleanly on project sources.
 - [x] Expand `--selftest` to cover `ThreadPool`, `ShaderCache`, and a fixed-point Q3.12 MMX reference check; add an optional Intel SDE CI matrix job for AVX-512 / AVX10.1 / AVX10.2 / AMX (self-test checks done; optional SDE CI job pending).
 - [ ] Unify GPU adapter selection across all 9 GPU APIs via a shared DXGI LUID/Vendor/Device target (including `NvOptimusEnablement` / `AmdPowerXpressRequestHighPerformance`).
 - [x] Double-buffer `GpuFractal` (`tex_[2]`) and replace its 256-way `groupshared InterlockedAdd` with a shared-memory tree reduction.
 - [ ] Test P/E-core styling and SMT-off hatching on a hybrid Intel CPU, and test the HIP shader cache on an AMD GPU.
 - [x] Add live `WM_DPICHANGED` handling for multi-monitor mixed-DPI setups.
-- [ ] Extend `--modeflip` to switches across deep zoom levels (`span = 1e-5, 1e-9`) and show an on-screen banner when the active mode is past its zoom limit.
+- [x] Extend `--modeflip` to switches across deep zoom levels (`span = 1e-5, 1e-9`) and show an on-screen banner when the active mode is past its zoom limit.
 
 ## 1.0.0 ideas
 
@@ -65,8 +65,8 @@ them off or move them to "Done" when they ship.
 - [ ] **Shader Model 6.10 LinAlg** for Neural Paint: matrix hardware through Direct3D 12. On NVIDIA it still needs a developer driver.
 - [ ] **HIP WMMA** in the Low-Precision Lab for AMD RDNA 3/4.
 - [ ] **More x86:** native AVX10.2 lab benchmarks, APX, and a true dual-chain `ADCX`/`ADOX` MASM kernel for `BigMulAdx`.
-- [ ] **Settings search** (`Ctrl+K`) across every mode and demo.
-- [ ] **Accessibility & UX:** high-contrast Glass mode (WCAG AA), full keyboard navigation on custom Glass widgets, and JSON benchmark profiles with thread/ILP scaling charts.
+- [x] **Settings search** (`Ctrl+K`) across every mode and demo.
+- [x] **Accessibility & UX:** high-contrast Glass mode (WCAG AA) and reduced motion (`Settings > General`); JSON benchmark profiles with thread/ILP scaling charts remain open.
 - [ ] **Perturbation / arbitrary-precision deep zoom tier:** showcase life past FP64's `~1e-15` wall.
 
 ## Done

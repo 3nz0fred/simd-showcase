@@ -89,6 +89,7 @@ add_executable(simd_showcase WIN32
   src/glass_ui.cpp
   src/app_ui.cpp
   src/app_shell.cpp
+  src/command_palette.cpp
   src/fractal_ui.cpp
   src/fractal_color.cpp
   src/tiers.cpp
@@ -112,12 +113,14 @@ set_source_files_properties(src/demos/mpm_avx2.cpp PROPERTIES COMPILE_OPTIONS "/
 set_source_files_properties(src/demos/rigidbody_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
 set_source_files_properties(src/demos/cloth_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
 set_source_files_properties(src/demos/fdtd_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+set_source_files_properties(src/demos/surrogate_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
 set_source_files_properties(src/demos/life_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
 set_source_files_properties(src/demos/blackhole_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
 set_source_files_properties(src/demos/mpm_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
 set_source_files_properties(src/demos/rigidbody_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
 set_source_files_properties(src/demos/cloth_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
 set_source_files_properties(src/demos/fdtd_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+set_source_files_properties(src/demos/surrogate_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
 
 # Demo shaders: HLSL text for the D3D11 path and, when dxc.exe is available, DXIL for the D3D12 path.
 include(cmake/demo_shaders.cmake)

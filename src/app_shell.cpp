@@ -809,6 +809,56 @@ void App::UiHud()
 }
 
 // With the UI hidden, moving the mouse brings up a small button that restores it.
+void App::UiCommandPalette()
+{
+    const bool wasOpen = palette_.IsOpen();
+    palette_.HandleHotkey();
+    if (!palette_.IsOpen()) return;
+    if (!wasOpen) {
+        std::vector<PaletteItem> items;
+        // Demos
+        for (int i = 0; i < demos_.Count(); ++i) {
+            if (!demos_.Visible(i)) continue;
+            const Demos::Info& info = demos_.InfoAt(i);
+            items.push_back({ "Demo", info.name, std::string(info.id) + " " + info.blurb, "D", [this, i] {
+                demoMode_ = true; visMode_ = false; demos_.Select(i);
+            } });
+        }
+        // Fractal modes (supported)
+        for (int i = 0; i < kTierCount; ++i) {
+            const Tier t = (Tier)i;
+            if (!TierSupported(t, cpu_, caps_)) continue;
+            const TierInfo& ti = GetTier(t);
+            items.push_back({ "Mode", ti.name, std::string(ti.lanes) + " " + ti.precision + " " + ti.vendor, "", [this, t] {
+                demoMode_ = false; visMode_ = false; autoTier_ = false; manualTier_ = t;
+            } });
+        }
+        // Visualizer scenes
+        for (int i = 0; i < kVisSceneCount; ++i) {
+            const VisScene sc = (VisScene)i;
+            items.push_back({ "Visualizer", GetVisScene(sc).name, "music audio fft visualizer", "V", [this, sc] {
+                visMode_ = true; demoMode_ = false; scene_ = sc; sceneTitleT_ = 0;
+            } });
+        }
+        // Sheets & Labs
+        items.push_back({ "Sheet", "Benchmark", "run all modes speed csv compare", "B", [this] { OpenSheet(Sheet::Bench); } });
+        items.push_back({ "Sheet", "Extensions Lab", "isa microbenchmarks vnni sha aes sm3 sm4", "L", [this] { OpenSheet(Sheet::Labs, 0); } });
+        items.push_back({ "Sheet", "Low-Precision Lab", "tensor cores fp16 bf16 fp8 fp6 fp4 vulkan coopmat", "Q", [this] { OpenSheet(Sheet::Labs, 1); } });
+        items.push_back({ "Sheet", "Feature Wall", "cpu features cpuid info", "", [this] { OpenSheet(Sheet::Info, 0); } });
+        items.push_back({ "Sheet", "Badge Gallery", "badges hardware cards", "", [this] { OpenSheet(Sheet::Info, 1); } });
+        items.push_back({ "Sheet", "Settings", "general performance updates accessibility", "S", [this] { OpenSheet(Sheet::Settings, 0); } });
+        // Actions & Settings
+        items.push_back({ "Action", paused_ ? "Resume Picture" : "Pause Picture", "pause resume freeze", "P", [this] { paused_ = !paused_; } });
+        items.push_back({ "Action", "Auto Mode (Best Enabled)", "automatic best tier fractal", "A", [this] { demoMode_ = false; visMode_ = false; autoTier_ = true; } });
+        items.push_back({ "Action", "Reset Current View / Demo", "reset default", "R", [this] { ResetSubject(); } });
+        items.push_back({ "Action", uiHidden_ ? "Show Interface" : "Hide Interface", "hide show ui clean", "H", [this] { uiHidden_ = !uiHidden_; } });
+        items.push_back({ "Setting", Glass::HighContrast() ? "Disable High-Contrast Glass" : "Enable High-Contrast Glass", "accessibility wcag contrast", "", [] { Glass::SetHighContrast(!Glass::HighContrast()); } });
+        items.push_back({ "Setting", Glass::ReducedMotion() ? "Disable Reduced Motion" : "Enable Reduced Motion", "accessibility animation motion", "", [] { Glass::SetReducedMotion(!Glass::ReducedMotion()); } });
+        palette_.SetItems(std::move(items));
+    }
+    palette_.Draw();
+}
+
 void App::UiRestoreHint()
 {
     const ImGuiIO& io = ImGui::GetIO();

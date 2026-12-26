@@ -13,6 +13,7 @@
 #include "audio_capture.h"
 #include "badges.h"
 #include "visualizer.h"
+#include "command_palette.h"
 #include "demos/demo_host.h"
 #include "glass_ui.h"
 #include "cpu_features.h"
@@ -108,6 +109,7 @@ private:
     void UiSheet();
     void UiStatsCard();
     void UiPinnedWall();
+    void UiCommandPalette();
     void UiRestoreHint();
     void StepSubject(int dir);
     void ResetSubject();
@@ -353,4 +355,5 @@ private:
     bool precPending_ = false;
 
     float time_ = 0;
+    CommandPalette palette_;
 };

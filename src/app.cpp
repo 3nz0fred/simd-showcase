@@ -1204,6 +1204,7 @@ void App::Frame()
         UiHud();
     } else UiRestoreHint();
     Startup::DrawSplash(dt);
+    UiCommandPalette();
 
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     if (!Startup::SplashActive() && !uiHidden_) {
