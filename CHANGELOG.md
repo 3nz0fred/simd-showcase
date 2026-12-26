@@ -11,6 +11,9 @@ self-tests the exe, and publishes the release with this section as its notes.
 ## [Unreleased]
 
 ### Added
+- **3D Airflow & Smoke Lab (`--demo=lbm3d`):** 3D D3Q19 Lattice Boltzmann fluid solver with Smagorinsky LES turbulence, five 3D aerodynamic obstacles (`Sphere Wake`, `3D Wing`, `Ahmed Body`, `Jet Plume`, `Porous Lattice`), volumetric Beer-Lambert smoke and 3D vorticity raymarching, and standard **MLUPS** readouts.
+- **Vulkan Cooperative Matrix (`VK_KHR_cooperative_matrix`):** added zero-SDK hand-assembled SPIR-V 1.6 FP16, BF16, and INT8 cooperative matrix verification and throughput benchmarks to the Low-Precision Lab (`--tensorlab` and `--selftest`).
+- **Expanded `--selftest`:** added deterministic `ThreadPool`, `ShaderCache` hit/miss, and bit-exact MMX Q3.12 fixed-point reference checks.
 - **Material Lab (MLS-MPM) demo** (`--demo=mpm`): 2D Moving Least Squares Material Point Method simulating water (weakly compressible fluid), snow (elastoplastic SVD fracture), sand (Drucker-Prager granular plasticity), and elastic jelly simultaneously on a shared Eulerian grid across Direct3D 11 compute and multi-threaded CPU SIMD (Scalar, AVX2 + FMA, and AVX-512), with 5 presets (`Snowball Smash`, `Dam Break`, `Sand & Water`, `Jelly Drop`, `Avalanche`) and interactive stir/spawn tools.
 - **AVX-512 FP16 fractal mode** (`32 x FP16`): native half-precision 512-bit ZMM fractal kernel (`k_avx512_fp16.cpp`, `VFMADD213PH`) for all six fractal formulas (counts-only) with badge, `--tier=AVX512FP16` support, and self-test integration.
 - **Extensions Lab & CPUID:** added detection, feature-wall chips, and reference-verified micro-benchmarks for `AVX-VNNI-INT8`, `AVX-VNNI-INT16`, `SHA-512`, `SM3`, and `SM4`.
@@ -30,6 +33,8 @@ self-tests the exe, and publishes the release with this section as its notes.
 - **Galaxy Collider:** discs are colder and thinner and rotate according to their own gravity, so they stay crisp and show spiral structure. Dark halos end just outside the disc, the main collision makes a wider first pass, faint tails are easier to see, and the view is centred in the space the panels leave open.
 - **Path Tracer:** Mandelbulb distance estimation replaces per-iteration inverse/forward trig calls with exact power-8 double-angle polynomials, marches in unit SDF space with adaptive step sizing, and skips finite-difference normals on shadow rays (~63% more samples per second on an RTX 5090).
 - **Bit-packed Life:** adaptive CPU thread and tile scaling avoids waking all worker threads on small L2-resident grids where synchronisation dominates compute (~3.8x faster AVX2 on `2048 x 1024`).
+- **Direct3D 11 Fractal engine:** double-buffered display textures (`tex_[2]`), shared-memory binary tree reduction replacing 256-way `groupshared InterlockedAdd`, and low-priority background prewarming of non-plain formula/smooth shader variants to eliminate first-use compile hitches.
+- **Windowing:** added live `WM_DPICHANGED` handling for multi-monitor mixed-DPI transitions.
 - Neural Paint and Galaxy Collider do no demo work on the GPU while paused and unchanged. Galaxy's automatic rotation stops too.
 - **Wind Tunnel:** a new solver on a staggered grid with a multigrid pressure solve removes the grid-scale noise, most visibly under the car. Gauss-Seidel is still available, and the remaining divergence is shown. An outflow sponge lets vortices leave without bouncing back. It costs about 0.7 ms more per frame at the default quality on an RTX 5090.
 - **Wind Tunnel:** pressure is measured from the inflow on a symmetric colour scale with an adjustable range and an optional time average. Drag and lift are shown under Engine.

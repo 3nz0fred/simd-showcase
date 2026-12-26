@@ -24,29 +24,29 @@ them off or move them to "Done" when they ship.
 - [ ] Neural Paint: re-measure the per-step submission overhead on Direct3D 12.
 - [x] Life: multithreaded AVX2 gains little on small grids.
 - [x] Fractals: keep a GPU API alive if one shader variant fails to compile.
-- [ ] Fractals: prewarm or remove the first-use shader compile hitch for optional variants.
+- [x] Fractals: prewarm or remove the first-use shader compile hitch for optional variants.
 - [x] Labs sheet: the mode badge covers the close button (`Esc` still closes it).
 
 ### Next: new demos
 - [x] **Black hole:** ray-traced gravitational lensing on every CPU mode and the GPU.
 - [x] **Material simulation (MLS-MPM):** sand, snow and water.
-- [ ] **3D smoke or air flow** with a lattice Boltzmann solver.
+- [x] **3D smoke or air flow** with a lattice Boltzmann solver.
 
 ### Next: architecture support
 - [x] Extensions Lab tests for AVX-VNNI-INT8/INT16, SHA-512, SM3 and SM4.
 - [x] An AVX-512 FP16 fractal kernel (32 pixels per instruction).
-- [ ] Vulkan cooperative matrix (`VK_KHR_cooperative_matrix`) in the Low-Precision Lab, for AMD and Intel matrix units.
+- [x] Vulkan cooperative matrix (`VK_KHR_cooperative_matrix`) in the Low-Precision Lab, for AMD and Intel matrix units.
 - [ ] A Windows on ARM (ARM64, NEON) build.
 
 ### Maintenance
 - [ ] Decompose `App` into focused subsystems (`FractalEngine`, `BenchmarkSuite`, `HardwareMonitor`, `SettingsStore`, `CliOptions`, and stateless UI views).
 - [ ] Adopt `Microsoft::WRL::ComPtr` in the older D3D9/10/11/12, DXGI, WIC and WASAPI code (the new demo layer already uses it); extract a shared `CudaDriver` loader and `ComputeBackend` base helper.
 - [ ] Separate Dear ImGui into its own CMake static library target so `/W4` (working toward `/W4 /WX`) and Release PDBs can be enabled cleanly on project sources.
-- [ ] Expand `--selftest` to cover `ThreadPool`, `ShaderCache`, and a fixed-point Q3.12 MMX reference check; add an optional Intel SDE CI matrix job for AVX-512 / AVX10.1 / AVX10.2 / AMX.
+- [x] Expand `--selftest` to cover `ThreadPool`, `ShaderCache`, and a fixed-point Q3.12 MMX reference check; add an optional Intel SDE CI matrix job for AVX-512 / AVX10.1 / AVX10.2 / AMX (self-test checks done; optional SDE CI job pending).
 - [ ] Unify GPU adapter selection across all 9 GPU APIs via a shared DXGI LUID/Vendor/Device target (including `NvOptimusEnablement` / `AmdPowerXpressRequestHighPerformance`).
-- [ ] Double-buffer `GpuFractal` (`tex_[2]`) and replace its 256-way `groupshared InterlockedAdd` with a shared-memory tree reduction.
+- [x] Double-buffer `GpuFractal` (`tex_[2]`) and replace its 256-way `groupshared InterlockedAdd` with a shared-memory tree reduction.
 - [ ] Test P/E-core styling and SMT-off hatching on a hybrid Intel CPU, and test the HIP shader cache on an AMD GPU.
-- [ ] Add live `WM_DPICHANGED` handling for multi-monitor mixed-DPI setups.
+- [x] Add live `WM_DPICHANGED` handling for multi-monitor mixed-DPI setups.
 - [ ] Extend `--modeflip` to switches across deep zoom levels (`span = 1e-5, 1e-9`) and show an on-screen banner when the active mode is past its zoom limit.
 
 ## 1.0.0 ideas

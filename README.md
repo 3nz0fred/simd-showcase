@@ -84,6 +84,7 @@ Press `D`, or pick **Demos** on the left rail. Each demo has its own presets, pa
 | **Ocean** | Tessendorf FFT waves with foam and a dawn-to-night sky |
 | **Black Hole** | Curved-spacetime Kerr geodesic ray tracing with a Novikov-Thorne accretion disc, Doppler beaming and lensed starfield on scalar, AVX2, AVX-512 and the GPU |
 | **Material Lab** | 2D Moving Least Squares Material Point Method (MLS-MPM) simulating water, snow, sand and elastic jelly together on scalar, AVX2, AVX-512 and D3D11 compute |
+| **3D Airflow (LBM)** | 3D D3Q19 Lattice Boltzmann fluid & smoke simulation around spheres, wings, Ahmed bodies and porous lattices with volumetric raymarching and MLUPS readouts |
 
 The demos run on Direct3D 11 compute shaders. Ocean, Neural Paint and Galaxy Collider can also use Direct3D 12 with Shader Model 6.6 (**Engine > Compute API**) and fall back to Direct3D 11 if it is unavailable.
 
@@ -158,7 +159,7 @@ What runs where:
 
 ## Low-Precision Lab
 
-Press `Q` for tensor-core matrix multiplies in every format the GPU supports: TF32, FP16, BF16, FP8 (E4M3 / E5M2), FP6 (E3M2 / E2M3), FP4 (E2M1) and the block-scaled MXFP4 / NVFP4. Each result is checked against a CPU reference, each format's bit layout is drawn, and a precision ladder shows how deep each CUDA fractal precision can zoom before it goes blocky. FP6 and FP4 need a Blackwell GPU; the PTX is hand-written and JIT-compiled by the driver.
+Press `Q` for matrix-multiply benchmarks across every tensor-core format the GPU supports: CUDA TF32, FP16, BF16, FP8 (E4M3 / E5M2), FP6 (E3M2 / E2M3), FP4 (E2M1), block-scaled MXFP4 / NVFP4, plus cross-vendor Vulkan Cooperative Matrix (`VK_KHR_cooperative_matrix` FP16, BF16 and INT8 via hand-assembled SPIR-V). Each result is checked against a CPU reference, each format's bit layout is drawn, and a precision ladder shows how deep each CUDA fractal precision can zoom before it goes blocky. FP6 and FP4 need a Blackwell GPU; the PTX and SPIR-V are hand-written with zero SDK dependencies.
 
 ## Controls
 
@@ -233,7 +234,7 @@ Replace `-<cpu>` with the flag for a CPU that has the feature (see `sde64 -help`
 | `--updatetest` | Check both update channels and exit (`--offline` runs offline crypto/JSON/ZIP security unit tests; developer: `--download`, `--install`, `--pretend-version=X.Y.Z`; `--sigfile=F.sig --zipfile=F.zip [--tag=vX.Y.Z]` verifies a local signature) |
 | `--tier=NAME` | Start in a mode, e.g. `AVX2`, `MMX`, `D3D11`, `CUDA` |
 | `--vis=N` | Start in visualizer scene N |
-| `--demo=ID` | Start in a demo: `windtunnel`, `pathtracer`, `living`, `galaxy`, `life`, `neural`, `ocean`, `blackhole` or `mpm`. `--demoarg=key=value` sets one of its options (repeat it for more) |
+| `--demo=ID` | Start in a demo: `windtunnel`, `pathtracer`, `living`, `galaxy`, `life`, `neural`, `ocean`, `blackhole`, `mpm` or `lbm3d`. `--demoarg=key=value` sets one of its options (repeat it for more) |
 | `--formula=`, `--julia=re,im`, `--preset=`, `--palette=` | Fractal formula, Julia constant, preset and palette. Also `--offset=`, `--density=`, `--reverse`, `--cycle`, `--histogram`, `--smooth`, `--ss`, `--interior=`, `--view=`, `--iters=` |
 | `--benchout=FILE` | Run the benchmark, write a CSV and exit |
 | `--paused` | Start with the picture paused |
