@@ -8,11 +8,14 @@ them off or move them to "Done" when they ship.
 
 ### Done on `main`, waiting for a release
 - [x] **Compact interface:** a left rail, one panel with Main / Look / Engine tabs, a small stats strip and one side sheet at a time. Every setting was kept.
-- [x] **Fractal options:** six formulas, 11 palettes, smooth and histogram colouring, supersampling and eleven presets.
+- [x] **Fractal options:** six formulas, 11 palettes, smooth and histogram colouring, supersampling (with interactive 1×1 long-frame guard), background D3D11 variant prewarming, double-buffered `GpuFractal`, per-variant GPU resilience, and eleven presets.
 - [x] **Direct3D 12 for demos (Shader Model 6.6):** Ocean, Neural Paint and Galaxy Collider, with automatic fallback to Direct3D 11.
 - [x] **Wind Tunnel solver:** staggered grid, multigrid pressure solve and an outflow that lets vortices leave cleanly.
-- [x] **Galaxy Collider:** cold spiral discs, the Antennae and Mice encounters, and the same speed at any display rate.
+- [x] **Galaxy Collider:** cold spiral discs, the Antennae and Mice encounters, same speed at any display rate, and 4M-tracer Plummer NaN fix.
+- [x] **Six new physics & compute demos:** Black Hole (`--demo=blackhole`), Material Lab MLS-MPM (`--demo=mpm`), 3D Airflow LBM (`--demo=lbm3d`), Rigid-Body & Destruction Lab (`--demo=rigidbody`), Cloth & Soft Body (`--demo=cloth`), and EM Wave Lab FDTD (`--demo=fdtd`) — all zero-dependency on D3D11 Compute and (except 3D LBM) CPU Scalar / AVX2 / AVX-512.
+- [x] **Architecture & matrix labs:** AVX-512 FP16 fractal mode (`32 x FP16`), Extensions Lab `AVX-VNNI-INT8/16`, `SHA-512`, `SM3`, `SM4`, and zero-SDK Vulkan Cooperative Matrix (`VK_KHR_cooperative_matrix` FP16/BF16/INT8) in the Low-Precision Lab.
 - [x] **Pause** stops only the picture; the benchmark and labs keep working.
+- [x] **Core hardening:** build-time git hash refresh, Labs badge close-button fix, expanded `--selftest` (`ThreadPool`, `ShaderCache`, MMX Q3.12), live `WM_DPICHANGED`, and Nightly packaging cleanup.
 
 ### Next: newest graphics APIs
 - [ ] Direct3D 12 for the Path Tracer, Living Patterns, Wind Tunnel and Life.
@@ -28,9 +31,16 @@ them off or move them to "Done" when they ship.
 - [x] Labs sheet: the mode badge covers the close button (`Esc` still closes it).
 
 ### Next: new demos
-- [x] **Black hole:** ray-traced gravitational lensing on every CPU mode and the GPU.
-- [x] **Material simulation (MLS-MPM):** sand, snow and water.
-- [x] **3D smoke or air flow** with a lattice Boltzmann solver.
+- [x] **Black hole:** ray-traced gravitational lensing on every CPU mode and the GPU (`--demo=blackhole`).
+- [x] **Material simulation (MLS-MPM):** sand, snow, water and jelly (`--demo=mpm`).
+- [x] **3D smoke or air flow** with a D3Q19 lattice Boltzmann solver (`--demo=lbm3d`).
+- [x] **Rigid-Body & Destruction Lab** (`--demo=rigidbody`, spatial-hash XPBD/SAT + breakable mortar, pluggable backend slot ready for optional dynamic `PhysXGpu_64.dll`).
+- [x] **Cloth & Soft Body Lab** (`--demo=cloth`, 3D graph-colored XPBD cloth with wind, collisions and tearing).
+- [x] **EM Wave Lab (FDTD)** (`--demo=fdtd`, 2D TMz Maxwell's equations optics & RF with PML boundaries).
+- [ ] **Optional dynamic PhysX 5 GPU adapter:** plug into `RigidBodyDemo`'s `RigidBackend` when `PhysXGpu_64.dll` is present next to the exe (keeping zero bundled dependencies).
+- [ ] **Hardware Ray Tracing (`DXR` / SM 6.5 `RayQuery`) & ReSTIR GI** for dynamic real-time path tracing and caustics.
+- [ ] **D3D12 Work Graphs (SM 6.8) / Mesh Shaders** adaptive GPU-driven physics & fracture.
+- [ ] **Neural Physics Surrogate:** split-screen Blackwell FP8/FP4 Tensor-Core surrogate vs live PDE solver.
 
 ### Next: architecture support
 - [x] Extensions Lab tests for AVX-VNNI-INT8/INT16, SHA-512, SM3 and SM4.

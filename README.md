@@ -85,6 +85,9 @@ Press `D`, or pick **Demos** on the left rail. Each demo has its own presets, pa
 | **Black Hole** | Curved-spacetime Kerr geodesic ray tracing with a Novikov-Thorne accretion disc, Doppler beaming and lensed starfield on scalar, AVX2, AVX-512 and the GPU |
 | **Material Lab** | 2D Moving Least Squares Material Point Method (MLS-MPM) simulating water, snow, sand and elastic jelly together on scalar, AVX2, AVX-512 and D3D11 compute |
 | **3D Airflow (LBM)** | 3D D3Q19 Lattice Boltzmann fluid & smoke simulation around spheres, wings, Ahmed bodies and porous lattices with volumetric raymarching and MLUPS readouts |
+| **Rigid-Body Lab** | Thousands of colliding rigid blocks & spheres with breakable mortar bonds, spatial-hash broadphase and XPBD/SAT contact solving on scalar, AVX2, AVX-512 and D3D11 compute (with a pluggable backend slot for optional PhysX 5) |
+| **Cloth & Soft Body** | 3D graph-colored XPBD cloth with wind drag/lift, 3D sphere collisions and live tearing on scalar, AVX2, AVX-512 and D3D11 compute |
+| **EM Wave Lab (FDTD)** | 2D TMz Maxwell's equations Yee-grid optics & RF simulation (convex lens, double slit, photonic crystal, parabolic dish, waveguide splitter) with PML boundaries on scalar, AVX2, AVX-512 and D3D11 compute |
 
 The demos run on Direct3D 11 compute shaders. Ocean, Neural Paint and Galaxy Collider can also use Direct3D 12 with Shader Model 6.6 (**Engine > Compute API**) and fall back to Direct3D 11 if it is unavailable.
 
@@ -234,7 +237,7 @@ Replace `-<cpu>` with the flag for a CPU that has the feature (see `sde64 -help`
 | `--updatetest` | Check both update channels and exit (`--offline` runs offline crypto/JSON/ZIP security unit tests; developer: `--download`, `--install`, `--pretend-version=X.Y.Z`; `--sigfile=F.sig --zipfile=F.zip [--tag=vX.Y.Z]` verifies a local signature) |
 | `--tier=NAME` | Start in a mode, e.g. `AVX2`, `MMX`, `D3D11`, `CUDA` |
 | `--vis=N` | Start in visualizer scene N |
-| `--demo=ID` | Start in a demo: `windtunnel`, `pathtracer`, `living`, `galaxy`, `life`, `neural`, `ocean`, `blackhole`, `mpm` or `lbm3d`. `--demoarg=key=value` sets one of its options (repeat it for more) |
+| `--demo=ID` | Start in a demo: `windtunnel`, `pathtracer`, `living`, `galaxy`, `life`, `neural`, `ocean`, `blackhole`, `mpm`, `lbm3d`, `rigidbody`, `cloth` or `fdtd`. `--demoarg=key=value` sets one of its options (repeat it for more) |
 | `--formula=`, `--julia=re,im`, `--preset=`, `--palette=` | Fractal formula, Julia constant, preset and palette. Also `--offset=`, `--density=`, `--reverse`, `--cycle`, `--histogram`, `--smooth`, `--ss`, `--interior=`, `--view=`, `--iters=` |
 | `--benchout=FILE` | Run the benchmark, write a CSV and exit |
 | `--paused` | Start with the picture paused |
