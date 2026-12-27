@@ -18,7 +18,7 @@
   <a href="CONTRIBUTING.md">Contributing</a>
 </p>
 
-**SIMD Showcase is a free, open-source Windows app that shows what your CPU and GPU can do.** It draws live fractals on every x86 SIMD generation from MMX (1997) to AVX-512 and AVX10.2, and on nine GPU APIs including Direct3D 12, Vulkan, OpenGL, OpenCL and CUDA, so you can compare them side by side. It also has seven interactive GPU demos, an audio-reactive music visualizer, a CPU and GPU benchmark, and labs for unusual instructions and 4-bit tensor-core maths.
+**SIMD Showcase is a free, open-source Windows app that shows what your CPU and GPU can do.** It draws live fractals on every x86 SIMD generation from MMX (1997) to AVX-512 and AVX10.2, and on nine GPU APIs including Direct3D 12, Vulkan, OpenGL, OpenCL and CUDA, so you can compare them side by side. It also has 15 interactive demos, an audio-reactive music visualizer, a CPU and GPU benchmark, and labs for unusual instructions and 4-bit tensor-core maths.
 
 <p align="center"><img src="docs/images/fractal.jpg" width="100%" alt="SIMD Showcase drawing Seahorse Valley in the Mandelbrot set, with the mode panel on the left and live throughput at the bottom right"></p>
 
@@ -28,6 +28,10 @@
 | <img src="docs/images/pathtracer.jpg" alt="Path Tracer demo: glass, chrome and coloured spheres lit by neon softboxes"><br>**Path Tracer**: glass, metal, fractals | <img src="docs/images/windtunnel.jpg" alt="Wind Tunnel demo: dye streaklines flowing past an obstacle and shedding vortices"><br>**Wind Tunnel**: draw your own shapes |
 | <img src="docs/images/living.jpg" alt="Living Patterns demo: slime-mould agents forming glowing networks"><br>**Living Patterns**: slime mould, reaction-diffusion | <img src="docs/images/neural.jpg" alt="Neural Paint demo: a neural network learning a fractal image beside the target"><br>**Neural Paint**: a network learns a picture |
 | <img src="docs/images/life.jpg" alt="Bit-packed Life demo: Conway's Game of Life at one bit per cell"><br>**Bit-packed Life**: up to 134 million cells | <img src="docs/images/visualizer.jpg" alt="Rollercoaster visualizer scene: a neon coaster through a synthwave night"><br>**Visualizer**: reacts to your music |
+| <img src="docs/images/blackhole.jpg" alt="Black Hole demo: a glowing accretion disc bent around a spinning black hole"><br>**Black Hole**: bent light | <img src="docs/images/cloth.jpg" alt="Cloth and Soft Body demo: lilac cloth draped over a sphere"><br>**Cloth & Soft Body**: drape, pull and tear |
+| <img src="docs/images/rigidbody.jpg" alt="Rigid-Body Lab demo: a wrecking ball and collapsing brick towers"><br>**Rigid-Body Lab**: thousands of bricks | <img src="docs/images/mpm.jpg" alt="Material Lab demo: water, snow, sand and jelly mixing in a tank"><br>**Material Lab**: water, snow, sand and jelly |
+| <img src="docs/images/fdtd.jpg" alt="EM Wave Lab demo: light waves focused by a convex lens"><br>**EM Wave Lab**: light through lenses | <img src="docs/images/lbm3d.jpg" alt="3D Airflow demo: coloured smoke flowing around a sphere"><br>**3D Airflow**: smoke in a wind tunnel |
+| <img src="docs/images/surrogate.jpg" alt="Neural Physics demo: a wave simulation beside a neural network predicting it"><br>**Neural Physics**: a network predicts waves | <img src="docs/images/vkcompute.jpg" alt="Vulkan Compute Lab demo: a glowing 3D fractal box"><br>**Vulkan Compute Lab**: Vulkan against Direct3D 11 |
 
 *Screenshots show the current `main` build (Nightly). The latest stable release may look different; [CHANGELOG.md](CHANGELOG.md) lists what is still unreleased.*
 
@@ -91,7 +95,7 @@ Press `D`, or pick **Demos** on the left rail. Each demo has its own presets, pa
 | **EM Wave Lab (FDTD)** | 2D TMz Maxwell's equations Yee-grid optics & RF simulation (convex lens, double slit, photonic crystal, parabolic dish, waveguide splitter) with PML boundaries on scalar, AVX2, AVX-512 and D3D11 compute |
 | **Neural Physics** | Live split-screen PDE vs online-trained Neural Surrogate MLP with selectable FP32/FP16/FP8/FP4 quantization, error heatmap and autoregressive rollout on scalar, AVX2, AVX-512 and D3D11 compute |
 
-The demos run on Direct3D 11 compute shaders. Ocean, Neural Paint and Galaxy Collider can also use Direct3D 12 with Shader Model 6.6 (**Engine > Compute API**) and fall back to Direct3D 11 if it is unavailable.
+The demos run on Direct3D 11 compute shaders. Ocean, Neural Paint, Galaxy Collider, Bit-packed Life and Living Patterns can also use Direct3D 12 with Shader Model 6.6 (**Engine > Compute API**) and fall back to Direct3D 11 if it is unavailable.
 
 ## Modes
 
@@ -112,7 +116,7 @@ The demos run on Direct3D 11 compute shaders. Ocean, Neural Paint and Galaxy Col
 | AVX-512 FP16 | 32 x FP16 | Native half-precision vector maths (`VFMADD213PH`, Sapphire Rapids+), counts-only |
 | AVX10.1 | 8 x FP64 | Same instructions as AVX-512, enumerated through CPUID leaf 0x24 |
 | AVX10.2 | 8 x FP64 | Uses the AVX10.2-only `VCVTTPD2QQS` saturating convert |
-| Perturb 256 | 256-bit ref + FP64 | Perturbation theory with 256-bit `BigReal` reference orbit and Zhuoran automatic rebasing — zooms past FP64's `1e-15` wall |
+| Perturb 256 | 256-bit ref + FP64 | Perturbation theory with 256-bit `BigReal` reference orbit and Zhuoran automatic rebasing. The kernel is tested at a span of `1e-18`, past FP64's `1e-15` wall, but zooming in the app still stops at `1e-15` |
 | D3D11 FP32 / FP64 | per pixel | Direct3D 11 compute shader |
 | D3D9 PS3 / D3D10 PS4 | per pixel | Graphics-pipeline modes: no compute shaders in these APIs, so a pixel shader (`-O3` + IEEE strictness) on a full-screen quad |
 | OpenGL FP32 / FP64 | per pixel | GLSL 4.3 compute shader, driver-compiled |
@@ -130,8 +134,8 @@ Every GPU mode except D3D11 returns raw iteration counts, which the CPU thread p
 
 Every fractal mode shares the same options, on the **Main** and **Look** tabs:
 
-- **Formulas:** Mandelbrot, Julia, Burning Ship, Tricorn, Multibrot 3 and Multibrot 4. MMX and 3DNow! draw Mandelbrot and Julia only.
-- **Colour:** 11 palettes with offset, density, reverse and cycling, smooth colouring, histogram equalisation, interior colour and 2x2 supersampling. Smooth colouring is not available on MMX, 3DNow! or the low-precision CUDA modes (FP16 to FP4).
+- **Formulas:** Mandelbrot, Julia, Burning Ship, Tricorn, Multibrot 3 and Multibrot 4. MMX and 3DNow! draw Mandelbrot and Julia only; Perturb 256 draws Mandelbrot only.
+- **Colour:** 11 palettes with offset, density, reverse and cycling, smooth colouring, histogram equalisation, interior colour and 2x2 supersampling. Smooth colouring is not available on MMX, 3DNow!, AVX-512 FP16, Vulkan FP16 or the low-precision CUDA modes (FP16 to FP4).
 - **Presets:** eleven locations and looks, from Seahorse Valley to the Burning Ship's armada.
 
 The benchmark always draws the same plain Mandelbrot scene, so results stay comparable.
@@ -192,7 +196,7 @@ The mouse wheel zooms and dragging pans. Right-click the Mandelbrot set to see t
 
 ## Settings and updates
 
-**Bit-packed Life** and **Living Patterns** support Direct3D 12 Shader Model 6.6 with a Direct3D 11 fallback. Open **Info > This machine** to see feature level 12_2, DXR, mesh shaders, variable rate shading, sampler feedback and Work Graphs support.
+Open **Info > This machine** to see feature level 12_2, DXR, mesh shaders, variable rate shading, sampler feedback and Work Graphs support.
 
 **Settings > Performance** saves the shader cache master switch, individual backend switches and optional HUD counter. The hit rate counts hits and misses only. Bypassed lookups are listed separately. Reset counters leaves the cached files in place.
 

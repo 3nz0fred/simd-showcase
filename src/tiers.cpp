@@ -50,7 +50,7 @@ static const TierInfo kTiers[kTierCount] = {
       "Adds saturating converts, minmax and more. Uses VCVTTPD2QQS for counters.",
       kernel_avx10_2, 2.2e-16, { "AVX10", "AVX10/512" } },
     { Tier::Perturb, "Perturb 256", "2026", "Intel + AMD", "256-bit ref + FP64", "256-bit",
-      "Perturbation theory with 256-bit reference orbit and Zhuoran rebasing - zooms past FP64's 1e-15 wall.",
+      "Perturbation theory with 256-bit reference orbit and Zhuoran rebasing. The kernel works past FP64's 1e-15 wall; zooming in the app stops there for now.",
       kernel_perturb, 1e-75, {} },
     // GPU tiers. Graphics-pipeline APIs (D3D9, D3D10) run the kernel in a pixel shader.
     { Tier::D3D9FP32,  "D3D9 PS3",   "2002", "GPU", "pixel shader 3.0", "FP32",

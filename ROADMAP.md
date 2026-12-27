@@ -8,7 +8,7 @@ them off or move them to "Done" when they ship.
 
 ### Review priorities for 0.11.0
 
-The [code review](docs/code-review-2026-12-26.md) gives source evidence and acceptance checks for R1–R7. Phase 8 addressed six findings on local main. R5 remains open for the next phase. Checked items indicate implemented changes. Hardware and recovery testing still needed is listed below.
+The [code review](docs/code-review-2026-12-26.md) gives source evidence and acceptance checks for R1–R7. Phase 8 addressed six findings on `main`. R5 remains open for the next phase. Checked items indicate implemented changes. Hardware and recovery testing still needed is listed below.
 
 1. **Before publishing benchmark results**
    - [x] R1 — Pause live rendering and serialize scaling sweeps with benchmarks and labs. Use this as the first step in extracting the planned benchmark subsystem.
@@ -90,7 +90,7 @@ The [code review](docs/code-review-2026-12-26.md) gives source evidence and acce
 - [ ] **More x86:** native AVX10.2 lab benchmarks, APX, and a true dual-chain `ADCX`/`ADOX` MASM kernel for `BigMulAdx`.
 - [x] **Settings search** (`Ctrl+K`) across every mode and demo.
 - [x] **Accessibility & UX:** high-contrast Glass mode (WCAG AA), reduced motion (`Settings > General`), and JSON benchmark profiles with thread/ILP scaling charts.
-- [x] **Perturbation / arbitrary-precision deep zoom tier:** showcase life past FP64's `~1e-15` wall (`Perturb 256`, 256-bit `BigReal` reference orbit + Zhuoran rebasing).
+- [x] **Perturbation / arbitrary-precision deep zoom tier:** the `Perturb 256` kernel works past FP64's `~1e-15` wall (256-bit `BigReal` reference orbit + Zhuoran rebasing). Zooming that far in the app is still open (R5 above).
 
 ## Done
 _Moved here when shipped (see the changelog for details)._

@@ -11,8 +11,12 @@ self-tests the exe, and publishes the release with this section as its notes.
 ## [Unreleased]
 
 ### Added
+- **Vulkan Compute Lab demo (`--demo=vkcompute`):** four procedural 3D scenes that switch between Vulkan SPIR-V and Direct3D 11 HLSL, with GPU timings.
+- **Vulkan FP16 fractal mode (`--tier=VULKAN-FP16`)** on devices with `shaderFloat16`.
+- **Shader cache controls (Settings > Performance):** a saved master switch, a switch per GPU API, hit and miss counts and an optional HUD counter. `--nocache` bypasses the cache for one launch.
+- **Direct3D 12 Ultimate report (Info > This machine):** feature level, DXR, mesh shaders, variable rate shading, sampler feedback and Work Graphs.
 - **Benchmark sweeps** can be started with `--sweep`. JSON v2 profiles record separate workload dimensions and iteration counts for full benchmarks and scaling sweeps.
-- **Perturbation deep-zoom fractal tier (`Perturb 256`):** zero-dependency 256-bit `BigReal` reference orbit + FP64 perturbation delta loop with Zhuoran automatic rebasing (`epsilon = 1e-75`, zooming past FP64's `~1e-15` wall), badge, and `--selftest` deep-zoom verification.
+- **Perturbation deep-zoom fractal tier (`Perturb 256`):** zero-dependency 256-bit `BigReal` reference orbit + FP64 perturbation delta loop with Zhuoran automatic rebasing, with a badge and a `--selftest` check at a span of `1e-18`. Zooming in the app still stops at `1e-15`; carrying the exact position through the interface is on the roadmap.
 - **JSON benchmark profiles & Thread/ILP scaling charts:** RFC-8259 JSON export/import (`Export JSON` / `Import JSON`) plus an asynchronous `THREAD & ILP SCALING` sweep in the Benchmark sheet with a custom scaling curve (actual vs ideal linear + efficiency %) and `ILP x1 / x2 / x4` comparison bars.
 - **Unified GPU adapter selection (`gpu_adapter.*`):** captures the primary D3D11 adapter's DXGI LUID, vendor/device IDs, and name and matches them across D3D12, Vulkan (`VkPhysicalDeviceIDProperties`), CUDA (`cuDeviceGetLuid`), OpenCL, and HIP so multi-GPU systems target the same discrete GPU consistently.
 - **Neural Physics Surrogate demo (`--demo=surrogate`):** live split-screen PDE vs online-trained `16 -> 48 -> 2` residual neural surrogate MLP across Direct3D 11 compute (`0.017 ms` inference, `38.1 dB` FP32 PSNR vs `16.6 dB` FP4) and CPU SIMD (Scalar, AVX2 + FMA, AVX-512; ~4.4x AVX2 speedup), with selectable `FP32 / FP16 / FP8 E4M3 / FP4 E2M1` quantization, 5× magnified Error Heatmap, Autoregressive Rollout, and five presets (`Wave Tank`, `Vortex Mixing`, `Thermal Plume`, `Double Slit Wave`, `Precision Drift`).
@@ -30,7 +34,7 @@ self-tests the exe, and publishes the release with this section as its notes.
 - **Extensions Lab & CPUID:** added detection, feature-wall chips, and reference-verified micro-benchmarks for `AVX-VNNI-INT8`, `AVX-VNNI-INT16`, `SHA-512`, `SM3`, and `SM4`.
 - **Black Hole demo** (`--demo=blackhole`): relativistic Kerr / Schwarzschild geodesic ray tracing with a Novikov-Thorne accretion disc, Doppler beaming, gravitational redshift, photon-ring corona and Einstein-lensed starfield across Direct3D 11 compute and multi-threaded CPU SIMD engines (Scalar, AVX2 + FMA, and AVX-512), with five presets (Gargantua, EHT M87* Ring, Schwarzschild, Einstein Ring and Retrograde Spin).
 - **Galaxy Collider:** two new scenarios, The Antennae and The Mice, set up after Toomre & Toomre (1972), with long tidal tails.
-- **Direct3D 12 for the demos:** Ocean, Neural Paint and Galaxy Collider can run on Direct3D 12 with Shader Model 6.6 (Engine tab, "Compute API"), and fall back to Direct3D 11 if it is missing or the device is lost. On an RTX 5090 Neural Paint trains 12-20% faster per step; Ocean takes about the same time; Galaxy is no faster, so it stays on Direct3D 11 by default.
+- **Direct3D 12 for the demos:** Ocean, Neural Paint, Galaxy Collider, Bit-packed Life and Living Patterns can run on Direct3D 12 with Shader Model 6.6 (Engine tab, "Compute API"), and fall back to Direct3D 11 if it is missing or the device is lost. On an RTX 5090 Neural Paint trains 12-20% faster per step; Ocean takes about the same time; Galaxy is no faster, so it stays on Direct3D 11 by default.
 - **Fractal options**, on every CPU and GPU mode that can do them:
   - **Formulas:** Julia, Burning Ship, Tricorn and Multibrot 3/4 beside Mandelbrot. Right-click the Mandelbrot set to see that point's Julia set; choose the Julia constant on a pad or by right-dragging. MMX and 3DNow! draw Mandelbrot and Julia only, and Auto skips them for the rest.
   - **Colour:** 11 palettes with offset, density, reverse and cycling, smooth colouring, histogram equalisation, interior colour and 2x2 supersampling.
@@ -56,6 +60,7 @@ self-tests the exe, and publishes the release with this section as its notes.
 - **Benchmark** runs even when the app is paused, and pauses the visualizer, demos and auto-zoom while it runs. The labs and the benchmark now take turns.
 
 ### Fixed
+- Rigid-Body Lab: the AVX2 and AVX-512 code no longer shares an inline maths function with the rest of the app. A different link order could have run unsupported instructions on older CPUs.
 - Scaling sweeps wait for live rendering to drain, run separately from benchmarks and labs, and release the scene when cancelled or complete.
 - The comparison table keeps scaling-only results out of full benchmark scores. Repeated UI exports retain earlier runs, including saves in the same second.
 - Vulkan fractals and Compute Lab guard optional timestamps and label host timing. Compute Lab polls delayed frames and falls back to Direct3D 11 during prolonged waits or device loss.

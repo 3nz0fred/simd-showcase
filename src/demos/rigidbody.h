@@ -399,7 +399,7 @@ static void solve_bonds_chunk(const RigidK::Params& p, RigidK::StateSoA& s, int 
             const float d2 = ex * ex + ey * ey;
             const float dTh = rb_wrap_angle_s(s.theta[j] - th - s.bondRestTh[bi]);
 
-            if (d2 > breakD2 || fabsf(dTh) > p.bondBreakAng) {
+            if (d2 > breakD2 || (dTh < 0.0f ? -dTh : dTh) > p.bondBreakAng) {
                 s.bondTarget[bi] = -1;
                 maxStrain = 1.0f;
                 continue;
