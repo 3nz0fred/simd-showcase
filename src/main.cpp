@@ -29,6 +29,7 @@
 #include <wrl/client.h>
 #include <algorithm>
 #include <cstdint>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -599,6 +600,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
     ImGui_ImplDX11_Init(g_device.Get(), g_ctx.Get());
 
     HANDLE frameTimer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    bool fullResetRequested = false;
+    bool fullResetClearResults = false;
     {
         App app;
         app.Init(g_device.Get(), g_ctx.Get(), fonts);
@@ -713,6 +716,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
                 g_occluded = g_swap->Present(syncInterval, presentFlags) == DXGI_STATUS_OCCLUDED;
             }
             Startup::MarkFirstFrame();
+            if (app.ExitRequested()) { done = true; continue; }
 
             // Optional frame-rate cap (Settings > Performance): sleep the rest of the frame's budget,
             // spinning only for the last fraction of a millisecond (supports 24 Hz..1000 Hz cleanly).
@@ -741,10 +745,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
 
         // The settings handlers read from App and the demo host, so save while both are alive. Left to itself,
         // DestroyContext would save after App is gone (use-after-free on every exit, an occasional crash).
-        if (const char* ini = ImGui::GetIO().IniFilename) {
-            ImGui::SaveIniSettingsToDisk(ini);
-            ImGui::GetIO().IniFilename = nullptr;
+        fullResetRequested = app.FullResetRequested();
+        fullResetClearResults = app.FullResetClearResults();
+        if (!fullResetRequested) {
+            if (const char* ini = ImGui::GetIO().IniFilename) {
+                ImGui::SaveIniSettingsToDisk(ini);
+            }
         }
+        ImGui::GetIO().IniFilename = nullptr;
         app.Shutdown();
     }
     if (frameTimer) CloseHandle(frameTimer);
@@ -757,5 +765,29 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
     UnregisterClassW(wc.lpszClassName, wc.hInstance);
     if (bigIcon) DestroyIcon(bigIcon);
     if (smallIcon) DestroyIcon(smallIcon);
+    if (fullResetRequested) {
+        std::error_code ec;
+        const std::wstring cacheDir = ShaderCache::Directory();
+        if (!cacheDir.empty()) std::filesystem::remove_all(std::filesystem::path(cacheDir), ec);
+        const std::filesystem::path cfgDir(AppPaths::ConfigDir());
+        std::filesystem::remove(cfgDir / L"simd_showcase_v2.ini", ec);
+        std::filesystem::remove(cfgDir / L"settings.ini", ec);
+        if (fullResetClearResults) {
+            std::filesystem::remove_all(std::filesystem::path(AppPaths::ResultsDir()), ec);
+        }
+        const std::wstring& exe = AppPaths::ExePath();
+        if (!exe.empty()) {
+            std::wstring relaunchCmd = L"\"" + exe + L"\" --waitpid=" + std::to_wstring(GetCurrentProcessId());
+            relaunchCmd.push_back(L'\0');
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            PROCESS_INFORMATION pi{};
+            if (CreateProcessW(exe.c_str(), relaunchCmd.data(), nullptr, nullptr, FALSE, 0, nullptr,
+                               AppPaths::ExeDir().c_str(), &si, &pi)) {
+                CloseHandle(pi.hProcess);
+                CloseHandle(pi.hThread);
+            }
+        }
+    }
     return 0;
 }

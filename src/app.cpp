@@ -339,7 +339,9 @@ void App::UpdateVisualizer(float dt)
 {
     bands_ = audio_.Get();
     if (!visMode_ || !vis_.Ok() || Measuring()) return;   // measuring: keep showing the last frame
-    const int visW = std::max(64, (int)(winW_ * visRes_)), visH = std::max(64, (int)(winH_ * visRes_));
+    const bool customVp = (viewportPreset_ != 0) || (viewportScale_ < 0.999f);
+    const int visW = customVp ? RenderWidth() : std::max(64, (int)(RenderWidth() * visRes_));
+    const int visH = customVp ? RenderHeight() : std::max(64, (int)(RenderHeight() * visRes_));
     {   // Paused: only draw when the scene or a setting changed (a new scene needs a few frames to build up).
         const float f[3] = { visQuality_, visRes_, visIntensity_ };
         const uint64_t sceneKey = (uint64_t)scene_ + 1;
@@ -780,16 +782,18 @@ void App::StartJob()
         p.maxIter = kBenchIter;
     } else {
         t = ActiveTier();
+        const int rw = RenderWidth();
+        const int rh = RenderHeight();
         if (t == Tier::Perturb || useBigView_) {
             p.cx = bigCx_.ToDouble();
             p.cy = bigCy_.ToDouble();
-            p.width = std::max(64, (int)(winW_ * resScale_));
-            p.height = std::max(64, (int)(winH_ * resScale_));
+            p.width = std::max(64, (int)(rw * resScale_));
+            p.height = std::max(64, (int)(rh * resScale_));
             p.scale = (bigSpan_ / BigReal::FromUInt64((uint64_t)p.width)).ToDouble();
         } else {
             p.cx = cx_; p.cy = cy_;
-            p.width = std::max(64, (int)(winW_ * resScale_));
-            p.height = std::max(64, (int)(winH_ * resScale_));
+            p.width = std::max(64, (int)(rw * resScale_));
+            p.height = std::max(64, (int)(rh * resScale_));
             p.scale = span_ / p.width;
         }
         p.maxIter = maxIter_;
@@ -1244,6 +1248,7 @@ void App::Frame()
         if (statsOpen_) UiStatsCard();
         UiHud();
     } else UiRestoreHint();
+    UiFullResetModal();
     Startup::DrawSplash(dt);
     UiCommandPalette();
 
@@ -1284,6 +1289,37 @@ void App::SyncBigFromDoubleView()
 void App::SyncBigViewFromExternal()
 {
     if (cx_ != syncedCx_ || cy_ != syncedCy_ || span_ != syncedSpan_) SyncBigFromDoubleView();
+}
+
+void App::ResetCurrentMode()
+{
+    if (demoMode_) {
+        if (Demos::Demo* d = demos_.Cur()) {
+            d->Reset();
+            demoWarm_ = std::max(demoWarm_, 3);
+            demoRefreshT_ = 0.5f;
+        }
+    } else if (visMode_) {
+        visPreset_ = 0;
+        for (float& w : visWeight_) w = 1.0f;
+        visQuality_ = 0.6f;
+        visRes_ = 0.75f;
+        visIntensity_ = 1.0f;
+        vis_.SetToneGrading(0, 1.0f);
+        visKey_ = 0;
+        visWarm_ = std::max(visWarm_, 3);
+    } else {
+        fx_ = FractalSettings{};
+        cyclePhase_ = 0.0f;
+        maxIter_ = 512;
+        autoIter_ = true;
+        ssGuarded_ = false;
+        ssGuardTrips_ = 0;
+        renderedKey_ = 0;
+        ResetFractalView();
+        SyncBigFromDoubleView();
+    }
+    ImGui::MarkIniSettingsDirty();
 }
 
 void App::HandleInput(float dt)

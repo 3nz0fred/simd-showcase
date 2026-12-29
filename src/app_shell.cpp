@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <string>
 
+#include "app_paths.h"
 #include "glass_ui.h"
 #include "hdr_output.h"
 #include "shader_cache.h"
@@ -40,7 +41,7 @@ std::string Fit(const std::string& s, ImFont* font, float size, float width)
     return t + "...";
 }
 
-enum class Icon { Fractal, Visual, Demos, Bench, Labs, Info, Hide, Settings, Prev, Next, Reset, Up, Down };
+enum class Icon { Fractal, Visual, Demos, Bench, Labs, Info, Hide, Settings, Exit, Prev, Next, Reset, Up, Down };
 
 // Line icons drawn with the draw list, so no icon font is needed.
 void DrawIcon(ImDrawList* dl, Icon icon, ImVec2 c, float r, ImU32 col)
@@ -96,6 +97,11 @@ void DrawIcon(ImDrawList* dl, Icon icon, ImVec2 c, float r, ImU32 col)
         }
         dl->AddCircle(c, r * 0.55f, col, 24, th * 1.6f);
         break;
+    case Icon::Exit:      // crisp power symbol
+        dl->PathArcTo(c, r * 0.78f, -IM_PI * 0.28f, IM_PI * 1.28f, 24);
+        dl->PathStroke(col, 0, th * 1.25f);
+        dl->AddLine(ImVec2(c.x, c.y - r * 0.96f), ImVec2(c.x, c.y - r * 0.08f), col, th * 1.35f);
+        break;
     case Icon::Prev: case Icon::Next: {
         const float s = icon == Icon::Prev ? -1.0f : 1.0f;
         const ImVec2 p[3] = { { c.x - s * r * 0.3f, c.y - r * 0.65f }, { c.x + s * r * 0.35f, c.y }, { c.x - s * r * 0.3f, c.y + r * 0.65f } };
@@ -127,6 +133,59 @@ bool IconButton(const char* id, Icon icon, float size, const char* tip)
     Glass::Tip(tip);
     return pressed;
 }
+
+bool ActionButton(const char* label, float width, ImU32 hoverAccent, bool subtleTint = false)
+{
+    const float em = Glass::Em();
+    const bool hc = Glass::HighContrast();
+    const ImVec2 ts = ImGui::CalcTextSize(label, nullptr, true);
+    const float h = em * 1.9f;
+    const float w = width > 0 ? width : ts.x + em * 1.8f;
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const bool pressed = ImGui::InvisibleButton(label, ImVec2(w, h));
+    const bool hov = ImGui::IsItemHovered(), act = ImGui::IsItemActive();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 b(p.x + w, p.y + h);
+    if (hov || act) {
+        dl->AddRectFilled(p, b, Glass::Alpha(hoverAccent, act ? 0.38f : 0.24f), h * 0.5f);
+        dl->AddRect(p, b, Glass::Alpha(hoverAccent, 0.90f), h * 0.5f, 0, hc ? 1.4f : 1.1f);
+    } else if (subtleTint) {
+        dl->AddRectFilled(p, b, Glass::Alpha(hoverAccent, hc ? 0.20f : 0.11f), h * 0.5f);
+        dl->AddRect(p, b, Glass::Alpha(hoverAccent, hc ? 0.70f : 0.34f), h * 0.5f, 0, hc ? 1.2f : 1.0f);
+    } else {
+        dl->AddRectFilled(p, b, IM_COL32(255, 255, 255, hc ? 42 : 24), h * 0.5f);
+        dl->AddRect(p, b, IM_COL32(255, 255, 255, hc ? 145 : 32), h * 0.5f, 0, hc ? 1.2f : 1.0f);
+    }
+    const float k = std::min(1.0f, (w - 8) / std::max(1.0f, ts.x));
+    const ImU32 textCol = (hov || act) ? IM_COL32_WHITE : (subtleTint ? Glass::Mix(hoverAccent, IM_COL32_WHITE, 0.65f) : IM_COL32(255, 255, 255, 240));
+    dl->AddText(ImGui::GetFont(), em * k, ImVec2(p.x + (w - ts.x * k) * 0.5f, p.y + (h - ts.y * k) * 0.5f),
+                textCol, label, ImGui::FindRenderedTextEnd(label));
+    return pressed;
+}
+
+struct ViewportPresetSpec {
+    const char* label;
+    const char* group;
+    int w;
+    int h;
+};
+
+constexpr ViewportPresetSpec kViewportPresets[] = {
+    { "Native",            nullptr,                         0,    0 },
+    { "2560x720",          "32:9 Dual-4K (Odyssey G95NC)",  2560, 720 },
+    { "3840x1080 (DFHD)",  "32:9 Dual-4K (Odyssey G95NC)",  3840, 1080 },
+    { "5120x1440 (DQHD)",  "32:9 Dual-4K (Odyssey G95NC)",  5120, 1440 },
+    { "7680x2160 (Dual-4K)","32:9 Dual-4K (Odyssey G95NC)", 7680, 2160 },
+    { "1280x720 (720p)",   "16:9 Standard",                 1280, 720 },
+    { "1920x1080 (1080p)", "16:9 Standard",                 1920, 1080 },
+    { "2560x1440 (1440p)", "16:9 Standard",                 2560, 1440 },
+    { "3840x2160 (4K)",    "16:9 Standard",                 3840, 2160 },
+    { "2560x1080",         "21:9 Ultrawide",                2560, 1080 },
+    { "3440x1440",         "21:9 Ultrawide",                3440, 1440 },
+    { "5120x2160 (5K2K)",  "21:9 Ultrawide",                5120, 2160 },
+    { "Custom",            nullptr,                         0,    0 },
+};
+constexpr int kViewportPresetCount = (int)(sizeof(kViewportPresets) / sizeof(kViewportPresets[0]));
 
 void PickerVerticalShade(ImDrawList* dl, int v0, ImVec2 a, ImVec2 b, ImU32 top, ImU32 bottom)
 {
@@ -495,19 +554,21 @@ void App::UiRail()
     Glass::Begin("##rail", nullptr, kFixed | ImGuiWindowFlags_NoScrollbar);
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const float w = l.railW - pad * 2;
-    // Eight items and two dividers share the height; they only shrink in very short windows.
-    const float h = std::max(Glass::Hit(em * 1.8f), std::min(em * 3.5f, (winH_ - l.m * 2 - pad * 8 - em * 2) / 8));
+    // Nine items (including Exit pinned at the bottom) and two dividers share the height.
+    const float h = std::max(Glass::Hit(em * 1.8f), std::min(em * 3.5f, (winH_ - l.m * 2 - pad * 9 - em * 2) / 9));
 
-    auto item = [&](const char* label, Icon icon, bool active, ImU32 accent, const char* tip) {
+    auto item = [&](const char* label, Icon icon, bool active, ImU32 accent, const char* tip, bool hoverTint = false) {
         const ImVec2 p = ImGui::GetCursorScreenPos();
         const bool pressed = ImGui::InvisibleButton(label, ImVec2(w, h));
         const bool hov = ImGui::IsItemHovered();
         const ImVec2 b(p.x + w, p.y + h);
-        if (active) {
+        if (active || (hoverTint && hov)) {
             dl->AddRectFilled(p, b, Glass::Alpha(accent, 0.34f), em * 0.6f);
             dl->AddRect(p, b, Glass::Alpha(accent, 0.85f), em * 0.6f, 0, 1.2f);
         } else if (hov) dl->AddRectFilled(p, b, IM_COL32(255, 255, 255, 24), em * 0.6f);
-        const ImU32 col = IM_COL32(255, 255, 255, active || hov ? 255 : 215);
+        const ImU32 col = (hoverTint && hov) ? Glass::Mix(accent, IM_COL32_WHITE, 0.35f)
+                        : hoverTint          ? Glass::Mix(accent, IM_COL32_WHITE, 0.68f)
+                                             : IM_COL32(255, 255, 255, active || hov ? 255 : 215);
         const float fs = em * 0.74f;
         const bool labelled = h > em * 2.6f;
         DrawIcon(dl, icon, ImVec2(p.x + w * 0.5f, p.y + (labelled ? h * 0.37f : h * 0.5f)), std::min(em * 0.62f, h * 0.24f), col);
@@ -539,10 +600,11 @@ void App::UiRail()
     if (item("Labs", Icon::Labs, sheet_ == Sheet::Labs, Glass::kPink, "Extensions Lab (L) and Low-Precision Lab (Q).")) ToggleSheet(Sheet::Labs);
     if (item("Info", Icon::Info, sheet_ == Sheet::Info, Glass::kGreen, "CPU features, badges, this machine's hardware cards, and About: version, build, credits and system info.")) ToggleSheet(Sheet::Info);
 
-    const float bottom = winH_ - l.m * 2 - pad * 2 - h * 2 - pad * 0.5f;
+    const float bottom = winH_ - l.m * 2 - pad * 2 - (h * 3 + pad);
     if (bottom > ImGui::GetCursorPosY()) ImGui::SetCursorPosY(bottom);
-    if (item("Hide", Icon::Hide, false, Glass::kBlue, "Hide the whole UI (H). Move the mouse to get a button that brings it back.")) { uiHidden_ = true; restoreHintT_ = 3.0f; }
+    if (item("Hide", Icon::Hide, false, Glass::kBlue, "Hide the whole UI (H).")) { uiHidden_ = true; restoreHintT_ = 3.0f; }
     if (item("Settings", Icon::Settings, sheet_ == Sheet::Settings, Glass::kBlue, "Settings (S): display, performance, updates, keyboard.")) ToggleSheet(Sheet::Settings);
+    if (item("Exit", Icon::Exit, false, Glass::kRed, "Exit SIMD Showcase cleanly.", true)) exitRequested_ = true;
     Glass::End();
     ImGui::PopStyleVar(3);
 }
@@ -632,6 +694,23 @@ void App::UiInspector()
 
     UiSubjectHeader();
     UiPicker();
+
+    // Always-present mode reset, full factory reset, and viewport resolution selector
+    {
+        ImGui::Dummy(ImVec2(0, em * 0.25f));
+        const float gap = em * 0.4f;
+        const float bw = (ImGui::GetContentRegionAvail().x - gap) * 0.5f;
+        if (ActionButton("Reset Mode", bw, Glass::kBlue)) ResetCurrentMode();
+        Glass::Tip(demoMode_ ? "Reset the active demo and its controls back to defaults."
+                 : visMode_  ? "Reset visualizer quality, intensity, react weights and tone grading to defaults."
+                             : "Reset zoom/pan, Mandelbrot formula, palette, smooth, histogram, supersampling and iterations to defaults.");
+        ImGui::SameLine(0, gap);
+        if (ActionButton("Full Reset", bw, Glass::kRed, true)) openFullResetModal_ = true;
+        Glass::Tip("Full Factory Reset: clear shader cache, delete saved settings, and relaunch SIMD Showcase from scratch.");
+        ImGui::Dummy(ImVec2(0, em * 0.25f));
+        UiViewportControl();
+        ImGui::Dummy(ImVec2(0, em * 0.15f));
+    }
 
     auto pane = [&](int p) {
         if (demoMode_) UiDemoControls(p);
@@ -1259,7 +1338,7 @@ void App::UiHud()
     if (!benchRunning_ && !visMode_ && !demoMode_) {
         const Tier t = ActiveTier();
         const TierInfo& ti = GetTier(t);
-        const double pixelStep = span_ / std::max(64.0f, winW_ * resScale_);
+        const double pixelStep = span_ / std::max(64.0f, (float)RenderWidth() * resScale_);
         if (ti.epsilon > 0.0 && pixelStep < ti.epsilon * 2.0 && !(t == Tier::Perturb && pixelStep >= 1e-70)) {
             char tip[256];
             if (ti.epsilon >= 1e-12) {
@@ -1459,15 +1538,239 @@ void App::UiRestoreHint()
 {
     const ImGuiIO& io = ImGui::GetIO();
     if (io.MouseDelta.x != 0 || io.MouseDelta.y != 0) restoreHintT_ = 2.5f;
-    if (restoreHintT_ <= 0) return;
-    restoreHintT_ -= io.DeltaTime;
+    if (restoreHintT_ > 0.0f) restoreHintT_ = std::max(0.0f, restoreHintT_ - io.DeltaTime);
     const Layout l = ComputeLayout();
     const float em = Glass::Em();
-    ImGui::SetNextWindowPos(ImVec2(winW_ - l.m, winH_ - l.m), ImGuiCond_Always, ImVec2(1, 1));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(em * 0.4f, em * 0.4f));
-    Glass::Begin("##restore", nullptr, kFixed | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoNav);
-    if (Glass::Button("Show UI  (H)")) uiHidden_ = false;
+    const float pad = std::floor(em * 0.35f);
+    ImGui::SetNextWindowPos(ImVec2(winW_ - l.m, l.m), ImGuiCond_Always, ImVec2(1, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, restoreHintT_ > 0.0f ? 0.96f : 0.62f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(pad * 1.4f, pad));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, em * 1.2f);
+    Glass::Begin("##restore", nullptr, kFixed | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoScrollbar);
+    if (ActionButton("Show UI (H)", 0.0f, Glass::kBlue)) uiHidden_ = false;
+    if (ImGui::IsItemHovered()) restoreHintT_ = 2.5f;
+    ImGui::SameLine(0, em * 0.4f);
+    if (ActionButton("Exit", 0.0f, Glass::kRed, true)) exitRequested_ = true;
     if (ImGui::IsItemHovered()) restoreHintT_ = 2.5f;
     Glass::End();
-    ImGui::PopStyleVar();
+    ImGui::PopStyleVar(3);
+}
+
+int App::RenderWidth() const
+{
+    int baseW = std::max(1, (int)std::lround(winW_));
+    if (viewportPreset_ >= 1 && viewportPreset_ <= 11) {
+        baseW = kViewportPresets[viewportPreset_].w;
+    } else if (viewportPreset_ == 12) {
+        baseW = std::clamp(viewportCustomW_, 320, 7680);
+    }
+    const float scale = std::clamp(viewportScale_, 0.25f, 1.0f);
+    return std::clamp((int)std::lround(baseW * scale), 320, 7680);
+}
+
+int App::RenderHeight() const
+{
+    int baseH = std::max(1, (int)std::lround(winH_));
+    if (viewportPreset_ >= 1 && viewportPreset_ <= 11) {
+        baseH = kViewportPresets[viewportPreset_].h;
+    } else if (viewportPreset_ == 12) {
+        baseH = std::clamp(viewportCustomH_, 240, 4320);
+    }
+    const float scale = std::clamp(viewportScale_, 0.25f, 1.0f);
+    return std::clamp((int)std::lround(baseH * scale), 240, 4320);
+}
+
+void App::UiViewportControl()
+{
+    const float em = Glass::Em();
+    const bool hc = Glass::HighContrast();
+    const Layout l = ComputeLayout();
+    const int rw = RenderWidth();
+    const int rh = RenderHeight();
+    const int scalePctInt = (int)std::lround(std::clamp(viewportScale_, 0.25f, 1.0f) * 100.0f);
+
+    char btnLabel[80];
+    if (viewportPreset_ == 0) {
+        if (scalePctInt == 100) std::snprintf(btnLabel, sizeof(btnLabel), "Viewport: Native (%dx%d)", rw, rh);
+        else std::snprintf(btnLabel, sizeof(btnLabel), "Viewport: %dx%d (Native %d%%)", rw, rh, scalePctInt);
+    } else if (viewportPreset_ == 12) {
+        if (scalePctInt == 100) std::snprintf(btnLabel, sizeof(btnLabel), "Viewport: %dx%d (Custom)", rw, rh);
+        else std::snprintf(btnLabel, sizeof(btnLabel), "Viewport: %dx%d (Custom %d%%)", rw, rh, scalePctInt);
+    } else {
+        if (scalePctInt == 100) std::snprintf(btnLabel, sizeof(btnLabel), "Viewport: %dx%d", rw, rh);
+        else std::snprintf(btnLabel, sizeof(btnLabel), "Viewport: %dx%d (%d%%)", rw, rh, scalePctInt);
+    }
+
+    const float w = ImGui::GetContentRegionAvail().x;
+    const float h = Glass::Hit(em * 1.85f);
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const ImVec2 b(p.x + w, p.y + h);
+    const bool open = ImGui::InvisibleButton("##viewport_btn", ImVec2(w, h));
+    const bool hov = ImGui::IsItemHovered();
+    const bool activeOverride = (viewportPreset_ != 0 || scalePctInt != 100);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(p, b, activeOverride ? Glass::Alpha(Glass::kTeal, hov ? 0.28f : 0.16f)
+                                           : IM_COL32(255, 255, 255, hov ? (hc ? 52 : 34) : (hc ? 32 : 18)), h * 0.45f);
+    dl->AddRect(p, b, activeOverride ? Glass::Alpha(Glass::kTeal, 0.72f)
+                                     : IM_COL32(255, 255, 255, hc ? 140 : 34), h * 0.45f, 0, hc ? 1.2f : 1.0f);
+    const float fs = em * 0.88f;
+    ImFont* semi = Glass::GetFonts().semibold ? Glass::GetFonts().semibold : ImGui::GetFont();
+    const std::string fitText = Fit(btnLabel, semi, fs, std::max(em * 4.0f, w - em * 2.1f));
+    dl->AddText(semi, fs, ImVec2(p.x + em * 0.75f, p.y + (h - fs) * 0.5f), IM_COL32_WHITE, fitText.c_str());
+    DrawIcon(dl, Icon::Down, ImVec2(b.x - em * 0.85f, p.y + h * 0.5f), em * 0.34f, IM_COL32(255, 255, 255, 220));
+    Glass::Tip("Internal render resolution (independent of window/fullscreen size). Drop resolution on 8K / Dual-4K displays without leaving fullscreen.");
+
+    if (open) ImGui::OpenPopup("##viewport_popup");
+
+    const float popW = std::min(winW_ - l.m * 2.0f, std::max(l.inspW, em * 25.0f));
+    const float popX = std::clamp(l.inspX, l.m, std::max(l.m, winW_ - popW - l.m));
+    const float popY = std::clamp(b.y + em * 0.3f, l.m, std::max(l.m, winH_ - em * 22.0f));
+    ImGui::SetNextWindowPos(ImVec2(popX, popY), ImGuiCond_Appearing);
+    ImGui::SetNextWindowSize(ImVec2(popW, 0.0f), ImGuiCond_Always);
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, hc ? ImVec4(0.05f, 0.06f, 0.09f, 0.98f) : ImVec4(0.08f, 0.10f, 0.14f, 0.95f));
+    ImGui::PushStyleColor(ImGuiCol_Border, hc ? ImVec4(1, 1, 1, 0.55f) : ImVec4(1, 1, 1, 0.22f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(em * 0.9f, em * 0.8f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, em * 0.8f);
+    if (ImGui::BeginPopup("##viewport_popup", ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings)) {
+        ImFont* bold = Glass::GetFonts().bold ? Glass::GetFonts().bold : semi;
+        ImGui::PushFont(bold, em * 1.05f);
+        ImGui::TextUnformatted("Viewport Render Size");
+        ImGui::PopFont();
+        ImGui::SameLine();
+        char curBadge[48];
+        std::snprintf(curBadge, sizeof(curBadge), "%dx%d", rw, rh);
+        const float badgeW = ImGui::CalcTextSize(curBadge).x + em * 1.0f;
+        ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), ImGui::GetWindowContentRegionMax().x - badgeW));
+        Glass::Capsule(curBadge, Glass::kTeal, true);
+
+        const float avail = ImGui::GetContentRegionAvail().x;
+        char natLabel[64];
+        std::snprintf(natLabel, sizeof(natLabel), "0: Native (Window %dx%d)", std::max(1, (int)std::lround(winW_)), std::max(1, (int)std::lround(winH_)));
+        if (Glass::Button(natLabel, viewportPreset_ == 0, avail, Glass::kTeal)) {
+            viewportPreset_ = 0;
+            ImGui::MarkIniSettingsDirty();
+            ImGui::CloseCurrentPopup();
+        }
+
+        const float gap = em * 0.35f;
+        const float btnW = (avail - gap) * 0.5f;
+        const char* curGroup = nullptr;
+        int col = 0;
+        for (int i = 1; i <= 11; ++i) {
+            const ViewportPresetSpec& ps = kViewportPresets[i];
+            if (!curGroup || std::strcmp(curGroup, ps.group) != 0) {
+                curGroup = ps.group;
+                col = 0;
+                ImGui::Dummy(ImVec2(0, em * 0.25f));
+                Glass::Secondary("%s", curGroup);
+            }
+            if (col > 0) ImGui::SameLine(0, gap);
+            ImGui::PushID(i);
+            if (Glass::Button(ps.label, viewportPreset_ == i, btnW, Glass::kTeal)) {
+                viewportPreset_ = i;
+                ImGui::MarkIniSettingsDirty();
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::PopID();
+            col = (col + 1) % 2;
+        }
+
+        ImGui::Dummy(ImVec2(0, em * 0.25f));
+        Glass::Secondary("Custom / Scale %%");
+        if (Glass::Button("Custom W x H", viewportPreset_ == 12, avail, Glass::kTeal)) {
+            viewportPreset_ = 12;
+            ImGui::MarkIniSettingsDirty();
+        }
+        {
+            const float lblW = em * 1.4f;
+            const float inputW = std::max(em * 4.5f, (avail - lblW * 2.0f - gap * 3.0f) * 0.5f);
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted("W");
+            ImGui::SameLine(0, gap);
+            ImGui::SetNextItemWidth(inputW);
+            int cw = viewportCustomW_;
+            if (ImGui::InputInt("##vp_cw", &cw, 0, 0)) {
+                viewportCustomW_ = std::clamp(cw, 320, 7680);
+                viewportPreset_ = 12;
+                ImGui::MarkIniSettingsDirty();
+            }
+            ImGui::SameLine(0, gap);
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted("H");
+            ImGui::SameLine(0, gap);
+            ImGui::SetNextItemWidth(inputW);
+            int ch = viewportCustomH_;
+            if (ImGui::InputInt("##vp_ch", &ch, 0, 0)) {
+                viewportCustomH_ = std::clamp(ch, 240, 4320);
+                viewportPreset_ = 12;
+                ImGui::MarkIniSettingsDirty();
+            }
+        }
+        {
+            float pct = std::clamp(viewportScale_ * 100.0f, 25.0f, 100.0f);
+            if (Glass::SliderFloat("Scale %", &pct, 25.0f, 100.0f, "%.0f%%")) {
+                viewportScale_ = std::clamp(std::round(pct) / 100.0f, 0.25f, 1.0f);
+                ImGui::MarkIniSettingsDirty();
+            }
+            Glass::Tip("Scales the chosen preset or native window size between 25% and 100% (clamped to 320x240 .. 7680x4320).");
+        }
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor(2);
+}
+
+void App::UiFullResetModal()
+{
+    if (openFullResetModal_) {
+        openFullResetModal_ = false;
+        fullResetClearResultsUi_ = false;
+        ImGui::OpenPopup("Full Factory Reset?");
+    }
+
+    const float em = Glass::Em();
+    const bool hc = Glass::HighContrast();
+    ImGui::SetNextWindowPos(ImVec2(winW_ * 0.5f, winH_ * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(std::min(winW_ - em * 2.0f, em * 27.0f), 0.0f), ImGuiCond_Always);
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, hc ? ImVec4(0.05f, 0.06f, 0.09f, 0.98f) : ImVec4(0.09f, 0.10f, 0.14f, 0.96f));
+    ImGui::PushStyleColor(ImGuiCol_Border, Glass::Alpha(Glass::kRed, 0.65f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(em * 1.15f, em * 1.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, em * 0.9f);
+    bool modalOpen = true;
+    if (ImGui::BeginPopupModal("Full Factory Reset?", &modalOpen,
+                               ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings)) {
+        ImGui::PushTextWrapPos(0);
+        ImGui::TextUnformatted("This will restore SIMD Showcase to a clean factory state and relaunch the application:");
+        ImGui::Dummy(ImVec2(0, em * 0.25f));
+        if (AppPaths::Portable()) {
+            Glass::Secondary("\xE2\x80\xA2 Clear the shader cache in SimdShowcaseData\\shadercache");
+            Glass::Secondary("\xE2\x80\xA2 Delete saved settings (simd_showcase_v2.ini & settings.ini) in SimdShowcaseData\\");
+        } else {
+            Glass::Secondary("\xE2\x80\xA2 Clear the shader cache (%LOCALAPPDATA%\\SimdShowcase\\shadercache)");
+            Glass::Secondary("\xE2\x80\xA2 Delete saved settings (simd_showcase_v2.ini & settings.ini)");
+        }
+        Glass::Secondary("\xE2\x80\xA2 Relaunch SIMD Showcase from scratch");
+        ImGui::PopTextWrapPos();
+
+        ImGui::Dummy(ImVec2(0, em * 0.35f));
+        ImGui::Checkbox("Also delete saved benchmark results", &fullResetClearResultsUi_);
+        ImGui::Dummy(ImVec2(0, em * 0.45f));
+
+        const float gap = em * 0.5f;
+        const float bw = (ImGui::GetContentRegionAvail().x - gap) * 0.5f;
+        if (Glass::Button("Cancel", false, bw)) {
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine(0, gap);
+        if (Glass::Button("Reset & Relaunch", true, bw, Glass::kRed)) {
+            fullResetRequested_ = true;
+            fullResetClearResults_ = fullResetClearResultsUi_;
+            exitRequested_ = true;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor(2);
 }

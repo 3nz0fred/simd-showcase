@@ -45,6 +45,12 @@ public:
     bool VSync() const { return vsyncInterval_ > 0; }
     int VSyncInterval() const { return vsyncInterval_; }
     int FpsCap() const { return fpsCap_; }
+    bool ExitRequested() const { return exitRequested_; }
+    bool FullResetRequested() const { return fullResetRequested_; }
+    bool FullResetClearResults() const { return fullResetClearResults_; }
+    int RenderWidth() const;
+    int RenderHeight() const;
+    void ResetCurrentMode();
 
 private:
     enum class Job { Idle, Cpu, Gpu11, GpuExt, Histogram, Colorize };
@@ -112,6 +118,8 @@ private:
     void UiPinnedWall();
     void UiCommandPalette();
     void UiRestoreHint();
+    void UiViewportControl();
+    void UiFullResetModal();
     void StepSubject(int dir);
     void ResetSubject();
 
@@ -364,4 +372,17 @@ private:
 
     float time_ = 0;
     CommandPalette palette_;
+
+    // lifecycle & factory reset
+    bool exitRequested_ = false;
+    bool fullResetRequested_ = false;
+    bool fullResetClearResults_ = false;
+    bool openFullResetModal_ = false;
+    bool fullResetClearResultsUi_ = false;
+
+    // internal render viewport override (8K / Dual-4K scaling without leaving fullscreen)
+    int viewportPreset_ = 0;       // 0 = Native, 1..11 = presets, 12 = Custom
+    int viewportCustomW_ = 1920;
+    int viewportCustomH_ = 1080;
+    float viewportScale_ = 1.0f;
 };

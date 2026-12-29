@@ -332,6 +332,7 @@ struct CardSettingsAccess {
     {
         App* app = static_cast<App*>(entry);
         int v;
+        float f;
         if (sscanf_s(line, "GpuDie=%d", &v) == 1) { if (!app->dieArg_) app->gpuCard_.dieView = v != 0; }
         else if (sscanf_s(line, "VSync=%d", &v) == 1) app->vsyncInterval_ = std::clamp(v, 0, 4);
         else if (sscanf_s(line, "FpsCap=%d", &v) == 1) app->fpsCap_ = (v <= 0) ? 0 : std::clamp(v, 24, 1000);
@@ -340,6 +341,10 @@ struct CardSettingsAccess {
         else if (sscanf_s(line, "ShowCacheHud=%d", &v) == 1) app->showCacheHud_ = v != 0;
         else if (sscanf_s(line, "CheckUpdates=%d", &v) == 1) app->checkUpdates_ = v != 0;
         else if (sscanf_s(line, "UpdateChannel=%d", &v) == 1) app->updateChannel_ = std::clamp(v, 0, 1);
+        else if (sscanf_s(line, "ViewportPreset=%d", &v) == 1) app->viewportPreset_ = std::clamp(v, 0, 12);
+        else if (sscanf_s(line, "ViewportCustomW=%d", &v) == 1) app->viewportCustomW_ = std::clamp(v, 320, 7680);
+        else if (sscanf_s(line, "ViewportCustomH=%d", &v) == 1) app->viewportCustomH_ = std::clamp(v, 240, 4320);
+        else if (sscanf_s(line, "ViewportScale=%f", &f) == 1) app->viewportScale_ = std::clamp(f, 0.25f, 1.0f);
         else if (sscanf_s(line, "Inspector=%d", &v) == 1) app->inspectorOpen_ = v != 0;
         else if (sscanf_s(line, "Tab=%d", &v) == 1) app->pane_ = std::clamp(v, (int)Glass::kMain, (int)Glass::kEngine);
         else if (sscanf_s(line, "Throughput=%d", &v) == 1) app->statsOpen_ = v != 0;
@@ -349,9 +354,10 @@ struct CardSettingsAccess {
     {
         const App* app = static_cast<const App*>(h->UserData);
         out->appendf("[%s][Cards]\nGpuDie=%d\n\n", h->TypeName, app->gpuCard_.dieView ? 1 : 0);
-        out->appendf("[%s][Settings]\nVSync=%d\nFpsCap=%d\nPriority=%d\nHiResTimer=%d\nCheckUpdates=%d\nUpdateChannel=%d\nShowCacheHud=%d\nShaderCacheDisabled=%u\n\n", h->TypeName,
+        out->appendf("[%s][Settings]\nVSync=%d\nFpsCap=%d\nPriority=%d\nHiResTimer=%d\nCheckUpdates=%d\nUpdateChannel=%d\nShowCacheHud=%d\nShaderCacheDisabled=%u\nViewportPreset=%d\nViewportCustomW=%d\nViewportCustomH=%d\nViewportScale=%.3f\n\n", h->TypeName,
                      app->vsyncInterval_, app->fpsCap_, app->priority_, app->hiResTimer_ ? 1 : 0, app->checkUpdates_ ? 1 : 0, app->updateChannel_,
-                     app->showCacheHud_ ? 1 : 0, ShaderCache::DisabledMask());
+                     app->showCacheHud_ ? 1 : 0, ShaderCache::DisabledMask(),
+                     app->viewportPreset_, app->viewportCustomW_, app->viewportCustomH_, app->viewportScale_);
         out->appendf("[%s][UI]\nInspector=%d\nTab=%d\nThroughput=%d\nPinWall=%d\n\n", h->TypeName, app->inspectorOpen_ ? 1 : 0,
                      std::clamp(app->pane_, (int)Glass::kMain, (int)Glass::kEngine), app->statsOpen_ ? 1 : 0, app->pinWall_ ? 1 : 0);
     }
@@ -579,7 +585,7 @@ void App::UiStatsBody()
     Glass::AreaChart(history_.data(), (int)history_.size(), histPos_, hmax * 1.15f + 0.01f, ImVec2(ImGui::GetContentRegionAvail().x, em * 3.2f), acc);
     Glass::Tip("Recent throughput over time. Dips usually mean a heavier view, a mode switch or a throttling clock.");
 
-    const double pixelStep = span_ / std::max(64.0f, winW_ * resScale_);
+    const double pixelStep = span_ / std::max(64.0f, (float)RenderWidth() * resScale_);
     const double mag = std::max({ std::fabs(cx_), std::fabs(cy_), 0.5 });
     const double limit = (shownTier_ == Tier::MMX) ? ti.epsilon : ti.epsilon * mag;
     char cap[96];
@@ -1489,7 +1495,7 @@ void App::UiPrecisionLabBody()
     Glass::Secondary("CUDA cores only do arithmetic in FP64, FP32 and packed FP16/BF16. FP8, FP6 and FP4 exist only inside the tensor cores, "
                      "so those fractal tiers are emulated: FP32 maths rounded to the narrow format after every operation.");
     ImGui::PopTextWrapPos();
-    const double width = std::max(64.0f, winW_ * resScale_);
+    const double width = std::max(64.0f, (float)RenderWidth() * resScale_);
     const double pixelStep = span_ / width;
     const double mag = std::max({ std::fabs(cx_), std::fabs(cy_), 0.5 });
     static const struct { Tier t; const char* kind; } ladder[] = {
