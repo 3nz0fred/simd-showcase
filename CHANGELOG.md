@@ -16,6 +16,10 @@ self-tests the exe, and publishes the release with this section as its notes.
   - **Conditional 3D V-Cache, Intel bLLC & L4+ Cache Graphics:** renders a 3D isometric stacked TSV SRAM slab when `has3DVCache` (AMD X3D / ≥96 MB L3) or `hasBllc` (Intel bLLC) is detected, and a dedicated on-package eDRAM/HBM L4+ tile when `level >= 4` exists — kept 100% hidden on CPUs without them.
   - **4-Tier Core Visual Designs (`Big` / `Medium` / `Small` / `Soc`):** classifies cores across 1, 2, and 3+ efficiency classes and L3 membership (`l3Group < 0` for SoC LP-E islands): wide armored **Big** (P/Super) cores, balanced **Medium** homogeneous cores, compact **Small** (Intel 4-core E-clusters with shared L2 & AMD Zen 4c/5c compact cores with smaller cache strips), and sleek **SoC** micro-core capsules inside a glowing Low-Power SoC Island on the I/O Die.
   - **Onboard CPU AI Accelerators:** detects dedicated on-die NPUs via `SetupDi` (AMD XDNA / XDNA 2, Intel AI Boost, Qualcomm Hexagon NPU with arch & TOPS) plus in-core Matrix (`AMX-TILE/INT8/BF16`) and Vector Neural (`AVX512-VNNI/BF16/FP16`, `AVX-VNNI/INT8/INT16`, `ARM64 DotProd`) units, shown in a dedicated hardware card and a conditional glowing I/O Die NPU tile.
+- **Automatic Windows OS HDR Toggle (`src/hdr_output.*`, `src/main.cpp`):** toggling HDR ON/OFF in the app now automatically enables/disables Windows OS HDR on HDR-capable monitors via `DisplayConfigSetDeviceInfo` (`DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE`), and cleanly restores the monitor's original Windows HDR state on exit.
+
+### Changed
+- **All Supported APIs Enabled & Highest API Selected by Default (`src/app.cpp`, `src/demos/galaxy.cpp`):** all supported CPU SIMD and GPU API tiers now start enabled (`enabled_[i] = true`) so Automatic mode picks the highest supported accelerator out of the box (including `Tier::NEON` on ARM64), and all 9 Direct3D 12.2 demos (including Galaxy Collider) now default to D3D12.2 with automatic D3D11 fallback.
 
 ## [0.14.0] - 2026-12-29
 

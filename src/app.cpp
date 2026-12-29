@@ -55,7 +55,7 @@ const Tier kAutoOrder[] = { Tier::CudaFP64, Tier::HipFP64, Tier::VulkanFP64, Tie
                             Tier::CudaFP32, Tier::HipFP32, Tier::VulkanFP32, Tier::D3D12FP32, Tier::OpenCLFP32, Tier::OpenGLFP32, Tier::D3D11FP32,
                             Tier::D3D10FP32, Tier::D3D9FP32,
                             Tier::AVX10_2, Tier::AVX10_1, Tier::AVX512, Tier::AVX512VL, Tier::AVX2, Tier::FMA4, Tier::AVX,
-                            Tier::SSE41, Tier::SSE3, Tier::SSE2, Tier::SSE, Tier::AMD3DNow, Tier::MMX, Tier::Scalar };
+                            Tier::NEON, Tier::SSE41, Tier::SSE3, Tier::SSE2, Tier::SSE, Tier::AMD3DNow, Tier::MMX, Tier::Scalar };
 // Number-key shortcuts 1..9, 0
 const Tier kHotkeys[] = { Tier::Scalar, Tier::MMX, Tier::SSE, Tier::SSE2, Tier::AVX, Tier::AVX2,
                           Tier::AVX512, Tier::AVX10_1, Tier::AVX10_2, Tier::CudaFP32 };
@@ -98,7 +98,7 @@ bool App::Init(ID3D11Device* dev, ID3D11DeviceContext* ctx, const BadgeFonts& fo
     vis_.Init(dev, ctx);
     { Demos::Context dc; dc.dev = dev; dc.ctx = ctx; dc.cpu = &cpu_; dc.pool = &pool_; demos_.Init(dc); demos_.RegisterIni(); }
     audio_.Start();
-    for (int i = 0; i < kTierCount; ++i) enabled_[i] = !IsGpuTier((Tier)i);
+    for (int i = 0; i < kTierCount; ++i) enabled_[i] = true;
     threads_ = (int)cpu_.logical.size();
     ApplyThreadSettings();
     return true;

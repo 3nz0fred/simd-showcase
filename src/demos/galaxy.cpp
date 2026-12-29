@@ -775,7 +775,7 @@ private:
     Demos::XShaders shSim_, shStat_, shRender_, shPost_;
     Demos::XKernel kKick_, kAcc_[4], kStat_, kSplat_, kResolve_, kDown_, kBlur_, kTone_;
     static constexpr int kDefaultKernel = 0;
-    int api_ = 0, kernelArg_ = -1;   // D3D11 by default: D3D12 measured about 6% slower per gravity step here
+    int api_ = 1, kernelArg_ = -1;   // D3D12.2 SM 6.6 by default; falls back to D3D11 if unavailable
     Demos::GpuTimer timerSim_, timerGfx_;
     Demos::GpuLog log_, logGfx_;
     Uni uni_[2];
