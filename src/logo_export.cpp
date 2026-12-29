@@ -44,7 +44,8 @@ bool WritePng(const std::wstring& path, int w, int h, const std::vector<uint8_t>
 std::vector<uint8_t> ReadFile(const std::wstring& path)
 {
     std::vector<uint8_t> d;
-    if (FILE* fp = _wfopen(path.c_str(), L"rb")) {
+    FILE* fp = nullptr;
+    if (_wfopen_s(&fp, path.c_str(), L"rb") == 0 && fp) {
         if (fseek(fp, 0, SEEK_END) == 0) {
             const long n = ftell(fp);
             if (n > 0 && fseek(fp, 0, SEEK_SET) == 0) {
@@ -175,8 +176,8 @@ int RenderLogoIcons(const wchar_t* dirArg)
         off += (uint32_t)blobs[i].size();
     }
     for (const auto& b : blobs) ico.insert(ico.end(), b.begin(), b.end());
-    FILE* fp = _wfopen((dir + L"\\app.ico").c_str(), L"wb");
-    if (!fp) return 5;
+    FILE* fp = nullptr;
+    if (_wfopen_s(&fp, (dir + L"\\app.ico").c_str(), L"wb") != 0 || !fp) return 5;
     const size_t written = fwrite(ico.data(), 1, ico.size(), fp);
     fclose(fp);
     if (written != ico.size()) return 5;

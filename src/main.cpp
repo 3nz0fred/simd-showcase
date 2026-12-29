@@ -25,8 +25,11 @@
 #include "logo.h"
 
 #include <wincodec.h>
+#include <wrl/client.h>
 #include <string>
 #include <vector>
+
+using Microsoft::WRL::ComPtr;
 
 // Request discrete GPU on hybrid NVIDIA Optimus / AMD PowerXpress laptops.
 extern "C" {
@@ -39,50 +42,50 @@ int RunSelfTest();
 // Saves the current back buffer as PNG (used by --capture for screenshots).
 static bool SaveBackbufferPng(IDXGISwapChain* swap, ID3D11Device* dev, ID3D11DeviceContext* ctx, const std::wstring& path)
 {
-    ID3D11Texture2D* bb = nullptr;
+    ComPtr<ID3D11Texture2D> bb;
     if (FAILED(swap->GetBuffer(0, IID_PPV_ARGS(&bb)))) return false;
     D3D11_TEXTURE2D_DESC td; bb->GetDesc(&td);
     td.Usage = D3D11_USAGE_STAGING; td.BindFlags = 0; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ; td.MiscFlags = 0;
-    ID3D11Texture2D* st = nullptr;
-    if (FAILED(dev->CreateTexture2D(&td, nullptr, &st)) || !st) { bb->Release(); return false; }
-    ctx->CopyResource(st, bb);
-    bb->Release();
+    ComPtr<ID3D11Texture2D> st;
+    if (FAILED(dev->CreateTexture2D(&td, nullptr, &st)) || !st) return false;
+    ctx->CopyResource(st.Get(), bb.Get());
+    bb.Reset();
     D3D11_MAPPED_SUBRESOURCE m;
-    if (FAILED(ctx->Map(st, 0, D3D11_MAP_READ, 0, &m))) { st->Release(); return false; }
+    if (FAILED(ctx->Map(st.Get(), 0, D3D11_MAP_READ, 0, &m))) return false;
     std::vector<uint8_t> px((size_t)td.Width * td.Height * 4);
     for (UINT y = 0; y < td.Height; ++y) {
         uint8_t* row = px.data() + (size_t)y * td.Width * 4;
         std::memcpy(row, (uint8_t*)m.pData + (size_t)y * m.RowPitch, td.Width * 4);
         for (UINT x = 0; x < td.Width; ++x) { std::swap(row[x * 4], row[x * 4 + 2]); row[x * 4 + 3] = 255; }   // RGBA -> BGRA
     }
-    ctx->Unmap(st, 0);
-    st->Release();
+    ctx->Unmap(st.Get(), 0);
+    st.Reset();
 
     const HRESULT hrCom = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool needUninit = SUCCEEDED(hrCom);
     if (FAILED(hrCom) && hrCom != RPC_E_CHANGED_MODE) return false;
-    IWICImagingFactory* f = nullptr;
     bool ok = false;
-    if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f))) && f) {
-        IWICStream* s = nullptr; IWICBitmapEncoder* enc = nullptr; IWICBitmapFrameEncode* fr = nullptr;
-        if (SUCCEEDED(f->CreateStream(&s)) && s &&
-            SUCCEEDED(s->InitializeFromFilename(path.c_str(), GENERIC_WRITE)) &&
-            SUCCEEDED(f->CreateEncoder(GUID_ContainerFormatPng, nullptr, &enc)) && enc &&
-            SUCCEEDED(enc->Initialize(s, WICBitmapEncoderNoCache)) &&
-            SUCCEEDED(enc->CreateNewFrame(&fr, nullptr)) && fr &&
-            SUCCEEDED(fr->Initialize(nullptr))) {
-            WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGRA;
-            if (SUCCEEDED(fr->SetSize(td.Width, td.Height)) &&
-                SUCCEEDED(fr->SetPixelFormat(&fmt)) &&
-                IsEqualGUID(fmt, GUID_WICPixelFormat32bppBGRA)) {
-                ok = SUCCEEDED(fr->WritePixels(td.Height, td.Width * 4, (UINT)px.size(), px.data())) &&
-                     SUCCEEDED(fr->Commit()) && SUCCEEDED(enc->Commit());
+    {
+        ComPtr<IWICImagingFactory> f;
+        if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f))) && f) {
+            ComPtr<IWICStream> s;
+            ComPtr<IWICBitmapEncoder> enc;
+            ComPtr<IWICBitmapFrameEncode> fr;
+            if (SUCCEEDED(f->CreateStream(&s)) && s &&
+                SUCCEEDED(s->InitializeFromFilename(path.c_str(), GENERIC_WRITE)) &&
+                SUCCEEDED(f->CreateEncoder(GUID_ContainerFormatPng, nullptr, &enc)) && enc &&
+                SUCCEEDED(enc->Initialize(s.Get(), WICBitmapEncoderNoCache)) &&
+                SUCCEEDED(enc->CreateNewFrame(&fr, nullptr)) && fr &&
+                SUCCEEDED(fr->Initialize(nullptr))) {
+                WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGRA;
+                if (SUCCEEDED(fr->SetSize(td.Width, td.Height)) &&
+                    SUCCEEDED(fr->SetPixelFormat(&fmt)) &&
+                    IsEqualGUID(fmt, GUID_WICPixelFormat32bppBGRA)) {
+                    ok = SUCCEEDED(fr->WritePixels(td.Height, td.Width * 4, (UINT)px.size(), px.data())) &&
+                         SUCCEEDED(fr->Commit()) && SUCCEEDED(enc->Commit());
+                }
             }
         }
-        if (fr) fr->Release();
-        if (enc) enc->Release();
-        if (s) s->Release();
-        f->Release();
     }
     if (needUninit) CoUninitialize();
     return ok;
@@ -98,10 +101,10 @@ static std::wstring ArgValue(const wchar_t* cmd, const wchar_t* key)
     return s.substr(b, s.find(L' ', b) - b);
 }
 
-static ID3D11Device* g_device = nullptr;
-static ID3D11DeviceContext* g_ctx = nullptr;
-static IDXGISwapChain* g_swap = nullptr;
-static ID3D11RenderTargetView* g_rtv = nullptr;
+static ComPtr<ID3D11Device> g_device;
+static ComPtr<ID3D11DeviceContext> g_ctx;
+static ComPtr<IDXGISwapChain> g_swap;
+static ComPtr<ID3D11RenderTargetView> g_rtv;
 static UINT g_resizeW = 0, g_resizeH = 0;
 static bool g_occluded = false;
 static float g_dpi = 1.0f;
@@ -109,13 +112,12 @@ static float g_pendingDpi = 0.0f;
 
 static bool CreateRenderTarget()
 {
-    ID3D11Texture2D* bb = nullptr;
+    ComPtr<ID3D11Texture2D> bb;
     if (FAILED(g_swap->GetBuffer(0, IID_PPV_ARGS(&bb))) || !bb) return false;
-    const HRESULT hr = g_device->CreateRenderTargetView(bb, nullptr, &g_rtv);
-    bb->Release();
+    const HRESULT hr = g_device->CreateRenderTargetView(bb.Get(), nullptr, &g_rtv);
     return SUCCEEDED(hr) && g_rtv != nullptr;
 }
-static void CleanupRenderTarget() { if (g_rtv) { g_rtv->Release(); g_rtv = nullptr; } }
+static void CleanupRenderTarget() { g_rtv.Reset(); }
 
 static bool CreateDevice(HWND hwnd)
 {
@@ -131,18 +133,16 @@ static bool CreateDevice(HWND hwnd)
     D3D_FEATURE_LEVEL got{};
     HRESULT hr = E_FAIL;
     // Prefer the high-performance adapter so D3D11 matches InitHardwareCards() on hybrid laptops.
-    IDXGIFactory6* factory = nullptr;
+    ComPtr<IDXGIFactory6> factory;
     if (SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory))) && factory) {
-        IDXGIAdapter1* adapter = nullptr;
+        ComPtr<IDXGIAdapter1> adapter;
         if (SUCCEEDED(factory->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter))) && adapter) {
             DXGI_ADAPTER_DESC1 desc = {};
             if (SUCCEEDED(adapter->GetDesc1(&desc)) && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
-                hr = D3D11CreateDeviceAndSwapChain(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, levels, 2, D3D11_SDK_VERSION,
+                hr = D3D11CreateDeviceAndSwapChain(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, levels, 2, D3D11_SDK_VERSION,
                                                    &sd, &g_swap, &g_device, &got, &g_ctx);
             }
-            adapter->Release();
         }
-        factory->Release();
     }
     if (FAILED(hr))
         hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, levels, 2, D3D11_SDK_VERSION,
@@ -157,9 +157,9 @@ static bool CreateDevice(HWND hwnd)
 static void CleanupDevice()
 {
     CleanupRenderTarget();
-    if (g_swap) { g_swap->Release(); g_swap = nullptr; }
-    if (g_ctx) { g_ctx->Release(); g_ctx = nullptr; }
-    if (g_device) { g_device->Release(); g_device = nullptr; }
+    g_swap.Reset();
+    g_ctx.Reset();
+    g_device.Reset();
 }
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
@@ -240,7 +240,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
         if (smallIcon) DestroyIcon(smallIcon);
         return 1;
     }
-    GpuAdapter::SetFromD3D11(g_device);
+    GpuAdapter::SetFromD3D11(g_device.Get());
     ShowWindow(hwnd, SW_SHOWDEFAULT);
     UpdateWindow(hwnd);
 
@@ -250,7 +250,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
     io.IniFilename = AppPaths::IniPathUtf8();   // absolute; storage is static for the process lifetime
     Glass::ApplyStyle(dpi);
     Glass::LoadFonts(dpi);
-    Glass::Init(g_device, g_ctx);   // the blur shaders compile on a startup worker
+    Glass::Init(g_device.Get(), g_ctx.Get());   // the blur shaders compile on a startup worker
 
     BadgeFonts fonts;
     fonts.ui = Glass::GetFonts().semibold;
@@ -262,12 +262,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
     if (!fonts.heavy) fonts.heavy = fonts.impact;
 
     ImGui_ImplWin32_Init(hwnd);
-    ImGui_ImplDX11_Init(g_device, g_ctx);
+    ImGui_ImplDX11_Init(g_device.Get(), g_ctx.Get());
 
     HANDLE frameTimer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     {
         App app;
-        app.Init(g_device, g_ctx, fonts);
+        app.Init(g_device.Get(), g_ctx.Get(), fonts);
         app.ApplyArgs(cmdLine);
 
         const std::wstring capturePath = ArgValue(cmdLine, L"--capture=");
@@ -312,12 +312,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
 
             if (g_rtv) {
                 const float clear[4] = { 0, 0, 0, 1 };
-                g_ctx->OMSetRenderTargets(1, &g_rtv, nullptr);
-                g_ctx->ClearRenderTargetView(g_rtv, clear);
+                ID3D11RenderTargetView* rtv = g_rtv.Get();
+                g_ctx->OMSetRenderTargets(1, &rtv, nullptr);
+                g_ctx->ClearRenderTargetView(rtv, clear);
                 ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
             }
             if (!capturePath.empty() && (GetTickCount64() - startTick) / 1000.0 >= captureSeconds) {
-                SaveBackbufferPng(g_swap, g_device, g_ctx, capturePath);
+                SaveBackbufferPng(g_swap.Get(), g_device.Get(), g_ctx.Get(), capturePath);
                 { wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);   // build\startup.txt next to the exe
                   std::wstring p(exe); p = p.substr(0, p.find_last_of(L'\\') + 1) + L"startup.txt"; Startup::WriteTimings(p.c_str()); }
                 done = true;

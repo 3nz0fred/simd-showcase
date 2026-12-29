@@ -571,7 +571,7 @@ struct Cb {
 };
 static_assert(sizeof(Cb) == 2160, "visualizer cbuffer layout");
 
-template <class T> void Rel(T*& p) { if (p) { p->Release(); p = nullptr; } }
+using Microsoft::WRL::ComPtr;
 
 std::map<const Visualizer*, float> g_qualityScale;
 float& GetQualityScale(const Visualizer* v)
@@ -616,30 +616,27 @@ void Visualizer::CompileShaders()
 {
     static const std::string src = std::string(kShader) + kShaderCoaster;
     // The nine entry points compile in parallel (FXC is the slow part); cs() below picks up each finished blob.
-    std::map<std::string, std::future<ID3DBlob*>> pending;
+    std::map<std::string, std::future<ComPtr<ID3DBlob>>> pending;
     static std::atomic<int> cacheHits, cacheMisses;   // lookups happen on the async threads; fold them into this thread's counters
     cacheHits = cacheMisses = 0;
     for (const char* e : { "CSJulia", "CSBulb", "CSDecay", "CSBuddha", "CSBuddhaResolve", "CSFlame", "CSFlameResolve", "CSTunnel", "CSCoaster" })
-        pending[e] = std::async(std::launch::async, [e]() -> ID3DBlob* {
+        pending[e] = std::async(std::launch::async, [e]() -> ComPtr<ID3DBlob> {
             ShaderCache::ThreadCounters() = {};
-            ID3DBlob* blob = nullptr; ID3DBlob* err = nullptr;
+            ComPtr<ID3DBlob> blob, err;
             const HRESULT hr = ShaderCache::CompileHlsl(src.data(), src.size(), "visualizer.hlsl", e, "cs_5_0",
                                   D3DCOMPILE_OPTIMIZATION_LEVEL3, &blob, &err);
             cacheHits += ShaderCache::ThreadCounters().hits; cacheMisses += ShaderCache::ThreadCounters().misses;
             if (FAILED(hr)) {
-                if (err) { OutputDebugStringA((const char*)err->GetBufferPointer()); err->Release(); }
-                if (blob) blob->Release();
+                if (err) OutputDebugStringA((const char*)err->GetBufferPointer());
                 return nullptr;
             }
-            if (err) err->Release();
             return blob;
         });
-    auto cs = [&](const char* entry) -> ID3D11ComputeShader* {
-        ID3DBlob* blob = pending[entry].get();
+    auto cs = [&](const char* entry) -> ComPtr<ID3D11ComputeShader> {
+        ComPtr<ID3DBlob> blob = pending[entry].get();
         if (!blob) return nullptr;
-        ID3D11ComputeShader* s = nullptr;
-        if (FAILED(dev_->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &s))) s = nullptr;
-        blob->Release();
+        ComPtr<ID3D11ComputeShader> s;
+        if (FAILED(dev_->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &s))) return nullptr;
         return s;
     };
     csJulia_ = cs("CSJulia");
@@ -661,16 +658,18 @@ void Visualizer::CompileShaders()
 
 void Visualizer::ReleaseTargets()
 {
-    for (auto& t : tex_) { Rel(t.srv); Rel(t.uav); Rel(t.t); }
-    Rel(accumUav_); Rel(accum_);
+    for (auto& t : tex_) { t.srv.Reset(); t.uav.Reset(); t.t.Reset(); }
+    accumUav_.Reset(); accum_.Reset();
 }
 
 void Visualizer::Shutdown()
 {
     ReleaseTargets();
-    Rel(csJulia_); Rel(csBulb_); Rel(csDecay_); Rel(csBuddha_); Rel(csBuddhaResolve_);
-    Rel(csFlame_); Rel(csFlameResolve_); Rel(csTunnel_); Rel(csCoaster_); Rel(cb_); Rel(samp_);
-    for (auto& t : timers_) { Rel(t.disjoint); Rel(t.t0); Rel(t.t1); t.pending = false; }
+    csJulia_.Reset(); csBulb_.Reset(); csDecay_.Reset(); csBuddha_.Reset(); csBuddhaResolve_.Reset();
+    csFlame_.Reset(); csFlameResolve_.Reset(); csTunnel_.Reset(); csCoaster_.Reset(); cb_.Reset(); samp_.Reset();
+    for (auto& t : timers_) { t.disjoint.Reset(); t.t0.Reset(); t.t1.Reset(); t.pending = false; }
+    ctx_.Reset();
+    dev_.Reset();
     w_ = h_ = 0;
     cur_ = 0;
     timerIdx_ = 0;
@@ -697,10 +696,10 @@ bool Visualizer::Resize(int w, int h)
         td.Usage = D3D11_USAGE_DEFAULT;
         td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
         if (FAILED(dev_->CreateTexture2D(&td, nullptr, &t.t))) return fail();
-        if (FAILED(dev_->CreateShaderResourceView(t.t, nullptr, &t.srv))) return fail();
-        if (FAILED(dev_->CreateUnorderedAccessView(t.t, nullptr, &t.uav))) return fail();
+        if (FAILED(dev_->CreateShaderResourceView(t.t.Get(), nullptr, &t.srv))) return fail();
+        if (FAILED(dev_->CreateUnorderedAccessView(t.t.Get(), nullptr, &t.uav))) return fail();
         const float black[4] = { 0, 0, 0, 1 };
-        ctx_->ClearUnorderedAccessViewFloat(t.uav, black);
+        ctx_->ClearUnorderedAccessViewFloat(t.uav.Get(), black);
     }
     D3D11_BUFFER_DESC bd = {};
     bd.ByteWidth = (UINT)w * h * 16;
@@ -713,21 +712,23 @@ bool Visualizer::Resize(int w, int h)
     ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
     ud.Buffer.NumElements = (UINT)w * h * 4;
     ud.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
-    if (FAILED(dev_->CreateUnorderedAccessView(accum_, &ud, &accumUav_))) return fail();
+    if (FAILED(dev_->CreateUnorderedAccessView(accum_.Get(), &ud, &accumUav_))) return fail();
     const UINT zero[4] = {};
-    ctx_->ClearUnorderedAccessViewUint(accumUav_, zero);
+    ctx_->ClearUnorderedAccessViewUint(accumUav_.Get(), zero);
     return true;
 }
 
 void Visualizer::Dispatch(ID3D11ComputeShader* cs, int gx, int gy, bool usePrev)
 {
     ctx_->CSSetShader(cs, nullptr, 0);
-    ctx_->CSSetConstantBuffers(0, 1, &cb_);
-    ID3D11UnorderedAccessView* uavs[2] = { tex_[cur_].uav, accumUav_ };
+    ID3D11Buffer* cbs[] = { cb_.Get() };
+    ctx_->CSSetConstantBuffers(0, 1, cbs);
+    ID3D11UnorderedAccessView* uavs[2] = { tex_[cur_].uav.Get(), accumUav_.Get() };
     ctx_->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
-    ID3D11ShaderResourceView* srv = usePrev ? tex_[1 - cur_].srv : nullptr;
+    ID3D11ShaderResourceView* srv = usePrev ? tex_[1 - cur_].srv.Get() : nullptr;
     ctx_->CSSetShaderResources(0, 1, &srv);
-    ctx_->CSSetSamplers(0, 1, &samp_);
+    ID3D11SamplerState* samps[] = { samp_.Get() };
+    ctx_->CSSetSamplers(0, 1, samps);
     ctx_->Dispatch(std::max(1, gx), std::max(1, gy), 1);
     ID3D11UnorderedAccessView* none[2] = {};
     ctx_->CSSetUnorderedAccessViews(0, 2, none, nullptr);
@@ -741,10 +742,10 @@ void Visualizer::PollTimers()
         if (!t.pending) continue;
         if (!t.disjoint || !t.t0 || !t.t1) { t.pending = false; continue; }
         D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj;
-        if (ctx_->GetData(t.disjoint, &dj, sizeof(dj), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) continue;
+        if (ctx_->GetData(t.disjoint.Get(), &dj, sizeof(dj), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) continue;
         UINT64 a = 0, b = 0;
-        if (ctx_->GetData(t.t0, &a, sizeof(a), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) continue;
-        if (ctx_->GetData(t.t1, &b, sizeof(b), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) continue;
+        if (ctx_->GetData(t.t0.Get(), &a, sizeof(a), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) continue;
+        if (ctx_->GetData(t.t1.Get(), &b, sizeof(b), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) continue;
         t.pending = false;
         if (!dj.Disjoint && dj.Frequency) gpuMs_ = double(b - a) * 1000.0 / double(dj.Frequency);
     }
@@ -757,9 +758,9 @@ ID3D11ShaderResourceView* Visualizer::Render(VisScene scene, const VisInputs& in
     PollTimers();
     const UINT zero[4] = {};
     if (scene != lastScene_) {                       // fresh canvas for the new scene
-        ctx_->ClearUnorderedAccessViewUint(accumUav_, zero);
+        ctx_->ClearUnorderedAccessViewUint(accumUav_.Get(), zero);
         const float black[4] = { 0, 0, 0, 1 };
-        for (auto& t : tex_) ctx_->ClearUnorderedAccessViewFloat(t.uav, black);
+        for (auto& t : tex_) ctx_->ClearUnorderedAccessViewFloat(t.uav.Get(), black);
         lastScene_ = scene;
     }
     cur_ = 1 - cur_;
@@ -822,15 +823,15 @@ ID3D11ShaderResourceView* Visualizer::Render(VisScene scene, const VisInputs& in
         std::memcpy(c.p0, p0, 16); std::memcpy(c.p1, p1, 16); std::memcpy(c.p2, p2, 16); std::memcpy(c.p3, p3, 16);
         work_ = (double)threads * per * maxIt * 0.25;
         D3D11_MAPPED_SUBRESOURCE m;
-        if (SUCCEEDED(ctx_->Map(cb_, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) { std::memcpy(m.pData, &c, sizeof(c)); ctx_->Unmap(cb_, 0); }
+        if (SUCCEEDED(ctx_->Map(cb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) { std::memcpy(m.pData, &c, sizeof(c)); ctx_->Unmap(cb_.Get(), 0); }
         auto& tm = timers_[timerIdx_ = (timerIdx_ + 1) % 4];
         const bool time = !tm.pending && tm.disjoint && tm.t0 && tm.t1;
-        if (time) { ctx_->Begin(tm.disjoint); ctx_->End(tm.t0); }
-        Dispatch(csDecay_, (w + 7) / 8, (h + 7) / 8, false);
-        Dispatch(csBuddha_, threads / 64, 1, false);
-        Dispatch(csBuddhaResolve_, (w + 7) / 8, (h + 7) / 8, false);
-        if (time) { ctx_->End(tm.t1); ctx_->End(tm.disjoint); tm.pending = true; }
-        return tex_[cur_].srv;
+        if (time) { ctx_->Begin(tm.disjoint.Get()); ctx_->End(tm.t0.Get()); }
+        Dispatch(csDecay_.Get(), (w + 7) / 8, (h + 7) / 8, false);
+        Dispatch(csBuddha_.Get(), threads / 64, 1, false);
+        Dispatch(csBuddhaResolve_.Get(), (w + 7) / 8, (h + 7) / 8, false);
+        if (time) { ctx_->End(tm.t1.Get()); ctx_->End(tm.disjoint.Get()); tm.pending = true; }
+        return tex_[cur_].srv.Get();
     }
     case VisScene::Flame: {
         const int threads = 65536 + (int)(effectiveQuality * 327680);
@@ -867,15 +868,15 @@ ID3D11ShaderResourceView* Visualizer::Render(VisScene scene, const VisInputs& in
         std::memcpy(c.p0, p0, 16); std::memcpy(c.p1, p1, 16); std::memcpy(c.p2, p2, 16); std::memcpy(c.p3, p3, 16);
         work_ = (double)threads * iters;
         D3D11_MAPPED_SUBRESOURCE m;
-        if (SUCCEEDED(ctx_->Map(cb_, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) { std::memcpy(m.pData, &c, sizeof(c)); ctx_->Unmap(cb_, 0); }
+        if (SUCCEEDED(ctx_->Map(cb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) { std::memcpy(m.pData, &c, sizeof(c)); ctx_->Unmap(cb_.Get(), 0); }
         auto& tm = timers_[timerIdx_ = (timerIdx_ + 1) % 4];
         const bool time = !tm.pending && tm.disjoint && tm.t0 && tm.t1;
-        if (time) { ctx_->Begin(tm.disjoint); ctx_->End(tm.t0); }
-        Dispatch(csDecay_, (w + 7) / 8, (h + 7) / 8, false);
-        Dispatch(csFlame_, threads / 64, 1, false);
-        Dispatch(csFlameResolve_, (w + 7) / 8, (h + 7) / 8, false);
-        if (time) { ctx_->End(tm.t1); ctx_->End(tm.disjoint); tm.pending = true; }
-        return tex_[cur_].srv;
+        if (time) { ctx_->Begin(tm.disjoint.Get()); ctx_->End(tm.t0.Get()); }
+        Dispatch(csDecay_.Get(), (w + 7) / 8, (h + 7) / 8, false);
+        Dispatch(csFlame_.Get(), threads / 64, 1, false);
+        Dispatch(csFlameResolve_.Get(), (w + 7) / 8, (h + 7) / 8, false);
+        if (time) { ctx_->End(tm.t1.Get()); ctx_->End(tm.disjoint.Get()); tm.pending = true; }
+        return tex_[cur_].srv.Get();
     }
     case VisScene::Tunnel: {
         const float t = phase_[0];
@@ -939,12 +940,12 @@ ID3D11ShaderResourceView* Visualizer::Render(VisScene scene, const VisInputs& in
     }
 
     D3D11_MAPPED_SUBRESOURCE m;
-    if (SUCCEEDED(ctx_->Map(cb_, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) { std::memcpy(m.pData, &c, sizeof(c)); ctx_->Unmap(cb_, 0); }
+    if (SUCCEEDED(ctx_->Map(cb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) { std::memcpy(m.pData, &c, sizeof(c)); ctx_->Unmap(cb_.Get(), 0); }
     auto& tm = timers_[timerIdx_ = (timerIdx_ + 1) % 4];
     const bool timeIt = !tm.pending && tm.disjoint && tm.t0 && tm.t1;
-    if (timeIt) { ctx_->Begin(tm.disjoint); ctx_->End(tm.t0); }
-    ID3D11ComputeShader* cs = scene == VisScene::Julia ? csJulia_ : scene == VisScene::Mandelbulb ? csBulb_ : scene == VisScene::Coaster ? csCoaster_ : csTunnel_;
+    if (timeIt) { ctx_->Begin(tm.disjoint.Get()); ctx_->End(tm.t0.Get()); }
+    ID3D11ComputeShader* cs = scene == VisScene::Julia ? csJulia_.Get() : scene == VisScene::Mandelbulb ? csBulb_.Get() : scene == VisScene::Coaster ? csCoaster_.Get() : csTunnel_.Get();
     Dispatch(cs, (w + 7) / 8, (h + 7) / 8, scene == VisScene::Tunnel);
-    if (timeIt) { ctx_->End(tm.t1); ctx_->End(tm.disjoint); tm.pending = true; }
-    return tex_[cur_].srv;
+    if (timeIt) { ctx_->End(tm.t1.Get()); ctx_->End(tm.disjoint.Get()); tm.pending = true; }
+    return tex_[cur_].srv.Get();
 }

@@ -3,6 +3,7 @@
 // (e.g.  sde64 -dmr -- simd_showcase.exe --selftest  to emulate AVX10.2).
 #include <windows.h>
 #include <d3dcompiler.h>
+#include <wrl/client.h>
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -255,40 +256,36 @@ static int TestVariants(const CpuFeatures& cpu, const std::function<bool(const c
 
     // D3D11 has its own renderer (gpu_fractal.cpp). Without the splash it compiles inline.
     if (wanted("D3D11")) {
-        ID3D11Device* dev = nullptr;
-        ID3D11DeviceContext* ctx = nullptr;
+        Microsoft::WRL::ComPtr<ID3D11Device> dev;
+        Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctx;
         if (SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &dev, nullptr, &ctx))) {
-            {
-                GpuFractal gpu;
-                gpu.Init(dev, ctx);
-                for (bool fp64 : { false, true }) {
-                    if (!gpu.Ok() || (fp64 && !gpu.SupportsDoubles())) continue;
-                    Out("%-6s %s", "D3D11", fp64 ? "FP64" : "FP32");
-                    for (int f = 0; f < kFormulaCount; ++f)
-                        for (int s = 0; s < 2; ++s) {
-                            const FractalParams p = VariantView(f);
-                            const bool plain = f == kMandelbrot && !s;
-                            bool begun = plain ? gpu.Begin(p.cx, p.cy, p.scale, p.width, p.height, p.maxIter, fp64, nullptr)
-                                               : gpu.BeginVariant({ f, s, -0.8, 0.156 }, p.cx, p.cy, p.scale, p.width, p.height, p.maxIter, fp64);
-                            const uint32_t* counts = nullptr;
-                            double ms = 0; uint64_t iters = 0;
-                            ctx->Flush();
-                            const auto t0 = std::chrono::steady_clock::now();
-                            while (begun && !gpu.Poll(ms, iters, counts)) {
-                                if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(20)) break;
-                                Sleep(1);
-                            }
-                            if (!counts) { Out("  %s%s FAIL", kFormulaTag[f], s ? "~" : ""); ++failures; continue; }
-                            const VariantDiff d = Compare(counts, fp64 ? ref[f][s] : refF[f][s], p.maxIter);
-                            const bool ok = d.countPct <= (fp64 ? 1.0 : 10.0) && d.valuePct <= (fp64 ? 1.0 : 5.0);
-                            if (!ok) ++failures;
-                            Out("  %s%s %.3f%s", kFormulaTag[f], s ? "~" : "", d.countPct, ok ? "" : " FAIL");
+            GpuFractal gpu;
+            gpu.Init(dev.Get(), ctx.Get());
+            for (bool fp64 : { false, true }) {
+                if (!gpu.Ok() || (fp64 && !gpu.SupportsDoubles())) continue;
+                Out("%-6s %s", "D3D11", fp64 ? "FP64" : "FP32");
+                for (int f = 0; f < kFormulaCount; ++f)
+                    for (int s = 0; s < 2; ++s) {
+                        const FractalParams p = VariantView(f);
+                        const bool plain = f == kMandelbrot && !s;
+                        bool begun = plain ? gpu.Begin(p.cx, p.cy, p.scale, p.width, p.height, p.maxIter, fp64, nullptr)
+                                           : gpu.BeginVariant({ f, s, -0.8, 0.156 }, p.cx, p.cy, p.scale, p.width, p.height, p.maxIter, fp64);
+                        const uint32_t* counts = nullptr;
+                        double ms = 0; uint64_t iters = 0;
+                        ctx->Flush();
+                        const auto t0 = std::chrono::steady_clock::now();
+                        while (begun && !gpu.Poll(ms, iters, counts)) {
+                            if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(20)) break;
+                            Sleep(1);
                         }
-                    Out("\n");
-                }
+                        if (!counts) { Out("  %s%s FAIL", kFormulaTag[f], s ? "~" : ""); ++failures; continue; }
+                        const VariantDiff d = Compare(counts, fp64 ? ref[f][s] : refF[f][s], p.maxIter);
+                        const bool ok = d.countPct <= (fp64 ? 1.0 : 10.0) && d.valuePct <= (fp64 ? 1.0 : 5.0);
+                        if (!ok) ++failures;
+                        Out("  %s%s %.3f%s", kFormulaTag[f], s ? "~" : "", d.countPct, ok ? "" : " FAIL");
+                    }
+                Out("\n");
             }
-            ctx->Release();
-            dev->Release();
         } else Out("%-11s  skipped (no D3D11 device)\n", "D3D11");
     }
     return failures;
@@ -832,8 +829,8 @@ int RunSelfTest()
             static const char kTrivialCs[] =
                 "RWStructuredBuffer<uint> outBuf : register(u0);\n"
                 "[numthreads(1, 1, 1)] void CSMain(uint3 id : SV_DispatchThreadID) { outBuf[id.x] = id.x; }\n";
-            ID3DBlob* b1 = nullptr; ID3DBlob* e1 = nullptr;
-            ID3DBlob* b2 = nullptr; ID3DBlob* e2 = nullptr;
+            Microsoft::WRL::ComPtr<ID3DBlob> b1, e1;
+            Microsoft::WRL::ComPtr<ID3DBlob> b2, e2;
             const HRESULT hr1 = ShaderCache::CompileHlsl(kTrivialCs, sizeof(kTrivialCs) - 1, "selftest_cache.hlsl",
                                                          "CSMain", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, &b1, &e1);
             const int hitsBefore2 = ShaderCache::ThreadCounters().hits;
@@ -848,10 +845,6 @@ int RunSelfTest()
             if (!cacheOk) ++failures;
             Out("ShaderCache: %zu bytes (%s)   %s\n", b1 ? b1->GetBufferSize() : 0,
                 cacheHit ? "cache hit verified" : "cache hit mismatch", cacheOk ? "OK" : "FAIL");
-            if (b1) b1->Release();
-            if (e1) e1->Release();
-            if (b2) b2->Release();
-            if (e2) e2->Release();
         }
 
         // MMX Q3.12 fixed-point reference: verify kernel_mmx is bit-exact against scalar Q3.12 arithmetic matching k_mmx.asm.

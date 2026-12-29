@@ -5,6 +5,7 @@
 
 #include <d3dcompiler.h>
 #include <windows.h>
+#include <wrl/client.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdarg>
@@ -69,40 +70,40 @@ void CSBlur(uint3 id : SV_DispatchThreadID) {
 
 struct Cb { float invDst[2]; float dir[2]; float vibrancy; float darken; uint32_t dstW; uint32_t dstH; };
 
+using Microsoft::WRL::ComPtr;
+
 struct Tex {
-    ID3D11Texture2D* tex = nullptr;
-    ID3D11ShaderResourceView* srv = nullptr;
-    ID3D11UnorderedAccessView* uav = nullptr;
-    void Release() { if (srv) srv->Release(); if (uav) uav->Release(); if (tex) tex->Release(); *this = {}; }
+    ComPtr<ID3D11Texture2D> tex;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    ComPtr<ID3D11UnorderedAccessView> uav;
+    void Reset() { srv.Reset(); uav.Reset(); tex.Reset(); }
 };
 
 struct Backdrop {
-    ID3D11Device* dev = nullptr;
-    ID3D11DeviceContext* ctx = nullptr;
-    ID3D11ComputeShader* down = nullptr;
-    ID3D11ComputeShader* blur = nullptr;
-    ID3D11Buffer* cb = nullptr;
-    ID3D11SamplerState* samp = nullptr;
+    ComPtr<ID3D11Device> dev;
+    ComPtr<ID3D11DeviceContext> ctx;
+    ComPtr<ID3D11ComputeShader> down;
+    ComPtr<ID3D11ComputeShader> blur;
+    ComPtr<ID3D11Buffer> cb;
+    ComPtr<ID3D11SamplerState> samp;
     Tex a, b, c;
     int w = 0, h = 0;
 } g_bd;
 bool g_bdValid = false;
 std::atomic<bool> g_blurReady{ false };   // set (release) by the compile worker once down / blur exist
 
-ID3D11ComputeShader* CompileCs(const char* entry)
+ComPtr<ID3D11ComputeShader> CompileCs(const char* entry)
 {
-    ID3DBlob* blob = nullptr; ID3DBlob* err = nullptr;
+    ComPtr<ID3DBlob> blob, err;
     const HRESULT hr = ShaderCache::CompileHlsl(kBlurShader, std::strlen(kBlurShader), "glass.hlsl", entry, "cs_5_0",
                           D3DCOMPILE_OPTIMIZATION_LEVEL3, &blob, &err);
     if (FAILED(hr)) {
-        if (err) { OutputDebugStringA((const char*)err->GetBufferPointer()); err->Release(); }
-        if (blob) blob->Release();
+        if (err) OutputDebugStringA((const char*)err->GetBufferPointer());
         return nullptr;
     }
-    if (err) err->Release();
-    ID3D11ComputeShader* cs = nullptr;
-    if (FAILED(g_bd.dev->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &cs))) cs = nullptr;
-    blob->Release();
+    ComPtr<ID3D11ComputeShader> cs;
+    if (FAILED(g_bd.dev->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &cs)))
+        return nullptr;
     return cs;
 }
 
@@ -114,24 +115,27 @@ bool MakeTex(Tex& t, int w, int h)
     d.Usage = D3D11_USAGE_DEFAULT;
     d.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
     if (FAILED(g_bd.dev->CreateTexture2D(&d, nullptr, &t.tex))) return false;
-    if (FAILED(g_bd.dev->CreateShaderResourceView(t.tex, nullptr, &t.srv))) return false;
-    if (FAILED(g_bd.dev->CreateUnorderedAccessView(t.tex, nullptr, &t.uav))) return false;
+    if (FAILED(g_bd.dev->CreateShaderResourceView(t.tex.Get(), nullptr, &t.srv))) return false;
+    if (FAILED(g_bd.dev->CreateUnorderedAccessView(t.tex.Get(), nullptr, &t.uav))) return false;
     return t.srv && t.uav;
 }
 
 void Pass(ID3D11ComputeShader* cs, ID3D11ShaderResourceView* in, Tex& out, float dx, float dy, float vib, float dark)
 {
     D3D11_MAPPED_SUBRESOURCE m;
-    if (SUCCEEDED(g_bd.ctx->Map(g_bd.cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+    if (SUCCEEDED(g_bd.ctx->Map(g_bd.cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
         Cb c = { { 1.0f / g_bd.w, 1.0f / g_bd.h }, { dx, dy }, vib, dark, (uint32_t)g_bd.w, (uint32_t)g_bd.h };
         std::memcpy(m.pData, &c, sizeof(c));
-        g_bd.ctx->Unmap(g_bd.cb, 0);
+        g_bd.ctx->Unmap(g_bd.cb.Get(), 0);
     }
+    ID3D11Buffer* cbs[] = { g_bd.cb.Get() };
+    ID3D11SamplerState* samps[] = { g_bd.samp.Get() };
+    ID3D11UnorderedAccessView* uavs[] = { out.uav.Get() };
     g_bd.ctx->CSSetShader(cs, nullptr, 0);
-    g_bd.ctx->CSSetConstantBuffers(0, 1, &g_bd.cb);
-    g_bd.ctx->CSSetSamplers(0, 1, &g_bd.samp);
+    g_bd.ctx->CSSetConstantBuffers(0, 1, cbs);
+    g_bd.ctx->CSSetSamplers(0, 1, samps);
     g_bd.ctx->CSSetShaderResources(0, 1, &in);
-    g_bd.ctx->CSSetUnorderedAccessViews(0, 1, &out.uav, nullptr);
+    g_bd.ctx->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
     g_bd.ctx->Dispatch((g_bd.w + 7) / 8, (g_bd.h + 7) / 8, 1);
     ID3D11ShaderResourceView* nullSrv = nullptr;
     ID3D11UnorderedAccessView* nullUav = nullptr;
@@ -309,11 +313,13 @@ bool Init(ID3D11Device* dev, ID3D11DeviceContext* ctx)
 
 void Shutdown()
 {
-    g_bd.a.Release(); g_bd.b.Release(); g_bd.c.Release();
-    if (g_bd.down) g_bd.down->Release();
-    if (g_bd.blur) g_bd.blur->Release();
-    if (g_bd.cb) g_bd.cb->Release();
-    if (g_bd.samp) g_bd.samp->Release();
+    g_bd.a.Reset(); g_bd.b.Reset(); g_bd.c.Reset();
+    g_bd.down.Reset();
+    g_bd.blur.Reset();
+    g_bd.cb.Reset();
+    g_bd.samp.Reset();
+    g_bd.ctx.Reset();
+    g_bd.dev.Reset();
     g_bd = {};
     g_bdValid = false;
     g_blurReady = false;
@@ -326,18 +332,18 @@ void UpdateBackdrop(ID3D11ShaderResourceView* src)
     const ImVec2 ds = ImGui::GetIO().DisplaySize;
     const int w = std::max(1, (int)ds.x / 4), h = std::max(1, (int)ds.y / 4);
     if (w != g_bd.w || h != g_bd.h) {
-        g_bd.a.Release(); g_bd.b.Release(); g_bd.c.Release();
+        g_bd.a.Reset(); g_bd.b.Reset(); g_bd.c.Reset();
         g_bd.w = w; g_bd.h = h;
         if (!MakeTex(g_bd.a, w, h) || !MakeTex(g_bd.b, w, h) || !MakeTex(g_bd.c, w, h)) {
-            g_bd.a.Release(); g_bd.b.Release(); g_bd.c.Release();
+            g_bd.a.Reset(); g_bd.b.Reset(); g_bd.c.Reset();
             g_bd.w = g_bd.h = 0;
             g_bdValid = false;
             return;
         }
     }
-    Pass(g_bd.down, src, g_bd.a, 0, 0, 0, 1);
-    Pass(g_bd.blur, g_bd.a.srv, g_bd.b, 1, 0, 0, 1);
-    Pass(g_bd.blur, g_bd.b.srv, g_bd.c, 0, 1, 1.45f, 0.78f);
+    Pass(g_bd.down.Get(), src, g_bd.a, 0, 0, 0, 1);
+    Pass(g_bd.blur.Get(), g_bd.a.srv.Get(), g_bd.b, 1, 0, 0, 1);
+    Pass(g_bd.blur.Get(), g_bd.b.srv.Get(), g_bd.c, 0, 1, 1.45f, 0.78f);
     g_bd.ctx->CSSetShader(nullptr, nullptr, 0);
     g_bdValid = true;
 }
@@ -477,7 +483,7 @@ bool Begin(const char* title, bool* open, ImGuiWindowFlags flags, const char* su
     // Frosted backdrop: the blurred fractal, positioned exactly behind the panel.
     const ImVec2 ds = ImGui::GetIO().DisplaySize;
     if (g_bdValid && g_bd.c.srv && ds.x > 0 && ds.y > 0) {
-        dl->AddImageRounded((ImTextureID)(intptr_t)g_bd.c.srv, a, b, ImVec2(a.x / ds.x, a.y / ds.y), ImVec2(b.x / ds.x, b.y / ds.y),
+        dl->AddImageRounded((ImTextureID)(intptr_t)g_bd.c.srv.Get(), a, b, ImVec2(a.x / ds.x, a.y / ds.y), ImVec2(b.x / ds.x, b.y / ds.y),
                             IM_COL32_WHITE, r);
     }
     else dl->AddRectFilled(a, b, g_highContrast ? IM_COL32(8, 10, 14, 240) : IM_COL32(16, 16, 22, 90), r);   // blur not ready yet: plain translucent fill

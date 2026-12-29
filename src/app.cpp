@@ -25,8 +25,17 @@
 #include "version.h"
 
 namespace fs = std::filesystem;
+using Microsoft::WRL::ComPtr;
 
 namespace {
+
+template <typename T>
+void ReleaseComPtr(T*& p)
+{
+    ComPtr<T> tmp;
+    tmp.Attach(p);
+    p = nullptr;
+}
 
 int CountSigDigits(const std::string& s)
 {
@@ -253,9 +262,9 @@ void App::InitHardwareCards()
     cpuCard_.extra = std::string("Top mode: ") + GetTier(best).name + (cpu_.hybrid ? "  \xC2\xB7  P + E cores" : "");
 
     // GPU: the high-performance adapter's name and dedicated memory.
-    IDXGIFactory6* f = nullptr;
+    ComPtr<IDXGIFactory6> f;
     if (SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&f)))) {
-        IDXGIAdapter1* ad = nullptr;
+        ComPtr<IDXGIAdapter1> ad;
         if (SUCCEEDED(f->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&ad)))) {
             DXGI_ADAPTER_DESC1 d; ad->GetDesc1(&d);
             char name[128] = {};
@@ -263,9 +272,7 @@ void App::InitHardwareCards()
             SplitDeviceName(name, gpuCard_.vendor, gpuCard_.model);
             gpuCard_.vramMB = d.DedicatedVideoMemory / (1024 * 1024);
             gpuSampler_.Start(d.AdapterLuid.LowPart, d.AdapterLuid.HighPart, true);
-            ad->Release();
         }
-        f->Release();
     }
     {
         const GpuUnits u = QueryGpuUnits(gpuCard_.vendor, gpuCard_.model, gpuCard_.vramMB);
@@ -565,20 +572,22 @@ void App::ModeFlipCheck(ID3D11ShaderResourceView* srv)
         FlipLog(std::string(hdr) + detail);
     };
     if (!srv) { bad("no image", ""); return; }
-    ID3D11Resource* res = nullptr; srv->GetResource(&res);
-    ID3D11Texture2D* tex = nullptr;
-    if (!res || FAILED(res->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&tex))) { if (res) res->Release(); return; }
-    res->Release();
+    ComPtr<ID3D11Resource> res; srv->GetResource(&res);
+    ComPtr<ID3D11Texture2D> tex;
+    if (!res || FAILED(res.As(&tex)) || !tex) return;
+    res.Reset();
     D3D11_TEXTURE2D_DESC d; tex->GetDesc(&d);
     if (!flipStaging_ || flipStageW_ != (int)d.Width || flipStageH_ != (int)d.Height || flipStageFmt_ != (int)d.Format) {
-        if (flipStaging_) { flipStaging_->Release(); flipStaging_ = nullptr; }
+        ReleaseComPtr(flipStaging_);
         D3D11_TEXTURE2D_DESC sd = d;
         sd.Usage = D3D11_USAGE_STAGING; sd.BindFlags = 0; sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ; sd.MiscFlags = 0;
-        if (FAILED(dev_->CreateTexture2D(&sd, nullptr, &flipStaging_))) { tex->Release(); return; }
+        ComPtr<ID3D11Texture2D> staging;
+        if (FAILED(dev_->CreateTexture2D(&sd, nullptr, &staging))) return;
+        flipStaging_ = staging.Detach();
         flipStageW_ = d.Width; flipStageH_ = d.Height; flipStageFmt_ = d.Format;
     }
-    ctx_->CopyResource(flipStaging_, tex);
-    tex->Release();
+    ctx_->CopyResource(flipStaging_, tex.Get());
+    tex.Reset();
     D3D11_MAPPED_SUBRESOURCE m;
     if (FAILED(ctx_->Map(flipStaging_, 0, D3D11_MAP_READ, 0, &m))) return;
     const int bpp = d.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8 : 4;
@@ -615,7 +624,7 @@ void App::Shutdown()
     CancelScalingSweep();
     if (modeFlip_)
         FlipLog("SUMMARY frames checked=" + std::to_string(flipChecked_) + " bad=" + std::to_string(flipBad_) + " steps=" + std::to_string(flipStep_));
-    if (flipStaging_) { flipStaging_->Release(); flipStaging_ = nullptr; }
+    ReleaseComPtr(flipStaging_);
 
     // Stop worker pool (waits for any in-flight CPU/Colorize job and joins workers).
     pool_.Stop();
@@ -655,8 +664,8 @@ void App::Shutdown()
     demos_.Shutdown();
     vis_.Shutdown();
     gpu_.Shutdown();
-    if (cpuSrv_) { cpuSrv_->Release(); cpuSrv_ = nullptr; }
-    if (cpuTex_) { cpuTex_->Release(); cpuTex_ = nullptr; }
+    ReleaseComPtr(cpuSrv_);
+    ReleaseComPtr(cpuTex_);
     SecureZeroMemory(tokenBuf_, sizeof(tokenBuf_));
 }
 
@@ -1048,12 +1057,14 @@ void App::UploadCpuImage()
         td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
         td.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
         D3D11_SUBRESOURCE_DATA sd = { rgba_.data(), (UINT)w * 4, 0 };
-        ID3D11Texture2D* nt = nullptr; ID3D11ShaderResourceView* ns = nullptr;
+        ComPtr<ID3D11Texture2D> nt;
+        ComPtr<ID3D11ShaderResourceView> ns;
         if (FAILED(dev_->CreateTexture2D(&td, &sd, &nt))) return;
-        if (FAILED(dev_->CreateShaderResourceView(nt, nullptr, &ns))) { nt->Release(); return; }
-        if (cpuSrv_) cpuSrv_->Release();
-        if (cpuTex_) cpuTex_->Release();
-        cpuTex_ = nt; cpuSrv_ = ns;
+        if (FAILED(dev_->CreateShaderResourceView(nt.Get(), nullptr, &ns))) return;
+        ReleaseComPtr(cpuSrv_);
+        ReleaseComPtr(cpuTex_);
+        cpuTex_ = nt.Detach();
+        cpuSrv_ = ns.Detach();
         cpuTexW_ = w; cpuTexH_ = h;
         shownTileOwner_ = tileOwner_;
         shownTilesX_ = tilesX_; shownTilesY_ = tilesY_;

@@ -5,6 +5,7 @@
 // rotating Nebulabrot (millions of orbits per frame), an Electric-Sheep style
 // fractal flame, and a MilkDrop-style feedback tunnel.
 #include <d3d11.h>
+#include <wrl/client.h>
 #include <atomic>
 #include <cstdint>
 
@@ -41,29 +42,33 @@ public:
     const char* Error() const { return Finished() ? error_ : "compiling shaders..."; }
 
 private:
-    struct Tex { ID3D11Texture2D* t = nullptr; ID3D11ShaderResourceView* srv = nullptr; ID3D11UnorderedAccessView* uav = nullptr; };
+    struct Tex {
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> t;
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
+        Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> uav;
+    };
     void CompileShaders();
     bool Resize(int w, int h);
     void ReleaseTargets();
     void Dispatch(ID3D11ComputeShader* cs, int gx, int gy, bool usePrev);
     void PollTimers();
 
-    ID3D11Device* dev_ = nullptr;
-    ID3D11DeviceContext* ctx_ = nullptr;
-    ID3D11ComputeShader* csJulia_ = nullptr;
-    ID3D11ComputeShader* csBulb_ = nullptr;
-    ID3D11ComputeShader* csDecay_ = nullptr;
-    ID3D11ComputeShader* csBuddha_ = nullptr;
-    ID3D11ComputeShader* csBuddhaResolve_ = nullptr;
-    ID3D11ComputeShader* csFlame_ = nullptr;
-    ID3D11ComputeShader* csFlameResolve_ = nullptr;
-    ID3D11ComputeShader* csTunnel_ = nullptr;
-    ID3D11ComputeShader* csCoaster_ = nullptr;
-    ID3D11Buffer* cb_ = nullptr;
-    ID3D11SamplerState* samp_ = nullptr;
+    Microsoft::WRL::ComPtr<ID3D11Device> dev_;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctx_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> csJulia_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> csBulb_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> csDecay_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> csBuddha_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> csBuddhaResolve_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> csFlame_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> csFlameResolve_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> csTunnel_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> csCoaster_;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> cb_;
+    Microsoft::WRL::ComPtr<ID3D11SamplerState> samp_;
     Tex tex_[2];                     // ping-pong (feedback scenes read the previous frame)
-    ID3D11Buffer* accum_ = nullptr;  // 4 x uint per pixel for the splatting scenes
-    ID3D11UnorderedAccessView* accumUav_ = nullptr;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> accum_;  // 4 x uint per pixel for the splatting scenes
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> accumUav_;
     int cur_ = 0, w_ = 0, h_ = 0;
     uint32_t frame_ = 0;
     float time_ = 0;
@@ -72,7 +77,12 @@ private:
     double coasterS_ = 0;            // position along the rollercoaster track (radians of the closed curve)
     float coasterE_ = 0;             // smoothed music energy
 
-    struct Timer { ID3D11Query* disjoint = nullptr; ID3D11Query* t0 = nullptr; ID3D11Query* t1 = nullptr; bool pending = false; };
+    struct Timer {
+        Microsoft::WRL::ComPtr<ID3D11Query> disjoint;
+        Microsoft::WRL::ComPtr<ID3D11Query> t0;
+        Microsoft::WRL::ComPtr<ID3D11Query> t1;
+        bool pending = false;
+    };
     Timer timers_[4];
     int timerIdx_ = 0;
     double gpuMs_ = 0, work_ = 0;
