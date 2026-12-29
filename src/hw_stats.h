@@ -39,5 +39,13 @@ struct GpuUnits {
     int units = 0, groups = 1;
     const char* unitName = "units";   // "SMs", "CUs", "Xe-cores"
     bool exact = false;               // read from the driver rather than guessed
+    const char* archName = "";        // e.g. "Blackwell", "Ada Lovelace", "RDNA 3", "Xe2 Battlemage"
+    const char* groupName = "GPCs";   // "GPCs", "Shader Engines", "Render Slices", "Shader Clusters"
+    int coresPerUnit = 128;           // FP32 ALUs per SM/CU/Xe-Core
+    int tensorPerUnit = 0;            // Tensor Cores / AI Accelerators / XMX per unit
+    int rtPerUnit = 0;                // RT Cores / Ray Accelerators / RTUs per unit
+    int l2CacheMB = 0;                // L2 / Infinity Cache MB estimate from known architecture table
+    const char* mediaEngine = "";     // e.g. "NVENC / NVDEC", "VCN", "QuickSync", "Adreno VPU"
+    const char* memType = "";         // e.g. "GDDR7", "GDDR6X", "GDDR6", "HBM3", "Unified LPDDR5X"
 };
 GpuUnits QueryGpuUnits(const std::string& vendor, const std::string& model, uint64_t vramMB);

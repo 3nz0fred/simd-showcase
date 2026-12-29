@@ -6,6 +6,8 @@
 #include <immintrin.h>
 #endif
 #include <algorithm>
+#include <bit>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -48,7 +50,70 @@ bool FakeTopology(CpuFeatures& f)
     }
     f.physicalCores = total;
     f.l3Groups = ecores ? 1 : (cores + 7) / 8;
+    f.numaNodes = 1;
+    f.packages = 1;
+    f.caches = {
+        { 1, 1, 32, 64, 8, total, smt },
+        { 1, 2, 32, 64, 8, total, smt },
+        { 2, 0, 512, 64, 8, total, smt },
+        { 3, 0, 16384, 64, 16, std::max(1, f.l3Groups), std::max(1, logicalTotal / std::max(1, f.l3Groups)) },
+    };
     return true;
+}
+
+void QueryCaches(CpuFeatures& f)
+{
+    f.caches.clear();
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationCache, nullptr, &len);
+    if (!len) return;
+    std::vector<uint64_t> buf((len + sizeof(uint64_t) - 1) / sizeof(uint64_t));
+    auto* base = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data());
+    if (!GetLogicalProcessorInformationEx(RelationCache, base, &len)) return;
+
+    const auto* bytes = reinterpret_cast<const char*>(buf.data());
+    for (DWORD off = 0; off < len;) {
+        auto* e = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(bytes + off);
+        if (e->Size == 0 || e->Size > len - off) break;
+        if (e->Relationship == RelationCache) {
+            const CACHE_RELATIONSHIP& c = e->Cache;
+            const int level = static_cast<int>(c.Level);
+            const int type = static_cast<int>(c.Type);   // 0=Unified, 1=Inst, 2=Data
+            if (level > 0 && type >= 0 && type <= 2) {
+                const uint32_t sizeKB = static_cast<uint32_t>(c.CacheSize / 1024u);
+                const uint16_t lineBytes = static_cast<uint16_t>(c.LineSize);
+                const uint16_t ways = static_cast<uint16_t>(c.Associativity);
+                int shared = 0;
+                if (c.GroupCount > 1) {
+                    for (WORD k = 0; k < c.GroupCount; ++k)
+                        shared += std::popcount(static_cast<uint64_t>(c.GroupMasks[k].Mask));
+                } else {
+                    shared += std::popcount(static_cast<uint64_t>(c.GroupMask.Mask));
+                }
+                shared = std::max(1, shared);
+
+                bool merged = false;
+                for (auto& d : f.caches) {
+                    if (d.level == level && d.type == type && d.sizeKB == sizeKB &&
+                        d.lineBytes == lineBytes && d.ways == ways && d.sharedByLogical == shared) {
+                        ++d.instanceCount;
+                        merged = true;
+                        break;
+                    }
+                }
+                if (!merged) {
+                    f.caches.push_back({ level, type, sizeKB, lineBytes, ways, 1, shared });
+                }
+            }
+        }
+        off += e->Size;
+    }
+
+    std::sort(f.caches.begin(), f.caches.end(), [](const CpuFeatures::CacheDesc& a, const CpuFeatures::CacheDesc& b) {
+        if (a.level != b.level) return a.level < b.level;
+        if (a.type != b.type) return a.type < b.type;
+        return a.sizeKB > b.sizeKB;
+    });
 }
 
 void RealTopology(CpuFeatures& f)
@@ -64,6 +129,7 @@ void RealTopology(CpuFeatures& f)
     for (int g = 0; g < f.groupCount; ++g) groupBase[g + 1] = groupBase[g] + f.groupSize[g];
     const int total = groupBase[f.groupCount];
     std::vector<int> coreOf(total, -1), effOf(total, 0), l3Of(total, 0), smtOf(total, 0);
+    int numa = 0, pkg = 0;
     if (len && GetLogicalProcessorInformationEx(RelationAll, base, &len)) {
         int core = 0, l3 = 0;
         auto forMask = [&](const GROUP_AFFINITY& ga, auto&& fn) {
@@ -89,12 +155,19 @@ void RealTopology(CpuFeatures& f)
                 else
                     forMask(e->Cache.GroupMask, [&](int g) { l3Of[g] = l3; });
                 ++l3;
+            } else if (e->Relationship == RelationNumaNode) {
+                ++numa;
+            } else if (e->Relationship == RelationProcessorPackage) {
+                ++pkg;
             }
             off += e->Size;
         }
         f.physicalCores = core;
         f.l3Groups = l3;
     }
+    f.numaNodes = std::max(1, numa);
+    f.packages = std::max(1, pkg);
+    QueryCaches(f);
     for (int g = 0, idx = 0; g < f.groupCount; ++g)
         for (int i = 0; i < f.groupSize[g]; ++i, ++idx)
             if (coreOf[idx] >= 0) f.logical.push_back({ idx, coreOf[idx], effOf[idx], l3Of[idx], g, i, smtOf[idx] });
@@ -104,6 +177,118 @@ void RealTopology(CpuFeatures& f)
         f.physicalCores = (int)f.logical.size();
     }
 }
+
+bool HasCI(const std::string& hay, const char* needle)
+{
+    if (!needle || !*needle) return false;
+    auto low = [](const std::string& s) {
+        std::string r = s;
+        for (char& ch : r) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        return r;
+    };
+    return low(hay).find(low(needle)) != std::string::npos;
+}
+
+#if defined(_M_AMD64) || defined(_M_IX86)
+std::string ClassifyX86Microarch(const CpuFeatures& f, uint32_t eax1)
+{
+    const uint32_t stepping   = eax1 & 0xFu;
+    const uint32_t baseModel  = (eax1 >> 4) & 0xFu;
+    const uint32_t baseFamily = (eax1 >> 8) & 0xFu;
+    const uint32_t extModel   = (eax1 >> 16) & 0xFu;
+    const uint32_t extFamily  = (eax1 >> 20) & 0xFFu;
+    const uint32_t family     = (baseFamily == 0xFu) ? (baseFamily + extFamily) : baseFamily;
+    const uint32_t model      = (baseFamily == 0x6u || baseFamily == 0xFu) ? ((extModel << 4) | baseModel) : baseModel;
+
+    if (f.vendor == "AuthenticAMD") {
+        switch (family) {
+        case 0x10: return "K10";
+        case 0x11: return "K8 / Griffin";
+        case 0x12: return "K10 (Llano)";
+        case 0x14: return "Bobcat";
+        case 0x15:
+            if (model <= 0x01u) return "Bulldozer";
+            if (model == 0x02u || (model >= 0x10u && model <= 0x1Fu)) return "Piledriver";
+            if (model >= 0x30u && model <= 0x3Fu) return "Steamroller";
+            if (model >= 0x60u && model <= 0x7Fu) return "Excavator";
+            return "Bulldozer";
+        case 0x16: return "Jaguar / Puma";
+        case 0x17:
+            if (model == 0x08u || model == 0x18u) return "Zen+";
+            if (model == 0x01u || model == 0x11u || model == 0x20u) return "Zen 1";
+            if (model >= 0x30u) return "Zen 2";
+            return "Zen 1";
+        case 0x18: return "Zen 1 (Dhyana)";
+        case 0x19:
+            if (model >= 0x40u && model <= 0x4Fu) return "Zen 3+";
+            if ((model >= 0x10u && model <= 0x1Fu) || (model >= 0x60u && model <= 0xAFu)) return "Zen 4";
+            return "Zen 3";
+        case 0x1A: return "Zen 5";
+        default:   return family < 0x10u ? "AMD K8" : "AMD x86-64";
+        }
+    }
+
+    if (f.vendor == "GenuineIntel") {
+        if (family == 0x06u) {
+            switch (model) {
+            case 0x0Fu: case 0x16u: case 0x17u: case 0x1Du: return "Core 2";
+            case 0x1Au: case 0x1Eu: case 0x1Fu: case 0x2Eu: return "Nehalem";
+            case 0x25u: case 0x2Cu: case 0x2Fu:             return "Westmere";
+            case 0x2Au: case 0x2Du:                         return "Sandy Bridge";
+            case 0x3Au: case 0x3Eu:                         return "Ivy Bridge";
+            case 0x3Cu: case 0x3Fu: case 0x45u: case 0x46u: return "Haswell";
+            case 0x3Du: case 0x47u: case 0x4Fu: case 0x56u: return "Broadwell";
+            case 0x4Eu: case 0x5Eu:                         return "Skylake";
+            case 0x55u: return stepping >= 5u ? "Cascade Lake" : "Skylake-X";
+            case 0x8Eu: case 0x9Eu: return stepping >= 10u ? "Coffee Lake" : "Kaby Lake";
+            case 0xA5u: case 0xA6u:                         return "Comet Lake";
+            case 0x66u:                                     return "Cannon Lake";
+            case 0x6Au: case 0x6Cu: case 0x7Du: case 0x7Eu: return "Ice Lake";
+            case 0x8Cu: case 0x8Du:                         return "Tiger Lake";
+            case 0xA7u:                                     return "Rocket Lake";
+            case 0x97u: case 0x9Au: case 0xBEu:             return "Alder Lake";
+            case 0xB7u: case 0xBAu: case 0xBFu:             return "Raptor Lake";
+            case 0xAAu: case 0xACu:                         return "Meteor Lake";
+            case 0xB5u: case 0xC5u: case 0xC6u:             return "Arrow Lake";
+            case 0xBDu:                                     return "Lunar Lake";
+            case 0xCCu:                                     return "Panther Lake";
+            case 0x8Fu:                                     return "Sapphire Rapids";
+            case 0xCFu:                                     return "Emerald Rapids";
+            case 0xADu: case 0xAEu:                         return "Granite Rapids";
+            case 0xAFu:                                     return "Sierra Forest";
+            case 0xDDu:                                     return "Clearwater Forest";
+            case 0x7Au:                                     return "Goldmont Plus";
+            case 0x86u: case 0x96u: case 0x9Cu:             return "Tremont";
+            default: break;
+            }
+        }
+        if (f.avx10)    return "Intel AVX10";
+        if (f.avx512f)  return "Intel Core (AVX-512)";
+        if (f.avx2)     return "Intel Core (AVX2)";
+        return "Intel x86-64";
+    }
+
+    if (HasCI(f.brand, "Virtual") || HasCI(f.vendor, "KVM") || HasCI(f.vendor, "Microsoft Hv"))
+        return "Virtual x86-64";
+    return "x86-64";
+}
+#elif defined(_M_ARM64) || defined(__aarch64__)
+std::string ClassifyArm64Microarch(const CpuFeatures& f)
+{
+    if (HasCI(f.brand, "Oryon") || HasCI(f.brand, "Snapdragon X") || HasCI(f.brand, "X1E") || HasCI(f.brand, "X1P"))
+        return "Qualcomm Oryon";
+    if (HasCI(f.brand, "SQ3")) return "Microsoft SQ3 (Kryo)";
+    if (HasCI(f.brand, "SQ2")) return "Microsoft SQ2 (Kryo)";
+    if (HasCI(f.brand, "SQ1")) return "Microsoft SQ1 (Kryo)";
+    if (HasCI(f.brand, "Apple")) return "Apple Silicon";
+    if (HasCI(f.brand, "Ampere") || HasCI(f.brand, "Altra")) return "Ampere Altra (ARMv8.2)";
+    if (HasCI(f.brand, "Cobalt")) return "Microsoft Cobalt (ARMv9)";
+    if (HasCI(f.brand, "Snapdragon") || HasCI(f.brand, "Qualcomm") || HasCI(f.brand, "Kryo"))
+        return "Qualcomm Kryo";
+    if (f.armDotProd) return "ARMv8.2+ (Generic)";
+    return "ARMv8-A";
+}
+#endif
 }
 
 CpuFeatures DetectCpu()
@@ -134,8 +319,10 @@ CpuFeatures DetectCpu()
     }
 
     unsigned long long xcr0 = 0;
+    uint32_t eax1 = 0;
     if (maxLeaf >= 1u) {
         Regs r1 = cpuid(1);
+        eax1 = static_cast<uint32_t>(r1.a);
         f.mmx    = bit(r1.d, 23);
         f.sse    = bit(r1.d, 25);
         f.sse2   = bit(r1.d, 26);
@@ -268,6 +455,7 @@ CpuFeatures DetectCpu()
     }
     if (!f.osApx) { f.apx = false; }
     if (!f.osAmx) { f.amxTile = f.amxBf16 = f.amxInt8 = false; }
+    f.microarch = ClassifyX86Microarch(f, eax1);
 #elif defined(_M_ARM64) || defined(__aarch64__)
 #ifndef PF_ARM_NEON_INSTRUCTIONS_AVAILABLE
 #define PF_ARM_NEON_INSTRUCTIONS_AVAILABLE 19
@@ -299,6 +487,7 @@ CpuFeatures DetectCpu()
     if (f.vendor.empty()) f.vendor = "ARM64";
     f.brand = readRegStr(L"ProcessorNameString");
     if (f.brand.empty()) f.brand = "ARM64 Processor";
+    f.microarch = ClassifyArm64Microarch(f);
 #endif
 
     // ---- Topology (all processor groups) -----------------------------------
@@ -306,6 +495,48 @@ CpuFeatures DetectCpu()
     int minEff = 255, maxEff = 0;
     for (auto& l : f.logical) { minEff = std::min(minEff, l.efficiencyClass); maxEff = std::max(maxEff, l.efficiencyClass); }
     f.hybrid = !f.logical.empty() && maxEff != minEff;
+
+    // Classify physical cores into P / E / LP-E tiers from distinct efficiency classes.
+    if (f.physicalCores > 0 && !f.logical.empty()) {
+        std::vector<int> coreEff(f.physicalCores, -1);
+        for (const auto& l : f.logical) {
+            if (l.core >= 0 && l.core < f.physicalCores && coreEff[l.core] < 0)
+                coreEff[l.core] = l.efficiencyClass;
+        }
+        std::vector<int> classes;
+        for (int e : coreEff) {
+            if (e >= 0 && std::find(classes.begin(), classes.end(), e) == classes.end())
+                classes.push_back(e);
+        }
+        std::sort(classes.begin(), classes.end());
+        if (classes.size() <= 1) {
+            f.pCoreCount = f.physicalCores;
+        } else if (classes.size() == 2) {
+            for (int e : coreEff) {
+                if (e == classes[1]) ++f.pCoreCount;
+                else if (e == classes[0]) ++f.eCoreCount;
+            }
+        } else {
+            const int pClass = classes.back();
+            const int eClass = classes[classes.size() - 2];
+            for (int e : coreEff) {
+                if (e == pClass) ++f.pCoreCount;
+                else if (e == eClass) ++f.eCoreCount;
+                else if (e >= 0) ++f.lpECoreCount;
+            }
+        }
+    }
+
+    // AMD Zen 3/4/5 3D V-Cache detection (>= 96 MB L3 per CCX/CCD).
+    if (f.vendor == "AuthenticAMD" &&
+        (f.microarch == "Zen 3" || f.microarch == "Zen 3+" || f.microarch == "Zen 4" || f.microarch == "Zen 5")) {
+        for (const auto& c : f.caches) {
+            if (c.level == 3 && c.sizeKB >= 98304u) {
+                f.has3DVCache = true;
+                break;
+            }
+        }
+    }
 
     // Spread order: first logical of each core (high efficiency class = P-core
     // first), then remaining SMT siblings. Indices are global (group 0 first).

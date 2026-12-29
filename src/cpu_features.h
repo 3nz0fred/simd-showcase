@@ -1,10 +1,12 @@
 #pragma once
+#include <cstdint>
 #include <string>
 #include <vector>
 
 struct CpuFeatures {
     std::string vendor;   // "GenuineIntel", "AuthenticAMD", ...
     std::string brand;
+    std::string microarch;
 
     // OS support for saving the register state (XGETBV / XCR0)
     bool osAvx = false, osAvx512 = false, osAmx = false, osApx = false;
@@ -39,7 +41,24 @@ struct CpuFeatures {
     bool fakeTopology = false;      // SIMD_FAKE_TOPOLOGY test hook is active
     int physicalCores = 0;
     int l3Groups = 0;
+    int numaNodes = 1;
+    int packages = 1;
+    int pCoreCount = 0;
+    int eCoreCount = 0;
+    int lpECoreCount = 0;
     bool hybrid = false;            // more than one efficiency class (Intel P/E cores)
+    bool has3DVCache = false;       // AMD Zen 3/4/5 with >= 96 MB L3 per CCX/CCD
+
+    struct CacheDesc {
+        int level = 0;
+        int type = 0;               // 0=Unified, 1=Inst, 2=Data
+        uint32_t sizeKB = 0;
+        uint16_t lineBytes = 0;
+        uint16_t ways = 0;
+        int instanceCount = 0;
+        int sharedByLogical = 1;
+    };
+    std::vector<CacheDesc> caches;
 
     // Logical processor order for pinning: one thread per core first (fastest
     // cores first), then the SMT siblings.

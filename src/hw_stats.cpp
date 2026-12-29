@@ -183,25 +183,143 @@ bool Has(const std::string& s, const char* k)
     return low(s).find(low(k)) != std::string::npos;
 }
 
-struct UnitRow { const char* key; int units, groups; };
+struct UnitRow {
+    const char* key;
+    int units, groups;
+    const char* archName;
+    int coresPerUnit, tensorPerUnit, rtPerUnit, l2CacheMB;
+    const char* memType;
+};
 
 // Marketed unit counts by adapter name; the first matching row wins, so list specific names first.
 const UnitRow kNvidia[] = {   // groups = GPCs
-    { "5090", 170, 11 }, { "5080", 84, 7 }, { "5070 Ti", 70, 6 }, { "5070", 48, 5 }, { "5060 Ti", 36, 3 }, { "5060", 30, 3 },
-    { "4090", 128, 11 }, { "4080", 76, 7 }, { "4070 Ti", 60, 5 }, { "4070", 46, 5 }, { "4060", 24, 3 },
-    { "3090", 82, 7 }, { "3080", 68, 6 }, { "3070", 46, 6 }, { "3060", 28, 3 },
-    { "2080", 46, 6 }, { "2070", 36, 3 }, { "2060", 30, 3 }, { "1080", 20, 4 }, { "1070", 15, 3 }, { "1060", 10, 2 },
+    // Blackwell (RTX 50xx)
+    { "5090",     170, 11, "Blackwell",    128, 4, 1, 96, "GDDR7" },
+    { "5080",      84,  7, "Blackwell",    128, 4, 1, 64, "GDDR7" },
+    { "5070 Ti",   70,  6, "Blackwell",    128, 4, 1, 48, "GDDR7" },
+    { "5070",      48,  5, "Blackwell",    128, 4, 1, 48, "GDDR7" },
+    { "5060 Ti",   36,  3, "Blackwell",    128, 4, 1, 32, "GDDR7" },
+    { "5060",      30,  3, "Blackwell",    128, 4, 1, 32, "GDDR7" },
+    // Ada Lovelace (RTX 40xx)
+    { "4090",     128, 11, "Ada Lovelace", 128, 4, 1, 72, "GDDR6X" },
+    { "4080 Super",80,  7, "Ada Lovelace", 128, 4, 1, 64, "GDDR6X" },
+    { "4080",      76,  7, "Ada Lovelace", 128, 4, 1, 64, "GDDR6X" },
+    { "4070 Ti Super",66,6,"Ada Lovelace", 128, 4, 1, 48, "GDDR6X" },
+    { "4070 Ti",   60,  5, "Ada Lovelace", 128, 4, 1, 48, "GDDR6X" },
+    { "4070 Super",56,  5, "Ada Lovelace", 128, 4, 1, 48, "GDDR6X" },
+    { "4070",      46,  5, "Ada Lovelace", 128, 4, 1, 36, "GDDR6X" },
+    { "4060 Ti",   34,  3, "Ada Lovelace", 128, 4, 1, 32, "GDDR6" },
+    { "4060",      24,  3, "Ada Lovelace", 128, 4, 1, 24, "GDDR6" },
+    { "4050",      20,  2, "Ada Lovelace", 128, 4, 1, 12, "GDDR6" },
+    // Ampere (RTX 30xx)
+    { "3090 Ti",   84,  7, "Ampere",       128, 4, 1,  6, "GDDR6X" },
+    { "3090",      82,  7, "Ampere",       128, 4, 1,  6, "GDDR6X" },
+    { "3080 Ti",   80,  7, "Ampere",       128, 4, 1,  6, "GDDR6X" },
+    { "3080",      68,  6, "Ampere",       128, 4, 1,  5, "GDDR6X" },
+    { "3070 Ti",   48,  6, "Ampere",       128, 4, 1,  4, "GDDR6X" },
+    { "3070",      46,  6, "Ampere",       128, 4, 1,  4, "GDDR6" },
+    { "3060 Ti",   38,  5, "Ampere",       128, 4, 1,  4, "GDDR6" },
+    { "3060",      28,  3, "Ampere",       128, 4, 1,  3, "GDDR6" },
+    { "3050",      20,  2, "Ampere",       128, 4, 1,  2, "GDDR6" },
+    // Turing (RTX 20xx / GTX 16xx)
+    { "2080 Ti",   68,  6, "Turing",        64, 8, 1,  6, "GDDR6" },
+    { "2080 Super",48,  6, "Turing",        64, 8, 1,  4, "GDDR6" },
+    { "2080",      46,  6, "Turing",        64, 8, 1,  4, "GDDR6" },
+    { "2070 Super",40,  5, "Turing",        64, 8, 1,  4, "GDDR6" },
+    { "2070",      36,  3, "Turing",        64, 8, 1,  4, "GDDR6" },
+    { "2060 Super",34,  3, "Turing",        64, 8, 1,  4, "GDDR6" },
+    { "2060",      30,  3, "Turing",        64, 8, 1,  3, "GDDR6" },
+    { "1660 Ti",   24,  3, "Turing",        64, 0, 0,  2, "GDDR6" },
+    { "1660 Super",22,  3, "Turing",        64, 0, 0,  2, "GDDR6" },
+    { "1660",      22,  3, "Turing",        64, 0, 0,  2, "GDDR5" },
+    { "1650",      14,  2, "Turing",        64, 0, 0,  1, "GDDR5" },
+    // Pascal (GTX 10xx)
+    { "1080 Ti",   28,  6, "Pascal",       128, 0, 0,  3, "GDDR5X" },
+    { "1080",      20,  4, "Pascal",       128, 0, 0,  2, "GDDR5X" },
+    { "1070 Ti",   19,  4, "Pascal",       128, 0, 0,  2, "GDDR5" },
+    { "1070",      15,  3, "Pascal",       128, 0, 0,  2, "GDDR5" },
+    { "1060",      10,  2, "Pascal",       128, 0, 0,  2, "GDDR5" },
+    { "1050 Ti",    6,  2, "Pascal",       128, 0, 0,  1, "GDDR5" },
+    { "1050",       5,  2, "Pascal",       128, 0, 0,  1, "GDDR5" },
+    // Maxwell (GTX 9xx)
+    { "980 Ti",    22,  6, "Maxwell",      128, 0, 0,  3, "GDDR5" },
+    { "980",       16,  4, "Maxwell",      128, 0, 0,  2, "GDDR5" },
+    { "970",       13,  4, "Maxwell",      128, 0, 0,  2, "GDDR5" },
+    { "960",        8,  2, "Maxwell",      128, 0, 0,  1, "GDDR5" },
+    { "950",        6,  2, "Maxwell",      128, 0, 0,  1, "GDDR5" },
+    // Data Center / Workstation
+    { "H200",     132,  8, "Hopper",       128, 4, 0, 50, "HBM3e" },
+    { "H100",     132,  8, "Hopper",       128, 4, 0, 50, "HBM3" },
+    { "A100",     108,  8, "Ampere",        64, 4, 0, 40, "HBM2e" },
 };
-const UnitRow kAmd[] = {      // CUs, groups = shader engines
-    { "9070 XT", 64, 4 }, { "9070", 56, 4 }, { "9060", 32, 2 },
-    { "7900 XTX", 96, 6 }, { "7900 XT", 84, 6 }, { "7900 GRE", 80, 6 }, { "7800 XT", 60, 3 }, { "7700 XT", 54, 3 }, { "7600", 32, 2 },
-    { "6950", 80, 4 }, { "6900", 80, 4 }, { "6800", 60, 4 }, { "6750", 40, 2 }, { "6700", 40, 2 }, { "6650", 32, 2 }, { "6600", 28, 2 },
-    { "5700", 40, 2 }, { "5600", 36, 2 }, { "Vega 64", 64, 4 }, { "Radeon VII", 60, 4 },
-    { "780M", 12, 1 }, { "760M", 8, 1 }, { "890M", 16, 2 }, { "880M", 12, 1 }, { "8060S", 40, 2 },
+const UnitRow kAmd[] = {      // CUs, groups = Shader Engines
+    // RDNA 4 (RX 9000)
+    { "9070 XT",   64,  4, "RDNA 4",        64, 2, 1, 64, "GDDR6" },
+    { "9070",      56,  4, "RDNA 4",        64, 2, 1, 64, "GDDR6" },
+    { "9060 XT",   32,  2, "RDNA 4",        64, 2, 1, 32, "GDDR6" },
+    { "9060",      32,  2, "RDNA 4",        64, 2, 1, 32, "GDDR6" },
+    // RDNA 3 / 3.5 (RX 7000 & Radeon 700M/800M/8060S)
+    { "7900 XTX",  96,  6, "RDNA 3",        64, 2, 1, 96, "GDDR6" },
+    { "7900 XT",   84,  6, "RDNA 3",        64, 2, 1, 80, "GDDR6" },
+    { "7900 GRE",  80,  6, "RDNA 3",        64, 2, 1, 64, "GDDR6" },
+    { "7800 XT",   60,  3, "RDNA 3",        64, 2, 1, 64, "GDDR6" },
+    { "7700 XT",   54,  3, "RDNA 3",        64, 2, 1, 48, "GDDR6" },
+    { "7600",      32,  2, "RDNA 3",        64, 2, 1, 32, "GDDR6" },
+    { "8060S",     40,  2, "RDNA 3",        64, 2, 1, 32, "Unified LPDDR5X" },
+    { "890M",      16,  2, "RDNA 3",        64, 2, 1,  4, "Unified LPDDR5X" },
+    { "880M",      12,  1, "RDNA 3",        64, 2, 1,  4, "Unified LPDDR5X" },
+    { "780M",      12,  1, "RDNA 3",        64, 2, 1,  4, "Unified LPDDR5X" },
+    { "760M",       8,  1, "RDNA 3",        64, 2, 1,  2, "Unified LPDDR5X" },
+    // RDNA 2 (RX 6000)
+    { "6950",      80,  4, "RDNA 2",        64, 0, 1,128, "GDDR6" },
+    { "6900",      80,  4, "RDNA 2",        64, 0, 1,128, "GDDR6" },
+    { "6800 XT",   72,  4, "RDNA 2",        64, 0, 1,128, "GDDR6" },
+    { "6800",      60,  4, "RDNA 2",        64, 0, 1,128, "GDDR6" },
+    { "6750",      40,  2, "RDNA 2",        64, 0, 1, 96, "GDDR6" },
+    { "6700",      40,  2, "RDNA 2",        64, 0, 1, 96, "GDDR6" },
+    { "6650",      32,  2, "RDNA 2",        64, 0, 1, 32, "GDDR6" },
+    { "6600 XT",   32,  2, "RDNA 2",        64, 0, 1, 32, "GDDR6" },
+    { "6600",      28,  2, "RDNA 2",        64, 0, 1, 32, "GDDR6" },
+    { "6500",      16,  1, "RDNA 2",        64, 0, 1, 16, "GDDR6" },
+    { "680M",      12,  1, "RDNA 2",        64, 0, 1,  2, "Unified LPDDR5X" },
+    // RDNA 1 (RX 5000)
+    { "5700 XT",   40,  2, "RDNA 1",        64, 0, 0,  4, "GDDR6" },
+    { "5700",      36,  2, "RDNA 1",        64, 0, 0,  4, "GDDR6" },
+    { "5600",      36,  2, "RDNA 1",        64, 0, 0,  3, "GDDR6" },
+    { "5500",      22,  2, "RDNA 1",        64, 0, 0,  2, "GDDR6" },
+    // GCN (Vega / Polaris)
+    { "Radeon VII",60,  4, "GCN",           64, 0, 0,  4, "HBM2" },
+    { "Vega 64",   64,  4, "GCN",           64, 0, 0,  4, "HBM2" },
+    { "Vega 56",   56,  4, "GCN",           64, 0, 0,  4, "HBM2" },
+    { "590",       36,  4, "GCN",           64, 0, 0,  2, "GDDR5" },
+    { "580",       36,  4, "GCN",           64, 0, 0,  2, "GDDR5" },
+    { "570",       32,  4, "GCN",           64, 0, 0,  2, "GDDR5" },
+    { "480",       36,  4, "GCN",           64, 0, 0,  2, "GDDR5" },
+    { "Vega",      10,  1, "GCN",           64, 0, 0,  1, "System DDR" },
 };
-const UnitRow kIntel[] = {    // Xe-cores, groups = render slices
-    { "B580", 20, 5 }, { "B570", 18, 5 }, { "A770", 32, 8 }, { "A750", 28, 7 }, { "A580", 24, 6 }, { "A380", 8, 2 }, { "A310", 6, 2 },
-    { "Arc 140", 8, 2 }, { "Arc 130", 7, 2 }, { "Iris", 12, 1 }, { "Arc", 8, 2 },
+const UnitRow kIntel[] = {    // Xe-cores, groups = Render Slices
+    // Xe2 Battlemage (Arc B-series & Lunar Lake)
+    { "B580",      20,  5, "Xe2 Battlemage",128, 8, 1, 18, "GDDR6" },
+    { "B570",      18,  5, "Xe2 Battlemage",128, 8, 1, 18, "GDDR6" },
+    { "Arc 140",    8,  2, "Xe2 Battlemage",128, 8, 1,  8, "Unified LPDDR5X" },
+    { "Arc 130",    7,  2, "Xe2 Battlemage",128, 8, 1,  8, "Unified LPDDR5X" },
+    // Xe-HPG Alchemist (Arc A-series)
+    { "A770",      32,  8, "Xe-HPG Alchemist",128,16,1,16, "GDDR6" },
+    { "A750",      28,  7, "Xe-HPG Alchemist",128,16,1,16, "GDDR6" },
+    { "A580",      24,  6, "Xe-HPG Alchemist",128,16,1, 8, "GDDR6" },
+    { "A380",       8,  2, "Xe-HPG Alchemist",128,16,1, 4, "GDDR6" },
+    { "A310",       6,  2, "Xe-HPG Alchemist",128,16,1, 4, "GDDR6" },
+    // Xe-LP / UHD
+    { "Iris",      12,  1, "Xe-LP",          64, 0, 0,  4, "Unified LPDDR5X" },
+    { "Arc",        8,  2, "Xe-HPG Alchemist",128,16,1, 4, "Unified LPDDR5X" },
+    { "UHD",        4,  1, "Xe-LP",          64, 0, 0,  2, "System DDR" },
+};
+const UnitRow kQualcomm[] = { // SPs, groups = Shader Clusters
+    { "X1-85",     12,  3, "Adreno",        128, 0, 0,  3, "Unified LPDDR5X" },
+    { "X Elite",   12,  3, "Adreno",        128, 0, 0,  3, "Unified LPDDR5X" },
+    { "X1-45",      8,  2, "Adreno",        128, 0, 0,  2, "Unified LPDDR5X" },
+    { "X Plus",     8,  2, "Adreno",        128, 0, 0,  2, "Unified LPDDR5X" },
+    { "Adreno",     8,  2, "Adreno",        128, 0, 0,  2, "Unified LPDDR5X" },
 };
 
 const UnitRow* Lookup(const UnitRow* t, size_t n, const std::string& name)
@@ -209,28 +327,77 @@ const UnitRow* Lookup(const UnitRow* t, size_t n, const std::string& name)
     for (size_t i = 0; i < n; ++i) if (Has(name, t[i].key)) return &t[i];
     return nullptr;
 }
+
+void ApplyRow(GpuUnits& u, const UnitRow& r)
+{
+    u.units = r.units;
+    u.groups = r.groups;
+    u.archName = r.archName;
+    u.coresPerUnit = r.coresPerUnit;
+    u.tensorPerUnit = r.tensorPerUnit;
+    u.rtPerUnit = r.rtPerUnit;
+    u.l2CacheMB = r.l2CacheMB;
+    u.memType = r.memType;
+}
 } // namespace
 
 GpuUnits QueryGpuUnits(const std::string& vendor, const std::string& model, uint64_t vramMB)
 {
     GpuUnits u;
     const std::string name = vendor + " " + model;
-    if (vendor == "NVIDIA") {
+    if (vendor == "NVIDIA" || Has(name, "NVIDIA") || Has(name, "GeForce") || Has(name, "RTX ") || Has(name, "GTX ")) {
         u.unitName = "SMs";
+        u.groupName = "GPCs";
+        u.mediaEngine = "NVENC / NVDEC";
+        u.archName = "NVIDIA";
+        u.coresPerUnit = 128;
+        u.memType = "GDDR6";
         if (const UnitRow* r = Lookup(kNvidia, std::size(kNvidia), name)) {
-            u.units = r->units;
-            u.groups = r->groups;
+            ApplyRow(u, *r);
             return u;
         }
-    } else if (vendor == "AMD") {
+    } else if (vendor == "AMD" || Has(name, "AMD") || Has(name, "Radeon")) {
         u.unitName = "CUs";
-        if (const UnitRow* r = Lookup(kAmd, std::size(kAmd), name)) { u.units = r->units; u.groups = r->groups; return u; }
-    } else if (vendor == "Intel") {
+        u.groupName = "Shader Engines";
+        u.mediaEngine = "VCN";
+        u.archName = "RDNA";
+        u.coresPerUnit = 64;
+        u.memType = vramMB <= 2048 ? "Unified LPDDR5X" : "GDDR6";
+        if (const UnitRow* r = Lookup(kAmd, std::size(kAmd), name)) {
+            ApplyRow(u, *r);
+            return u;
+        }
+    } else if (vendor == "Intel" || Has(name, "Intel") || Has(name, "Arc") || Has(name, "Iris") || Has(name, "UHD")) {
         u.unitName = "Xe-cores";
-        if (const UnitRow* r = Lookup(kIntel, std::size(kIntel), name)) { u.units = r->units; u.groups = r->groups; return u; }
+        u.groupName = "Render Slices";
+        u.mediaEngine = "QuickSync";
+        u.archName = "Xe";
+        u.coresPerUnit = 128;
+        u.memType = "Unified LPDDR5X";
+        if (const UnitRow* r = Lookup(kIntel, std::size(kIntel), name)) {
+            ApplyRow(u, *r);
+            return u;
+        }
+    } else if (vendor == "Qualcomm" || Has(name, "Qualcomm") || Has(name, "Adreno")) {
+        u.unitName = "SPs";
+        u.groupName = "Shader Clusters";
+        u.mediaEngine = "Adreno VPU";
+        u.archName = "Adreno";
+        u.coresPerUnit = 128;
+        u.memType = "Unified LPDDR5X";
+        if (const UnitRow* r = Lookup(kQualcomm, std::size(kQualcomm), name)) {
+            ApplyRow(u, *r);
+            return u;
+        }
+    } else {
+        u.groupName = "Clusters";
+        u.mediaEngine = "Media Engine";
+        u.archName = "GPU";
+        u.memType = vramMB > 0 ? "GDDR6" : "Shared";
     }
     // Unknown part: scale with video memory so a big card still looks big.
     u.units = std::clamp((int)std::lround(vramMB / 1024.0 * 5.0), 8, 96);
     u.groups = std::max(1, u.units / 12);
+    u.l2CacheMB = std::max(2, u.units / 4);
     return u;
 }
