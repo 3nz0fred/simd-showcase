@@ -16,7 +16,7 @@ The [code review](docs/code-review-2026-12-26.md) gives source evidence and acce
    - [x] R3 — Guard Vulkan timestamp commands on both compute paths and distinguish host timing from GPU timing.
 2. **Before the release candidate**
    - [x] R4 — Preserve repeated CSV and JSON exports. Distinguish machines and runs that share a CPU model.
-   - [ ] R5 — Connect exact Perturb coordinates to navigation and command-line input, or document the interactive limit until supported.
+   - [x] R5 — Connect exact Perturb coordinates to navigation and command-line input (`BigReal` pan/zoom/auto-zoom down to `1e-65`, `--view=` high-precision parsing, `renderedKey_` hashing, and `--selftest` 1-pixel pan verification at `span = 1e-20`).
    - [x] R6 — Make CUDA cache re-enabling work after starting with the saved master switch off.
    - [x] R7 — Distinguish a delayed Vulkan frame from device loss and support safe recovery.
 3. **Release checks and follow-on work**
@@ -40,7 +40,7 @@ The [code review](docs/code-review-2026-12-26.md) gives source evidence and acce
 - [x] **Core hardening:** build-time git hash refresh, Labs badge close-button fix, expanded `--selftest` (`ThreadPool`, `ShaderCache`, MMX Q3.12), live `WM_DPICHANGED`, and Nightly packaging cleanup.
 
 ### Next: newest graphics APIs
-- [ ] Direct3D 12 for the Path Tracer and Wind Tunnel.
+- [x] Direct3D 12 for the Path Tracer and Wind Tunnel (all 7 original v0.10.0 demos now run on D3D12.2 SM 6.6 with automatic D3D11 fallback).
 - [ ] Direct3D 12 for the six visualizer scenes. Expected performance gains are small.
 - [ ] Test the Direct3D 12 demos on AMD and Intel GPUs, and with the D3D12 debug layer.
 
@@ -90,7 +90,7 @@ The [code review](docs/code-review-2026-12-26.md) gives source evidence and acce
 - [ ] **More x86:** native AVX10.2 lab benchmarks, APX, and a true dual-chain `ADCX`/`ADOX` MASM kernel for `BigMulAdx`.
 - [x] **Settings search** (`Ctrl+K`) across every mode and demo.
 - [x] **Accessibility & UX:** high-contrast Glass mode (WCAG AA), reduced motion (`Settings > General`), and JSON benchmark profiles with thread/ILP scaling charts.
-- [x] **Perturbation / arbitrary-precision deep zoom tier:** the `Perturb 256` kernel works past FP64's `~1e-15` wall (256-bit `BigReal` reference orbit + Zhuoran rebasing). Zooming that far in the app is still open (R5 above).
+- [x] **Perturbation / arbitrary-precision deep zoom tier:** `Perturb 256` works interactively past FP64's `~1e-15` wall (256-bit `BigReal` reference orbit + Zhuoran rebasing, `BigReal` pan/zoom/CLI down to `1e-65`).
 
 ## Done
 _Moved here when shipped (see the changelog for details)._

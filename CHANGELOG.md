@@ -11,6 +11,9 @@ self-tests the exe, and publishes the release with this section as its notes.
 ## [Unreleased]
 
 ### Added
+- **Direct3D 12 (SM 6.6) for Path Tracer & Wind Tunnel:** all seven original demos (`Ocean`, `Neural Paint`, `Galaxy Collider`, `Bit-packed Life`, `Living Patterns`, `Path Tracer`, and `Wind Tunnel`) now run on Direct3D 12.2 SM 6.6 with automatic fallback to Direct3D 11 (`Engine > Compute API`, `--demoarg=api=11|12`). On an RTX 5090, Path Tracer runs ~25% faster per sample on Mandelbulb (`5.81 ms` vs `7.28 ms`) and ~12% faster on Studio (`0.67 ms` vs `0.75 ms`); Wind Tunnel runs cleanly on both APIs (`3.49–3.53 ms` D3D12 vs `2.93–2.94 ms` D3D11 at `2048 x 1168` multigrid).
+- **Interactive deep zoom past `1e-15` (R5):** `Perturb 256` now drives interactive pan, zoom, auto-zoom, `--tier=PERTURB`, and `--view=` in 256-bit `BigReal` arithmetic down to `1e-65` (verified at `span = 1e-20` in `--selftest` and live captures), hashing `BigReal` coordinates into `renderedKey_` and suppressing the `"Zoom limit"` chip until `1e-70`.
+- **Clean AVX2 TU isolation (`neural_avx2.cpp`):** removed all STL headers from `src/demos/neural_avx2.cpp` so zero `std::` / `COMDAT` inline functions are compiled under `/arch:AVX2` (down from 267).
 - **Vulkan Compute Lab demo (`--demo=vkcompute`):** four procedural 3D scenes that switch between Vulkan SPIR-V and Direct3D 11 HLSL, with GPU timings.
 - **Vulkan FP16 fractal mode (`--tier=VULKAN-FP16`)** on devices with `shaderFloat16`.
 - **Shader cache controls (Settings > Performance):** a saved master switch, a switch per GPU API, hit and miss counts and an optional HUD counter. `--nocache` bypasses the cache for one launch.
