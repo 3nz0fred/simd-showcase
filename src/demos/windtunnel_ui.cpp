@@ -72,6 +72,16 @@ bool Floats(const std::string& v, float* out, int n)
 } // namespace
 
 // ------------------------------------------------------------------------------------------ scripting
+void WindTunnel::Arg(const std::string& kv)
+{
+    std::string v;
+    if (KeyVal(kv, "api", v)) {
+        api_ = (v == "12" || v == "d3d12") ? 1 : 0;
+        return;
+    }
+    args_.push_back(kv);
+}
+
 void WindTunnel::ProcessArgs()
 {
     if (args_.empty() || !mask_.W) return;
@@ -79,7 +89,9 @@ void WindTunnel::ProcessArgs()
     args_.clear();
     for (const std::string& kv : list) {
         std::string v; float f[4];
-        if (KeyVal(kv, "preset", v)) {
+        if (KeyVal(kv, "api", v)) {
+            api_ = (v == "12" || v == "d3d12") ? 1 : 0;
+        } else if (KeyVal(kv, "preset", v)) {
             static const char* n[] = { "karman", "wing", "city", "porous", "nozzle", "pins", "car", "empty" };
             const int i = Lookup(v, n, kPresetCount);
             if (i >= 0) SetPreset(i);
@@ -141,6 +153,7 @@ void WindTunnel::ProcessArgs()
 // ------------------------------------------------------------------------------------------ settings
 void WindTunnel::Settings(Demos::SettingsIO& io)
 {
+    io.Int("api", api_);
     io.Int("preset", preset_); io.Int("tool", tool_);
     io.Float("brush", brush_); io.Float("size", size_); io.Float("angle", angle_);
     io.Float("aoa", aoa_); io.Float("thick", thick_); io.Float("camber", camber_);
@@ -161,6 +174,7 @@ void WindTunnel::Settings(Demos::SettingsIO& io)
     io.Int("pcount", pcount_); io.Int("pcol", pcol_);
     io.Float("psize", psize_); io.Float("pgain", pgain_); io.Float("ptrail", ptrail_); io.Float("plife", plife_);
     if (io.Loading()) {
+        api_ = std::clamp(api_, 0, 1);
         preset_ = std::clamp(preset_, 0, kPresetCount - 1); tool_ = std::clamp(tool_, 0, kToolCount - 1);
         view_ = std::clamp(view_, 0, kViewCount - 1); palette_ = std::clamp(palette_, 0, Demos::kPaletteCount - 1);
         quality_ = std::clamp(quality_, 0, kQualityCount - 1); subs_ = std::clamp(subs_, 1, 8); iters_ = std::clamp(iters_, 2, 200);
@@ -178,7 +192,7 @@ void WindTunnel::Settings(Demos::SettingsIO& io)
 // ------------------------------------------------------------------------------------------ stats
 void WindTunnel::GetStats(Demos::Stats& s) const
 {
-    const double ms = timer_.Ms();
+    const double ms = xc_.TimerMs(0, timer_);
     char b[64];
     std::snprintf(b, sizeof b, "%.2f", ms);
     s.cards[0] = { "GPU TIME", b, "ms", "GPU time for one frame: all solver substeps, the pressure solve, particles and the final render." };
@@ -201,7 +215,7 @@ void WindTunnel::GetStats(Demos::Stats& s) const
     const char* regime = re <= 0 ? "no obstacle" : re < 10 ? "creeping flow" : re < 45 ? "steady wake" : re < 250 ? "laminar vortex street" : re < 3000 ? "Karman street / transition" : "turbulent wake";
     std::snprintf(b, sizeof b, "Re ~ %.0f  -  %s  -  max %.2fx U", re, regime, maxSpeedRel_);
     s.capsule = b;
-    s.subtitle = "Wind tunnel  \xC2\xB7  D3D11 compute  \xC2\xB7  " + std::to_string(gw_) + " x " + std::to_string(gh_);
+    s.subtitle = std::string("Wind tunnel  \xC2\xB7  ") + Demos::ApiName(xc_.G()) + "  \xC2\xB7  " + std::to_string(gw_) + " x " + std::to_string(gh_);
 }
 
 // ------------------------------------------------------------------------------------------ UI
@@ -351,6 +365,7 @@ void WindTunnel::Ui(Demos::Pane pane)
         }
     } else if (pane == kEngine) {
         if (Section("SOLVER", true)) {
+            Demos::ApiSelector(c_.gpu12, xc_.G(), &api_);
             static const char* q[] = { "256", "512", "768", "1K", "1.5K", "2K" };
             Segmented("quality", &quality_, q, kQualityCount, 0, "Grid width in cells. Doubling it quadruples the work but resolves much smaller eddies. Changing it keeps your obstacles but restarts the flow.");
             static const char* s[] = { "Multigrid", "Gauss-Seidel" };

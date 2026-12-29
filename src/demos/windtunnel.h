@@ -1,16 +1,18 @@
 #pragma once
-// Wind Tunnel demo: 2D incompressible stable-fluids solver on D3D11 compute, with drawable obstacles.
+// Wind Tunnel demo: 2D incompressible stable-fluids solver on D3D11 / D3D12 SM 6.6 compute, with drawable obstacles.
 //   windtunnel.cpp        - GPU resources, solver stepping, input / tools, display
 //   windtunnel_ui.cpp     - left-panel UI, settings persistence, stats, --demoarg
 //   windtunnel_scene.cpp  - CPU obstacle mask: shape rasterisers, presets, undo
-//   windtunnel_hlsl.cpp   - the compute shaders
+//   shaders/windtunnel*.hlsl - the compute shaders
 #include <cstdint>
 #include <cstdio>
+#include <initializer_list>
 #include <string>
 #include <vector>
 
 #include "demo.h"
 #include "demo_gpu.h"
+#include "demo_gpu12.h"
 #include "demo_ui.h"
 #include "../glass_ui.h"
 
@@ -47,11 +49,10 @@ std::vector<float> CarOutline(float cx, float cy, float length, float angleDeg);
 // Number of grid rows containing any obstacle (the frontal height used for the Reynolds estimate).
 int FrontalRows(const Canvas& c);
 
-std::string HlslSource();
 const char* PresetName(int p);
 
 // ---- constant buffers (mirror the HLSL cbuffers; every row is 16 bytes) ---------------------------
-struct SimCB {
+struct TunnelCB {
     int gridW, gridH, dyeW, dyeH;
     int outW, outH, periodic, sharp;
     float dt, inflow, wobble, time;
@@ -64,42 +65,60 @@ struct SimCB {
     float smokeIn, partDt; int sharpV; float avgAlpha;
     int probeCellX, probeCellY; float cpScale, frontal;
     float spongeCells, spongeRate, pad5, pad6;
-};
-struct DispCB {
+
     int view, partOverlay, partCount, partColorMode;
     float expo, glow, trailDecay, partGain;
     float bgR, bgG, bgB, rimGlow;
     float pressScale, vortScale, licLen, licWave;
     float cpRange; int cpAvg; float partLife, frameNo;
-    float partSigma, partSeed, pad3, pad4;
+    float partSigma, partSeed, dispPad3, dispPad4;
 };
 struct MgCB {
     int lw, lh, cw, ch;
-    float smoothW, outFine, outCoarse, pad;
+    float smoothW, outFine, outCoarse;
+    int mgPeriodic;
 };
-static_assert(sizeof(MgCB) % 16 == 0 && sizeof(SimCB) % 16 == 0 && sizeof(DispCB) % 16 == 0, "constant buffer layout");
+static_assert(sizeof(MgCB) % 16 == 0 && sizeof(TunnelCB) % 16 == 0, "constant buffer layout");
 
 enum Kernel {
-    kInitVel, kInitDye, kAdvVel, kMcVel, kCurl, kForce, kDiv, kPressR, kPressB, kProj, kCoef, kCoarsen, kResidual, kRestrict, kProlong, kRef, kRowStats, kSumStats, kAvgCp,
-    kAdvDye, kMcDye, kPartInit, kPartStep, kTrail, kDisplay, kKernelCount
+    kInitVel, kInitDye, kAdvVel, kMcVel, kCurl, kForce, kDiv, kPressR, kPressB, kProj, kCoef, kCoarsen, kResidual, kRestrict, kProlong, kAdvDye, kMcDye,
+    kRef, kAvgCp, kRowStats, kSumStats, kPartInit, kClearAccum, kPartStep, kTrail, kDisplay, kKernelCount
+};
+
+struct XPingPong {
+    Demos::XTex t[2];
+    int cur = 0;
+    bool Create(Demos::XCompute& xc, int w, int h, DXGI_FORMAT fmt) { cur = 0; return xc.Create(t[0], w, h, fmt) && xc.Create(t[1], w, h, fmt); }
+    void Release(Demos::XCompute& xc) { xc.Release(t[0]); xc.Release(t[1]); }
+    Demos::XTex& Src() { return t[cur]; }
+    Demos::XTex& Dst() { return t[cur ^ 1]; }
+    void Swap() { cur ^= 1; }
+    int W() const { return t[0].w; }
+    int H() const { return t[0].h; }
 };
 
 class WindTunnel : public Demos::Demo {
 public:
     const Demos::Info& GetInfo() const override;
+    bool WantsGpu12() const override { return true; }
     void Init(const Demos::Context& c) override;
     void Shutdown() override;
-    bool Ready() const override { return shaders_.Ready() && !fatal_; }
+    bool Ready() const override;
     const char* Status() const override;
     ID3D11ShaderResourceView* Frame(const Demos::FrameArgs& a) override;
     void Ui(Demos::Pane pane) override;
     void Settings(Demos::SettingsIO& io) override;
     void GetStats(Demos::Stats& s) const override;
     void Reset() override { resetPending_ = true; }
-    void Arg(const std::string& kv) override { args_.push_back(kv); }
+    void Arg(const std::string& kv) override;
 
 private:
     // ---- grid / resources (windtunnel.cpp)
+    bool Want12() const { return api_ == 1 && c_.gpu12 && !c_.gpu12->Lost(); }
+    bool Ready12() const { return shSim_.Ready12() && shRender_.Ready12(); }
+    void SwitchApi(Demos::Gpu12* g);
+    void MakePalette();
+    Demos::XRef Pal() { Demos::XRef x; x.srv = pal_.srv; x.r = &pal12_.b; return x; }
     bool EnsureResources(const Demos::FrameArgs& a);
     bool BuildGrid(int w, int h);
     bool BuildDisplay(int w, int h);
@@ -107,8 +126,7 @@ private:
     void ReleaseDisplay();
     void ResetFlow();
     void UploadMask();
-    SimCB MakeSimCB(float dt) const;
-    DispCB MakeDispCB(float dtFrame) const;
+    TunnelCB MakeTunnelCB(float dt, float dtFrame) const;
     void Step(float dt, const Demos::FrameArgs& a);
     void StepParticles(float dtFrame);
     void Display(const Demos::FrameArgs& a);
@@ -116,15 +134,10 @@ private:
     void Smooth(int l, int sweeps);
     void SolvePressure();
     void Readback();
+    void ApplyReadback(const float f[16]);
 
-    struct Bnd {
-        ID3D11ShaderResourceView* t[16] = {};
-        ID3D11UnorderedAccessView* u[8] = {};
-        int nt = 0, nu = 0;
-        Bnd& T(int s, ID3D11ShaderResourceView* v) { t[s] = v; if (s + 1 > nt) nt = s + 1; return *this; }
-        Bnd& U(int s, ID3D11UnorderedAccessView* v) { u[s] = v; if (s + 1 > nu) nu = s + 1; return *this; }
-    };
-    void Run(Kernel k, const Bnd& b, int nx, int ny, int gx = 8, int gy = 8);
+    void Run(Kernel k, std::initializer_list<Demos::XRef> srv, std::initializer_list<Demos::XRef> uav, int nx, int ny, int tx = 8, int ty = 8);
+    void RunMg(Kernel k, std::initializer_list<Demos::XRef> srv, std::initializer_list<Demos::XRef> uav, int nx, int ny);
 
     // ---- interaction / scene (windtunnel.cpp, windtunnel_scene.cpp)
     void ProcessArgs();
@@ -136,36 +149,41 @@ private:
     void ClearObstacles();
     void SetPreset(int p);
     void ApplyShape(int tool, float x0, float y0, float x1, float y1, bool erase);
-    void PlaceShapeGhost(float cx, float cy, bool erase);
     void RecountObstacle();
     bool Rotatable() const;
 
     // ---- state
     Demos::Context c_{};
-    Demos::AsyncShaders shaders_;
-    ID3D11ComputeShader* cs_[kKernelCount] = {};
-    ID3D11SamplerState* sY_ = nullptr;
+    Demos::XCompute xc_;
+    Demos::XShaders shSim_, shRender_;
+    Demos::XKernel cs_[kKernelCount] = {};
+    Demos::GpuLog logGpu_;
+    int api_ = 1;
     bool fatal_ = false;
     std::string err_;
     std::vector<std::string> args_;
 
     // GPU resources
-    Demos::PingPong vel_, dye_, trail_;
-    Demos::Tex2D velTmp_, dyeTmp_, prs_, div_, curl_, maskTex_, pal_, out_, ref_, cpAvg_, coef_;
-    Demos::Buffer parts_, accum_, stat_, rows_;
-    Demos::ConstBuf<SimCB> cbSim_;
-    Demos::ConstBuf<DispCB> cbDisp_;
+    XPingPong vel_, dye_, trail_;
+    Demos::XTex velTmp_, dyeTmp_, prs_, div_, curl_, maskTex_, pal12_, ref_, cpAvg_, coef_;
+    Demos::Tex2D pal_;
+    Demos::XOut out_;
+    Demos::XBuf parts_, accum_, stat_, rows_;
     // multigrid: level 0 is the simulation grid (prs_, div_, coef_), each further one half as fine
-    struct Level { int w = 0, h = 0; Demos::Tex2D p, rhs, coef, res; Demos::ConstBuf<MgCB> cb; float omega = 0; };
+    struct Level { int w = 0, h = 0; Demos::XTex p, rhs, coef, res; MgCB cb{}; float omega = 0; int periodic = -1; };
     Level lv_[kMaxLevels];
     int levels_ = 0, curLevel_ = 0;
     Demos::GpuTimer timer_;
     struct Readbk { ID3D11Buffer* s = nullptr; bool pending = false; };
     Readbk rb_[3];
+    Demos::Readback12 rb12_;
     int rbIdx_ = 0;
     int gw_ = 0, gh_ = 0, dw_ = 0, dh_ = 0, ow_ = 0, oh_ = 0;
     int builtQuality_ = -1;
     float gridAspect_ = 0;
+    TunnelCB cb_{};
+    bool trailDirty_ = true, accumDirty_ = true;
+    float dtFrame_ = 1.0f / 60.0f;
 
     // obstacle mask
     Canvas mask_;

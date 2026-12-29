@@ -148,6 +148,8 @@ simd_shader(life FILES bind.hlsli life.hlsl ENTRIES CSStep:cs CSEdit:cs CSHeat:c
 simd_shader(living FILES bind.hlsli living.hlsl ENTRIES CSClearDep:cs CSAgentInit:cs CSAgent:cs CSDiffuse:cs CSSlimeDisp:cs CSRdInit:cs CSRdStep:cs CSRdDisp:cs)
 simd_shader(pathtracer_trace FILES bind.hlsli pathtracer_trace.hlsl ENTRIES CSTrace:cs)
 simd_shader(pathtracer_post FILES bind.hlsli pathtracer_post.hlsl ENTRIES CSPost:cs CSBloomDown:cs CSBlurH:cs CSBlurV:cs CSAtrous:cs)
+simd_shader(windtunnel_sim FILES bind.hlsli windtunnel_common.hlsli windtunnel_sim.hlsl ENTRIES CSInitVel:cs CSInitDye:cs CSAdvVel:cs CSMcVel:cs CSCurl:cs CSForce:cs CSDiv:cs CSCoef:cs CSPressR:cs CSPressB:cs CSResidual:cs CSRestrict:cs CSCoarsen:cs CSProlong:cs CSProj:cs CSAdvDye:cs CSMcDye:cs)
+simd_shader(windtunnel_render FILES bind.hlsli windtunnel_common.hlsli windtunnel_render.hlsl ENTRIES CSRef:cs CSAvgCp:cs CSRowStats:cs CSSumStats:cs CSPartInit:cs CSClearAccum:cs CSPartStep:cs CSTrail:cs CSDisplay:cs)
 simd_shader_table(simd_showcase)
 
 target_include_directories(simd_showcase PRIVATE src ${CMAKE_BINARY_DIR}/generated)
