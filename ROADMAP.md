@@ -18,7 +18,7 @@ them off or move them to "Done" when they ship.
 
 ### Maintenance
 - [ ] Finish decomposing `App` into focused subsystems (`SettingsStore`, `CliOptions`, and `BenchmarkSuite` extracted; `FractalEngine`, `HardwareMonitor`, and stateless UI views remain).
-- [x] Windows scRGB FP16 HDR output, `IDXGIOutput6` display diagnostics, and `ACES | AgX | HDR` filmic tonemapping for flagship demos (`src/hdr_output.*`, `dxr`, `workgraph`, `blackhole`).
+- [x] Windows scRGB FP16 HDR output, `IDXGIOutput6` display diagnostics, always-interactive HDR toggle (`Settings > General` & `Ctrl+K`), `ACES | AgX | HDR` filmic tonemapping across 6 flagship demos (`dxr`, `workgraph`, `blackhole`, `pathtracer`, `ocean`, `galaxy`), and `Standard | AgX | HDR Vivid` tone grading across all 26 visualizers.
 - [x] Replace narrow dropdown picker with wide frosted-glass 3-column Card-Grid Browser (`src/app_shell.cpp`).
 - [x] Add `--d3d12debug` / `SIMD_D3D12_DEBUG=1` dynamic D3D12 debug layer & `ID3D12InfoQueue` diagnostics (`src/demos/demo_gpu12.*`).
 - [ ] Test P/E-core styling and SMT-off hatching on a hybrid Intel CPU, and test the HIP shader cache on an AMD GPU.
