@@ -18,7 +18,7 @@
   <a href="CONTRIBUTING.md">Contributing</a>
 </p>
 
-**SIMD Showcase is a free, open-source Windows app that shows what your CPU and GPU can do.** It draws live fractals on every x86 SIMD generation from MMX (1997) to AVX-512 and AVX10.2, and on nine GPU APIs including Direct3D 12, Vulkan, OpenGL, OpenCL and CUDA, so you can compare them side by side. It also has 15 interactive demos, an audio-reactive music visualizer, a CPU and GPU benchmark, and labs for unusual instructions and 4-bit tensor-core maths.
+**SIMD Showcase is a free, open-source Windows app that shows what your CPU and GPU can do.** It draws live fractals on every x86 SIMD generation from MMX (1997) to AVX-512 and AVX10.2 (plus Windows on ARM64 NEON), and on nine GPU APIs including Direct3D 12, Vulkan, OpenGL, OpenCL and CUDA, so you can compare them side by side. It also has 17 interactive demos (including DXR 1.1 ReSTIR GI and Direct3D 12.2 SM 6.8 Work Graphs), 26 audio-reactive music visualizers (6 original, 10 classic, 10 modern), a CPU and GPU benchmark, and labs for unusual instructions and 4-bit tensor-core maths.
 
 <p align="center"><img src="docs/images/fractal.jpg" width="100%" alt="SIMD Showcase drawing Seahorse Valley in the Mandelbrot set, with the mode panel on the left and live throughput at the bottom right"></p>
 
@@ -32,6 +32,8 @@
 | <img src="docs/images/rigidbody.jpg" alt="Rigid-Body Lab demo: a wrecking ball and collapsing brick towers"><br>**Rigid-Body Lab**: thousands of bricks | <img src="docs/images/mpm.jpg" alt="Material Lab demo: water, snow, sand and jelly mixing in a tank"><br>**Material Lab**: water, snow, sand and jelly |
 | <img src="docs/images/fdtd.jpg" alt="EM Wave Lab demo: light waves focused by a convex lens"><br>**EM Wave Lab**: light through lenses | <img src="docs/images/lbm3d.jpg" alt="3D Airflow demo: coloured smoke flowing around a sphere"><br>**3D Airflow**: smoke in a wind tunnel |
 | <img src="docs/images/surrogate.jpg" alt="Neural Physics demo: a wave simulation beside a neural network predicting it"><br>**Neural Physics**: a network predicts waves | <img src="docs/images/vkcompute.jpg" alt="Vulkan Compute Lab demo: a glowing 3D fractal box"><br>**Vulkan Compute Lab**: Vulkan against Direct3D 11 |
+| <img src="docs/images/dxr.jpg" alt="DXR RayQuery Lab: split-screen 1-spp path tracing vs ReSTIR GI on hardware RT Cores"><br>**DXR RayQuery Lab**: RT Cores & ReSTIR GI | <img src="docs/images/workgraph.jpg" alt="Work Graphs Lab: SM 6.8 GPU-driven 3-node fracture cascade"><br>**Work Graphs Lab**: SM 6.8 GPU amplification |
+| <img src="docs/images/vis_classic.jpg" alt="Classic Visualizer: Rack 64-Band LED studio spectrum analyzer with peak-hold caps"><br>**Classic Visualizers (10)**: Lissajous, MilkDrop, Rack LED | <img src="docs/images/vis_modern.jpg" alt="Modern Visualizer: Synthwave Cyber Horizon audio-reactive wireframe canyon"><br>**Modern Visualizers (10)**: Ferrofluid, Fluid Ink, Synthwave |
 
 *Screenshots show the current `main` build (Nightly). The latest stable release may look different; [CHANGELOG.md](CHANGELOG.md) lists what is still unreleased.*
 
@@ -81,7 +83,6 @@ Press `D`, or pick **Demos** on the left rail. Each demo has its own presets, pa
 |---|---|
 | **Wind Tunnel** | Draw wings, cars and cities into a 2D airflow and watch dye, vortices and pressure respond, with drag and lift readouts |
 | **Path Tracer** | Progressive GPU path tracing: glass with dispersion, metals, depth of field, a Mandelbulb and a Menger sponge. Click an object to change its material |
-| **Vulkan Compute Lab** | Switch between Vulkan SPIR-V and Direct3D 11 HLSL in four procedural 3D scenes. The Engine tab shows GPU timings. |
 | **Living Patterns** | Millions of slime-mould agents or reaction-diffusion chemistry. Paint food and walls, or let music drive it |
 | **Galaxy Collider** | Millions of stars under all-pairs gravity, including models of the Antennae and Mice galaxies, with an FP32 vs FP16 comparison |
 | **Bit-packed Life** | Game of Life at one bit per cell on scalar, AVX2, AVX-512 and the GPU, up to 134 million cells |
@@ -95,9 +96,10 @@ Press `D`, or pick **Demos** on the left rail. Each demo has its own presets, pa
 | **EM Wave Lab (FDTD)** | 2D TMz Maxwell's equations Yee-grid optics & RF simulation (convex lens, double slit, photonic crystal, parabolic dish, waveguide splitter) with PML boundaries on scalar, AVX2, AVX-512 and D3D11 compute |
 | **Neural Physics** | Live split-screen PDE vs online-trained Neural Surrogate MLP with selectable FP32/FP16/FP8/FP4 quantization, error heatmap and autoregressive rollout on scalar, AVX2, AVX-512 and D3D11 compute |
 | **Vulkan Compute Lab** | Four procedural 3D scenes switching live between Vulkan SPIR-V and Direct3D 11 HLSL with GPU timings |
-| **DXR RayQuery Lab** | Hardware-accelerated Direct3D 12.2 DXR 1.1 inline `RayQuery` path tracing (BLAS/TLAS RT Cores) vs an identical D3D11 software SAH BVH across four 3D triangle-mesh scenes |
+| **DXR RayQuery Lab** | Hardware-accelerated Direct3D 12.2 DXR 1.1 inline `RayQuery` path tracing (BLAS/TLAS RT Cores) vs an identical D3D11 software SAH BVH, with live **ReSTIR GI** (temporal + spatial reservoir resampling), split-screen comparison and animated area light |
+| **Work Graphs Lab** | Direct3D 12.2 Shader Model 6.8 Work Graphs (`lib_6_8`) 3-node GPU-driven fracture & spark amplification (`NodeEmit` -> `NodeFracture` -> `NodeSpark`) across four presets, with live records/frame telemetry and D3D11 compute fallback |
 
-The demos run on Direct3D 11 compute shaders. Ocean, Neural Paint, Galaxy Collider, Bit-packed Life, Living Patterns, Path Tracer, Wind Tunnel and DXR RayQuery Lab can also use Direct3D 12.2 with Shader Model 6.6 (**Engine > Compute API**) and fall back to Direct3D 11 if it is unavailable.
+The demos run on Direct3D 11 compute shaders. Ocean, Neural Paint, Galaxy Collider, Bit-packed Life, Living Patterns, Path Tracer, Wind Tunnel, DXR RayQuery Lab and Work Graphs Lab can also use Direct3D 12.2 (Shader Model 6.6 / 6.8, **Engine > Compute API**) and fall back to Direct3D 11 if it is unavailable.
 
 ## Modes
 
@@ -119,6 +121,7 @@ The demos run on Direct3D 11 compute shaders. Ocean, Neural Paint, Galaxy Collid
 | AVX10.1 | 8 x FP64 | Same instructions as AVX-512, enumerated through CPUID leaf 0x24 |
 | AVX10.2 | 8 x FP64 | Uses the AVX10.2-only `VCVTTPD2QQS` saturating convert |
 | Perturb 256 | 256-bit ref + FP64 | Perturbation theory with 256-bit `BigReal` reference orbit and Zhuoran automatic rebasing — zooms interactively past FP64's `1e-15` wall down to `1e-65` |
+| ARM64 NEON | 4 x FP32 / 2 x FP64 | Windows on ARM64 `<arm_neon.h>` fused multiply-add vector kernels (`Tier::NEON`) |
 | D3D11 FP32 / FP64 | per pixel | Direct3D 11 compute shader |
 | D3D9 PS3 / D3D10 PS4 | per pixel | Graphics-pipeline modes: no compute shaders in these APIs, so a pixel shader (`-O3` + IEEE strictness) on a full-screen quad |
 | OpenGL FP32 / FP64 | per pixel | GLSL 4.3 compute shader, driver-compiled |
@@ -144,9 +147,15 @@ The benchmark always draws the same plain Mandelbrot scene, so results stay comp
 
 ## Visualizer
 
-Press `V`, or pick **Visual** on the left rail, for audio-reactive, compute-heavy scenes: Julia Dance, Mandelbulb, Nebulabrot, Fractal Flame, Liquid Tunnel and Rollercoaster. They react to whatever your PC is playing, captured live with WASAPI loopback (automatically following default-device switches and recovering from device resets) and run through an FFT. Pick another output or a microphone from the audio dropdown, and use the reactivity sliders to weight bass, mids, treble or the beat.
+Press `V`, or pick **Visual** on the left rail, for **26 audio-reactive GPU compute visualizers** grouped into three filterable categories (**All**, **Original**, **Classic**, **Modern**):
 
-The **Quality** slider runs up to 2.0 ("extreme"), which allows up to 36 samples per pixel and about a million orbit threads per frame, with an adaptive TDR guard that scales back if a frame runs too long on slower GPUs. Press `N` for the next scene.
+- **Original (6):** Julia Dance, Mandelbulb, Nebulabrot, Fractal Flame, Liquid Tunnel, Rollercoaster.
+- **Classic (10):** Phosphor XY Lissajous, MilkDrop Warp Deck, Geiss Liquid Fire, G-Force FlowField, Alchemy Ribbon Prism, Magnetosphere, Rack 64-Band LED, Amiga Copper & Sine, Spectrogram Waterfall, Psykedelia Mandala.
+- **Modern (10):** Audio Ferrofluid Core, Chladni Cymatics Plate, Navier-Stokes Neon Ink, Curl-Noise Galaxy Swarm, Volumetric Aurora, Synthwave Cyber Horizon, Reaction-Diffusion Coral, Liquid-Glass Metaballs, Bioluminescent Jellyfish, Crystal Audio Cathedral.
+
+They react to whatever your PC is playing, captured live with WASAPI loopback (automatically following default-device switches and recovering from device resets) and analysed into 64 log-spaced FFT bands, gravity-decaying peak-hold markers, stereo time-domain waveforms (`waveL`/`waveR`), positive spectral flux, spectral centroid and beat onset (falling back to a musical synthetic groove when silent). Pick another output or a microphone from the audio dropdown, and use the reactivity sliders to weight bass, mids, treble or the beat.
+
+The **Quality** slider runs up to 2.0 ("extreme"), with an adaptive TDR guard that scales back if a frame runs too long on slower GPUs. Press `N` for the next scene, or search all 26 scenes in the `Ctrl+K` command palette.
 
 ## Extensions Lab
 
@@ -254,8 +263,8 @@ Replace `-<cpu>` with the flag for a CPU that has the feature (see `sde64 -help`
 | `--audiotest` | Check audio capture and exit |
 | `--updatetest` | Check both update channels and exit (`--offline` runs offline crypto/JSON/ZIP security unit tests; developer: `--download`, `--install`, `--pretend-version=X.Y.Z`; `--sigfile=F.sig --zipfile=F.zip [--tag=vX.Y.Z]` verifies a local signature) |
 | `--tier=NAME` | Start in a mode, e.g. `AVX2`, `MMX`, `D3D11`, `CUDA` |
-| `--vis=N` | Start in visualizer scene N |
-| `--demo=ID` | Start in a demo: `windtunnel`, `pathtracer`, `living`, `galaxy`, `life`, `neural`, `ocean`, `blackhole`, `mpm`, `lbm3d`, `rigidbody`, `cloth`, `fdtd`, `surrogate`, `vkcompute` or `dxr`. `--demoarg=key=value` sets one of its options (repeat it for more) |
+| `--vis=N` | Start in visualizer scene N (`0..25`: 0–5 Original, 6–15 Classic, 16–25 Modern) |
+| `--demo=ID` | Start in a demo: `windtunnel`, `pathtracer`, `living`, `galaxy`, `life`, `neural`, `ocean`, `blackhole`, `mpm`, `lbm3d`, `rigidbody`, `cloth`, `fdtd`, `surrogate`, `vkcompute`, `dxr` or `workgraph`. `--demoarg=key=value` sets one of its options (repeat it for more) |
 | `--formula=`, `--julia=re,im`, `--preset=`, `--palette=` | Fractal formula, Julia constant, preset and palette. Also `--offset=`, `--density=`, `--reverse`, `--cycle`, `--histogram`, `--smooth`, `--ss`, `--interior=`, `--view=`, `--iters=` |
 | `--sweep` | Open Benchmark and run the CPU thread and ILP scaling sweep after startup |
 | `--benchout=FILE` | Run the benchmark, write a CSV and exit |

@@ -16,6 +16,7 @@ them off or move them to "Done" when they ship.
 - [ ] Test the Direct3D 12 demos on AMD and Intel GPUs, and with the D3D12 debug layer.
 
 ### Next: new demos & cutting-edge GPU APIs
+- [x] **20 New Audio Visualizers (10 Classic + 10 Modern) & DSP Upgrade** (`waveL/R`, `flux`, `centroid`, `peakHold`, 26 categorized scenes in `src/vis_classic.cpp` & `src/vis_modern.cpp`, `All | Original | Classic | Modern` picker).
 - [ ] **Optional dynamic PhysX 5 GPU adapter:** plug into `RigidBodyDemo`'s `RigidBackend` when `PhysXGpu_64.dll` is present next to the exe (DLL/version/symbol runtime probe done; full simulation bridge remains open, keeping zero bundled dependencies).
 - [x] **Hardware Ray Tracing (`DXR` / SM 6.5 `RayQuery`) & ReSTIR GI** (`--demo=dxr`, BLAS/TLAS RT-Core path tracer vs identical D3D11 software SAH BVH, ~20–24× RT-Core speedup on RTX 5090, plus temporal + spatial ReSTIR GI with visibility validation, split-screen compare, and animated area light).
 - [x] **D3D12 Work Graphs (SM 6.8)** adaptive GPU-driven fracture & cascade lab (`--demo=workgraph`, `lib_6_8` 3-node amplification `NodeEmit` → `NodeFracture` → `NodeSpark` + D3D11 compute fallback, `0.26 ms` / ~850 FPS on RTX 5090).
