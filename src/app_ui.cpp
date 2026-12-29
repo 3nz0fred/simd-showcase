@@ -3,6 +3,8 @@
 #include "shader_cache.h"
 
 #include <windows.h>
+#include <dxgi1_6.h>
+#include <wrl/client.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -21,6 +23,158 @@
 
 using UiCommon::IconSquare;
 using UiCommon::TierGlyph;
+using Microsoft::WRL::ComPtr;
+
+namespace {
+
+struct DisplayHdrInfo {
+    bool available = false;
+    bool hasOutput6 = false;
+    std::string outputName;
+    int width = 0;
+    int height = 0;
+    int bitsPerColor = 0;
+    std::string colorSpace;
+    bool isHdr = false;
+    float minLuminance = 0.0f;
+    float maxLuminance = 0.0f;
+    float maxFullFrameLuminance = 0.0f;
+};
+
+std::string WideToUtf8(const wchar_t* ws)
+{
+    if (!ws || !ws[0]) return {};
+    const int needed = WideCharToMultiByte(CP_UTF8, 0, ws, -1, nullptr, 0, nullptr, nullptr);
+    if (needed <= 1) return {};
+    std::string out((size_t)needed, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, ws, -1, out.data(), needed, nullptr, nullptr);
+    while (!out.empty() && out.back() == '\0') out.pop_back();
+    return out;
+}
+
+std::string FormatDxgiColorSpace(DXGI_COLOR_SPACE_TYPE cs, bool& outIsHdr)
+{
+    outIsHdr = false;
+    switch (cs) {
+    case DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020:
+        outIsHdr = true;
+        return "HDR10 / PQ (BT.2020)";
+    case DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020:
+        outIsHdr = true;
+        return "HDR10 / PQ (Studio BT.2020)";
+    case DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709:
+        outIsHdr = true;
+        return "HDR / scRGB (FP16)";
+    case DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709:
+        return "SDR / sRGB";
+    case DXGI_COLOR_SPACE_RGB_STUDIO_G22_NONE_P709:
+        return "SDR / sRGB (Studio)";
+    case DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P2020:
+        return "SDR / BT.2020";
+    default:
+        return "DXGI ColorSpace #" + std::to_string((int)cs);
+    }
+}
+
+void QueryAdapterPrimaryOutput(IDXGIAdapter* adapter, DisplayHdrInfo& best, bool& bestAttached, bool& bestPrimaryOrigin)
+{
+    if (!adapter) return;
+    for (UINT i = 0; ; ++i) {
+        ComPtr<IDXGIOutput> output;
+        if (adapter->EnumOutputs(i, &output) == DXGI_ERROR_NOT_FOUND) break;
+        if (!output) continue;
+
+        DisplayHdrInfo cand;
+        bool attached = false;
+        bool primaryOrigin = false;
+
+        ComPtr<IDXGIOutput6> output6;
+        if (SUCCEEDED(output.As(&output6)) && output6) {
+            DXGI_OUTPUT_DESC1 d1{};
+            if (SUCCEEDED(output6->GetDesc1(&d1))) {
+                cand.available = true;
+                cand.hasOutput6 = true;
+                cand.outputName = WideToUtf8(d1.DeviceName);
+                cand.width = (int)(d1.DesktopCoordinates.right - d1.DesktopCoordinates.left);
+                cand.height = (int)(d1.DesktopCoordinates.bottom - d1.DesktopCoordinates.top);
+                cand.bitsPerColor = (int)d1.BitsPerColor;
+                cand.colorSpace = FormatDxgiColorSpace(d1.ColorSpace, cand.isHdr);
+                cand.minLuminance = d1.MinLuminance;
+                cand.maxLuminance = d1.MaxLuminance;
+                cand.maxFullFrameLuminance = d1.MaxFullFrameLuminance;
+                attached = d1.AttachedToDesktop != FALSE;
+                primaryOrigin = attached && d1.DesktopCoordinates.left == 0 && d1.DesktopCoordinates.top == 0;
+            }
+        }
+        if (!cand.available) {
+            DXGI_OUTPUT_DESC d{};
+            if (SUCCEEDED(output->GetDesc(&d))) {
+                cand.available = true;
+                cand.hasOutput6 = false;
+                cand.outputName = WideToUtf8(d.DeviceName);
+                cand.width = (int)(d.DesktopCoordinates.right - d.DesktopCoordinates.left);
+                cand.height = (int)(d.DesktopCoordinates.bottom - d.DesktopCoordinates.top);
+                cand.colorSpace = "SDR / sRGB (DXGI < 1.6)";
+                attached = d.AttachedToDesktop != FALSE;
+                primaryOrigin = attached && d.DesktopCoordinates.left == 0 && d.DesktopCoordinates.top == 0;
+            }
+        }
+        if (!cand.available) continue;
+
+        if (primaryOrigin) {
+            best = std::move(cand);
+            bestAttached = true;
+            bestPrimaryOrigin = true;
+            return;
+        }
+        if (!best.available || (attached && !bestAttached)) {
+            best = std::move(cand);
+            bestAttached = attached;
+        }
+    }
+}
+
+DisplayHdrInfo QueryDisplayHdrInfo(ID3D11Device* dev)
+{
+    DisplayHdrInfo best;
+    bool bestAttached = false;
+    bool bestPrimaryOrigin = false;
+
+    if (dev) {
+        ComPtr<IDXGIDevice> dxgiDev;
+        if (SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&dxgiDev))) && dxgiDev) {
+            ComPtr<IDXGIAdapter> adapter;
+            if (SUCCEEDED(dxgiDev->GetAdapter(&adapter)) && adapter) {
+                QueryAdapterPrimaryOutput(adapter.Get(), best, bestAttached, bestPrimaryOrigin);
+                if (bestPrimaryOrigin) return best;
+            }
+        }
+    }
+
+    // Hybrid GPU / render-only fallback: inspect all adapters so the primary desktop display is still reported.
+    ComPtr<IDXGIFactory1> factory;
+    if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) && factory) {
+        for (UINT a = 0; ; ++a) {
+            ComPtr<IDXGIAdapter1> ad;
+            if (factory->EnumAdapters1(a, &ad) == DXGI_ERROR_NOT_FOUND) break;
+            QueryAdapterPrimaryOutput(ad.Get(), best, bestAttached, bestPrimaryOrigin);
+            if (bestPrimaryOrigin) break;
+        }
+    }
+    return best;
+}
+
+std::string FormatNits(float nits)
+{
+    char buf[32];
+    if (nits <= 0.0f) return "0 nits";
+    if (nits < 1.0f) std::snprintf(buf, sizeof(buf), "%.3f nits", nits);
+    else if (nits < 10.0f) std::snprintf(buf, sizeof(buf), "%.1f nits", nits);
+    else std::snprintf(buf, sizeof(buf), "%.0f nits", nits);
+    return buf;
+}
+
+} // namespace
 
 // ---------------------------------------------------------------------------
 // Hardware cards (CPU + GPU side by side, tilting toward the mouse)
@@ -93,6 +247,77 @@ void App::DrawHardwareCards(float width, bool reflection)
                                               : "Fans spin up and the compute grid lights while a GPU mode runs.");
             Glass::TipEnd();
         }
+    }
+    if (sheet_ == Sheet::Info && infoTab_ == 2) {
+        DrawDisplayHdrSection();
+    }
+}
+
+std::string App::DisplayHdrSummary() const
+{
+    const DisplayHdrInfo info = QueryDisplayHdrInfo(dev_);
+    if (!info.available) return "Display: unavailable";
+    char buf[256];
+    if (info.hasOutput6) {
+        std::snprintf(buf, sizeof(buf), "%s, %dx%d, %d-bit, %s, %s - %s (full-frame %s)",
+                      info.outputName.empty() ? "Primary display" : info.outputName.c_str(),
+                      info.width, info.height, info.bitsPerColor, info.colorSpace.c_str(),
+                      FormatNits(info.minLuminance).c_str(), FormatNits(info.maxLuminance).c_str(),
+                      FormatNits(info.maxFullFrameLuminance).c_str());
+    } else {
+        std::snprintf(buf, sizeof(buf), "%s, %dx%d, %s",
+                      info.outputName.empty() ? "Primary display" : info.outputName.c_str(),
+                      info.width, info.height, info.colorSpace.c_str());
+    }
+    return buf;
+}
+
+void App::DrawDisplayHdrSection()
+{
+    static DisplayHdrInfo s_cached;
+    static double s_lastQueryTime = -10.0;
+    if (!s_cached.available || time_ - s_lastQueryTime > 0.5 || time_ < s_lastQueryTime) {
+        s_cached = QueryDisplayHdrInfo(dev_);
+        s_lastQueryTime = time_;
+    }
+
+    ImGui::Dummy(ImVec2(0, Glass::Em() * 1.3f));
+    Glass::Secondary("DISPLAY & HDR");
+    if (!s_cached.available) {
+        Glass::Secondary("Display output details are unavailable on this adapter.");
+        return;
+    }
+
+    if (ImGui::BeginTable("##displayhdr", 2, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg)) {
+        ImGui::TableSetupColumn("Property", ImGuiTableColumnFlags_WidthFixed, Glass::Em() * 12.0f);
+        ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthStretch);
+        auto row = [](const char* name, const char* value) {
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0); ImGui::TextUnformatted(name);
+            ImGui::TableSetColumnIndex(1); ImGui::TextUnformatted(value);
+        };
+
+        row("Primary output", s_cached.outputName.empty() ? "Unknown" : s_cached.outputName.c_str());
+        char resBuf[48];
+        std::snprintf(resBuf, sizeof(resBuf), "%d x %d", s_cached.width, s_cached.height);
+        row("Resolution", resBuf);
+
+        if (s_cached.hasOutput6) {
+            char bpcBuf[32];
+            std::snprintf(bpcBuf, sizeof(bpcBuf), "%d-bit", s_cached.bitsPerColor);
+            row("Bit depth", s_cached.bitsPerColor > 0 ? bpcBuf : "Unknown");
+            row("Color space", s_cached.colorSpace.c_str());
+            const std::string minL = FormatNits(s_cached.minLuminance);
+            const std::string maxL = FormatNits(s_cached.maxLuminance);
+            const std::string fullL = FormatNits(s_cached.maxFullFrameLuminance);
+            row("Min luminance", minL.c_str());
+            row("Max luminance", maxL.c_str());
+            row("Max full-frame", fullL.c_str());
+        } else {
+            row("Color space", s_cached.colorSpace.c_str());
+            row("HDR metadata", "IDXGIOutput6 unavailable");
+        }
+        ImGui::EndTable();
     }
 }
 
@@ -781,32 +1006,32 @@ void App::UiBenchmarkBody()
 {
     const float em = Glass::Em();
     BenchUiState& ui = GetBenchUiState();
-    const bool scalingRunning = ScalingSweepRunning() || scalingPending_;
+    const bool scalingRunning = ScalingSweepRunning() || bench_.scalingPending;
 
     if (!benchRunning_) {
-        ImGui::BeginDisabled(scalingRunning || benchPending_ || labRunning_ || precRunning_ || labPending_ || precPending_);
+        ImGui::BeginDisabled(scalingRunning || bench_.pending || labRunning_ || precRunning_ || labPending_ || precPending_);
         if (Glass::Button("Run all modes", true, em * 9, Glass::kOrange)) BenchStart();
         ImGui::EndDisabled();
         Glass::Tip("Renders one fixed scene in every supported mode, best of several runs, and ranks them against scalar code. Results are comparable across machines.");
     } else {
-        if (Glass::Button("Stop", true, em * 9, Glass::kRed)) { benchRunning_ = false; benchStatus_ = "Stopped."; appliedThreads_ = -1; }
+        if (Glass::Button("Stop", true, em * 9, Glass::kRed)) { bench_.Stop(); appliedThreads_ = -1; }
         Glass::Tip("Abort the benchmark and keep the results so far.");
         ImGui::SameLine();
-        char prog[48]; std::snprintf(prog, sizeof(prog), "%d / %d", (int)benchIdx_ + 1, (int)benchQueue_.size());
+        char prog[48]; std::snprintf(prog, sizeof(prog), "%d / %d", (int)bench_.idx + 1, (int)bench_.queue.size());
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + em * 0.3f);
         Glass::Capsule(prog, Glass::kOrange);
     }
-    Glass::ToggleRow("Include single-thread pass", &benchSingleThread_, !benchRunning_, "Also runs each CPU mode on one thread, to isolate SIMD width from thread scaling.");
-    if (!benchStatus_.empty()) Glass::Secondary("%s", benchStatus_.c_str());
+    Glass::ToggleRow("Include single-thread pass", &bench_.singleThread, !benchRunning_, "Also runs each CPU mode on one thread, to isolate SIMD width from thread scaling.");
+    if (!bench_.status.empty()) Glass::Secondary("%s", bench_.status.c_str());
 
     double scalar1 = 0, best = 0;
-    for (auto& r : benchResults_) {
+    for (auto& r : bench_.results) {
         if (r.tier == Tier::Scalar && (r.threads == 1 || scalar1 == 0)) scalar1 = r.giter;
         best = std::max(best, r.giter);
     }
     ImGui::BeginChild("results", ImVec2(0, -em * 2.6f), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    for (auto& r : benchResults_) {
+    for (auto& r : bench_.results) {
         const ImVec2 p = ImGui::GetCursorScreenPos();
         const float W = ImGui::GetContentRegionAvail().x, H = em * 1.9f;
         const ImU32 acc = TierAccent(r.tier);
@@ -837,11 +1062,11 @@ void App::UiBenchmarkBody()
 
     if (Glass::Section("THREAD & ILP SCALING", true)) {
         if (!scalingRunning) {
-            ImGui::BeginDisabled(benchRunning_ || benchPending_ || labPending_ || precPending_ || labRunning_ || precRunning_);
+            ImGui::BeginDisabled(benchRunning_ || bench_.pending || labPending_ || precPending_ || labRunning_ || precRunning_);
             if (Glass::Button("Run scaling sweep", false, em * 11, Glass::kTeal)) RequestScalingSweep();
             ImGui::EndDisabled();
             Glass::Tip("Measures thread scaling (1 to logical threads) and ILP unrolling (x1, x2, x4) on a 640x360 Mandelbrot scene.");
-            const std::string status = scaling_.StatusText();
+            const std::string status = bench_.scaling.StatusText();
             if (!status.empty()) {
                 ImGui::SameLine();
                 ImGui::SetCursorPosY(ImGui::GetCursorPosY() + em * 0.3f);
@@ -852,7 +1077,7 @@ void App::UiBenchmarkBody()
             Glass::Tip("Cancel the running thread and ILP scaling sweep.");
             ImGui::SameLine();
             ImGui::SetCursorPosY(ImGui::GetCursorPosY() + em * 0.3f);
-            Glass::Capsule(scalingPending_ ? "Waiting for idle" : scaling_.ProgressText().c_str(), Glass::kTeal);
+            Glass::Capsule(bench_.scalingPending ? "Waiting for idle" : bench_.scaling.ProgressText().c_str(), Glass::kTeal);
         }
 
         // Collect imported JSON profiles that contain scaling data for optional chart overlay
@@ -882,8 +1107,8 @@ void App::UiBenchmarkBody()
             }
         }
 
-        const auto liveThreadPts = scaling_.ThreadScaling();
-        const auto liveIlpPts = scaling_.IlpScaling();
+        const auto liveThreadPts = bench_.scaling.ThreadScaling();
+        const auto liveIlpPts = bench_.scaling.IlpScaling();
         const std::vector<BenchProfile::ThreadPoint>* mainThreadPts = &liveThreadPts;
         const std::vector<BenchProfile::IlpPoint>* mainIlpPts = &liveIlpPts;
         const std::vector<BenchProfile::ThreadPoint>* overlayThreadPts = nullptr;
@@ -912,8 +1137,8 @@ void App::UiBenchmarkBody()
         }
     }
 
-    // Merge CSV imports (imported_) and loaded JSON profiles cleanly for side-by-side comparison.
-    std::map<std::string, std::map<int, double>> combined = imported_;
+    // Merge CSV imports (bench_.imported) and loaded JSON profiles cleanly for side-by-side comparison.
+    std::map<std::string, std::map<int, double>> combined = bench_.imported;
     for (const BenchProfile& jp : ui.jsonProfiles) {
         if (!HasComparableModes(jp, kBenchW, kBenchH, kBenchIter)) continue;
         const std::string label = BenchProfileDisplayLabel(jp) + " [JSON]";
@@ -954,41 +1179,14 @@ void App::UiBenchmarkBody()
     }
     ImGui::EndChild();
 
-    const bool hasAnyData = !benchResults_.empty() || scaling_.HasResults();
-    ImGui::BeginDisabled(benchRunning_ || benchResults_.empty());
+    const bool hasAnyData = !bench_.results.empty() || bench_.scaling.HasResults();
+    ImGui::BeginDisabled(benchRunning_ || bench_.results.empty());
     if (Glass::Button("Export CSV")) BenchExport();
     Glass::Tip("Save these results to a CSV file so you can compare machines later.");
     ImGui::EndDisabled();
     ImGui::SameLine();
     ImGui::BeginDisabled(benchRunning_ || scalingRunning || !hasAnyData);
-    if (Glass::Button("Export JSON")) {
-        BenchProfile profile;
-        profile.schemaVersion = 2;
-        profile.appVersion = SIMD_SHOWCASE_VERSION;
-        profile.gitHash = SIMD_SHOWCASE_GIT_HASH;
-        profile.timestampUtc = CurrentUtcTimestampIso8601();
-        profile.cpuBrand = cpu_.brand.empty() ? "Unknown CPU" : cpu_.brand;
-        profile.physicalCores = cpu_.physicalCores > 0 ? cpu_.physicalCores : (int)cpu_.logical.size();
-        profile.logicalThreads = !cpu_.logical.empty() ? (int)cpu_.logical.size() : 1;
-        profile.gpuName = FormatGpuDeviceName(gpuCard_);
-        profile.modeWidth = kBenchW; profile.modeHeight = kBenchH; profile.modeIterations = kBenchIter;
-        profile.scalingWidth = kScaleW; profile.scalingHeight = kScaleH; profile.scalingIterations = kScaleIter;
-        if (scaling_.HasResults()) profile.scalingTier = GetTier(scaling_.ActiveScalingTier()).name;
-        for (const auto& r : benchResults_) {
-            profile.modes.push_back({ GetTier(r.tier).name, r.threads, r.unroll, r.ms, r.giter });
-        }
-        profile.threadScaling = scaling_.ThreadScaling();
-        profile.ilpScaling = scaling_.IlpScaling();
-
-        const std::filesystem::path dir(AppPaths::ResultsDir());
-        const std::filesystem::path file = UniqueProfilePath(dir, profile.cpuBrand + "-" + profile.gpuName + "-" + profile.timestampUtc, ".json");
-        std::string err;
-        if (SaveBenchProfileJson(file, profile, &err)) {
-            benchStatus_ = "Saved " + file.string();
-        } else {
-            benchStatus_ = "Error: " + err;
-        }
-    }
+    if (Glass::Button("Export JSON")) BenchExportJson();
     Glass::Tip("Save benchmark modes and Thread/ILP scaling sweeps to a JSON profile.");
     ImGui::EndDisabled();
     ImGui::SameLine();
@@ -999,7 +1197,7 @@ void App::UiBenchmarkBody()
         const std::filesystem::path dir(AppPaths::ResultsDir());
         ui.jsonProfiles = LoadAllBenchProfiles(dir);
         ui.compareProfileIdx = -1;
-        benchStatus_ = "Loaded " + std::to_string(ui.jsonProfiles.size()) + " JSON profile(s) from " + dir.string();
+        bench_.status = "Loaded " + std::to_string(ui.jsonProfiles.size()) + " JSON profile(s) from " + dir.string();
     }
     Glass::Tip("Load JSON benchmark profiles from your results folder into the comparison table and scaling overlay.");
 }

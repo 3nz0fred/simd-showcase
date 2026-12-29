@@ -116,6 +116,7 @@ add_executable(simd_showcase WIN32
   src/app_ui.cpp
   src/app_shell.cpp
   src/bench_profile.cpp
+  src/app_bench.cpp
   src/command_palette.cpp
   src/perturb.cpp
   src/fractal_ui.cpp

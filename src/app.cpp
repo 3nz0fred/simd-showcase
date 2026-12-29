@@ -10,7 +10,6 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <sstream>
 #include <timeapi.h>
 
 #include "imgui.h"
@@ -48,14 +47,6 @@ uint64_t HashBigReal(uint64_t seed, const BigReal& v)
 
 } // namespace
 
-std::string FormatGpuDeviceName(const GpuCardData& gpu)
-{
-    if (gpu.vendor.empty()) return gpu.model;
-    if (gpu.model.empty()) return gpu.vendor;
-    if (gpu.model.find(gpu.vendor) != std::string::npos) return gpu.model;
-    return gpu.vendor + " " + gpu.model;
-}
-
 namespace {
 constexpr int kTile = 64;
 
@@ -84,17 +75,6 @@ std::string FormatGpuApis(const GpuCaps& caps)
     for (auto& n : shortNames)
         if (caps.Has(n.a)) apis += (apis.empty() ? "" : " \xC2\xB7 ") + std::string(n.s);
     return apis;
-}
-
-fs::path ResultsDir()
-{
-    return fs::path(AppPaths::ResultsDir());
-}
-
-int TierFromName(const std::string& n)
-{
-    for (int i = 0; i < kTierCount; ++i) if (n == GetTier((Tier)i).name) return i;
-    return -1;
 }
 } // namespace
 
@@ -477,8 +457,8 @@ void App::ApplyArgs(const wchar_t* cmd)
     if (opts.paused) paused_ = true;
     if (opts.noWall) noWall_ = true;
     if (opts.sweep) RequestScalingSweep();
-    if (opts.benchPending) benchPending_ = true;
-    if (!opts.benchOut.empty()) benchOut_ = opts.benchOut;
+    if (opts.benchPending) bench_.pending = true;
+    if (!opts.benchOut.empty()) bench_.cliOut = opts.benchOut;
     if (opts.labPending) labPending_ = true;
     if (opts.precPending) precPending_ = true;
     if (opts.setOffline) offline_ = opts.offline;
@@ -719,8 +699,7 @@ ComputeBackend* App::BackendFor(Tier t) const
 void App::ApplyThreadSettings()
 {
     if (job_ != Job::Idle) return;
-    const int want = benchRunning_ && benchIdx_ < benchQueue_.size() && !IsGpuTier(benchQueue_[benchIdx_].tier)
-                         ? benchQueue_[benchIdx_].threads : threads_;
+    const int want = bench_.ActiveCpuThreads(threads_);
     if (want == appliedThreads_ && pinMode_ == appliedPin_ && coreSel_ == appliedCoreSel_ && smt_ == appliedSmt_) return;
     const std::vector<int>& allowed = AllowedCpus();
     std::vector<int> order;
@@ -786,16 +765,15 @@ bool App::IsCpuAllowed(int idx) const
 void App::StartJob()
 {
     if (job_ != Job::Idle || labRunning_ || precRunning_ || ScalingSweepRunning()) return;
-    if (!benchRunning_ && (scalingPending_ || labPending_ || precPending_ || visMode_ || demoMode_)) return;
+    if (!benchRunning_ && (bench_.scalingPending || labPending_ || precPending_ || visMode_ || demoMode_)) return;
     ApplyThreadSettings();
 
     FractalParams p{};
     Tier t;
     jobIsBench_ = benchRunning_;
-    jobBenchRunId_ = benchRunning_ ? benchRunId_ : 0;
-    if (benchRunning_) {
-        const BenchItem& item = benchQueue_[benchIdx_];
-        t = item.tier;
+    jobBenchRunId_ = benchRunning_ ? bench_.runId : 0;
+    if (const BenchItem* item = bench_.CurrentItem()) {
+        t = item->tier;
         p.cx = kBenchCx; p.cy = kBenchCy;
         p.width = kBenchW; p.height = kBenchH;
         p.scale = kBenchSpan / kBenchW;
@@ -1151,13 +1129,7 @@ void App::VariantUnavailable(GpuApi api, const std::string& why)
 
 void App::GpuJobFailed(GpuApi api, const std::string& why)
 {
-    if (benchRunning_) {             // drop this API's remaining items and carry on with the next one
-        const size_t from = std::min(benchIdx_, benchQueue_.size());
-        benchQueue_.erase(std::remove_if(benchQueue_.begin() + from, benchQueue_.end(),
-            [&](const BenchItem& b) { return IsGpuTier(b.tier) && TierGpuApi(b.tier) == api; }), benchQueue_.end());
-        benchRep_ = 0; benchBadSamples_ = 0; benchBestMs_ = 0; benchBestGiter_ = 0;
-        if (benchIdx_ >= benchQueue_.size()) { benchRunning_ = false; benchStatus_ = "Finished."; appliedThreads_ = -1; }
-    }
+    if (bench_.DropGpuApi(api)) appliedThreads_ = -1;
     caps_.ok[(int)api] = false;
     caps_.fp64[(int)api] = false;
     job_ = Job::Idle;
@@ -1198,133 +1170,9 @@ void App::RecordResult(double ms, uint64_t iterations)
         }
         return;
     }
-    if (!benchRunning_ || jobBenchRunId_ != benchRunId_) return;
-    if (!validMs || lastHostTiming_) {
-        // Host elapsed time includes queueing and readback, so never rank it as GPU time.
-        // Disjoint/corrupt GPU timestamp: skip sample and retry without recording a fake spike.
-        if (++benchBadSamples_ <= 3) return;
-        // Too many consecutive invalid timings on this tier: move on without corrupting results.
-        benchBadSamples_ = 0;
-        if (benchBestMs_ > 0.0 && benchIdx_ < benchQueue_.size()) {
-            const BenchItem& item = benchQueue_[benchIdx_];
-            benchResults_.push_back({ item.tier, item.threads, unroll_, benchBestMs_, benchBestGiter_ });
-        }
-        benchRep_ = 0; benchBestMs_ = 0; benchBestGiter_ = 0;
-        if (++benchIdx_ >= benchQueue_.size()) {
-            benchRunning_ = false;
-            benchStatus_ = "Finished.";
-            appliedThreads_ = -1;
-        }
-        return;
-    }
-    benchBadSamples_ = 0;
-    if (benchBestMs_ <= 0.0 || ms < benchBestMs_) { benchBestMs_ = ms; benchBestGiter_ = lastGiter_; }
-    if (++benchRep_ < kBenchReps) return;
-    if (benchIdx_ < benchQueue_.size()) {
-        const BenchItem& item = benchQueue_[benchIdx_];
-        benchResults_.push_back({ item.tier, item.threads, unroll_, benchBestMs_, benchBestGiter_ });
-    }
-    benchRep_ = 0; benchBestMs_ = 0; benchBestGiter_ = 0;
-    if (++benchIdx_ >= benchQueue_.size()) {
-        benchRunning_ = false;
-        benchStatus_ = "Finished.";
-        appliedThreads_ = -1;   // restore the interactive thread count
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Benchmark
-// ---------------------------------------------------------------------------
-
-void App::BenchStart(bool includeDisabled)
-{
-    ++benchRunId_;
-    benchQueue_.clear();
-    benchResults_.clear();
-    for (int i = 0; i < kTierCount; ++i) {
-        const Tier t = (Tier)i;
-        if ((!includeDisabled && !enabled_[i]) || !TierSupported(t, cpu_, caps_)) continue;
-        if (IsGpuTier(t)) { benchQueue_.push_back({ t, 0 }); continue; }
-        if (benchSingleThread_ && threads_ > 1) benchQueue_.push_back({ t, 1 });
-        benchQueue_.push_back({ t, threads_ });
-    }
-    benchIdx_ = 0; benchRep_ = 0; benchBadSamples_ = 0;
-    benchBestMs_ = 0; benchBestGiter_ = 0;
-    benchRunning_ = !benchQueue_.empty();
-    benchStatus_ = benchRunning_ ? "Running..." : "No enabled modes to benchmark.";
-}
-
-void App::BenchExport()
-{
-    std::error_code ec;
-    fs::create_directories(ResultsDir(), ec);
-    const std::string brand = SanitizeProfileFilename(cpu_.brand.empty() ? "Unknown CPU" : cpu_.brand);
-    const std::string timestamp = CurrentUtcTimestampIso8601();
-    const std::string gpu = SanitizeProfileFilename(FormatGpuDeviceName(gpuCard_));
-    const fs::path file = UniqueProfilePath(ResultsDir(), brand + "-" + gpu + "-" + timestamp, ".csv");
-    std::ofstream out(file);
-    out << "cpu,gpu,timestamp_utc,tier,threads,unroll,ms,giter_per_s,app_version,width,height,iterations\n";
-    for (auto& r : benchResults_)
-        out << brand << ',' << gpu << ',' << timestamp << ',' << GetTier(r.tier).name << ',' << r.threads << ',' << r.unroll << ',' << r.ms << ',' << r.giter
-            << ',' << SIMD_SHOWCASE_VERSION << ',' << kBenchW << ',' << kBenchH << ',' << kBenchIter << '\n';
-    out.flush();
-    benchStatus_ = out.good() ? ("Saved " + file.string()) : ("Error: failed to write " + file.string());
-}
-
-void App::BenchFinishCli()
-{
-    if (benchOut_.empty() || benchPending_ || benchRunning_ || benchResults_.empty()) return;
-    std::ofstream out{ fs::path(benchOut_) };
-    out << "tier,threads,ms,giter_per_s\n";
-    for (auto& r : benchResults_) out << GetTier(r.tier).name << ',' << r.threads << ',' << r.ms << ',' << r.giter << '\n';
-    benchOut_.clear();
-    PostQuitMessage(0);
-}
-
-void App::BenchImport()
-{
-    imported_.clear();
-    std::map<std::string, unsigned> runCounts;
-    std::error_code ec;
-    for (auto& e : fs::directory_iterator(ResultsDir(), ec)) {
-        if (e.path().extension() != ".csv") continue;
-        std::ifstream in(e.path());
-        std::string line;
-        std::getline(in, line); // header
-        std::map<std::string, std::string> fileLabels;
-        const bool modern = line.find("cpu,gpu,timestamp_utc,") == 0;
-        while (std::getline(in, line)) {
-            std::stringstream ss(line);
-            std::string cpu, gpu, timestamp, tier, threads, unroll, ms, giter;
-            if (!std::getline(ss, cpu, ',')) continue;
-            if (modern) {
-                if (!std::getline(ss, gpu, ',') || !std::getline(ss, timestamp, ',') || !std::getline(ss, tier, ',') ||
-                    !std::getline(ss, threads, ',') || !std::getline(ss, unroll, ',') || !std::getline(ss, ms, ',') || !std::getline(ss, giter, ',')) continue;
-            } else if (!std::getline(ss, tier, ',') || !std::getline(ss, threads, ',') || !std::getline(ss, unroll, ',') ||
-                       !std::getline(ss, ms, ',') || !std::getline(ss, giter, ',')) continue;
-            if (modern) {
-                std::string version, w, h, it;
-                if (!std::getline(ss, version, ',') || !std::getline(ss, w, ',') ||
-                    !std::getline(ss, h, ',') || !std::getline(ss, it, ',') ||
-                    w != std::to_string(kBenchW) || h != std::to_string(kBenchH) || it != std::to_string(kBenchIter)) continue;
-            }
-            const int ti = TierFromName(tier);
-            if (ti < 0) continue;
-            char* end = nullptr;
-            const double val = std::strtod(giter.c_str(), &end);
-            if (end == giter.c_str() || !std::isfinite(val) || val <= 0.0) continue;
-            std::string label = cpu;
-            if (modern) { if (!gpu.empty()) label += " / " + gpu; if (!timestamp.empty()) label += " / " + timestamp; }
-            auto& run = fileLabels[label];
-            if (run.empty()) {
-                const unsigned index = ++runCounts[label];
-                run = label + (index > 1 ? " #" + std::to_string(index) : "") + " [CSV]";
-            }
-            double& best = imported_[run][ti];
-            best = std::max(best, val);
-        }
-    }
-    benchStatus_ = "Loaded " + std::to_string(imported_.size()) + " run(s) from " + ResultsDir().string();
+    bool finishedRun = false;
+    bench_.RecordSample(jobBenchRunId_, unroll_, ms, lastGiter_, validMs, lastHostTiming_, finishedRun);
+    if (finishedRun) appliedThreads_ = -1;   // restore the interactive thread count
 }
 
 // ---------------------------------------------------------------------------
@@ -1349,7 +1197,7 @@ void App::Frame()
         if (statsArg_) statsOpen_ = true;
         if (wallArg_) pinWall_ = true;
     }
-    if (benchPending_ && Startup::Done()) { benchPending_ = false; BenchStart(true); }   // --bench: include every GPU API
+    if (bench_.pending && Startup::Done()) { bench_.pending = false; BenchStart(true); }   // --bench: include every GPU API
     if (restartForUpdate_) {
         restartForUpdate_ = false;
         if (Updater::InstallAndRestart()) PostQuitMessage(0);   // the new exe is already starting
@@ -1381,11 +1229,10 @@ void App::Frame()
     // Labs and the benchmark take turns: a lab waits for the in-flight frame and for a running benchmark.
     if (labPending_ && job_ == Job::Idle && !labRunning_ && !precRunning_ && !benchRunning_ && !ScalingSweepRunning()) LabStart();
     if (precPending_ && job_ == Job::Idle && !precRunning_ && !labRunning_ && !benchRunning_ && !ScalingSweepRunning()) PrecLabStart();
-    if (scalingPending_ && Startup::Done() && !benchPending_ && job_ == Job::Idle &&
-        !labRunning_ && !precRunning_ && !labPending_ && !precPending_ && !benchRunning_ && !ScalingSweepRunning()) {
-        scalingPending_ = false;
-        scaling_.Start(cpu_);
-    }
+    bench_.TickScalingSweep(
+        Startup::Done() && !bench_.pending && job_ == Job::Idle &&
+        !labRunning_ && !precRunning_ && !labPending_ && !precPending_ && !benchRunning_ && !ScalingSweepRunning(),
+        cpu_);
     StartJob();
 
     DrawBackground();

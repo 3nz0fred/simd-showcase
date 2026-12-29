@@ -10,6 +10,7 @@
 #include <thread>
 #include <vector>
 
+#include "app_bench.h"
 #include "audio_capture.h"
 #include "badges.h"
 #include "bench_profile.h"
@@ -27,11 +28,6 @@
 #include "tensor_lab.h"
 #include "thread_pool.h"
 #include "tiers.h"
-
-// Benchmark scene: the whole set, fixed size, so results compare across machines.
-inline constexpr int kBenchW = 1280, kBenchH = 720, kBenchIter = 1024, kBenchReps = 3;
-inline constexpr double kBenchCx = -0.65, kBenchCy = 0.0, kBenchSpan = 3.2;
-std::string FormatGpuDeviceName(const GpuCardData& gpu);
 
 inline ImU32 WorkerColor(int w, int n, float a) { return ImColor::HSV(n > 0 ? (float)w / (float)n : 0.0f, 0.75f, 1.0f, a); }
 
@@ -51,8 +47,6 @@ public:
 
 private:
     enum class Job { Idle, Cpu, Gpu11, GpuExt, Histogram, Colorize };
-    struct BenchItem { Tier tier; int threads; };
-    struct BenchResult { Tier tier; int threads; int unroll; double ms; double giter; };
 
     // jobs
     void PollJob();
@@ -127,9 +121,9 @@ private:
     void UiStatsBody();
     void UiFeatureWallBody();
     void UiBenchmarkBody();
-    void RequestScalingSweep() { scalingPending_ = true; }
-    void CancelScalingSweep() { scalingPending_ = false; scaling_.Cancel(); }
-    bool ScalingSweepRunning() const { return scaling_.IsRunning(); }
+    void RequestScalingSweep() { bench_.RequestScalingSweep(); }
+    void CancelScalingSweep() { bench_.CancelScalingSweep(); }
+    bool ScalingSweepRunning() const { return bench_.ScalingSweepRunning(); }
     void UiGalleryBody();
     void UiLabBody();
     void LabStart();
@@ -154,14 +148,16 @@ private:
     void InitHardwareCards();
     void UpdateHardwareCards(float dt);
     void DrawHardwareCards(float width, bool reflection);
+    void DrawDisplayHdrSection();
+    std::string DisplayHdrSummary() const;
     void RegisterCardSettings();   // persists the GPU card style (fans / die) in the ImGui ini
 
     // benchmark
     void BenchStart(bool includeDisabled = false);
     void BenchExport();
+    void BenchExportJson();
     void BenchImport();
     void BenchFinishCli();   // --benchout=: write the CSV and quit once the run is over
-    std::wstring benchOut_;
 
     ID3D11Device* dev_ = nullptr;
     ID3D11DeviceContext* ctx_ = nullptr;
@@ -262,7 +258,7 @@ private:
     FractalParams jobParams_{};
     int jobThreads_ = 1;
     bool jobIsBench_ = false;
-    uint64_t benchRunId_ = 0, jobBenchRunId_ = 0;
+    uint64_t jobBenchRunId_ = 0;
     std::atomic<uint64_t> iterSum_{0};
 
     // CPU image (declared before pool_ so reverse destruction stops workers before freeing buffers)
@@ -292,17 +288,8 @@ private:
     std::vector<ThreadPool::WorkerStats> lastWorkers_;
 
     // benchmark
-    bool benchRunning_ = false;
-    bool benchSingleThread_ = true;
-    std::vector<BenchItem> benchQueue_;
-    size_t benchIdx_ = 0;
-    int benchRep_ = 0;
-    int benchBadSamples_ = 0;
-    double benchBestMs_ = 0, benchBestGiter_ = 0;
-    std::vector<BenchResult> benchResults_;
-    std::string benchStatus_;
-    // imported: cpu brand -> tier -> best Giter/s (max threads)
-    std::map<std::string, std::map<int, double>> imported_;
+    BenchmarkSuite bench_;
+    bool& benchRunning_ = bench_.running;   // alias for app_shell.cpp compatibility
 
     // extensions lab (runs on its own thread; fractal jobs pause meanwhile)
     std::thread labThread_;
@@ -356,12 +343,9 @@ private:
     int demoWarm_ = 0;               // frames a newly picked demo may run while paused, so it isn't blank
     float demoRefreshT_ = 0;         // seconds left in which a paused demo may redraw after an interaction
     // A benchmark or a lab is measuring: nothing else may load the CPU or GPU.
-    bool Measuring() const { return benchRunning_ || labRunning_ || labPending_ || precRunning_ || precPending_ || scalingPending_ || ScalingSweepRunning(); }
+    bool Measuring() const { return benchRunning_ || labRunning_ || labPending_ || precRunning_ || precPending_ || bench_.scalingPending || ScalingSweepRunning(); }
     std::chrono::steady_clock::time_point jobSince_{};
     std::string gpuFault_;           // last GPU failure, shown in the stats panel
-    bool benchPending_ = false;      // --bench waits until every GPU backend has finished compiling
-    ScalingRunner scaling_;
-    bool scalingPending_ = false;
     std::mutex selfTestProcMutex_;
     HANDLE selfTestProcess_ = nullptr;    // the running --selftest child (guarded by selfTestProcMutex_)
     HANDLE selfTestCancelEvt_ = nullptr;  // manual-reset event signalled on shutdown (guarded by selfTestProcMutex_)
