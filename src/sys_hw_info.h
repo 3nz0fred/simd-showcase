@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include "hw_stats.h"
 
 struct DimmSlotInfo {
     bool populated = false;
@@ -112,9 +113,25 @@ struct StorageTopologyInfo {
     std::vector<StorageDriveInfo> drives;
 };
 
-// Cached live system memory (SMBIOS Type 17 + GlobalMemoryStatusEx), PCIe topology (SetupDi), and Storage/NVMe drives.
+struct SystemGpuAdapterInfo {
+    std::string name;
+    std::string vendor;              // "NVIDIA", "AMD", "Intel", "Qualcomm", "Other"
+    uint32_t vendorId = 0;
+    uint32_t deviceId = 0;
+    uint32_t luidLow = 0;
+    int32_t  luidHigh = 0;
+    uint64_t dedicatedVramMB = 0;
+    uint64_t sharedSysMemMB = 0;
+    bool isIntegrated = false;       // true for UMA / on-die iGPU
+    bool umaVerified = false;        // true when confirmed via D3D12_FEATURE_ARCHITECTURE1.UMA
+    bool isActive = false;           // true for the adapter currently driving SIMD Showcase
+    GpuUnits units;
+};
+
+// Cached live system memory (SMBIOS Type 17 + GlobalMemoryStatusEx), PCIe topology (SetupDi), Storage/NVMe drives, and DXGI GPUs (dGPU + iGPU).
 const SystemMemoryInfo& GetSystemMemoryInfo();
 void StartMemoryBenchmarkProbe(uint32_t l3TotalKB); // async one-shot DRAM latency + read bandwidth probe
 const PcieTopologyInfo& GetPcieTopologyInfo();
 const StorageTopologyInfo& GetStorageTopologyInfo();
+const std::vector<SystemGpuAdapterInfo>& GetSystemGpuAdapters();
 double PcieBandwidthGBs(int gen, int width);        // exact unidirectional GB/s accounting for encoding

@@ -11,6 +11,11 @@ self-tests the exe, and publishes the release with this section as its notes.
 ## [Unreleased]
 
 ### Added
+- **Integrated GPU (iGPU) & Multi-GPU Integration (`src/sys_hw_info.*`, `src/hw_stats.cpp`, `src/silicon_view.cpp`, `src/app_ui.cpp`):**
+  - Added DXGI multi-adapter enumeration (`GetSystemGpuAdapters()`) with `D3D12_FEATURE_ARCHITECTURE1` UMA verification, WDDM virtual-clone deduplication against physical PCIe display controllers, and hardware iGPU classification.
+  - Added a conditional glowing **`On-Die iGPU`** tile inside both the **AMD Zen I/O Die** and **Intel/ARM Monolithic SoC I/O Strip** (hidden on CPUs without an iGPU); clicking it jumps straight to **`GPU Die & Architecture`** with the iGPU selected.
+  - Added a **Multi-GPU Switcher** (`[dGPU] ... (Active)` | `[iGPU] ...`) on **`GPU Die & Architecture`** when multiple GPUs exist, with full **Integrated GPU (UMA)** shared system memory reporting, plus a **Graphics Adapters (dGPU / iGPU)** table in **Info > This machine**.
+  - Expanded factual iGPU specs across AMD (`8060S`/`8050S`, `890M`/`880M`/`860M`/`840M`, `780M`/`760M`/`740M`, `680M`/`660M`/`610M`, Ryzen 7000/9000 2-CU desktop `Radeon Graphics`, `Vega 11/8/7/6/3`), Intel (`Arc 140V/140T/130V/130T`, Meteor Lake `Arc Graphics`, `Iris Xe`, `UHD 770/750/730/710/630/620`), and Qualcomm `Adreno`, with `(R)`/`(TM)` normalization in `Has()`.
 - **Silicon Architecture Explorer — Physical Storage / NVMe / SATA / HDD Tab & PCIe Cross-Linking (`src/sys_hw_info.*`, `src/silicon_view.cpp`):**
   - Enumerates all physical drives (NVMe SSDs, SATA SSDs, rotational HDDs, USB/SCSI/SAS/RAID) with zero Admin rights via `SetupDiGetClassDevsW(GUID_DEVINTERFACE_DISK)` + `IOCTL_STORAGE_QUERY_PROPERTY` (`StorageDeviceProperty`, `StorageDeviceSeekPenaltyProperty`, `StorageDeviceTrimProperty`) + `IOCTL_DISK_GET_LENGTH_INFO` + `CM_Get_Parent` (`cfgmgr32.lib`) up to parent PCIe controller BDFs.
   - Added a 4th Silicon Explorer tab (**`Storage / Drives`**) with top KPI cards (Total Storage, NVMe SSDs, SATA SSDs, HDDs, Aggregate NVMe Link BW), custom vector drive bay cards (M.2 NVMe sticks with gold M-key pins and clickable PCIe BDF pills, 2.5" SATA SSD casings, spinning-platter rotational HDDs, and compact USB modules), and a detailed drives table.

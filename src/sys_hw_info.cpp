@@ -1,6 +1,10 @@
 #include "sys_hw_info.h"
+#include "gpu_adapter.h"
 
 #include <windows.h>
+#include <dxgi1_4.h>
+#include <d3d12.h>
+#include <wrl/client.h>
 #include <setupapi.h>
 #include <cfgmgr32.h>
 #include <devpropdef.h>
@@ -22,6 +26,7 @@
 
 #pragma comment(lib, "setupapi.lib")
 #pragma comment(lib, "cfgmgr32.lib")
+#pragma comment(lib, "dxgi.lib")
 
 namespace {
 
@@ -1169,4 +1174,167 @@ const PcieTopologyInfo& GetPcieTopologyInfo()
 const StorageTopologyInfo& GetStorageTopologyInfo()
 {
     return GetPcieAndStorageCache().storage;
+}
+
+namespace {
+
+const char* VendorNameFromPciId(uint32_t vid)
+{
+    switch (vid) {
+    case 0x10DE: return "NVIDIA";
+    case 0x1002: return "AMD";
+    case 0x8086: return "Intel";
+    case 0x5143:
+    case 0x4D4F: return "Qualcomm";
+    default:     return "Other";
+    }
+}
+
+bool ProbeAdapterUmaViaD3D12(IDXGIAdapter1* adapter, bool& outUma)
+{
+    outUma = false;
+    if (!adapter) return false;
+    static HMODULE s_d3d12 = LoadLibraryW(L"d3d12.dll");
+    if (!s_d3d12) return false;
+    using CreateDevFn = HRESULT(WINAPI*)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
+    static auto s_create = reinterpret_cast<CreateDevFn>(GetProcAddress(s_d3d12, "D3D12CreateDevice"));
+    if (!s_create) return false;
+
+    Microsoft::WRL::ComPtr<ID3D12Device> dev;
+    if (FAILED(s_create(adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev))) || !dev) return false;
+
+    D3D12_FEATURE_DATA_ARCHITECTURE1 arch1{};
+    arch1.NodeIndex = 0;
+    if (SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1, &arch1, sizeof(arch1)))) {
+        outUma = (arch1.UMA != FALSE);
+        return true;
+    }
+    D3D12_FEATURE_DATA_ARCHITECTURE arch0{};
+    arch0.NodeIndex = 0;
+    if (SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, &arch0, sizeof(arch0)))) {
+        outUma = (arch0.UMA != FALSE);
+        return true;
+    }
+    return false;
+}
+
+bool HeuristicIsIntegratedGpu(uint32_t vendorId, const std::string& name, uint64_t dedicatedMB, uint64_t sharedMB)
+{
+    if (vendorId == 0x10DE) return false; // NVIDIA desktop/laptop GPUs on Windows x64 are discrete
+    if (vendorId == 0x5143 || vendorId == 0x4D4F || ContainsCI(name, "Adreno")) return true; // Qualcomm SoC iGPU
+    // Explicit Intel discrete Arc A/B cards vs Intel iGPUs
+    if (vendorId == 0x8086) {
+        if (ContainsCI(name, "UHD") || ContainsCI(name, "Iris") || ContainsCI(name, "HD Graphics") ||
+            ContainsCI(name, "140V") || ContainsCI(name, "130V") || ContainsCI(name, "140T") || ContainsCI(name, "130T")) {
+            return true;
+        }
+        return dedicatedMB <= 2048 && sharedMB >= 2048;
+    }
+    // AMD iGPUs: Radeon 780M/890M/680M/610M/8060S, Vega iGPU, or Ryzen 7000/9000 "AMD Radeon(TM) Graphics"
+    if (vendorId == 0x1002) {
+        if (ContainsCI(name, "890M") || ContainsCI(name, "880M") || ContainsCI(name, "860M") || ContainsCI(name, "840M") ||
+            ContainsCI(name, "780M") || ContainsCI(name, "760M") || ContainsCI(name, "740M") ||
+            ContainsCI(name, "680M") || ContainsCI(name, "660M") || ContainsCI(name, "610M") ||
+            ContainsCI(name, "8060S") || ContainsCI(name, "8050S")) {
+            return true;
+        }
+        return dedicatedMB <= 2048 && sharedMB >= 2048 && !ContainsCI(name, "RX ");
+    }
+    return dedicatedMB <= 1024 && sharedMB >= 2048;
+}
+
+void PopulateSystemGpuAdapters(std::vector<SystemGpuAdapterInfo>& out)
+{
+    out.clear();
+    Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || !factory) return;
+
+    // Count physical PCI/PCIe display controllers so Windows WDDM virtual/clone adapters
+    // (e.g. indirect display / RDP clones of the same GPU) aren't listed twice.
+    int physicalDisplayCount = 0;
+    for (const auto& pd : GetPcieTopologyInfo().devices) {
+        if (pd.baseClass == 0x03 || ContainsCI(pd.deviceClass, "Display")) ++physicalDisplayCount;
+    }
+
+    const GpuAdapterTarget active = GpuAdapter::Get();
+    std::unordered_set<uint64_t> seenLuids;
+    std::unordered_map<std::string, int> seenSigCounts;
+
+    for (UINT i = 0;; ++i) {
+        Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+        if (factory->EnumAdapters1(i, &adapter) == DXGI_ERROR_NOT_FOUND) break;
+        if (!adapter) continue;
+
+        DXGI_ADAPTER_DESC1 desc{};
+        if (FAILED(adapter->GetDesc1(&desc))) continue;
+        if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0) continue; // skip Microsoft Basic Render Driver
+        if (desc.VendorId == 0x1414) continue;                        // Microsoft WARP
+
+        const uint64_t luidKey = (static_cast<uint64_t>(static_cast<uint32_t>(desc.AdapterLuid.HighPart)) << 32) |
+                                 static_cast<uint32_t>(desc.AdapterLuid.LowPart);
+        if (!seenLuids.insert(luidKey).second) continue;
+
+        const std::string name = TrimAscii(WideToUtf8(desc.Description));
+        const uint64_t dedMB = static_cast<uint64_t>(desc.DedicatedVideoMemory / (1024ull * 1024ull));
+        const std::string sig = std::to_string(desc.VendorId) + ":" + std::to_string(desc.DeviceId) + ":" +
+                                std::to_string(dedMB) + ":" + name;
+        int& sigCount = seenSigCounts[sig];
+        if (sigCount >= 1 && physicalDisplayCount > 0 && static_cast<int>(out.size()) >= physicalDisplayCount) {
+            continue; // skip WDDM virtual/clone duplicate of the same physical GPU
+        }
+        ++sigCount;
+
+        SystemGpuAdapterInfo info{};
+        info.name = name;
+        info.vendorId = desc.VendorId;
+        info.deviceId = desc.DeviceId;
+        info.vendor = VendorNameFromPciId(desc.VendorId);
+        info.luidLow = static_cast<uint32_t>(desc.AdapterLuid.LowPart);
+        info.luidHigh = static_cast<int32_t>(desc.AdapterLuid.HighPart);
+        info.dedicatedVramMB = dedMB;
+        info.sharedSysMemMB = static_cast<uint64_t>(desc.SharedSystemMemory / (1024ull * 1024ull));
+
+        bool uma = false;
+        if (ProbeAdapterUmaViaD3D12(adapter.Get(), uma)) {
+            info.isIntegrated = uma;
+            info.umaVerified = true;
+        } else {
+            info.isIntegrated = HeuristicIsIntegratedGpu(info.vendorId, info.name, info.dedicatedVramMB, info.sharedSysMemMB);
+        }
+
+        uint8_t luidBytes[8] = {};
+        std::memcpy(luidBytes, &desc.AdapterLuid, 8);
+        if (active.valid) {
+            info.isActive = GpuAdapter::MatchesLuid(luidBytes, active.luid);
+        }
+
+        info.units = QueryGpuUnits(info.vendor, info.name, info.dedicatedVramMB);
+        out.push_back(std::move(info));
+    }
+
+    // Ensure at least one adapter is marked active if GpuAdapter::Get() wasn't set yet
+    if (!out.empty()) {
+        bool anyActive = false;
+        for (const auto& a : out) if (a.isActive) { anyActive = true; break; }
+        if (!anyActive) out[0].isActive = true;
+    }
+
+    // Sort: active GPU first, then discrete GPUs (by VRAM desc), then integrated GPUs
+    std::sort(out.begin(), out.end(), [](const SystemGpuAdapterInfo& a, const SystemGpuAdapterInfo& b) {
+        if (a.isActive != b.isActive) return a.isActive > b.isActive;
+        if (a.isIntegrated != b.isIntegrated) return a.isIntegrated < b.isIntegrated;
+        return a.dedicatedVramMB > b.dedicatedVramMB;
+    });
+}
+
+} // namespace
+
+const std::vector<SystemGpuAdapterInfo>& GetSystemGpuAdapters()
+{
+    static std::once_flag s_once;
+    static std::vector<SystemGpuAdapterInfo> s_gpus;
+    std::call_once(s_once, []() {
+        PopulateSystemGpuAdapters(s_gpus);
+    });
+    return s_gpus;
 }

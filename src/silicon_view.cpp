@@ -1483,11 +1483,54 @@ void DrawL4CacheTile(ImDrawList* dl, const CpuExplorerModel& model, ImVec2 a, Im
 
 struct CpuDieResult {
     bool pcieClicked = false;
+    bool igpuClicked = false;
     ImVec2 memAnchor{};
 };
 
+void DrawIgpuTile(ImDrawList* dl, const char* id, ImVec2 a, ImVec2 b,
+                  const SystemGpuAdapterInfo& igpu, float time, bool reducedMotion, bool& clicked)
+{
+    const float em = Glass::Em();
+    const float pulse = reducedMotion ? 0.55f : (0.5f + 0.5f * std::sin(time * 2.6f));
+    const ImU32 col = Mix32(Glass::kTeal, Glass::kGreen, 0.35f);
+    GradRect(dl, a, b, 4.0f, Mix32(Col(14, 34, 40), col, 0.20f + 0.10f * pulse), Col(10, 20, 26), 0.96f);
+
+    const bool hov = HitZone(id, a, b);
+    if (hov && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) clicked = true;
+    dl->AddRect(a, b, hov ? IM_COL32_WHITE : WithAlpha(col, 0.62f + 0.25f * pulse), 4.0f, 0, hov ? 1.6f : 1.15f);
+
+    const float h = b.y - a.y;
+    char topTxt[48], subTxt[64];
+    std::snprintf(topTxt, sizeof(topTxt), "On-Die iGPU  \xE2\x86\x92");
+    std::snprintf(subTxt, sizeof(subTxt), "%d %s \xC2\xB7 UMA", igpu.units.units, igpu.units.unitName);
+    if (h >= em * 2.15f) {
+        const float mid = (a.y + b.y) * 0.5f;
+        DrawCenteredText(dl, Glass::GetFonts().semibold, em * 0.70f, a, ImVec2(b.x, mid + 1.0f),
+                         Col(220, 252, 245, 0.98f), topTxt);
+        DrawCenteredText(dl, nullptr, em * 0.60f, ImVec2(a.x, mid - 1.0f), b,
+                         WithAlpha(col, 0.92f), subTxt);
+    } else {
+        DrawCenteredText(dl, Glass::GetFonts().semibold, em * 0.68f, a, b, Col(220, 252, 245, 0.98f), topTxt);
+    }
+
+    if (hov && Glass::TipBegin()) {
+        ImGui::Text("On-Die Integrated GPU (UMA)  [Click to inspect]");
+        ImGui::Text("%s", igpu.name.c_str());
+        ImGui::Text("%d %s (%d %s)  \xC2\xB7  %s",
+                    igpu.units.units, igpu.units.unitName,
+                    igpu.units.groups, igpu.units.groupName,
+                    (igpu.units.archName && *igpu.units.archName) ? igpu.units.archName : "iGPU");
+        Glass::Secondary("Shared System Memory: %.1f GB  \xC2\xB7  Reserved UMA: %llu MB%s",
+                         static_cast<double>(igpu.sharedSysMemMB) / 1024.0,
+                         static_cast<unsigned long long>(igpu.dedicatedVramMB),
+                         igpu.umaVerified ? "  (D3D12 UMA Verified)" : "");
+        Glass::Secondary("Click to jump directly to GPU Die & Architecture for this integrated GPU.");
+        Glass::TipEnd();
+    }
+}
+
 CpuDieResult DrawCpuDie(const SiliconViewContext& ctx, const CpuExplorerModel& model,
-                        const PcieTopologyInfo& pcie, float width)
+                        const PcieTopologyInfo& pcie, const SystemGpuAdapterInfo* igpu, float width)
 {
     CpuDieResult res;
     const CpuFeatures& cpu = ctx.cpu;
@@ -1642,7 +1685,7 @@ CpuDieResult DrawCpuDie(const SiliconViewContext& ctx, const CpuExplorerModel& m
                          ImVec2(iodA.x + ip, iodA.y + ip), ImVec2(iodB.x - ip, iodA.y + em * 1.95f),
                          WithAlpha(acc, 0.98f), "I/O DIE");
 
-        const int totalSlots = 4 + (cpu.ai.hasNpu ? 1 : 0) + (hasSocIsland ? 1 : 0);
+        const int totalSlots = 4 + (cpu.ai.hasNpu ? 1 : 0) + (hasSocIsland ? 1 : 0) + (igpu ? 1 : 0);
         const float availIodH = (iodB.y - iodA.y - em * 2.25f - ip);
         const float gapB = 4.5f;
         const float socExtra = hasSocIsland ? em * 0.7f : 0.0f;
@@ -1654,6 +1697,7 @@ CpuDieResult DrawCpuDie(const SiliconViewContext& ctx, const CpuExplorerModel& m
         entries.push_back({ 0, "Infinity Fabric", acc });
         entries.push_back({ 1, "Memory Ctrl", Glass::kTeal });
         entries.push_back({ 2, "PCIe Root", Glass::kPurple });
+        if (igpu) entries.push_back({ 6, "On-Die iGPU", Glass::kTeal });
         if (cpu.ai.hasNpu) entries.push_back({ 4, "NPU", Glass::kPurple });
         if (hasSocIsland) entries.push_back({ 5, "SoC Island", Glass::kGreen });
         entries.push_back({ 3, "UMC / SMU", Glass::kOrange });
@@ -1665,6 +1709,8 @@ CpuDieResult DrawCpuDie(const SiliconViewContext& ctx, const CpuExplorerModel& m
             if (bb.y <= ba.y + 4.0f) break;
             if (entries[i].kind == 2) {
                 DrawPcieRootTile(dl, "##cpu_iod_pcie_root", ba, bb, pcie, ctx.time, rm, res.pcieClicked);
+            } else if (entries[i].kind == 6 && igpu) {
+                DrawIgpuTile(dl, "##cpu_iod_igpu", ba, bb, *igpu, ctx.time, rm, res.igpuClicked);
             } else if (entries[i].kind == 4) {
                 DrawNpuTile(dl, "##cpu_iod_npu", ba, bb, cpu.ai, ctx.time, rm);
             } else if (entries[i].kind == 5) {
@@ -1754,10 +1800,10 @@ CpuDieResult DrawCpuDie(const SiliconViewContext& ctx, const CpuExplorerModel& m
             cy += h3 + 4.0f;
         }
 
-        // SoC / Ring / Mesh Uncore I/O Strip: Memory Ctrl | PCIe Root | [NPU] | [LP-E SoC Island] | Uncore
+        // SoC / Ring / Mesh Uncore I/O Strip: Memory Ctrl | PCIe Root | [On-Die iGPU] | [NPU] | [LP-E SoC Island] | Uncore
         const ImVec2 ioA(innerA.x, cy + 2.0f), ioB(innerB.x, innerB.y);
         const float ioGap = em * 0.50f;
-        const int blocks = 3 + (cpu.ai.hasNpu ? 1 : 0) + (hasSocIsland ? 1 : 0);
+        const int blocks = 3 + (igpu ? 1 : 0) + (cpu.ai.hasNpu ? 1 : 0) + (hasSocIsland ? 1 : 0);
         const float unitW = ((ioB.x - ioA.x) - ioGap * (blocks - 1)) / static_cast<float>(blocks + (hasSocIsland ? 0.45f : 0.0f));
         float ix = ioA.x;
 
@@ -1776,6 +1822,12 @@ CpuDieResult DrawCpuDie(const SiliconViewContext& ctx, const CpuExplorerModel& m
         const ImVec2 pcA(ix, ioA.y), pcB(ix + unitW, ioB.y);
         DrawPcieRootTile(dl, "##soc_pcie_root", pcA, pcB, pcie, ctx.time, rm, res.pcieClicked);
         ix = pcB.x + ioGap;
+
+        if (igpu) {
+            const ImVec2 igA(ix, ioA.y), igB(ix + unitW, ioB.y);
+            DrawIgpuTile(dl, "##soc_igpu", igA, igB, *igpu, ctx.time, rm, res.igpuClicked);
+            ix = igB.x + ioGap;
+        }
 
         if (cpu.ai.hasNpu) {
             const ImVec2 npuA(ix, ioA.y), npuB(ix + unitW, ioB.y);
@@ -3210,11 +3262,54 @@ struct D3d12Feature {
     const char* tip;
 };
 
-std::vector<D3d12Feature> ParseD3d12Features(const SiliconViewContext& ctx)
+struct GpuViewTarget {
+    std::string name;
+    std::string vendor;
+    GpuUnits units;
+    uint64_t dedicatedVramMB = 0;
+    uint64_t sharedSysMemMB = 0;
+    float util = 0.0f;
+    bool isIntegrated = false;
+    bool umaVerified = false;
+    bool isActive = true;
+    std::string d3d12Summary;
+};
+
+GpuViewTarget ResolveGpuViewTarget(const SiliconViewContext& ctx,
+                                   const std::vector<SystemGpuAdapterInfo>& gpus,
+                                   int selectedIdx)
 {
-    const std::string& sum = ctx.d3d12CapsSummary;
+    GpuViewTarget t;
+    if (!gpus.empty() && selectedIdx >= 0 && selectedIdx < static_cast<int>(gpus.size())) {
+        const auto& g = gpus[static_cast<size_t>(selectedIdx)];
+        t.name = g.name;
+        t.vendor = g.vendor;
+        t.units = g.isActive ? ctx.gpuUnits : g.units;
+        t.dedicatedVramMB = g.dedicatedVramMB;
+        t.sharedSysMemMB = g.sharedSysMemMB;
+        t.util = g.isActive ? ctx.gpuUtil : 0.0f;
+        t.isIntegrated = g.isIntegrated;
+        t.umaVerified = g.umaVerified;
+        t.isActive = g.isActive;
+        t.d3d12Summary = g.isActive ? ctx.d3d12CapsSummary : std::string{};
+        return t;
+    }
+    t.name = ctx.gpuName;
+    t.vendor = ctx.gpuVendor;
+    t.units = ctx.gpuUnits;
+    t.dedicatedVramMB = ctx.gpuVramMB;
+    t.util = ctx.gpuUtil;
+    t.isIntegrated = HasCI(ctx.gpuUnits.memType, "Unified") || HasCI(ctx.gpuUnits.memType, "DDR");
+    t.isActive = true;
+    t.d3d12Summary = ctx.d3d12CapsSummary;
+    return t;
+}
+
+std::vector<D3d12Feature> ParseD3d12Features(const GpuViewTarget& gpu)
+{
+    const std::string& sum = gpu.d3d12Summary;
     const bool hasSummary = !sum.empty();
-    const GpuUnits& u = ctx.gpuUnits;
+    const GpuUnits& u = gpu.units;
     const bool dxrBase = u.rtPerUnit > 0 || HasCI(u.archName, "RDNA 2") || HasCI(u.archName, "RDNA 3") || HasCI(u.archName, "RDNA 4")
                       || HasCI(u.archName, "Xe2") || HasCI(u.archName, "Alchemist");
     const bool meshBase = dxrBase;
@@ -3234,16 +3329,16 @@ std::vector<D3d12Feature> ParseD3d12Features(const SiliconViewContext& ctx)
     };
 }
 
-void DrawGpuDieAndLayers(const SiliconViewContext& ctx, float width)
+void DrawGpuDieAndLayers(const SiliconViewContext& ctx, const GpuViewTarget& gpu, float width)
 {
     const float em = Glass::Em();
     const bool rm = Glass::ReducedMotion();
-    const GpuUnits& u = ctx.gpuUnits;
-    const ImU32 acc = VendorAccent(ctx.gpuVendor);
+    const GpuUnits& u = gpu.units;
+    const ImU32 acc = gpu.isIntegrated ? Mix32(VendorAccent(gpu.vendor), Glass::kTeal, 0.35f) : VendorAccent(gpu.vendor);
     const int units = std::max(1, u.units);
     const int groups = std::clamp(u.groups, 1, units);
-    const float util = Clamp01(ctx.gpuUtil);
-    const bool unifiedMem = HasCI(u.memType, "Unified") || HasCI(u.memType, "DDR");
+    const float util = Clamp01(gpu.util);
+    const bool unifiedMem = gpu.isIntegrated || HasCI(u.memType, "Unified") || HasCI(u.memType, "DDR");
 
     const int totalAlus = units * u.coresPerUnit;
     const int totalTensor = units * u.tensorPerUnit;
@@ -3286,8 +3381,9 @@ void DrawGpuDieAndLayers(const SiliconViewContext& ctx, float width)
     DrawSiliconDieSlab(dl, dieA, dieB, 8.0f, WithAlpha(acc, 0.55f), ctx.time, 99u, rm);
 
     // Left & Right Memory Controllers + PHY
-    const double vramGB = ctx.gpuVramMB >= 1024 ? std::ceil(ctx.gpuVramMB / 1024.0 - 0.25) : 0.0;
-    const char* memLabel = (u.memType && *u.memType) ? u.memType : "VRAM";
+    const double vramGB = gpu.dedicatedVramMB >= 1024 ? std::ceil(gpu.dedicatedVramMB / 1024.0 - 0.25) : 0.0;
+    const double sharedGB = gpu.sharedSysMemMB > 0 ? (static_cast<double>(gpu.sharedSysMemMB) / 1024.0) : 0.0;
+    const char* memLabel = (u.memType && *u.memType) ? u.memType : (unifiedMem ? "Unified RAM" : "VRAM");
     char busDesc[48];
     if (u.memBusBits > 0) std::snprintf(busDesc, sizeof(busDesc), "%d-bit %s", u.memBusBits, memLabel);
     else std::snprintf(busDesc, sizeof(busDesc), "%s", memLabel);
@@ -3318,8 +3414,14 @@ void DrawGpuDieAndLayers(const SiliconViewContext& ctx, float width)
         std::snprintf(mid, sizeof(mid), "##gpu_mem_%d", side);
         if (HitZone(mid, ma, mb) && Glass::TipBegin()) {
             ImGui::Text("Memory Controllers & PHY (%s)", busDesc);
-            if (vramGB > 0) ImGui::Text("Dedicated VRAM: %.0f GB  (%s)", vramGB, busDesc);
-            else ImGui::Text("Shared System Memory (%llu MB, %s)", static_cast<unsigned long long>(ctx.gpuVramMB), busDesc);
+            if (unifiedMem) {
+                ImGui::Text("UMA Shared System RAM: %.1f GB  (Carved-out: %llu MB)",
+                            sharedGB, static_cast<unsigned long long>(gpu.dedicatedVramMB));
+            } else if (vramGB > 0) {
+                ImGui::Text("Dedicated VRAM: %.0f GB  (%s)", vramGB, busDesc);
+            } else {
+                ImGui::Text("Video Memory: %llu MB (%s)", static_cast<unsigned long long>(gpu.dedicatedVramMB), busDesc);
+            }
             if (u.l2CacheMB > 0) ImGui::Text("L2 / Infinity Cache: %d MB", u.l2CacheMB);
             Glass::Secondary("Feeds the L2 / Infinity Cache crossbar across distributed memory channels.");
             Glass::TipEnd();
@@ -3510,18 +3612,24 @@ void DrawGpuDieAndLayers(const SiliconViewContext& ctx, float width)
             std::snprintf(aiRtVal, sizeof(aiRtVal), "Shader-only (no fixed Tensor/RT)");
 
         std::snprintf(cacheVal, sizeof(cacheVal), "%d KB L1/unit  \xC2\xB7  %d MB L2/LLC", u.l1PerUnitKB, u.l2CacheMB);
-        if (vramGB > 0)
+        if (unifiedMem) {
+            if (sharedGB > 0.0)
+                std::snprintf(memVal, sizeof(memVal), "UMA %.1f GB Shared (+%llu MB)  \xC2\xB7  %s",
+                              sharedGB, static_cast<unsigned long long>(gpu.dedicatedVramMB), busDesc);
+            else
+                std::snprintf(memVal, sizeof(memVal), "UMA System RAM  \xC2\xB7  %s", busDesc);
+        } else if (vramGB > 0)
             std::snprintf(memVal, sizeof(memVal), "%.0f GB  \xC2\xB7  %s", vramGB, busDesc);
         else
             std::snprintf(memVal, sizeof(memVal), "%llu MB  \xC2\xB7  %s",
-                          static_cast<unsigned long long>(ctx.gpuVramMB), busDesc);
+                          static_cast<unsigned long long>(gpu.dedicatedVramMB), busDesc);
 
         const GpuSpec specs[] = {
             { "Units",     cuVal,    acc },
             { "FP32 ALUs", aluVal,   Glass::kBlue },
             { "AI / RT",   aiRtVal,  Glass::kPurple },
             { "Caches",    cacheVal, Glass::kYellow },
-            { "VRAM Bus",  memVal,   Glass::kTeal },
+            { unifiedMem ? "UMA Memory" : "VRAM Bus", memVal, Glass::kTeal },
         };
         float sy = c1A.y + em * 2.15f;
         const float rowH = (h1 - em * 2.55f) / 5.0f;
@@ -3540,15 +3648,18 @@ void DrawGpuDieAndLayers(const SiliconViewContext& ctx, float width)
         const ImVec2 c2A = twoCol ? ImVec2(rowStart.x + cardW + gap, rowStart.y) : ImVec2(rowStart.x, rowStart.y + h1 + gap);
         const ImVec2 c2B(c2A.x + cardW, c2A.y + h1);
         DrawGlassCardFrame(dl, c2A, c2B, Glass::kBlue, "D3D12.2 ULTIMATE / COMPUTE LAYER", u.archName);
-        const auto feats = ParseD3d12Features(ctx);
+        const auto feats = ParseD3d12Features(gpu);
         std::vector<IsaChip> chips;
         chips.reserve(feats.size());
         for (const auto& f : feats) chips.push_back({ f.name, "", f.active, f.tip });
         DrawIsaPillGrid(dl, ImVec2(c2A.x + em * 0.8f, c2A.y + em * 2.35f), cardW - em * 1.6f,
                         chips.data(), static_cast<int>(chips.size()), Glass::kBlue, "d3d12");
-        if (!ctx.d3d12CapsSummary.empty()) {
+        if (!gpu.d3d12Summary.empty()) {
             DrawTextFit(dl, nullptr, em * 0.72f, ImVec2(c2A.x + em * 0.8f, c2B.y - em * 1.65f),
-                        cardW - em * 1.6f, Col(185, 200, 222, 0.80f), ctx.d3d12CapsSummary.c_str());
+                        cardW - em * 1.6f, Col(185, 200, 222, 0.80f), gpu.d3d12Summary.c_str());
+        } else if (!gpu.isActive) {
+            DrawTextFit(dl, nullptr, em * 0.72f, ImVec2(c2A.x + em * 0.8f, c2B.y - em * 1.65f),
+                        cardW - em * 1.6f, Col(165, 185, 205, 0.72f), "Secondary adapter (architecture capabilities shown)");
         }
 
         const float nextY = twoCol ? (rowStart.y + h1 + gap) : (c2B.y + gap);
@@ -3688,7 +3799,8 @@ void DrawGpuDieAndLayers(const SiliconViewContext& ctx, float width)
 // ---------------------------------------------------------------------------
 // Header Identity Strip
 // ---------------------------------------------------------------------------
-void DrawIdentityHeader(const SiliconViewContext& ctx, int viewMode, const CpuExplorerModel& cpuModel)
+void DrawIdentityHeader(const SiliconViewContext& ctx, int viewMode, const CpuExplorerModel& cpuModel,
+                        const GpuViewTarget& gpuView)
 {
     const float em = Glass::Em();
     if (viewMode == 0) {
@@ -3791,29 +3903,42 @@ void DrawIdentityHeader(const SiliconViewContext& ctx, int viewMode, const CpuEx
                          stor.totalDrives, stor.totalDrives == 1 ? "" : "s",
                          stor.nvmeCount, stor.sataCount, stor.hddCount, stor.totalNvmeBwGBs);
     } else {
-        const GpuUnits& u = ctx.gpuUnits;
-        const ImU32 acc = VendorAccent(ctx.gpuVendor);
+        const GpuUnits& u = gpuView.units;
+        const ImU32 acc = VendorAccent(gpuView.vendor);
         ImGui::PushFont(Glass::GetFonts().bold);
-        ImGui::TextUnformatted(ctx.gpuName.empty() ? "GPU Adapter" : ctx.gpuName.c_str());
+        ImGui::TextUnformatted(gpuView.name.empty() ? "GPU Adapter" : gpuView.name.c_str());
         ImGui::PopFont();
         if (u.archName && *u.archName) {
             ImGui::SameLine();
             Glass::Capsule(u.archName, acc, true);
         }
-        const double vramGB = ctx.gpuVramMB >= 1024 ? std::ceil(ctx.gpuVramMB / 1024.0 - 0.25) : 0.0;
+        if (gpuView.isIntegrated) {
+            ImGui::SameLine();
+            Glass::Capsule("Integrated GPU (UMA)", Glass::kTeal, true);
+        }
+        if (!gpuView.isActive) {
+            ImGui::SameLine();
+            Glass::Capsule("Secondary Adapter", Glass::kOrange);
+        }
+        const double vramGB = gpuView.dedicatedVramMB >= 1024 ? std::ceil(gpuView.dedicatedVramMB / 1024.0 - 0.25) : 0.0;
+        const double sharedGB = gpuView.sharedSysMemMB > 0 ? (static_cast<double>(gpuView.sharedSysMemMB) / 1024.0) : 0.0;
         const int totalAlus = u.units * u.coresPerUnit;
         char busStr[48];
         if (u.memBusBits > 0) std::snprintf(busStr, sizeof(busStr), "%d-bit %s", u.memBusBits, (u.memType && *u.memType) ? u.memType : "VRAM");
         else std::snprintf(busStr, sizeof(busStr), "%s", (u.memType && *u.memType) ? u.memType : "VRAM");
 
-        if (vramGB > 0) {
+        if (gpuView.isIntegrated && sharedGB > 0.0) {
+            Glass::Secondary("%d %s (%d %s)  \xC2\xB7  %d FP32 ALUs (%d/unit)  \xC2\xB7  UMA %.1f GB Shared  \xC2\xB7  %s",
+                             u.units, u.unitName, u.groups, u.groupName, totalAlus, u.coresPerUnit,
+                             sharedGB, busStr);
+        } else if (vramGB > 0) {
             Glass::Secondary("%d %s (%d %s)  \xC2\xB7  %d FP32 ALUs (%d/unit)  \xC2\xB7  %.0f GB %s  \xC2\xB7  %.0f%% Util",
                              u.units, u.unitName, u.groups, u.groupName, totalAlus, u.coresPerUnit,
-                             vramGB, busStr, Clamp01(ctx.gpuUtil) * 100.0f);
+                             vramGB, busStr, Clamp01(gpuView.util) * 100.0f);
         } else {
             Glass::Secondary("%d %s (%d %s)  \xC2\xB7  %d FP32 ALUs (%d/unit)  \xC2\xB7  %s  \xC2\xB7  %.0f%% Util",
                              u.units, u.unitName, u.groups, u.groupName, totalAlus, u.coresPerUnit,
-                             busStr, Clamp01(ctx.gpuUtil) * 100.0f);
+                             busStr, Clamp01(gpuView.util) * 100.0f);
         }
     }
     ImGui::Dummy(ImVec2(0, em * 0.35f));
@@ -3824,21 +3949,51 @@ void DrawIdentityHeader(const SiliconViewContext& ctx, int viewMode, const CpuEx
 void DrawSiliconExplorer(const SiliconViewContext& ctx)
 {
     static int s_tab = 0;   // 0 = CPU Die & Topology, 1 = PCIe Fabric & Devices, 2 = Storage / Drives, 3 = GPU Die & Architecture
+    static int s_gpuIdx = 0;
     const float em = Glass::Em();
     const char* const kTabs[] = { "CPU Die & Topology", "PCIe Fabric & Devices", "Storage / Drives", "GPU Die & Architecture" };
+
+    const auto& gpus = GetSystemGpuAdapters();
+    if (s_gpuIdx < 0 || s_gpuIdx >= static_cast<int>(gpus.size())) s_gpuIdx = 0;
+
+    int igpuIdx = -1;
+    for (int i = 0; i < static_cast<int>(gpus.size()); ++i) {
+        if (gpus[static_cast<size_t>(i)].isIntegrated) { igpuIdx = i; break; }
+    }
+    const SystemGpuAdapterInfo* igpuPtr = (igpuIdx >= 0) ? &gpus[static_cast<size_t>(igpuIdx)] : nullptr;
 
     Glass::Segmented("##silicon_explorer_tab", &s_tab, kTabs, 4, std::min(ImGui::GetContentRegionAvail().x, em * 54.0f));
     ImGui::Dummy(ImVec2(0, em * 0.35f));
 
+    // Multi-GPU Switcher (shown on GPU tab whenever > 1 GPU adapter exists, e.g. dGPU + iGPU)
+    if (s_tab == 3 && gpus.size() > 1) {
+        std::vector<std::string> labels;
+        std::vector<const char*> ptrs;
+        labels.reserve(gpus.size());
+        ptrs.reserve(gpus.size());
+        for (const auto& g : gpus) {
+            std::string lb = g.isIntegrated ? "[iGPU] " : "[dGPU] ";
+            lb += g.name;
+            if (g.isActive) lb += " (Active)";
+            labels.push_back(std::move(lb));
+        }
+        for (const auto& lb : labels) ptrs.push_back(lb.c_str());
+        Glass::Segmented("##silicon_gpu_picker", &s_gpuIdx, ptrs.data(), static_cast<int>(ptrs.size()),
+                         std::min(ImGui::GetContentRegionAvail().x, em * 54.0f));
+        ImGui::Dummy(ImVec2(0, em * 0.30f));
+    }
+
     const CpuExplorerModel cpuModel = BuildCpuModel(ctx.cpu);
-    DrawIdentityHeader(ctx, s_tab, cpuModel);
+    const GpuViewTarget gpuView = ResolveGpuViewTarget(ctx, gpus, s_gpuIdx);
+    DrawIdentityHeader(ctx, s_tab, cpuModel, gpuView);
 
     ImGui::BeginChild("##silicon_canvas", ImVec2(0, 0), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
     const float availW = std::max(em * 18.0f, ImGui::GetContentRegionAvail().x);
     if (s_tab == 0) {
         const PcieTopologyInfo& pcie = GetPcieTopologyInfo();
-        const CpuDieResult dieRes = DrawCpuDie(ctx, cpuModel, pcie, availW);
+        const CpuDieResult dieRes = DrawCpuDie(ctx, cpuModel, pcie, igpuPtr, availW);
         if (dieRes.pcieClicked) s_tab = 1;
+        if (dieRes.igpuClicked && igpuIdx >= 0) { s_gpuIdx = igpuIdx; s_tab = 3; }
         DrawSystemMemorySubsystem(ctx, cpuModel, availW, dieRes.memAnchor);
         DrawCpuHardwareLayers(ctx, cpuModel, availW);
     } else if (s_tab == 1) {
@@ -3846,7 +4001,7 @@ void DrawSiliconExplorer(const SiliconViewContext& ctx)
     } else if (s_tab == 2) {
         DrawStorageExplorer(ctx, availW, s_tab);
     } else {
-        DrawGpuDieAndLayers(ctx, availW);
+        DrawGpuDieAndLayers(ctx, gpuView, availW);
     }
     ImGui::EndChild();
 }

@@ -1,6 +1,7 @@
 // All of the app's panels, drawn with the Glass widget set.
 #include "app.h"
 #include "shader_cache.h"
+#include "sys_hw_info.h"
 
 #include <windows.h>
 #include <dxgi1_6.h>
@@ -274,6 +275,43 @@ std::string App::DisplayHdrSummary() const
 
 void App::DrawDisplayHdrSection()
 {
+    const auto& gpus = GetSystemGpuAdapters();
+    if (!gpus.empty()) {
+        ImGui::Dummy(ImVec2(0, Glass::Em() * 1.1f));
+        Glass::Secondary("GRAPHICS ADAPTERS (dGPU / iGPU)");
+        if (ImGui::BeginTable("##gpuadapters", 4, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg)) {
+            ImGui::TableSetupColumn("Adapter", ImGuiTableColumnFlags_WidthStretch, 2.2f);
+            ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthFixed, Glass::Em() * 6.4f);
+            ImGui::TableSetupColumn("Compute", ImGuiTableColumnFlags_WidthFixed, Glass::Em() * 8.5f);
+            ImGui::TableSetupColumn("Memory", ImGuiTableColumnFlags_WidthFixed, Glass::Em() * 8.8f);
+            ImGui::TableHeadersRow();
+            for (const auto& g : gpus) {
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                if (g.isActive) ImGui::Text("%s  [Active]", g.name.c_str());
+                else ImGui::TextUnformatted(g.name.c_str());
+
+                ImGui::TableSetColumnIndex(1);
+                if (g.isIntegrated) ImGui::TextColored(ImVec4(0.35f, 0.90f, 0.85f, 1.0f), "iGPU (UMA)");
+                else ImGui::TextColored(ImVec4(0.55f, 0.82f, 1.0f, 1.0f), "Discrete");
+
+                ImGui::TableSetColumnIndex(2);
+                ImGui::Text("%d %s · %s", g.units.units, g.units.unitName,
+                            (g.units.archName && *g.units.archName) ? g.units.archName : g.vendor.c_str());
+
+                ImGui::TableSetColumnIndex(3);
+                if (g.isIntegrated) {
+                    ImGui::Text("%.1f GB Shared", static_cast<double>(g.sharedSysMemMB) / 1024.0);
+                } else if (g.dedicatedVramMB >= 1024) {
+                    ImGui::Text("%.0f GB VRAM", std::ceil(g.dedicatedVramMB / 1024.0 - 0.25));
+                } else {
+                    ImGui::Text("%llu MB", static_cast<unsigned long long>(g.dedicatedVramMB));
+                }
+            }
+            ImGui::EndTable();
+        }
+    }
+
     static DisplayHdrInfo s_cached;
     static double s_lastQueryTime = -10.0;
     if (!s_cached.available || time_ - s_lastQueryTime > 0.5 || time_ < s_lastQueryTime) {

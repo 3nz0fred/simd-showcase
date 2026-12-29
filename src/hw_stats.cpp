@@ -180,8 +180,18 @@ namespace {
 
 bool Has(const std::string& s, const char* k)
 {
-    auto low = [](std::string x) { for (char& c : x) c = (char)tolower((unsigned char)c); return x; };
-    return low(s).find(low(k)) != std::string::npos;
+    auto norm = [](const std::string& x) {
+        std::string r;
+        r.reserve(x.size());
+        for (size_t i = 0; i < x.size();) {
+            if (i + 3 <= x.size() && x[i] == '(' && (x[i + 1] == 'R' || x[i + 1] == 'r') && x[i + 2] == ')') { i += 3; continue; }
+            if (i + 4 <= x.size() && x[i] == '(' && (x[i + 1] == 'T' || x[i + 1] == 't') && (x[i + 2] == 'M' || x[i + 2] == 'm') && x[i + 3] == ')') { i += 4; continue; }
+            r.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(x[i]))));
+            ++i;
+        }
+        return r;
+    };
+    return norm(s).find(norm(k)) != std::string::npos;
 }
 
 struct UnitRow {
@@ -304,11 +314,15 @@ const UnitRow kAmd[] = {      // CUs, groups = Shader Engines
     { "7800 XT",   60,  4, "RDNA 3",        64, 2, 1, 64, 128, 256, 2, 2, 4, "GDDR6",  "DP 2.1 / HDMI 2.1a",         "4K 480Hz · 8K 165Hz" },
     { "7700 XT",   54,  3, "RDNA 3",        64, 2, 1, 48, 128, 192, 2, 2, 4, "GDDR6",  "DP 2.1 / HDMI 2.1a",         "4K 480Hz · 8K 165Hz" },
     { "7600",      32,  2, "RDNA 3",        64, 2, 1, 32, 128, 128, 1, 1, 4, "GDDR6",  "DP 2.1 / HDMI 2.1a",         "4K 480Hz · 8K 165Hz" },
-    { "8060S",     40,  2, "RDNA 3",        64, 2, 1, 32, 128, 256, 1, 1, 4, "Unified LPDDR5X", "DP 2.1 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
-    { "890M",      16,  2, "RDNA 3",        64, 2, 1,  4, 128, 128, 1, 1, 4, "Unified LPDDR5X", "DP 2.1 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
-    { "880M",      12,  1, "RDNA 3",        64, 2, 1,  4, 128, 128, 1, 1, 4, "Unified LPDDR5X", "DP 2.1 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
+    { "8060S",     40,  2, "RDNA 3.5",      64, 2, 1, 32, 128, 256, 2, 2, 4, "Unified LPDDR5X", "DP 2.1 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
+    { "8050S",     32,  2, "RDNA 3.5",      64, 2, 1, 32, 128, 256, 2, 2, 4, "Unified LPDDR5X", "DP 2.1 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
+    { "890M",      16,  2, "RDNA 3.5",      64, 2, 1,  4, 128, 128, 1, 1, 4, "Unified LPDDR5X", "DP 2.1 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
+    { "880M",      12,  1, "RDNA 3.5",      64, 2, 1,  4, 128, 128, 1, 1, 4, "Unified LPDDR5X", "DP 2.1 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
+    { "860M",       8,  1, "RDNA 3.5",      64, 2, 1,  2, 128, 128, 1, 1, 4, "Unified LPDDR5X", "DP 2.1 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
+    { "840M",       4,  1, "RDNA 3.5",      64, 2, 1,  2, 128, 128, 1, 1, 4, "Unified LPDDR5X", "DP 2.1 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
     { "780M",      12,  1, "RDNA 3",        64, 2, 1,  4, 128, 128, 1, 1, 4, "Unified LPDDR5X", "DP 2.1 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
     { "760M",       8,  1, "RDNA 3",        64, 2, 1,  2, 128, 128, 1, 1, 4, "Unified LPDDR5X", "DP 2.1 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
+    { "740M",       4,  1, "RDNA 3",        64, 2, 1,  2, 128, 128, 1, 1, 4, "Unified LPDDR5X", "DP 2.1 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
     // RDNA 2 Mobile (RX 6000M) — listed before desktop RX 6000
     { "6850M XT",  40,  2, "RDNA 2",        64, 0, 1, 96, 128, 192, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.1",         "4K 240Hz · 8K 60Hz DSC" },
     { "6800M",     40,  2, "RDNA 2",        64, 0, 1, 96, 128, 192, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.1",         "4K 240Hz · 8K 60Hz DSC" },
@@ -325,7 +339,9 @@ const UnitRow kAmd[] = {      // CUs, groups = Shader Engines
     { "6600 XT",   32,  2, "RDNA 2",        64, 0, 1, 32, 128, 128, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.1",         "4K 240Hz · 8K 60Hz DSC" },
     { "6600",      28,  2, "RDNA 2",        64, 0, 1, 32, 128, 128, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.1",         "4K 240Hz · 8K 60Hz DSC" },
     { "6500",      16,  1, "RDNA 2",        64, 0, 1, 16, 128,  64, 0, 0, 2, "GDDR6",  "DP 1.4a / HDMI 2.1",         "4K 120Hz · 8K 60Hz DSC" },
-    { "680M",      12,  1, "RDNA 2",        64, 0, 1,  2, 128, 128, 1, 1, 4, "Unified LPDDR5X", "DP 1.4a / HDMI 2.1", "4K 120Hz · 8K 60Hz" },
+    { "680M",      12,  1, "RDNA 2",        64, 0, 1,  2, 128, 128, 1, 1, 4, "Unified LPDDR5",  "DP 1.4a / HDMI 2.1", "4K 120Hz · 8K 60Hz" },
+    { "660M",       6,  1, "RDNA 2",        64, 0, 1,  1, 128, 128, 1, 1, 4, "Unified LPDDR5",  "DP 1.4a / HDMI 2.1", "4K 120Hz · 8K 60Hz" },
+    { "610M",       2,  1, "RDNA 2",        64, 0, 1,  1, 128, 128, 1, 1, 4, "Unified DDR5",    "DP 2.0 / HDMI 2.1",  "4K 120Hz · 8K 60Hz" },
     // RDNA 1 (RX 5000)
     { "5700 XT",   40,  2, "RDNA 1",        64, 0, 0,  4, 128, 256, 1, 1, 4, "GDDR6",  "DP 1.4 / HDMI 2.0b",         "4K 144Hz · 8K 30Hz" },
     { "5700",      36,  2, "RDNA 1",        64, 0, 0,  4, 128, 256, 1, 1, 4, "GDDR6",  "DP 1.4 / HDMI 2.0b",         "4K 144Hz · 8K 30Hz" },
@@ -339,12 +355,21 @@ const UnitRow kAmd[] = {      // CUs, groups = Shader Engines
     { "580",       36,  4, "GCN",           64, 0, 0,  2,  64, 256, 1, 1, 4, "GDDR5",  "DP 1.4 / HDMI 2.0b",         "4K 120Hz" },
     { "570",       32,  4, "GCN",           64, 0, 0,  2,  64, 256, 1, 1, 4, "GDDR5",  "DP 1.4 / HDMI 2.0b",         "4K 120Hz" },
     { "480",       36,  4, "GCN",           64, 0, 0,  2,  64, 256, 1, 1, 4, "GDDR5",  "DP 1.4 / HDMI 2.0b",         "4K 120Hz" },
-    { "Vega",      10,  1, "GCN",           64, 0, 0,  1,  64, 128, 1, 1, 4, "System DDR", "DP 1.4 / HDMI 2.0b",     "4K 60Hz" },
+    { "Vega 11",   11,  1, "GCN",           64, 0, 0,  1,  64, 128, 1, 1, 4, "System DDR4", "DP 1.4 / HDMI 2.0b",     "4K 60Hz" },
+    { "Vega 8",     8,  1, "GCN",           64, 0, 0,  1,  64, 128, 1, 1, 4, "System DDR4", "DP 1.4 / HDMI 2.0b",     "4K 60Hz" },
+    { "Vega 7",     7,  1, "GCN",           64, 0, 0,  1,  64, 128, 1, 1, 4, "System DDR4", "DP 1.4 / HDMI 2.0b",     "4K 60Hz" },
+    { "Vega 6",     6,  1, "GCN",           64, 0, 0,  1,  64, 128, 1, 1, 4, "System DDR4", "DP 1.4 / HDMI 2.0b",     "4K 60Hz" },
+    { "Vega 3",     3,  1, "GCN",           64, 0, 0,  1,  64, 128, 1, 1, 4, "System DDR4", "DP 1.4 / HDMI 2.0b",     "4K 60Hz" },
+    { "Vega",       8,  1, "GCN",           64, 0, 0,  1,  64, 128, 1, 1, 4, "System DDR4", "DP 1.4 / HDMI 2.0b",     "4K 60Hz" },
 };
-const UnitRow kIntel[] = {    // Xe-cores, groups = Render Slices
-    // Xe2 Battlemage (Arc B-series & Lunar Lake)
+const UnitRow kIntel[] = {    // Xe-cores / Subslices, groups = Render Slices
+    // Xe2 Battlemage (Arc B-series & Lunar Lake / Arrow Lake iGPU)
     { "B580",      20,  5, "Xe2 Battlemage",128, 8, 1, 18, 256, 192, 2, 2, 4, "GDDR6",           "DP 2.1 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
     { "B570",      18,  5, "Xe2 Battlemage",128, 8, 1, 18, 256, 160, 2, 2, 4, "GDDR6",           "DP 2.1 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
+    { "140V",       8,  2, "Xe2 Lunar Lake",128, 8, 1,  8, 256, 128, 2, 2, 4, "Unified LPDDR5X", "DP 2.1 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
+    { "140T",       8,  2, "Xe-LPG+",       128, 8, 1,  8, 192, 128, 2, 2, 4, "Unified LPDDR5X", "DP 2.1 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
+    { "130V",       7,  2, "Xe2 Lunar Lake",128, 8, 1,  8, 256, 128, 2, 2, 4, "Unified LPDDR5X", "DP 2.1 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
+    { "130T",       7,  2, "Xe-LPG+",       128, 8, 1,  8, 192, 128, 2, 2, 4, "Unified LPDDR5X", "DP 2.1 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
     { "Arc 140",    8,  2, "Xe2 Battlemage",128, 8, 1,  8, 256, 128, 2, 2, 4, "Unified LPDDR5X", "DP 2.1 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
     { "Arc 130",    7,  2, "Xe2 Battlemage",128, 8, 1,  8, 256, 128, 2, 2, 4, "Unified LPDDR5X", "DP 2.1 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
     // Xe-HPG Alchemist Mobile (Arc A-series Mobile) — listed before desktop Arc A-series
@@ -359,10 +384,23 @@ const UnitRow kIntel[] = {    // Xe-cores, groups = Render Slices
     { "A580",      24,  6, "Xe-HPG Alchemist",128,16,1, 8, 192, 256, 2, 2, 4, "GDDR6",           "DP 2.0 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
     { "A380",       8,  2, "Xe-HPG Alchemist",128,16,1, 4, 192,  96, 2, 2, 4, "GDDR6",           "DP 2.0 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
     { "A310",       6,  2, "Xe-HPG Alchemist",128,16,1, 4, 192,  64, 2, 2, 4, "GDDR6",           "DP 2.0 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
-    // Xe-LP / UHD
-    { "Iris",      12,  1, "Xe-LP",          64, 0, 0,  4,  64, 128, 2, 2, 4, "Unified LPDDR5X", "DP 1.4 / HDMI 2.0b","4K 120Hz · 8K 60Hz" },
-    { "Arc",        8,  2, "Xe-HPG Alchemist",128,16,1, 4, 192, 128, 2, 2, 4, "Unified LPDDR5X", "DP 2.1 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
-    { "UHD",        4,  1, "Xe-LP",          64, 0, 0,  2,  64, 128, 2, 2, 4, "System DDR",      "DP 1.4 / HDMI 2.0b","4K 60Hz" },
+    // Intel UHD / Iris Xe iGPUs
+    { "Iris Xe",          6,  1, "Xe-LP (96 EU)",  128, 0, 0,  4,  64, 128, 2, 2, 4, "Unified LPDDR5X", "DP 1.4 / HDMI 2.0b","4K 120Hz · 8K 60Hz" },
+    { "Iris",             6,  1, "Xe-LP",          128, 0, 0,  4,  64, 128, 2, 2, 4, "Unified LPDDR5X", "DP 1.4 / HDMI 2.0b","4K 120Hz · 8K 60Hz" },
+    { "UHD Graphics 770", 2,  1, "Xe-LP (32 EU)",  128, 0, 0,  2,  64, 128, 2, 2, 4, "System DDR5/4",   "DP 1.4a / HDMI 2.1","4K 60Hz · 8K 60Hz" },
+    { "UHD 770",          2,  1, "Xe-LP (32 EU)",  128, 0, 0,  2,  64, 128, 2, 2, 4, "System DDR5/4",   "DP 1.4a / HDMI 2.1","4K 60Hz · 8K 60Hz" },
+    { "UHD Graphics 750", 2,  1, "Xe-LP (32 EU)",  128, 0, 0,  2,  64, 128, 2, 2, 4, "System DDR4",     "DP 1.4 / HDMI 2.0b","4K 60Hz" },
+    { "UHD 750",          2,  1, "Xe-LP (32 EU)",  128, 0, 0,  2,  64, 128, 2, 2, 4, "System DDR4",     "DP 1.4 / HDMI 2.0b","4K 60Hz" },
+    { "UHD Graphics 730", 2,  1, "Xe-LP (24 EU)",   96, 0, 0,  2,  64, 128, 2, 2, 4, "System DDR5/4",   "DP 1.4a / HDMI 2.1","4K 60Hz" },
+    { "UHD 730",          2,  1, "Xe-LP (24 EU)",   96, 0, 0,  2,  64, 128, 2, 2, 4, "System DDR5/4",   "DP 1.4a / HDMI 2.1","4K 60Hz" },
+    { "UHD Graphics 710", 1,  1, "Xe-LP (16 EU)",  128, 0, 0,  1,  64, 128, 1, 1, 4, "System DDR5/4",   "DP 1.4a / HDMI 2.1","4K 60Hz" },
+    { "UHD 710",          1,  1, "Xe-LP (16 EU)",  128, 0, 0,  1,  64, 128, 1, 1, 4, "System DDR5/4",   "DP 1.4a / HDMI 2.1","4K 60Hz" },
+    { "UHD Graphics 630", 3,  1, "Gen9.5 (24 EU)",  64, 0, 0,  1,  64, 128, 1, 1, 3, "System DDR4",     "DP 1.2 / HDMI 1.4", "4K 60Hz" },
+    { "UHD 630",          3,  1, "Gen9.5 (24 EU)",  64, 0, 0,  1,  64, 128, 1, 1, 3, "System DDR4",     "DP 1.2 / HDMI 1.4", "4K 60Hz" },
+    { "UHD Graphics 620", 3,  1, "Gen9.5 (24 EU)",  64, 0, 0,  1,  64, 128, 1, 1, 3, "System DDR4",     "DP 1.2 / HDMI 1.4", "4K 60Hz" },
+    { "UHD 620",          3,  1, "Gen9.5 (24 EU)",  64, 0, 0,  1,  64, 128, 1, 1, 3, "System DDR4",     "DP 1.2 / HDMI 1.4", "4K 60Hz" },
+    { "Arc",        8,  2, "Xe-LPG iGPU",    128, 0, 1,  4, 192, 128, 2, 2, 4, "Unified LPDDR5X", "DP 2.1 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
+    { "UHD",        2,  1, "Xe-LP",          128, 0, 0,  2,  64, 128, 2, 2, 4, "System DDR",      "DP 1.4 / HDMI 2.0b","4K 60Hz" },
 };
 const UnitRow kQualcomm[] = { // SPs, groups = Shader Clusters
     { "X1-85",     12,  3, "Adreno",        128, 0, 0,  3, 128, 128, 1, 1, 3, "Unified LPDDR5X", "DP 1.4",            "4K 120Hz" },
@@ -501,6 +539,25 @@ GpuUnits QueryGpuUnits(const std::string& vendor, const std::string& model, uint
         u.memType = vramMB <= 2048 ? "Unified LPDDR5X" : "GDDR6";
         if (const UnitRow* r = Lookup(kAmd, std::size(kAmd), name)) {
             ApplyRow(u, *r);
+            return u;
+        }
+        // Generic Ryzen 7000/9000 Desktop cIOD iGPU ("AMD Radeon(TM) Graphics" with <= 2GB carved-out UMA)
+        if (vramMB <= 2048 && !Has(name, "RX ")) {
+            u.units = 2;
+            u.groups = 1;
+            u.archName = "RDNA 2 iGPU";
+            u.coresPerUnit = 64;
+            u.tensorPerUnit = 0;
+            u.rtPerUnit = 1;
+            u.l2CacheMB = 1;
+            u.l1PerUnitKB = 128;
+            u.memBusBits = 128;
+            u.encodeEngines = 1;
+            u.decodeEngines = 1;
+            u.displayEngines = 4;
+            u.memType = "Unified DDR5";
+            u.displayOutputs = "DP 2.0 / HDMI 2.1";
+            u.maxDisplaySpec = "4K 120Hz · 8K 60Hz";
             return u;
         }
     } else if (vendor == "Intel" || Has(name, "Intel") || Has(name, "Arc") || Has(name, "Iris") || Has(name, "UHD")) {
