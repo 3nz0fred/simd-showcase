@@ -65,6 +65,8 @@ struct VisInputs {
     float waveL[256] = {};
     float waveR[256] = {};
     bool synthetic = true;
+    int toneMode = 0;          // 0 = Standard, 1 = AgX Filmic, 2 = HDR Vivid
+    float hdrHeadroom = 1.0f;  // 0.6..2.0 highlight punch / headroom
 };
 
 class Visualizer {
@@ -81,6 +83,9 @@ public:
     double WorkPerFrame() const { return work_; }    // samples/iterations launched last frame
     bool Ok() const { return ok_.load(std::memory_order_acquire); }
     const char* Error() const { return Finished() ? error_ : "compiling shaders..."; }
+    void SetToneGrading(int mode, float hdrHeadroom);
+    int ToneMode() const { return toneMode_; }
+    float HdrHeadroom() const { return hdrHeadroom_; }
 
 private:
     struct Tex {
@@ -92,6 +97,7 @@ private:
     bool Resize(int w, int h);
     void ReleaseTargets();
     void Dispatch(ID3D11ComputeShader* cs, int gx, int gy, bool usePrev);
+    void ApplyTonePass(int w, int h, int toneMode, float hdrHeadroom);
     void PollTimers();
 
     Microsoft::WRL::ComPtr<ID3D11Device> dev_;
@@ -105,9 +111,11 @@ private:
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> csFlameResolve_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> csTunnel_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> csCoaster_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> csTone_;
     ClassicVisPack classic_;
     ModernVisPack modern_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> cb_;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> toneCb_;
     Microsoft::WRL::ComPtr<ID3D11SamplerState> samp_;
     Tex tex_[2];                     // ping-pong (feedback scenes read the previous frame)
     Microsoft::WRL::ComPtr<ID3D11Buffer> accum_;  // 4 x uint per pixel for the splatting scenes
@@ -129,6 +137,8 @@ private:
     Timer timers_[4];
     int timerIdx_ = 0;
     double gpuMs_ = 0, work_ = 0;
+    int toneMode_ = 0;
+    float hdrHeadroom_ = 1.0f;
     std::atomic<bool> ok_{ false }, finished_{ false };
     const char* error_ = "";
 };

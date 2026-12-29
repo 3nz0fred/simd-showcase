@@ -459,6 +459,25 @@ void App::UiVisualizerControls(int pane)
         if (Glass::Section("SCENES", true))
             Glass::ToggleRow("Auto-cycle scenes (30 s)", &visCycle_, true, "Switches to the next scene every 30 seconds so you can sit back and watch.");
     } else if (pane == Glass::kLook) {
+        if (Glass::Section("TONE GRADING", true)) {
+            int toneMode = vis_.ToneMode();
+            float hdrHeadroom = vis_.HdrHeadroom();
+            static const char* toneNames[] = { "Standard", "AgX", "HDR Vivid" };
+            ImGui::TextUnformatted("Tone");
+            bool changed = Glass::Segmented("vis_tone", &toneMode, toneNames, 3, 0,
+                "Post-pass colour grading across all 26 visualizers:\n"
+                "Standard: raw scene output (zero GPU overhead).\n"
+                "AgX: smooth filmic contrast, chroma preservation and highlight rolloff.\n"
+                "HDR Vivid: deeper shadows and expanded neon highlights for HDR scRGB displays.");
+            if (toneMode != 0) {
+                changed |= Glass::SliderFloat("Highlight punch", &hdrHeadroom, 0.6f, 2.0f, "%.2fx");
+                Glass::Tip("Adjusts highlight rolloff and emissive headroom (0.60x to 2.00x).");
+            }
+            if (changed) {
+                vis_.SetToneGrading(toneMode, hdrHeadroom);
+                visWarm_ = std::max(visWarm_, 3);
+            }
+        }
         if (Glass::Section("OVERLAY", true))
             Glass::ToggleRow("Spectrum bars", &visSpectrum_, true, "Overlays a frequency spectrum along the bottom of the scene.");
     } else if (pane == Glass::kEngine) {

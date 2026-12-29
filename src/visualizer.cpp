@@ -530,6 +530,116 @@ void CSCoaster(uint3 id : SV_DispatchThreadID) {
 }
 )";
 
+const char* kShaderTone = R"(
+// ---------------------------------------------------------------- Post-pass Tone Grading (AgX Filmic / HDR Vivid)
+cbuffer ToneCB : register(b1) {
+    uint toneW;
+    uint toneH;
+    int toneMode;
+    float toneHdrHeadroom;
+};
+
+float3 VisSrgbToLinear(float3 c) {
+    c = saturate(c);
+    float3 lo = c / 12.92;
+    float3 hi = pow(max((c + 0.055) / 1.055, 0.0), 2.4);
+    return lerp(lo, hi, step(0.04045, c));
+}
+
+float3 VisLinearToSrgb(float3 c) {
+    c = max(c, 0.0);
+    float3 lo = c * 12.92;
+    float3 hi = 1.055 * pow(max(c, 1e-6), 1.0 / 2.4) - 0.055;
+    return lerp(lo, hi, step(0.0031308, c));
+}
+
+float3 AgxDefaultContrastApprox(float3 x) {
+    float3 x2 = x * x;
+    float3 x4 = x2 * x2;
+    return + 15.5     * x4 * x2
+           - 40.14    * x4 * x
+           + 31.96    * x4
+           -  6.868   * x2 * x
+           +  0.4298  * x2
+           +  0.1191  * x
+           -  0.00232;
+}
+
+float3 ApplyAgX(float3 lin, float headroom) {
+    // Rec.709 -> AgX working space (row vectors for mul(v, M))
+    static const float3x3 agxInset = float3x3(
+        0.842479062253094,  0.0423282422610123, 0.0423756549057051,
+        0.0784335999999992, 0.878468636469772,  0.0784336,
+        0.0792237451477643, 0.0791661274605434, 0.879142973793104
+    );
+    static const float3x3 agxOutset = float3x3(
+         1.19687900512017,  -0.0528968517574562, -0.0529716355144438,
+        -0.0980208811401368, 1.15190312990417,   -0.0980434501171241,
+        -0.0990297440797205,-0.0989611768448433,  1.15107367264116
+    );
+
+    float punch = clamp(headroom, 0.6, 2.0);
+    lin *= 0.72 + 0.78 * punch;
+    float3 val = mul(max(lin, 0.0), agxInset);
+
+    const float minEv = -9.5;
+    const float maxEv = 1.5;
+    val = log2(max(val, 1e-6));
+    val = saturate((val - minEv) / (maxEv - minEv));
+    val = saturate(AgxDefaultContrastApprox(val));
+    val = pow(max(val, 0.0), 2.2);
+
+    val = mul(val, agxOutset);
+    val = max(val, 0.0);
+
+    // Filmic look: subtle contrast + chroma preservation
+    float luma = dot(val, float3(0.2126, 0.7152, 0.0722));
+    val = max(luma + (val - luma) * 1.12, 0.0);
+    val = pow(max(val, 1e-6), 1.04);
+    return saturate(VisLinearToSrgb(val));
+}
+
+float3 ApplyHdrVivid(float3 lin, float headroom) {
+    float punch = clamp(headroom, 0.6, 2.0);
+    float luma = dot(lin, float3(0.2126, 0.7152, 0.0722));
+
+    // Boost deep shadow contrast without crushing midtones
+    float shadowMix = smoothstep(0.0, 0.30, luma);
+    float3 shadowDeep = pow(max(lin, 1e-6), 1.32);
+    lin = lerp(shadowDeep, lin, shadowMix);
+
+    // Preserve and enrich vivid neon saturation
+    luma = dot(lin, float3(0.2126, 0.7152, 0.0722));
+    float vivid = 1.18 + 0.10 * saturate(punch - 0.6);
+    lin = max(luma + (lin - luma) * vivid, 0.0);
+
+    // Expand bright neon/emissive highlights into the scRGB HDR compositor knee (>0.78 linear)
+    float peak = max(lin.r, max(lin.g, lin.b));
+    float hiT = smoothstep(0.28, 0.92, max(luma, peak));
+    float gain = 1.0 + (0.65 * punch - 0.15) * hiT;
+    lin *= max(gain, 0.5);
+
+    // Hue-preserving soft shoulder near 1.0 for clean SDR & feedback stability
+    peak = max(lin.r, max(lin.g, lin.b));
+    if (peak > 0.85) {
+        float d = (peak - 0.85) / 0.35;
+        float targetPeak = 0.85 + 0.15 * (d / (1.0 + d));
+        lin *= targetPeak / peak;
+    }
+    return saturate(VisLinearToSrgb(lin));
+}
+
+[numthreads(8, 8, 1)]
+void CSVisTone(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= toneW || id.y >= toneH) return;
+    float4 src = outTex[id.xy];
+    if (toneMode == 0) return;
+    float3 lin = VisSrgbToLinear(src.rgb);
+    float3 graded = (toneMode == 1) ? ApplyAgX(lin, toneHdrHeadroom) : ApplyHdrVivid(lin, toneHdrHeadroom);
+    outTex[id.xy] = float4(graded, src.a);
+}
+)";
+
 // ---- rollercoaster track: one closed 3D curve, shared by the ride camera and the track samples
 struct V3 { double x = 0, y = 0, z = 0; };
 V3 operator+(V3 a, V3 b) { return { a.x + b.x, a.y + b.y, a.z + b.z }; }
@@ -572,6 +682,14 @@ struct Cb {
 };
 static_assert(sizeof(Cb) == 2160, "visualizer cbuffer layout");
 
+struct ToneCb {
+    uint32_t w;
+    uint32_t h;
+    int32_t mode;
+    float headroom;
+};
+static_assert(sizeof(ToneCb) == 16, "tone cbuffer layout");
+
 using Microsoft::WRL::ComPtr;
 
 std::map<const Visualizer*, float> g_qualityScale;
@@ -607,6 +725,8 @@ bool Visualizer::Init(ID3D11Device* dev, ID3D11DeviceContext* ctx)
     bd.ByteWidth = sizeof(Cb); bd.Usage = D3D11_USAGE_DYNAMIC;
     bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER; bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     dev_->CreateBuffer(&bd, nullptr, &cb_);
+    bd.ByteWidth = sizeof(ToneCb);
+    dev_->CreateBuffer(&bd, nullptr, &toneCb_);
     D3D11_SAMPLER_DESC sd = {};
     sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
     sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_MIRROR;
@@ -629,12 +749,12 @@ bool Visualizer::Init(ID3D11Device* dev, ID3D11DeviceContext* ctx)
 
 void Visualizer::CompileShaders()
 {
-    static const std::string src = std::string(kShader) + kShaderCoaster;
-    // The nine entry points compile in parallel (FXC is the slow part); cs() below picks up each finished blob.
+    static const std::string src = std::string(kShader) + kShaderCoaster + kShaderTone;
+    // The ten entry points compile in parallel (FXC is the slow part); cs() below picks up each finished blob.
     std::map<std::string, std::future<ComPtr<ID3DBlob>>> pending;
     static std::atomic<int> cacheHits, cacheMisses;   // lookups happen on the async threads; fold them into this thread's counters
     cacheHits = cacheMisses = 0;
-    for (const char* e : { "CSJulia", "CSBulb", "CSDecay", "CSBuddha", "CSBuddhaResolve", "CSFlame", "CSFlameResolve", "CSTunnel", "CSCoaster" })
+    for (const char* e : { "CSJulia", "CSBulb", "CSDecay", "CSBuddha", "CSBuddhaResolve", "CSFlame", "CSFlameResolve", "CSTunnel", "CSCoaster", "CSVisTone" })
         pending[e] = std::async(std::launch::async, [e]() -> ComPtr<ID3DBlob> {
             ShaderCache::ThreadCounters() = {};
             ComPtr<ID3DBlob> blob, err;
@@ -663,10 +783,11 @@ void Visualizer::CompileShaders()
     csFlameResolve_ = cs("CSFlameResolve");
     csTunnel_ = cs("CSTunnel");
     csCoaster_ = cs("CSCoaster");
+    csTone_ = cs("CSVisTone");
     ShaderCache::ThreadCounters().hits += cacheHits; ShaderCache::ThreadCounters().misses += cacheMisses;
 
     const bool origOk = csJulia_ && csBulb_ && csDecay_ && csBuddha_ && csBuddhaResolve_ &&
-                        csFlame_ && csFlameResolve_ && csTunnel_ && csCoaster_;
+                        csFlame_ && csFlameResolve_ && csTunnel_ && csCoaster_ && csTone_;
     const bool classicOk = classic_.Init(dev_.Get(), ctx_.Get());
     const bool modernOk = modern_.Init(dev_.Get(), ctx_.Get());
 
@@ -677,7 +798,7 @@ void Visualizer::CompileShaders()
     else if (!modernOk || !modern_.Ok())
         error_ = (modern_.Error() && *modern_.Error()) ? modern_.Error() : "modern visualizer pack init failed";
     else
-        ok_.store(cb_ && samp_, std::memory_order_release);
+        ok_.store(cb_ && toneCb_ && samp_, std::memory_order_release);
     finished_.store(true, std::memory_order_release);
 }
 
@@ -693,7 +814,8 @@ void Visualizer::Shutdown()
     modern_.Shutdown();
     ReleaseTargets();
     csJulia_.Reset(); csBulb_.Reset(); csDecay_.Reset(); csBuddha_.Reset(); csBuddhaResolve_.Reset();
-    csFlame_.Reset(); csFlameResolve_.Reset(); csTunnel_.Reset(); csCoaster_.Reset(); cb_.Reset(); samp_.Reset();
+    csFlame_.Reset(); csFlameResolve_.Reset(); csTunnel_.Reset(); csCoaster_.Reset(); csTone_.Reset();
+    cb_.Reset(); toneCb_.Reset(); samp_.Reset();
     for (auto& t : timers_) { t.disjoint.Reset(); t.t0.Reset(); t.t1.Reset(); t.pending = false; }
     ctx_.Reset();
     dev_.Reset();
@@ -702,11 +824,19 @@ void Visualizer::Shutdown()
     timerIdx_ = 0;
     gpuMs_ = 0;
     work_ = 0;
+    toneMode_ = 0;
+    hdrHeadroom_ = 1.0f;
     lastScene_ = VisScene::Count;
     g_qualityScale.erase(this);
     error_ = "";
     ok_ = false;
     finished_ = false;
+}
+
+void Visualizer::SetToneGrading(int mode, float hdrHeadroom)
+{
+    toneMode_ = std::clamp(mode, 0, 2);
+    hdrHeadroom_ = std::clamp(hdrHeadroom, 0.6f, 2.0f);
 }
 
 bool Visualizer::Resize(int w, int h)
@@ -764,6 +894,32 @@ void Visualizer::Dispatch(ID3D11ComputeShader* cs, int gx, int gy, bool usePrev)
     ctx_->CSSetShaderResources(0, 1, &nsrv);
 }
 
+void Visualizer::ApplyTonePass(int w, int h, int toneMode, float hdrHeadroom)
+{
+    if (toneMode == 0 || !csTone_ || !toneCb_) return;
+    D3D11_MAPPED_SUBRESOURCE m;
+    if (SUCCEEDED(ctx_->Map(toneCb_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+        const ToneCb tc = {
+            static_cast<uint32_t>(w),
+            static_cast<uint32_t>(h),
+            std::clamp(toneMode, 0, 2),
+            std::clamp(hdrHeadroom, 0.6f, 2.0f)
+        };
+        std::memcpy(m.pData, &tc, sizeof(tc));
+        ctx_->Unmap(toneCb_.Get(), 0);
+    }
+    ctx_->CSSetShader(csTone_.Get(), nullptr, 0);
+    ID3D11Buffer* cbs[] = { toneCb_.Get() };
+    ctx_->CSSetConstantBuffers(1, 1, cbs);
+    ID3D11UnorderedAccessView* uav = tex_[cur_].uav.Get();
+    ctx_->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+    ctx_->Dispatch(std::max(1, (w + 7) / 8), std::max(1, (h + 7) / 8), 1);
+    ID3D11UnorderedAccessView* none = nullptr;
+    ctx_->CSSetUnorderedAccessViews(0, 1, &none, nullptr);
+    ID3D11Buffer* ncb = nullptr;
+    ctx_->CSSetConstantBuffers(1, 1, &ncb);
+}
+
 void Visualizer::PollTimers()
 {
     for (auto& t : timers_) {
@@ -804,6 +960,8 @@ ID3D11ShaderResourceView* Visualizer::Render(VisScene scene, const VisInputs& in
     else if (gpuMs_ < 120.0)
         qScale += (2.0f - qScale) * (1.0f - std::exp(-dtq * 0.5f));
     const float effectiveQuality = std::clamp(std::min(quality, qScale), 0.0f, 2.0f);
+    const int toneMode = (in.toneMode != 0) ? std::clamp(in.toneMode, 0, 2) : toneMode_;
+    const float hdrHeadroom = (in.toneMode != 0) ? std::clamp(in.hdrHeadroom, 0.6f, 2.0f) : hdrHeadroom_;
 
     const int sceneIdx = (int)scene;
     if (sceneIdx >= 6 && sceneIdx < kVisSceneCount) {
@@ -834,6 +992,7 @@ ID3D11ShaderResourceView* Visualizer::Render(VisScene scene, const VisInputs& in
             work_ = classic_.Render(sceneIdx - 6, pf, w, h, tex_[cur_].uav.Get(), prevSrv);
         else
             work_ = modern_.Render(sceneIdx - 16, pf, w, h, tex_[cur_].uav.Get(), prevSrv);
+        if (toneMode != 0) ApplyTonePass(w, h, toneMode, hdrHeadroom);
         if (timeIt) { ctx_->End(tm.t1.Get()); ctx_->End(tm.disjoint.Get()); tm.pending = true; }
         return tex_[cur_].srv.Get();
     }
@@ -892,6 +1051,7 @@ ID3D11ShaderResourceView* Visualizer::Render(VisScene scene, const VisInputs& in
         Dispatch(csDecay_.Get(), (w + 7) / 8, (h + 7) / 8, false);
         Dispatch(csBuddha_.Get(), threads / 64, 1, false);
         Dispatch(csBuddhaResolve_.Get(), (w + 7) / 8, (h + 7) / 8, false);
+        if (toneMode != 0) ApplyTonePass(w, h, toneMode, hdrHeadroom);
         if (time) { ctx_->End(tm.t1.Get()); ctx_->End(tm.disjoint.Get()); tm.pending = true; }
         return tex_[cur_].srv.Get();
     }
@@ -937,6 +1097,7 @@ ID3D11ShaderResourceView* Visualizer::Render(VisScene scene, const VisInputs& in
         Dispatch(csDecay_.Get(), (w + 7) / 8, (h + 7) / 8, false);
         Dispatch(csFlame_.Get(), threads / 64, 1, false);
         Dispatch(csFlameResolve_.Get(), (w + 7) / 8, (h + 7) / 8, false);
+        if (toneMode != 0) ApplyTonePass(w, h, toneMode, hdrHeadroom);
         if (time) { ctx_->End(tm.t1.Get()); ctx_->End(tm.disjoint.Get()); tm.pending = true; }
         return tex_[cur_].srv.Get();
     }
@@ -1008,6 +1169,7 @@ ID3D11ShaderResourceView* Visualizer::Render(VisScene scene, const VisInputs& in
     if (timeIt) { ctx_->Begin(tm.disjoint.Get()); ctx_->End(tm.t0.Get()); }
     ID3D11ComputeShader* cs = scene == VisScene::Julia ? csJulia_.Get() : scene == VisScene::Mandelbulb ? csBulb_.Get() : scene == VisScene::Coaster ? csCoaster_.Get() : csTunnel_.Get();
     Dispatch(cs, (w + 7) / 8, (h + 7) / 8, scene == VisScene::Tunnel);
+    if (toneMode != 0) ApplyTonePass(w, h, toneMode, hdrHeadroom);
     if (timeIt) { ctx_->End(tm.t1.Get()); ctx_->End(tm.disjoint.Get()); tm.pending = true; }
     return tex_[cur_].srv.Get();
 }
