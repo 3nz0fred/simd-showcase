@@ -466,6 +466,147 @@ bool Gpu12::CreateReadback(Readback12& rb, uint64_t bytes)
     return true;
 }
 
+void Gpu12::Release(Accel12& a)
+{
+    if (a.tlas || a.blas || a.scratch || a.instances || a.srv >= 0) {
+        std::vector<int> views;
+        if (a.srv >= 0) views.push_back(a.srv);
+        if (a.blas) Retire(std::move(a.blas));
+        if (a.scratch) Retire(std::move(a.scratch));
+        if (a.instances) Retire(std::move(a.instances));
+        Retire(std::move(a.tlas), std::move(views));
+    }
+    a = Accel12{};
+}
+
+bool Gpu12::BuildTriangleAccel(Accel12& a, const float* verts3, UINT vertCount, const uint32_t* indices, UINT indexCount)
+{
+    Release(a);
+    if (lost_ || caps_.raytracingTier < 11 || !verts3 || vertCount < 3 || !indices || indexCount < 3) return false;
+    ComPtr<ID3D12Device5> d5;
+    ComPtr<ID3D12GraphicsCommandList4> l4;
+    if (FAILED(dev_.As(&d5)) || FAILED(list_.As(&l4))) return false;
+
+    const uint64_t vbBytes = (uint64_t)vertCount * sizeof(float) * 3;
+    const uint64_t ibBytes = (uint64_t)indexCount * sizeof(uint32_t);
+    ComPtr<ID3D12Resource> vb = NewBuffer(dev_.Get(), D3D12_HEAP_TYPE_UPLOAD, vbBytes, D3D12_RESOURCE_STATE_GENERIC_READ);
+    ComPtr<ID3D12Resource> ib = NewBuffer(dev_.Get(), D3D12_HEAP_TYPE_UPLOAD, ibBytes, D3D12_RESOURCE_STATE_GENERIC_READ);
+    if (!vb || !ib) return false;
+    const D3D12_RANGE none = {};
+    void* p = nullptr;
+    if (FAILED(vb->Map(0, &none, &p))) return false;
+    std::memcpy(p, verts3, (size_t)vbBytes);
+    vb->Unmap(0, nullptr);
+    if (FAILED(ib->Map(0, &none, &p))) return false;
+    std::memcpy(p, indices, (size_t)ibBytes);
+    ib->Unmap(0, nullptr);
+
+    D3D12_RAYTRACING_GEOMETRY_DESC geom = {};
+    geom.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
+    geom.Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
+    geom.Triangles.Transform3x4 = 0;
+    geom.Triangles.IndexFormat = DXGI_FORMAT_R32_UINT;
+    geom.Triangles.VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT;
+    geom.Triangles.IndexCount = indexCount;
+    geom.Triangles.VertexCount = vertCount;
+    geom.Triangles.IndexBuffer = ib->GetGPUVirtualAddress();
+    geom.Triangles.VertexBuffer.StartAddress = vb->GetGPUVirtualAddress();
+    geom.Triangles.VertexBuffer.StrideInBytes = sizeof(float) * 3;
+
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS blasIn = {};
+    blasIn.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+    blasIn.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+    blasIn.NumDescs = 1;
+    blasIn.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+    blasIn.pGeometryDescs = &geom;
+
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO blasInfo = {};
+    d5->GetRaytracingAccelerationStructurePrebuildInfo(&blasIn, &blasInfo);
+    if (blasInfo.ResultDataMaxSizeInBytes == 0) return false;
+
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS tlasIn = {};
+    tlasIn.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+    tlasIn.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+    tlasIn.NumDescs = 1;
+    tlasIn.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO tlasInfo = {};
+    d5->GetRaytracingAccelerationStructurePrebuildInfo(&tlasIn, &tlasInfo);
+    if (tlasInfo.ResultDataMaxSizeInBytes == 0) return false;
+
+    const auto align256 = [](uint64_t v) { return (std::max<uint64_t>(v, 256) + 255) & ~255ull; };
+    const uint64_t scratchBytes = align256(std::max(blasInfo.ScratchDataSizeInBytes, tlasInfo.ScratchDataSizeInBytes));
+    const uint64_t blasBytes = align256(blasInfo.ResultDataMaxSizeInBytes);
+    const uint64_t tlasBytes = align256(tlasInfo.ResultDataMaxSizeInBytes);
+
+    a.blas = NewBuffer(dev_.Get(), D3D12_HEAP_TYPE_DEFAULT, blasBytes,
+                       D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    a.tlas = NewBuffer(dev_.Get(), D3D12_HEAP_TYPE_DEFAULT, tlasBytes,
+                       D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    a.scratch = NewBuffer(dev_.Get(), D3D12_HEAP_TYPE_DEFAULT, scratchBytes,
+                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    a.instances = NewBuffer(dev_.Get(), D3D12_HEAP_TYPE_UPLOAD, sizeof(D3D12_RAYTRACING_INSTANCE_DESC),
+                            D3D12_RESOURCE_STATE_GENERIC_READ);
+    if (!a.blas || !a.tlas || !a.scratch || !a.instances) { Release(a); return false; }
+
+    D3D12_RAYTRACING_INSTANCE_DESC inst = {};
+    inst.Transform[0][0] = inst.Transform[1][1] = inst.Transform[2][2] = 1.0f;
+    inst.InstanceID = 0;
+    inst.InstanceMask = 0xFF;
+    inst.InstanceContributionToHitGroupIndex = 0;
+    inst.Flags = D3D12_RAYTRACING_INSTANCE_FLAG_NONE;
+    inst.AccelerationStructure = a.blas->GetGPUVirtualAddress();
+    if (FAILED(a.instances->Map(0, &none, &p))) { Release(a); return false; }
+    std::memcpy(p, &inst, sizeof inst);
+    a.instances->Unmap(0, nullptr);
+
+    tlasIn.InstanceDescs = a.instances->GetGPUVirtualAddress();
+
+    a.srv = Alloc(freeViews_);
+    if (a.srv < 0) { Release(a); return false; }
+    D3D12_SHADER_RESOURCE_VIEW_DESC srvd = {};
+    srvd.Format = DXGI_FORMAT_UNKNOWN;
+    srvd.ViewDimension = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE;
+    srvd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srvd.RaytracingAccelerationStructure.Location = a.tlas->GetGPUVirtualAddress();
+    D3D12_CPU_DESCRIPTOR_HANDLE h = heap_->GetCPUDescriptorHandleForHeapStart();
+    h.ptr += (SIZE_T)a.srv * viewStep_;
+    dev_->CreateShaderResourceView(nullptr, &srvd, h);
+
+    const bool own = !recording_;
+    if (own && !Begin()) { Release(a); return false; }
+
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC blasBuild = {};
+    blasBuild.DestAccelerationStructureData = a.blas->GetGPUVirtualAddress();
+    blasBuild.Inputs = blasIn;
+    blasBuild.ScratchAccelerationStructureData = a.scratch->GetGPUVirtualAddress();
+    l4->BuildRaytracingAccelerationStructure(&blasBuild, 0, nullptr);
+
+    D3D12_RESOURCE_BARRIER uav[2] = {};
+    uav[0].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    uav[0].UAV.pResource = a.blas.Get();
+    uav[1].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    uav[1].UAV.pResource = a.scratch.Get();
+    list_->ResourceBarrier(2, uav);
+
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC tlasBuild = {};
+    tlasBuild.DestAccelerationStructureData = a.tlas->GetGPUVirtualAddress();
+    tlasBuild.Inputs = tlasIn;
+    tlasBuild.ScratchAccelerationStructureData = a.scratch->GetGPUVirtualAddress();
+    l4->BuildRaytracingAccelerationStructure(&tlasBuild, 0, nullptr);
+
+    D3D12_RESOURCE_BARRIER tlasBarrier = {};
+    tlasBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    tlasBarrier.UAV.pResource = a.tlas.Get();
+    list_->ResourceBarrier(1, &tlasBarrier);
+
+    Retire(std::move(vb));
+    Retire(std::move(ib));
+
+    if (own) Submit();
+    return !lost_;
+}
+
 // ------------------------------------------------------------------------------------------------ pipelines
 
 ID3D12PipelineState* Gpu12::ComputePso(const void* dxil, size_t size)
@@ -589,11 +730,15 @@ void Gpu12::UavBarrier(Res12& r)
 }
 
 void Gpu12::Dispatch(ID3D12PipelineState* pso, Res12* const* srv, UINT nsrv, Res12* const* uav, UINT nuav,
-                     const void* cb, size_t cbSize, UINT cbSlot, UINT gx, UINT gy, UINT gz)
+                     const void* cb, size_t cbSize, UINT cbSlot, UINT gx, UINT gy, UINT gz,
+                     const int* rawSrvSlots)
 {
     if (!recording_ || !pso) return;
     UINT slots[16] = {};
-    for (UINT i = 0; i < nsrv && i < 8; ++i) if (srv[i] && *srv[i]) { Transition(*srv[i], kRead); slots[i] = (UINT)srv[i]->srv; }
+    for (UINT i = 0; i < nsrv && i < 8; ++i) {
+        if (srv && srv[i] && *srv[i]) { Transition(*srv[i], kRead); slots[i] = (UINT)srv[i]->srv; }
+        else if (rawSrvSlots && rawSrvSlots[i] >= 0) { slots[i] = (UINT)rawSrvSlots[i]; }
+    }
     for (UINT i = 0; i < nuav && i < 8; ++i) if (uav[i] && *uav[i]) {
         if (uav[i]->state != kWrite) Transition(*uav[i], kWrite);
         else { Touch(*uav[i]); if (uav[i]->written) UavBarrier(*uav[i]); }
@@ -857,9 +1002,10 @@ void XCompute::Run(const XKernel& k, std::initializer_list<XRef> srv, std::initi
     UINT ns = 0, nu = 0;
     if (g_) {
         Res12* s[8] = {}; Res12* u[8] = {};
-        for (const XRef& x : srv) if (ns < 8) s[ns++] = x.r;
+        int rawS[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+        for (const XRef& x : srv) if (ns < 8) { s[ns] = x.r; rawS[ns] = x.srv12; ++ns; }
         for (const XRef& x : uav) if (nu < 8) u[nu++] = x.r;
-        g_->Dispatch(k.pso, s, ns, u, nu, cb, cbSize, cbSlot, gx, gy, gz);
+        g_->Dispatch(k.pso, s, ns, u, nu, cb, cbSize, cbSlot, gx, gy, gz, rawS);
         return;
     }
     if (!k.cs) return;

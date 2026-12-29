@@ -74,6 +74,13 @@ struct Readback12 {
     int wr = 0, pending = 0;   // copies issued and not yet consumed
 };
 
+// DXR 1.1 inline RayQuery acceleration structure (BLAS + TLAS + bindless SRV). Created and released via Gpu12.
+struct Accel12 {
+    Microsoft::WRL::ComPtr<ID3D12Resource> blas, tlas, scratch, instances;
+    int srv = -1;
+    explicit operator bool() const { return tlas != nullptr && srv >= 0; }
+};
+
 class Gpu12 {
 public:
     // Null (with the reason in *why) when the build has no DXIL or this machine cannot run it.
@@ -93,6 +100,8 @@ public:
     void Release(Shared12& s);
     bool CreateReadback(Readback12& rb, uint64_t bytes);
     void Release(Readback12& rb);               // never just drop one: a copy into it may still be in flight
+    bool BuildTriangleAccel(Accel12& a, const float* verts3, UINT vertCount, const uint32_t* indices, UINT indexCount);
+    void Release(Accel12& a);
 
     // ---- pipelines (thread-safe). Cached on disk through ShaderCache.
     ID3D12PipelineState* ComputePso(const void* dxil, size_t size);
@@ -102,7 +111,8 @@ public:
     bool Begin();
     bool Recording() const { return recording_; }
     void Dispatch(ID3D12PipelineState* pso, Res12* const* srv, UINT nsrv, Res12* const* uav, UINT nuav,
-                  const void* cb, size_t cbSize, UINT cbSlot, UINT gx, UINT gy, UINT gz);
+                  const void* cb, size_t cbSize, UINT cbSlot, UINT gx, UINT gy, UINT gz,
+                  const int* rawSrvSlots = nullptr);
     // Draws into rt (and depth, cleared here when clearDepth) with the graphics root signature.
     void Draw(ID3D12PipelineState* pso, Res12* const* srv, UINT nsrv, const void* cb, size_t cbSize,
               Res12& rt, Res12& depth, bool clearDepth, UINT vertices);
@@ -199,11 +209,13 @@ struct XRef {
     ID3D11ShaderResourceView* srv = nullptr;
     ID3D11UnorderedAccessView* uav = nullptr;
     Res12* r = nullptr;
+    int srv12 = -1;
     XRef() = default;
     XRef(std::nullptr_t) {}
     XRef(const XBuf& x) : srv(x.a.srv), uav(x.a.uav), r(const_cast<Res12*>(&x.b)) {}
     XRef(const XTex& x) : srv(x.a.srv), uav(x.a.uav), r(const_cast<Res12*>(&x.b)) {}
     XRef(const XOut& x) : srv(x.a.srv), uav(x.a.uav), r(const_cast<Res12*>(&x.b.tex)) {}
+    XRef(const Accel12& a) : srv12(a.srv) {}
 };
 
 class XCompute {
