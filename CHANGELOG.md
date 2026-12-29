@@ -10,6 +10,8 @@ self-tests the exe, and publishes the release with this section as its notes.
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-29
+
 ### Added
 - **Direct3D 12 (SM 6.6) for Path Tracer & Wind Tunnel:** all seven original demos (`Ocean`, `Neural Paint`, `Galaxy Collider`, `Bit-packed Life`, `Living Patterns`, `Path Tracer`, and `Wind Tunnel`) now run on Direct3D 12.2 SM 6.6 with automatic fallback to Direct3D 11 (`Engine > Compute API`, `--demoarg=api=11|12`). On an RTX 5090, Path Tracer runs ~25% faster per sample on Mandelbulb (`5.81 ms` vs `7.28 ms`) and ~12% faster on Studio (`0.67 ms` vs `0.75 ms`); Wind Tunnel runs cleanly on both APIs (`3.49–3.53 ms` D3D12 vs `2.93–2.94 ms` D3D11 at `2048 x 1168` multigrid).
 - **Interactive deep zoom past `1e-15` (R5):** `Perturb 256` now drives interactive pan, zoom, auto-zoom, `--tier=PERTURB`, and `--view=` in 256-bit `BigReal` arithmetic down to `1e-65` (verified at `span = 1e-20` in `--selftest` and live captures), hashing `BigReal` coordinates into `renderedKey_` and suppressing the `"Zoom limit"` chip until `1e-70`.
@@ -19,7 +21,7 @@ self-tests the exe, and publishes the release with this section as its notes.
 - **Shader cache controls (Settings > Performance):** a saved master switch, a switch per GPU API, hit and miss counts and an optional HUD counter. `--nocache` bypasses the cache for one launch.
 - **Direct3D 12 Ultimate report (Info > This machine):** feature level, DXR, mesh shaders, variable rate shading, sampler feedback and Work Graphs.
 - **Benchmark sweeps** can be started with `--sweep`. JSON v2 profiles record separate workload dimensions and iteration counts for full benchmarks and scaling sweeps.
-- **Perturbation deep-zoom fractal tier (`Perturb 256`):** zero-dependency 256-bit `BigReal` reference orbit + FP64 perturbation delta loop with Zhuoran automatic rebasing, with a badge and a `--selftest` check at a span of `1e-18`. Zooming in the app still stops at `1e-15`; carrying the exact position through the interface is on the roadmap.
+- **Perturbation deep-zoom fractal tier (`Perturb 256`):** zero-dependency 256-bit `BigReal` reference orbit + FP64 perturbation delta loop with Zhuoran automatic rebasing, interactive 256-bit pan/zoom/auto-zoom down to `1e-65`, `--tier=PERTURB` & `--view=` high-precision parsing, a badge, and `--selftest` deep-zoom checks at `span = 1e-18` and `1e-20`.
 - **JSON benchmark profiles & Thread/ILP scaling charts:** RFC-8259 JSON export/import (`Export JSON` / `Import JSON`) plus an asynchronous `THREAD & ILP SCALING` sweep in the Benchmark sheet with a custom scaling curve (actual vs ideal linear + efficiency %) and `ILP x1 / x2 / x4` comparison bars.
 - **Unified GPU adapter selection (`gpu_adapter.*`):** captures the primary D3D11 adapter's DXGI LUID, vendor/device IDs, and name and matches them across D3D12, Vulkan (`VkPhysicalDeviceIDProperties`), CUDA (`cuDeviceGetLuid`), OpenCL, and HIP so multi-GPU systems target the same discrete GPU consistently.
 - **Neural Physics Surrogate demo (`--demo=surrogate`):** live split-screen PDE vs online-trained `16 -> 48 -> 2` residual neural surrogate MLP across Direct3D 11 compute (`0.017 ms` inference, `38.1 dB` FP32 PSNR vs `16.6 dB` FP4) and CPU SIMD (Scalar, AVX2 + FMA, AVX-512; ~4.4x AVX2 speedup), with selectable `FP32 / FP16 / FP8 E4M3 / FP4 E2M1` quantization, 5× magnified Error Heatmap, Autoregressive Rollout, and five presets (`Wave Tank`, `Vortex Mixing`, `Thermal Plume`, `Double Slit Wave`, `Precision Drift`).
