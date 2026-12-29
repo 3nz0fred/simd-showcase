@@ -123,19 +123,19 @@ struct Builder {
 
 const SceneDef kScenes[] = {
     { "studio", "Studio", "Neon softboxes behind a glass, gold, pink and cyan still life on a glossy floor.",
-      0.42f, 0.30f, 8.4f, { 0, 0.9f, 0 }, 36, 6, 1, 1.0f, { 0.02f, 0.02f, 0.05f }, { 0.004f, 0.005f, 0.014f }, false, 5, 40, 40, 1.0f, 0.0f, -0.23f, 0 },
+      0.42f, 0.30f, 8.4f, { 0, 0.9f, 0 }, 36, 6, 1, 1.0f, { 0.02f, 0.02f, 0.05f }, { 0.004f, 0.005f, 0.014f }, true, 4.5f, 42, 38, 1.5f, 0.0f, -0.23f, 0 },
     { "cornell", "Cornell box", "The classic: coloured walls, a ceiling area light, a tall box and a glass sphere.",
-      0.0f, 0.0f, 11.5f, { 0, 2.5f, 0 }, 40, 8, 0, 1.0f, { 0, 0, 0 }, { 0, 0, 0 }, false, 5, 40, 40, 1.0f, 0.0f, 0.0f, 7 },
+      0.0f, 0.0f, 11.5f, { 0, 2.5f, 0 }, 40, 8, 0, 1.0f, { 0, 0, 0 }, { 0, 0, 0 }, true, 4.0f, 25, 22, 2.0f, 0.0f, 0.0f, 7 },
     { "glass", "Glass menagerie", "Dielectric spheres and a prism-like block with dispersion, tinted absorption and caustics.",
-      0.55f, 0.33f, 13.5f, { 0, 1.0f, 0.3f }, 36, 12, 1, 1.0f, { 0.05f, 0.06f, 0.09f }, { 0.01f, 0.012f, 0.02f }, false, 5, 40, 40, 1.0f, 0.7f, 0.0f, 1 },
+      0.55f, 0.33f, 13.5f, { 0, 1.0f, 0.3f }, 36, 12, 1, 1.0f, { 0.05f, 0.06f, 0.09f }, { 0.01f, 0.012f, 0.02f }, true, 5.0f, 45, 35, 1.5f, 0.7f, 0.0f, 1 },
     { "swatch", "Material swatch", "Roughness across, metalness down: a lookbook of the BRDF under a procedural sky.",
       0.0f, 0.10f, 15.5f, { 0, 2.3f, 0 }, 34, 6, 2, 0.8f, { 0.08f, 0.18f, 0.50f }, { 0.42f, 0.52f, 0.68f }, true, 4, 35, 28, 2.5f, 0.0f, -1.0f, 13 },
     { "mirror", "Mirror room", "An infinite kaleidoscope: mirrored walls, neon strips and a glass sphere. Use many bounces.",
-      0.6f, 0.08f, 2.6f, { 0, 1.4f, 0 }, 72, 24, 0, 1.0f, { 0, 0, 0 }, { 0, 0, 0 }, false, 5, 40, 40, 1.0f, 0.0f, 0.0f, 11 },
+      0.6f, 0.08f, 2.6f, { 0, 1.4f, 0 }, 72, 24, 0, 1.0f, { 0, 0, 0 }, { 0, 0, 0 }, true, 4.0f, 40, 38, 1.5f, 0.0f, 0.0f, 11 },
     { "mandelbulb", "Mandelbulb", "A raymarched power-8 Mandelbulb lit by coloured disc lights over a glossy floor.",
-      0.5f, 0.22f, 5.6f, { 0, 1.1f, 0 }, 36, 4, 1, 1.0f, { 0.03f, 0.03f, 0.07f }, { 0.006f, 0.006f, 0.014f }, false, 5, 40, 40, 1.0f, 0.0f, 0.2f, 1 },
+      0.5f, 0.22f, 5.6f, { 0, 1.1f, 0 }, 36, 4, 1, 1.0f, { 0.03f, 0.03f, 0.07f }, { 0.006f, 0.006f, 0.014f }, true, 4.5f, 45, 35, 1.8f, 0.0f, 0.2f, 1 },
     { "menger", "Menger sponge", "A fractal sponge, raymarched, under a pink and a cyan area light.",
-      0.62f, 0.28f, 6.0f, { 0, 1.1f, 0 }, 36, 4, 1, 1.0f, { 0.03f, 0.03f, 0.07f }, { 0.006f, 0.006f, 0.014f }, false, 5, 40, 40, 1.0f, 0.0f, 0.2f, 1 },
+      0.62f, 0.28f, 6.0f, { 0, 1.1f, 0 }, 36, 4, 1, 1.0f, { 0.03f, 0.03f, 0.07f }, { 0.006f, 0.006f, 0.014f }, true, 4.5f, 42, 36, 1.8f, 0.0f, 0.2f, 1 },
 };
 constexpr int kSceneCount = (int)(sizeof(kScenes) / sizeof(kScenes[0]));
 
@@ -1079,7 +1079,7 @@ private:
     // lighting
     float lightScale_ = 1, lightTint_[3] = { 1, 1, 1 };
     int envMode_ = 1; float envInt_ = 1, envZen_[3] = { 0.02f, 0.02f, 0.05f }, envHor_[3] = { 0.004f, 0.005f, 0.014f };
-    bool sunOn_ = false; float sunInt_ = 5, sunAz_ = 40, sunEl_ = 40, sunSize_ = 1.0f, sunCol_[3] = { 1.0f, 0.95f, 0.85f };
+    bool sunOn_ = true; float sunInt_ = 4.5f, sunAz_ = 42, sunEl_ = 38, sunSize_ = 1.5f, sunCol_[3] = { 1.0f, 0.95f, 0.85f };
     // render
     int bounces_ = 6; bool rr_ = true; float disp_ = 0, clamp_ = 40;
     bool dynOn_ = true; float dynRes_ = 1.0f; int dynBad_ = 0, dynGood_ = 0;

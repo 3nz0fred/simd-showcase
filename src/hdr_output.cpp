@@ -21,7 +21,7 @@ DisplayState g_display;
 bool g_userModified = false;
 bool g_paperWhiteUserModified = false;
 bool g_cliForced = false;
-bool g_savedEnabled = false;
+bool g_savedEnabled = true;
 DisplayMode g_savedDisplayMode = DisplayMode::Windowed;
 DisplayMode g_cliDisplayMode = DisplayMode::Windowed;
 
@@ -395,6 +395,10 @@ void QueryDisplay(HWND hwnd, IDXGISwapChain* swap)
         g_config.paperWhiteNits = std::clamp(next.sdrWhiteNits, 80.0f, 400.0f);
     }
 
+    if (g_config.enabled && next.hdrSupported && !next.hdrActive) {
+        g_config.dirty = true;
+    }
+
     g_info = std::move(next);
 }
 
@@ -444,13 +448,14 @@ void ResetToDefaults()
     g_cliForced = false;
     g_userModified = false;
     g_paperWhiteUserModified = false;
-    g_savedEnabled = false;
+    g_savedEnabled = true;
     g_config = HdrConfig{};
     if (g_info.maxNits > 250.0f) {
         g_config.peakNits = std::clamp(g_info.maxNits, 200.0f, 2000.0f);
     }
     g_config.paperWhiteNits = std::clamp(g_info.sdrWhiteNits, 80.0f, 400.0f);
-    if (wasActive) {
+    const bool wantActive = g_config.enabled && g_info.hdrSupported;
+    if (wantActive != wasActive) {
         g_config.dirty = true;
     }
     RequestDisplayMode(DisplayMode::Windowed, true);

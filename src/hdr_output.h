@@ -30,7 +30,7 @@ struct HdrDisplayInfo {
 };
 
 struct HdrConfig {
-    bool enabled = false;           // User opt-in (Settings > General or --hdr)
+    bool enabled = true;            // Enabled by default (Settings > General or --hdr)
     float peakNits = 600.0f;        // Clamped [200..2000], auto-seeded from monitor maxNits if > 250
     float paperWhiteNits = 200.0f;  // UI/SDR white level in nits [80..400]
     float highlightBoost = 1.35f;   // Smooth inverse-tonemap boost for bright specular/emissive pixels [1.0..2.5]

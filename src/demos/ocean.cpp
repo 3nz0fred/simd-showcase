@@ -525,7 +525,7 @@ private:
         water(0.015f, 0.12f, 0.20f, 0.10f, 0.55f, 0.45f);
         yaw_ = 0; sunAz_ = 15.0f; windDeg_ = 160.0f;
         switch (i) {
-        case 0: tod_ = 12.5f; wind_ = 4.5f; fetch_ = 80; chop_ = 0.7f; swell_ = 0.3f; foam_ = 0.3f; foamDecay_ = 1.0f; cloudCover_ = 0.28f; height_ = 5; pitch_ = -9; sunAz_ = 40; haze_ = 1.0f; sss_ = 1.0f; break;
+        case 0: tod_ = 16.8f; wind_ = 4.5f; fetch_ = 80; chop_ = 0.7f; swell_ = 0.3f; foam_ = 0.3f; foamDecay_ = 1.0f; cloudCover_ = 0.28f; height_ = 5; pitch_ = -4; sunAz_ = 12; haze_ = 1.0f; sss_ = 1.0f; break;
         case 1: tod_ = 15.0f; wind_ = 9.0f; fetch_ = 150; chop_ = 1.0f; swell_ = 0.35f; foam_ = 0.8f; foamDecay_ = 0.8f; cloudCover_ = 0.5f; height_ = 8; pitch_ = -8; haze_ = 1.0f; sss_ = 1.0f; break;
         case 2: tod_ = 14.0f; wind_ = 19.0f; fetch_ = 250; chop_ = 1.2f; swell_ = 0.5f; foam_ = 1.6f; foamDecay_ = 0.6f; cloudCover_ = 1.0f; height_ = 9; pitch_ = -7; waveScale_ = 0.9f; haze_ = 1.5f;
             spread_ = 0.35f; windDeg_ = 150; sss_ = 0.8f; water(0.012f, 0.07f, 0.09f, 0.12f, 0.40f, 0.34f); break;
@@ -866,13 +866,13 @@ private:
     uint64_t frames_ = 0;
 
     // settings
-    float tod_ = 17.8f, todRate_ = 2.0f, sunAz_ = 8.0f, cloudCover_ = 0.5f, cloudSpeed_ = 1.0f, haze_ = 1.0f;
+    float tod_ = 17.0f, todRate_ = 2.0f, sunAz_ = 8.0f, cloudCover_ = 0.28f, cloudSpeed_ = 1.0f, haze_ = 1.0f;
     bool todAnim_ = false;
     float wind_ = 8.0f, windDeg_ = 160.0f, waveScale_ = 1.0f, chop_ = 1.0f, swell_ = 0.4f, swellDeg_ = 25.0f, spread_ = 0.5f, fetch_ = 120.0f, timeScale_ = 1.0f;
     float foam_ = 0.7f, foamDecay_ = 0.9f;
     float waterCol_[3] = { 0.015f, 0.12f, 0.20f }, scatCol_[3] = { 0.10f, 0.55f, 0.45f };
     float sss_ = 1.3f, glint_ = 1.0f, rough_ = 0.0f;
-    bool drift_ = true; float height_ = 7.0f, yaw_ = 0.0f, pitch_ = -5.0f, fov_ = 62.0f;
+    bool drift_ = true; float height_ = 7.0f, yaw_ = 0.0f, pitch_ = -4.0f, fov_ = 62.0f;
     float exposure_ = 1.0f; bool autoExp_ = true; float glow_ = 0.8f, sat_ = 1.05f;
     int tonemap_ = 0; float shoulder_ = 1.0f;
     int fftIdx_ = 1, cascades_ = 3; float resScale_ = 1.0f; int meshCells_ = 768;

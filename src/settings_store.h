@@ -17,7 +17,7 @@ struct SettingsData {
     bool showCacheHud = false;
     unsigned shaderCacheDisabledMask = 0;
     int display_mode = 0;         // 0 Windowed, 1 Borderless, 2 Exclusive
-    bool hdr_enabled = false;
+    bool hdr_enabled = true;
     float hdr_peak_nits = 600.0f;
     float hdr_paper_white_nits = 200.0f;
     float hdr_highlight_boost = 1.35f;
