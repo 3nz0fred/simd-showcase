@@ -3,7 +3,7 @@
 // virtual GPU assembly) and let the driver JIT-compile it for whatever GPU is
 // installed. If there's no NVIDIA driver the tier simply reports unsupported.
 #include "gpu_backend.h"
-#include "gpu_adapter.h"
+#include "cuda_driver.h"
 #include "cuda_cache.h"
 
 #include <windows.h>
@@ -628,53 +628,12 @@ std::vector<PtxTarget> TargetsFor(GpuPrecision p)
     }
 }
 
-// Minimal slice of the CUDA driver API, resolved from nvcuda.dll at runtime.
-using CUresult = int;
-using CUdevice = int;
-using CUdeviceptr = unsigned long long;
-struct CUctx_st; struct CUmod_st; struct CUfunc_st; struct CUstream_st; struct CUevent_st;
-using CUcontext = CUctx_st*; using CUmodule = CUmod_st*; using CUfunction = CUfunc_st*;
-using CUstream = CUstream_st*; using CUevent = CUevent_st*;
-constexpr CUresult CUDA_SUCCESS = 0;
-constexpr CUresult kCudaErrorNotReady = 600;   // CUDA_ERROR_NOT_READY
-constexpr int CU_JIT_ERROR_LOG_BUFFER = 5, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES = 6;
-
-struct CudaApi {
-    CUresult (__stdcall* cuInit)(unsigned);
-    CUresult (__stdcall* cuDeviceGet)(CUdevice*, int);
-    CUresult (__stdcall* cuDeviceGetCount)(int*);
-    CUresult (__stdcall* cuDeviceGetLuid)(char*, unsigned int*, CUdevice);
-    CUresult (__stdcall* cuDeviceGetName)(char*, int, CUdevice);
-    CUresult (__stdcall* cuDevicePrimaryCtxRetain)(CUcontext*, CUdevice);
-    CUresult (__stdcall* cuDevicePrimaryCtxRelease)(CUdevice);
-    CUresult (__stdcall* cuCtxSetCurrent)(CUcontext);
-    CUresult (__stdcall* cuModuleLoadDataEx)(CUmodule*, const void*, unsigned, int*, void**);
-    CUresult (__stdcall* cuModuleUnload)(CUmodule);
-    CUresult (__stdcall* cuModuleGetFunction)(CUfunction*, CUmodule, const char*);
-    CUresult (__stdcall* cuMemAlloc)(CUdeviceptr*, size_t);
-    CUresult (__stdcall* cuMemFree)(CUdeviceptr);
-    CUresult (__stdcall* cuMemAllocHost)(void**, size_t);
-    CUresult (__stdcall* cuMemFreeHost)(void*);
-    CUresult (__stdcall* cuMemcpyDtoHAsync)(void*, CUdeviceptr, size_t, CUstream);
-    CUresult (__stdcall* cuMemsetD32Async)(CUdeviceptr, unsigned, size_t, CUstream);
-    CUresult (__stdcall* cuStreamCreate)(CUstream*, unsigned);
-    CUresult (__stdcall* cuStreamDestroy)(CUstream);
-    CUresult (__stdcall* cuStreamSynchronize)(CUstream);
-    CUresult (__stdcall* cuEventCreate)(CUevent*, unsigned);
-    CUresult (__stdcall* cuEventDestroy)(CUevent);
-    CUresult (__stdcall* cuEventRecord)(CUevent, CUstream);
-    CUresult (__stdcall* cuEventQuery)(CUevent);
-    CUresult (__stdcall* cuEventElapsedTime)(float*, CUevent, CUevent);
-    CUresult (__stdcall* cuLaunchKernel)(CUfunction, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned,
-                                         unsigned, CUstream, void**, void**);
-};
-
 class CudaBackend final : public ComputeBackend {
 public:
     CudaBackend() { ok_ = Init(); }
     ~CudaBackend() override
     {
-        if (!lib_) return;
+        if (!drv_.Ok()) return;
         if (ctx_) {
             api_.cuCtxSetCurrent(ctx_);
             if (stream_) api_.cuStreamSynchronize(stream_);
@@ -824,64 +783,15 @@ public:
     }
 
 private:
-    template <class F> bool Load(F& fn, const char* name)
-    {
-        fn = reinterpret_cast<F>(GetProcAddress(lib_, name));
-        if (!fn) error_ = std::string("nvcuda.dll lacks ") + name;
-        return fn != nullptr;
-    }
-
     bool Init()
     {
-        lib_ = LoadNvCudaOnce();
-        if (!lib_) { error_ = "No NVIDIA driver (nvcuda.dll not found)"; return false; }
-        if (!(Load(api_.cuInit, "cuInit") && Load(api_.cuDeviceGet, "cuDeviceGet") &&
-              Load(api_.cuDeviceGetName, "cuDeviceGetName") &&
-              Load(api_.cuDevicePrimaryCtxRetain, "cuDevicePrimaryCtxRetain") &&
-              Load(api_.cuDevicePrimaryCtxRelease, "cuDevicePrimaryCtxRelease_v2") &&
-              Load(api_.cuCtxSetCurrent, "cuCtxSetCurrent") &&
-              Load(api_.cuModuleLoadDataEx, "cuModuleLoadDataEx") && Load(api_.cuModuleUnload, "cuModuleUnload") &&
-              Load(api_.cuModuleGetFunction, "cuModuleGetFunction") &&
-              Load(api_.cuMemAlloc, "cuMemAlloc_v2") && Load(api_.cuMemFree, "cuMemFree_v2") &&
-              Load(api_.cuMemAllocHost, "cuMemAllocHost_v2") && Load(api_.cuMemFreeHost, "cuMemFreeHost") &&
-              Load(api_.cuMemcpyDtoHAsync, "cuMemcpyDtoHAsync_v2") && Load(api_.cuMemsetD32Async, "cuMemsetD32Async") &&
-              Load(api_.cuStreamCreate, "cuStreamCreate") && Load(api_.cuStreamDestroy, "cuStreamDestroy_v2") &&
-              Load(api_.cuStreamSynchronize, "cuStreamSynchronize") &&
-              Load(api_.cuEventCreate, "cuEventCreate") && Load(api_.cuEventDestroy, "cuEventDestroy_v2") &&
-              Load(api_.cuEventRecord, "cuEventRecord") && Load(api_.cuEventQuery, "cuEventQuery") &&
-              Load(api_.cuEventElapsedTime, "cuEventElapsedTime") && Load(api_.cuLaunchKernel, "cuLaunchKernel")))
-            return false;
-
-        api_.cuDeviceGetCount = reinterpret_cast<decltype(api_.cuDeviceGetCount)>(GetProcAddress(lib_, "cuDeviceGetCount"));
-        api_.cuDeviceGetLuid = reinterpret_cast<decltype(api_.cuDeviceGetLuid)>(GetProcAddress(lib_, "cuDeviceGetLuid"));
-
-        if (api_.cuInit(0) != CUDA_SUCCESS) { error_ = "cuInit failed"; return false; }
-        if (api_.cuDeviceGet(&dev_, 0) != CUDA_SUCCESS) { error_ = "No CUDA device"; return false; }
-        const GpuAdapterTarget target = GpuAdapter::Get();
-        if (target.valid && api_.cuDeviceGetCount && api_.cuDeviceGetLuid) {
-            int count = 0;
-            if (api_.cuDeviceGetCount(&count) == CUDA_SUCCESS && count > 0) {
-                for (int i = 0; i < count; ++i) {
-                    CUdevice cand = 0;
-                    char luid[8] = {};
-                    unsigned int nodeMask = 0;
-                    if (api_.cuDeviceGet(&cand, i) == CUDA_SUCCESS &&
-                        api_.cuDeviceGetLuid(luid, &nodeMask, cand) == CUDA_SUCCESS &&
-                        GpuAdapter::MatchesLuid(reinterpret_cast<const uint8_t*>(luid), target.luid)) {
-                        dev_ = cand;
-                        break;
-                    }
-                }
-            }
-        }
-        char name[128] = {};
-        api_.cuDeviceGetName(name, sizeof(name) - 1, dev_);
-        name_ = name;
+        if (!drv_.Ok()) { error_ = drv_.Error(); return false; }
+        if (!drv_.PickDevice(dev_, name_, &error_)) return false;
         if (api_.cuDevicePrimaryCtxRetain(&ctx_, dev_) != CUDA_SUCCESS) { error_ = "No CUDA context"; ctx_ = nullptr; return false; }
         api_.cuCtxSetCurrent(ctx_);
 
         char log[4096] = {};
-        cache_.Init(lib_, dev_, name_.c_str());
+        cache_.Init(drv_.Module(), dev_, name_.c_str());
         if (cache_.Load(kPtx, (void**)&module_, log, sizeof(log)) != CUDA_SUCCESS) {
             error_ = std::string("PTX JIT failed: ") + log;
             OutputDebugStringA(error_.c_str());
@@ -925,8 +835,8 @@ private:
         }
     }
 
-    HMODULE lib_ = nullptr;
-    CudaApi api_ = {};
+    const CudaDriver& drv_ = CudaDriver::Instance();
+    const CudaApi& api_ = drv_.Api();
     CudaModuleCache cache_;
     bool ok_ = false, busy_ = false;
     std::string name_, error_;

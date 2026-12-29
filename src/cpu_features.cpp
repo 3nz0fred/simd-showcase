@@ -1,19 +1,23 @@
 #include "cpu_features.h"
 
 #include <windows.h>
+#if defined(_M_AMD64) || defined(_M_IX86)
 #include <intrin.h>
 #include <immintrin.h>
+#endif
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
+#if defined(_M_AMD64) || defined(_M_IX86)
 namespace {
 struct Regs { int a, b, c, d; };
 Regs cpuid(int leaf, int sub = 0) { Regs r; __cpuidex(&r.a, leaf, sub); return r; }
 bool bit(int v, int n) { return (v >> n) & 1; }
 }
+#endif
 
 namespace {
 // SIMD_FAKE_TOPOLOGY=<cores>x<smt>[,groups=<n>][,ecores=<k>]: a synthetic topology for testing
@@ -106,6 +110,7 @@ CpuFeatures DetectCpu()
 {
     CpuFeatures f;
 
+#if defined(_M_AMD64) || defined(_M_IX86)
     Regs r0 = cpuid(0);
     const uint32_t maxLeaf = static_cast<uint32_t>(r0.a);
     char vendor[13] = {};
@@ -263,6 +268,38 @@ CpuFeatures DetectCpu()
     }
     if (!f.osApx) { f.apx = false; }
     if (!f.osAmx) { f.amxTile = f.amxBf16 = f.amxInt8 = false; }
+#elif defined(_M_ARM64) || defined(__aarch64__)
+#ifndef PF_ARM_NEON_INSTRUCTIONS_AVAILABLE
+#define PF_ARM_NEON_INSTRUCTIONS_AVAILABLE 19
+#endif
+#ifndef PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE
+#define PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE 30
+#endif
+#ifndef PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE
+#define PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE 43
+#endif
+    f.hasNeon = IsProcessorFeaturePresent(PF_ARM_NEON_INSTRUCTIONS_AVAILABLE) != 0;
+    f.armCrypto = IsProcessorFeaturePresent(PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE) != 0;
+    f.armDotProd = IsProcessorFeaturePresent(PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE) != 0;
+
+    auto readRegStr = [](const wchar_t* value) -> std::string {
+        wchar_t wbuf[256] = {};
+        DWORD sz = sizeof(wbuf);
+        if (RegGetValueW(HKEY_LOCAL_MACHINE, L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",
+                         value, RRF_RT_REG_SZ, nullptr, wbuf, &sz) != ERROR_SUCCESS || !wbuf[0]) {
+            return {};
+        }
+        char u8[512] = {};
+        const int len = WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, u8, sizeof(u8), nullptr, nullptr);
+        std::string s = len > 1 ? std::string(u8) : std::string();
+        while (!s.empty() && s.back() == ' ') s.pop_back();
+        return s;
+    };
+    f.vendor = readRegStr(L"VendorIdentifier");
+    if (f.vendor.empty()) f.vendor = "ARM64";
+    f.brand = readRegStr(L"ProcessorNameString");
+    if (f.brand.empty()) f.brand = "ARM64 Processor";
+#endif
 
     // ---- Topology (all processor groups) -----------------------------------
     if (!FakeTopology(f)) RealTopology(f);
@@ -287,6 +324,13 @@ CpuFeatures DetectCpu()
 
 std::vector<FeatureChip> FeatureWall(const CpuFeatures& f)
 {
+#if defined(_M_ARM64) || defined(__aarch64__)
+    return {
+        { "NEON", &f.hasNeon, "ARM64" },
+        { "ARM Crypto", &f.armCrypto, "ARM64" },
+        { "DotProd", &f.armDotProd, "ARM64" },
+    };
+#else
     return {
         { "MMX", &f.mmx, "Classic" }, { "SSE", &f.sse, "Classic" }, { "SSE2", &f.sse2, "Classic" },
         { "SSE3", &f.sse3, "Classic" }, { "SSSE3", &f.ssse3, "Classic" }, { "SSE4.1", &f.sse41, "Classic" },
@@ -317,4 +361,5 @@ std::vector<FeatureChip> FeatureWall(const CpuFeatures& f)
         { "SHA-512", &f.sha512, "Crypto" }, { "SM3", &f.sm3, "Crypto" }, { "SM4", &f.sm4, "Crypto" },
         { "GFNI", &f.gfni, "Crypto" }, { "VAES", &f.vaes, "Crypto" }, { "VPCLMUL", &f.vpclmul, "Crypto" },
     };
+#endif
 }

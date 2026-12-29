@@ -1,7 +1,18 @@
 cmake_minimum_required(VERSION 3.24)
 # The single source of truth for the version. Bump it here and add a matching
 # "## [x.y.z]" section to CHANGELOG.md; tagging vX.Y.Z publishes a release.
-project(SimdShowcase VERSION 0.11.0 LANGUAGES C CXX ASM_MASM RC)
+project(SimdShowcase VERSION 0.11.0 LANGUAGES C CXX RC)
+
+set(SIMD_TARGET_ARM64 OFF)
+if(CMAKE_GENERATOR_PLATFORM MATCHES "^(ARM64|arm64)$"
+   OR CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|arm64|AARCH64|aarch64)$"
+   OR MSVC_CXX_ARCHITECTURE_ID MATCHES "^(ARM64|arm64)$"
+   OR CMAKE_CXX_COMPILER_ARCHITECTURE_ID MATCHES "^(ARM64|arm64)$")
+  set(SIMD_TARGET_ARM64 ON)
+endif()
+if(NOT SIMD_TARGET_ARM64)
+  enable_language(ASM_MASM)
+endif()
 
 # Short commit hash for "About" text and --selftest (checked on every build; only rewrites version.h on change).
 set(SIMD_VERSION_H "${CMAKE_BINARY_DIR}/generated/version.h")
@@ -43,25 +54,32 @@ if(MSVC)
   target_compile_options(dear_imgui PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W0 /utf-8 /EHsc /Zi>)
 endif()
 
-set(KERNEL_SOURCES
-  src/kernels/k_scalar.cpp
-  src/kernels/k_mmx.cpp
-  src/kernels/k_mmx.asm
-  src/kernels/k_3dnow.cpp
-  src/kernels/k_3dnow.asm
-  src/kernels/k_sse.cpp
-  src/kernels/k_sse2.cpp
-  src/kernels/k_sse3.cpp
-  src/kernels/k_sse41.cpp
-  src/kernels/k_avx.cpp
-  src/kernels/k_fma4.cpp
-  src/kernels/k_avx2.cpp
-  src/kernels/k_avx512vl.cpp
-  src/kernels/k_avx512.cpp
-  src/kernels/k_avx512_fp16.cpp
-  src/kernels/k_avx10_1.cpp
-  src/kernels/k_avx10_2.cpp
-)
+if(SIMD_TARGET_ARM64)
+  set(KERNEL_SOURCES
+    src/kernels/k_scalar.cpp
+    src/kernels/k_neon.cpp
+  )
+else()
+  set(KERNEL_SOURCES
+    src/kernels/k_scalar.cpp
+    src/kernels/k_mmx.cpp
+    src/kernels/k_mmx.asm
+    src/kernels/k_3dnow.cpp
+    src/kernels/k_3dnow.asm
+    src/kernels/k_sse.cpp
+    src/kernels/k_sse2.cpp
+    src/kernels/k_sse3.cpp
+    src/kernels/k_sse41.cpp
+    src/kernels/k_avx.cpp
+    src/kernels/k_fma4.cpp
+    src/kernels/k_avx2.cpp
+    src/kernels/k_avx512vl.cpp
+    src/kernels/k_avx512.cpp
+    src/kernels/k_avx512_fp16.cpp
+    src/kernels/k_avx10_1.cpp
+    src/kernels/k_avx10_2.cpp
+  )
+endif()
 
 add_executable(simd_showcase WIN32
   src/main.cpp
@@ -84,6 +102,7 @@ add_executable(simd_showcase WIN32
   src/updater.cpp
   src/settings_store.cpp
   src/settings_ui.cpp
+  src/cuda_driver.cpp
   src/gpu_cuda.cpp
   src/ext_lab.cpp
   src/badges.cpp
@@ -110,21 +129,23 @@ add_executable(simd_showcase WIN32
 file(GLOB DEMO_SOURCES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/demos/*.cpp)
 target_sources(simd_showcase PRIVATE ${DEMO_SOURCES} src/app_demos.cpp)
 # Per-file SIMD flags for demo CPU kernels (dispatched at runtime from CPUID).
-set_source_files_properties(src/demos/life_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-set_source_files_properties(src/demos/neural_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-set_source_files_properties(src/demos/blackhole_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-set_source_files_properties(src/demos/mpm_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-set_source_files_properties(src/demos/rigidbody_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-set_source_files_properties(src/demos/cloth_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-set_source_files_properties(src/demos/fdtd_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-set_source_files_properties(src/demos/surrogate_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-set_source_files_properties(src/demos/life_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
-set_source_files_properties(src/demos/blackhole_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
-set_source_files_properties(src/demos/mpm_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
-set_source_files_properties(src/demos/rigidbody_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
-set_source_files_properties(src/demos/cloth_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
-set_source_files_properties(src/demos/fdtd_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
-set_source_files_properties(src/demos/surrogate_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+if(NOT SIMD_TARGET_ARM64)
+  set_source_files_properties(src/demos/life_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+  set_source_files_properties(src/demos/neural_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+  set_source_files_properties(src/demos/blackhole_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+  set_source_files_properties(src/demos/mpm_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+  set_source_files_properties(src/demos/rigidbody_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+  set_source_files_properties(src/demos/cloth_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+  set_source_files_properties(src/demos/fdtd_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+  set_source_files_properties(src/demos/surrogate_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+  set_source_files_properties(src/demos/life_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+  set_source_files_properties(src/demos/blackhole_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+  set_source_files_properties(src/demos/mpm_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+  set_source_files_properties(src/demos/rigidbody_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+  set_source_files_properties(src/demos/cloth_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+  set_source_files_properties(src/demos/fdtd_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+  set_source_files_properties(src/demos/surrogate_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+endif()
 
 # Demo shaders: HLSL text for the D3D11 path and, when dxc.exe is available, DXIL for the D3D12 path.
 include(cmake/demo_shaders.cmake)
@@ -197,14 +218,16 @@ target_link_libraries(simd_showcase PRIVATE dear_imgui d3d11 d3d12 dxgi d3dcompi
 # compiler can never leak wider instructions into the narrower tiers. Kernel TUs
 # include no STL headers, which avoids ODR clashes between inline functions
 # compiled for different ISAs. (On x64, SSE/SSE2 are the baseline: no flag.)
-set_source_files_properties(src/kernels/k_avx.cpp     PROPERTIES COMPILE_OPTIONS "/arch:AVX")
-set_source_files_properties(src/kernels/k_fma4.cpp    PROPERTIES COMPILE_OPTIONS "/arch:AVX")
-set_source_files_properties(src/kernels/k_avx2.cpp    PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-set_source_files_properties(src/kernels/k_avx512vl.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
-set_source_files_properties(src/kernels/k_avx512.cpp  PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
-set_source_files_properties(src/kernels/k_avx512_fp16.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
-set_source_files_properties(src/kernels/k_avx10_1.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX10.1")
-set_source_files_properties(src/kernels/k_avx10_2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX10.2")
+if(NOT SIMD_TARGET_ARM64)
+  set_source_files_properties(src/kernels/k_avx.cpp     PROPERTIES COMPILE_OPTIONS "/arch:AVX")
+  set_source_files_properties(src/kernels/k_fma4.cpp    PROPERTIES COMPILE_OPTIONS "/arch:AVX")
+  set_source_files_properties(src/kernels/k_avx2.cpp    PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+  set_source_files_properties(src/kernels/k_avx512vl.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+  set_source_files_properties(src/kernels/k_avx512.cpp  PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+  set_source_files_properties(src/kernels/k_avx512_fp16.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+  set_source_files_properties(src/kernels/k_avx10_1.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX10.1")
+  set_source_files_properties(src/kernels/k_avx10_2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX10.2")
+endif()
 
 
 # Re-embed the icon when the .ico changes.

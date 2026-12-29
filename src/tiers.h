@@ -7,6 +7,7 @@ enum class Tier : int {
     D3D9FP32, D3D10FP32, D3D11FP32, D3D11FP64, D3D12FP32, D3D12FP64,
     OpenGLFP32, OpenGLFP64, OpenCLFP32, OpenCLFP64, VulkanFP32, VulkanFP64, VulkanFP16,
     CudaFP32, CudaFP64, CudaFP16, CudaBF16, CudaFP8, CudaFP6, CudaFP4, HipFP32, HipFP64,
+    NEON,
     Count
 };
 constexpr int kTierCount = (int)Tier::Count;
@@ -49,3 +50,10 @@ const char* TierSmoothReason(Tier t);
 KernelExFn TierKernelEx(Tier t);   // CPU tiers: the kernel for anything but the plain Mandelbrot   // a GpuPrecision value (see gpu_backend.h)
 const char* GpuApiName(GpuApi a);
 inline bool IsGpuTier(Tier t) { return TierGpuApi(t) != GpuApi::None; }
+
+#if defined(_M_ARM64) || defined(__aarch64__)
+void kernel_neon(const FractalParams&, int, int, int, int, uint16_t*);
+void kernel_neon_ex(const FractalParams&, const FractalVariant&, int, int, int, int, uint32_t*);
+void kernel_neon_fp32(const FractalParams&, int, int, int, int, uint16_t*);
+void kernel_neon_fp32_ex(const FractalParams&, const FractalVariant&, int, int, int, int, uint32_t*);
+#endif

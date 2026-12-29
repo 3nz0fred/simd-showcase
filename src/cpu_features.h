@@ -26,6 +26,8 @@ struct CpuFeatures {
     // Crypto / bit / misc
     bool aes = false, pclmul = false, sha = false, sha512 = false, sm3 = false, sm4 = false, gfni = false, vaes = false, vpclmul = false;
     bool lzcnt = false, movbe = false, rdrand = false, rdseed = false, adx = false, tbm = false;
+    // ARM64 (Windows on ARM)
+    bool hasNeon = false, armCrypto = false, armDotProd = false;
 
     // Topology
     // index = global logical processor number (group 0 first, then group 1, ...), the same order as the

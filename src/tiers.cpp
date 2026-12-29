@@ -1,5 +1,13 @@
 #include "tiers.h"
 
+#if defined(_M_ARM64) || defined(__aarch64__)
+#define SIMD_X86_KERNEL(fn) nullptr
+#define SIMD_ARM64_KERNEL(fn) fn
+#else
+#define SIMD_X86_KERNEL(fn) fn
+#define SIMD_ARM64_KERNEL(fn) nullptr
+#endif
+
 // epsilon = 2^-mantissa_bits (one ulp relative to 1.0), e.g. FP32 1.19e-7, FP16 9.8e-4, FP8 E4M3 0.125.
 // MMX is the exception: Q3.12 fixed point, so its epsilon is an absolute step (1/4096).
 static const TierInfo kTiers[kTierCount] = {
@@ -8,47 +16,47 @@ static const TierInfo kTiers[kTierCount] = {
       kernel_scalar, 2.2e-16, {} },
     { Tier::MMX,     "MMX",     "1997", "Intel + AMD", "4 x INT16 (2 px)", "Q3.12 fixed",
       "64-bit integer SIMD, hand-written MASM. Fixed point only - watch it go blocky when you zoom.",
-      kernel_mmx, 1.0 / 4096.0, { "MMX" } },
+      SIMD_X86_KERNEL(kernel_mmx), 1.0 / 4096.0, { "MMX" } },
     { Tier::AMD3DNow, "3DNow!", "1998", "AMD", "2 x FP32", "FP32",
       "AMD's first floating point SIMD: 2 x FP32 in MMX registers, hand-written MASM (PFMUL/PFADD/PFCMPGT). "
       "Runs on K6-2 to Phenom II only - removed from Bulldozer onwards.",
-      kernel_3dnow, 1.19e-7, { "3DNow!", "MMX" } },
+      SIMD_X86_KERNEL(kernel_3dnow), 1.19e-7, { "3DNow!", "MMX" } },
     { Tier::SSE,     "SSE",     "1999", "Intel + AMD", "4 x FP32",  "FP32",
       "128-bit XMM registers, single precision only. Counters kept in float lanes.",
-      kernel_sse, 1.19e-7, { "SSE" } },
+      SIMD_X86_KERNEL(kernel_sse), 1.19e-7, { "SSE" } },
     { Tier::SSE2,    "SSE2",    "2000", "Intel + AMD", "2 x FP64",  "FP64",
       "Double precision and integer SIMD in XMM. The x86-64 baseline.",
-      kernel_sse2, 2.2e-16, { "SSE2" } },
+      SIMD_X86_KERNEL(kernel_sse2), 2.2e-16, { "SSE2" } },
     { Tier::SSE3,    "SSE3",    "2004", "Intel + AMD", "1 complex / XMM", "FP64",
       "ADDSUBPD + HADDPD: built for complex maths. One [re,im] pair per register.",
-      kernel_sse3, 2.2e-16, { "SSE3" } },
+      SIMD_X86_KERNEL(kernel_sse3), 2.2e-16, { "SSE3" } },
     { Tier::SSE41,   "SSE4.1",  "2007", "Intel + AMD", "2 x FP64",  "FP64",
       "BLENDVPD freezes escaped lanes, PTEST checks them in one instruction.",
-      kernel_sse41, 2.2e-16, { "SSE4.1" } },
+      SIMD_X86_KERNEL(kernel_sse41), 2.2e-16, { "SSE4.1" } },
     { Tier::AVX,     "AVX",     "2011", "Intel + AMD", "4 x FP64",  "FP64",
       "256-bit YMM, VEX encoding. No FMA and no 256-bit integers yet.",
-      kernel_avx, 2.2e-16, { "AVX" } },
+      SIMD_X86_KERNEL(kernel_avx), 2.2e-16, { "AVX" } },
     { Tier::FMA4,    "FMA4",    "2011", "AMD", "4 x FP64 + FMA4", "FP64",
       "AMD Bulldozer's 4-operand fused multiply-add. Lost to Intel's FMA3; Bulldozer-family only.",
-      kernel_fma4, 2.2e-16, { "FMA4", "AVX" } },
+      SIMD_X86_KERNEL(kernel_fma4), 2.2e-16, { "FMA4", "AVX" } },
     { Tier::AVX2,    "AVX2",    "2013", "Intel + AMD", "4 x FP64 + FMA", "FP64",
       "Fused multiply-add and 256-bit integer ops.",
-      kernel_avx2, 2.2e-16, { "AVX2", "FMA3" } },
+      SIMD_X86_KERNEL(kernel_avx2), 2.2e-16, { "AVX2", "FMA3" } },
     { Tier::AVX512VL, "AVX-512/256", "2017", "Intel + AMD", "4 x FP64 + k-masks", "FP64",
       "AVX-512VL: opmasks and masked ops on 256-bit YMM - avoids the old 512-bit downclock.",
-      kernel_avx512vl, 2.2e-16, { "512F", "512VL" } },
+      SIMD_X86_KERNEL(kernel_avx512vl), 2.2e-16, { "512F", "512VL" } },
     { Tier::AVX512,  "AVX-512", "2016", "Intel + AMD", "8 x FP64",  "FP64",
       "512-bit ZMM, 32 registers, opmask registers for per-lane escape.",
-      kernel_avx512, 2.2e-16, { "512F", "512DQ", "512BW", "512VL" } },
+      SIMD_X86_KERNEL(kernel_avx512), 2.2e-16, { "512F", "512DQ", "512BW", "512VL" } },
     { Tier::AVX512FP16, "AVX-512 FP16", "2023", "Intel", "32 x FP16", "FP16",
       "Native half-precision maths in 512-bit ZMM (Sapphire Rapids+). 32 pixels per register, 10-bit mantissa.",
-      kernel_avx512_fp16, 9.8e-4, { "512F", "512BW", "FP16" } },
+      SIMD_X86_KERNEL(kernel_avx512_fp16), 9.8e-4, { "512F", "512BW", "FP16" } },
     { Tier::AVX10_1, "AVX10.1", "2024", "Intel", "8 x FP64",  "FP64",
       "Converged AVX-512 with version-based CPUID enumeration.",
-      kernel_avx10_1, 2.2e-16, { "AVX10", "AVX10/512" } },
+      SIMD_X86_KERNEL(kernel_avx10_1), 2.2e-16, { "AVX10", "AVX10/512" } },
     { Tier::AVX10_2, "AVX10.2", "2026", "Intel", "8 x FP64",  "FP64",
       "Adds saturating converts, minmax and more. Uses VCVTTPD2QQS for counters.",
-      kernel_avx10_2, 2.2e-16, { "AVX10", "AVX10/512" } },
+      SIMD_X86_KERNEL(kernel_avx10_2), 2.2e-16, { "AVX10", "AVX10/512" } },
     { Tier::Perturb, "Perturb 256", "2026", "Intel + AMD", "256-bit ref + FP64", "256-bit",
       "Perturbation theory with 256-bit reference orbit and Zhuoran rebasing. The kernel works past FP64's 1e-15 wall; zooming in the app stops there for now.",
       kernel_perturb, 1e-75, {} },
@@ -119,6 +127,9 @@ static const TierInfo kTiers[kTierCount] = {
     { Tier::HipFP64, "HIP FP64", "2016", "GPU", "1000s x FP64", "FP64",
       "The HIP kernel in double precision.",
       nullptr, 2.2e-16, {} },
+    { Tier::NEON, "NEON", "2011", "ARM", "2 x FP64", "FP64",
+      "ARM64 Advanced SIMD (NEON): 128-bit vector registers with fused multiply-add (VFMA).",
+      SIMD_ARM64_KERNEL(kernel_neon), 2.2e-16, { "NEON" } },
 };
 
 const TierInfo& GetTier(Tier t) { return kTiers[(int)t]; }
@@ -184,21 +195,22 @@ KernelExFn TierKernelEx(Tier t)
 {
     switch (t) {
     case Tier::Scalar:   return kernel_scalar_ex;
-    case Tier::MMX:      return kernel_mmx_ex;
-    case Tier::AMD3DNow: return kernel_3dnow_ex;
-    case Tier::SSE:      return kernel_sse_ex;
-    case Tier::SSE2:     return kernel_sse2_ex;
-    case Tier::SSE3:     return kernel_sse3_ex;
-    case Tier::SSE41:    return kernel_sse41_ex;
-    case Tier::AVX:      return kernel_avx_ex;
-    case Tier::FMA4:     return kernel_fma4_ex;
-    case Tier::AVX2:     return kernel_avx2_ex;
-    case Tier::AVX512VL: return kernel_avx512vl_ex;
-    case Tier::AVX512:   return kernel_avx512_ex;
-    case Tier::AVX512FP16: return kernel_avx512_fp16_ex;
-    case Tier::AVX10_1:  return kernel_avx10_1_ex;
-    case Tier::AVX10_2:  return kernel_avx10_2_ex;
+    case Tier::MMX:      return SIMD_X86_KERNEL(kernel_mmx_ex);
+    case Tier::AMD3DNow: return SIMD_X86_KERNEL(kernel_3dnow_ex);
+    case Tier::SSE:      return SIMD_X86_KERNEL(kernel_sse_ex);
+    case Tier::SSE2:     return SIMD_X86_KERNEL(kernel_sse2_ex);
+    case Tier::SSE3:     return SIMD_X86_KERNEL(kernel_sse3_ex);
+    case Tier::SSE41:    return SIMD_X86_KERNEL(kernel_sse41_ex);
+    case Tier::AVX:      return SIMD_X86_KERNEL(kernel_avx_ex);
+    case Tier::FMA4:     return SIMD_X86_KERNEL(kernel_fma4_ex);
+    case Tier::AVX2:     return SIMD_X86_KERNEL(kernel_avx2_ex);
+    case Tier::AVX512VL: return SIMD_X86_KERNEL(kernel_avx512vl_ex);
+    case Tier::AVX512:   return SIMD_X86_KERNEL(kernel_avx512_ex);
+    case Tier::AVX512FP16: return SIMD_X86_KERNEL(kernel_avx512_fp16_ex);
+    case Tier::AVX10_1:  return SIMD_X86_KERNEL(kernel_avx10_1_ex);
+    case Tier::AVX10_2:  return SIMD_X86_KERNEL(kernel_avx10_2_ex);
     case Tier::Perturb:  return kernel_perturb_ex;
+    case Tier::NEON:     return SIMD_ARM64_KERNEL(kernel_neon_ex);
     default:             return nullptr;
     }
 }
@@ -240,6 +252,12 @@ bool TierSupported(Tier t, const CpuFeatures& f, const GpuCaps& g)
     case Tier::AVX10_1:   return f.avx10 && f.avx10Version >= 1 && f.avx10_512;
     case Tier::AVX10_2:   return f.avx10 && f.avx10Version >= 2 && f.avx10_512;
     case Tier::Perturb:   return true;
+    case Tier::NEON:
+#if defined(_M_ARM64) || defined(__aarch64__)
+        return f.hasNeon;
+#else
+        return false;
+#endif
     default:              return false;
     }
 }
