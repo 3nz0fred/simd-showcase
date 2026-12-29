@@ -21,6 +21,10 @@
 #include <cstring>
 #include <utility>
 
+#if defined(_M_AMD64)
+extern "C" void bigmul_adx_asm(const uint64_t* a, const uint64_t* b, uint64_t* r);
+#endif
+
 namespace {
 
 // ---------------------------------------------------------------------------
@@ -716,6 +720,9 @@ void BigMulRef(const uint64_t* a, const uint64_t* b, uint64_t* r)
 }
 void BigMulAdx(const uint64_t* a, const uint64_t* b, uint64_t* r)
 {
+#if defined(_M_AMD64)
+    bigmul_adx_asm(a, b, r);
+#else
     std::memset(r, 0, 2 * kLimbs * 8);
     for (int i = 0; i < kLimbs; ++i) {
         unsigned char c1 = 0, c2 = 0;    // ADCX chain (CF) and ADOX chain (OF)
@@ -729,6 +736,7 @@ void BigMulAdx(const uint64_t* a, const uint64_t* b, uint64_t* r)
         c1 = _addcarryx_u64(c1, r[i + kLimbs], 0, &s); r[i + kLimbs] = s;
         if (i + kLimbs + 1 < 2 * kLimbs) r[i + kLimbs + 1] += (uint64_t)c1 + c2;
     }
+#endif
 }
 
 LabResult TestAdx()
@@ -739,7 +747,11 @@ LabResult TestAdx()
     auto ref = [&] { for (int k = 0; k < count; ++k) BigMulRef(&a[k * kLimbs], &b[k * kLimbs], &r1[k * 2 * kLimbs]); return r1[3]; };
     auto ext = [&] { for (int k = 0; k < count; ++k) BigMulAdx(&a[k * kLimbs], &b[k * kLimbs], &r2[k * 2 * kLimbs]); return r2[3]; };
     ref(); ext();
+#if defined(_M_AMD64)
+    return Result(r1 == r2, TimeMs(ref), TimeMs(ext), "512 x 1024-bit multiplies (MASM64 MULX + dual-chain ADCX/ADOX)");
+#else
     return Result(r1 == r2, TimeMs(ref), TimeMs(ext), "512 x 1024-bit multiplies (RSA-style bignum). MSVC may not fully dual-chain ADCX/ADOX");
+#endif
 }
 
 // ---------------------------------------------------------------------------

@@ -21,6 +21,11 @@ namespace {
 
 using Microsoft::WRL::ComPtr;
 
+#ifdef SIMD_HAS_FRACTAL12_SM6
+#include "dxil_fractal12_CSMainF.h"
+#include "dxil_fractal12_CSMainD.h"
+#endif
+
 struct D3D12UltimateCaps {
     int meshShaderTier = 0;   // D3D12_MESH_SHADER_TIER (10 = Tier 1)
     int workGraphsTier = 0;   // D3D12_WORK_GRAPHS_TIER (10 = Tier 1.0)
@@ -286,6 +291,13 @@ private:
 
         D3D12_FEATURE_DATA_D3D12_OPTIONS opts = {};
         device_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &opts, sizeof(opts));
+        D3D12_FEATURE_DATA_SHADER_MODEL sm = { D3D_SHADER_MODEL_6_6 };
+        if (FAILED(device_->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm))))
+            sm.HighestShaderModel = D3D_SHADER_MODEL_5_1;
+        D3D12_FEATURE_DATA_D3D12_OPTIONS1 opts1 = {};
+        if (FAILED(device_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &opts1, sizeof(opts1))))
+            opts1.WaveOps = FALSE;
+        const bool sm66Wave = sm.HighestShaderModel >= D3D_SHADER_MODEL_6_6 && opts1.WaveOps == TRUE;
         D3D12_FEATURE_DATA_D3D12_OPTIONS7 opts7 = {};
         if (SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &opts7, sizeof(opts7))))
             caps_.meshShaderTier = static_cast<int>(opts7.MeshShaderTier);
@@ -294,23 +306,51 @@ private:
         if (SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS21, &opts21, sizeof(opts21))))
             caps_.workGraphsTier = static_cast<int>(opts21.WorkGraphsTier);
 #endif
-        capsSummary_ = std::string("Mesh ") + (caps_.meshShaderTier >= 10 ? "Tier 1" : "no") +
-                       ", WorkGraphs " + (caps_.workGraphsTier >= 10 ? "1.0" : "no");
-        name_ += " (" + capsSummary_ + ")";
-
-        ComPtr<ID3DBlob> csF = CompileEntry("CSMainF");
-        ComPtr<ID3DBlob> csD = opts.DoublePrecisionFloatShaderOps ? CompileEntry("CSMainD") : nullptr;
-        if (csF) {
-            OpenLibrary(csF.Get(), csD.Get());
-            psoF_ = MakePso(csF.Get(), L"CSMainF");
-            if (csD) psoD_ = MakePso(csD.Get(), L"CSMainD");
-            SaveLibrary();
+        bool usingSm66 = false;
+#ifdef SIMD_HAS_FRACTAL12_SM6
+        if (sm66Wave) {
+            const D3D12_SHADER_BYTECODE dxilF = { dxil_fractal12_CSMainF, sizeof(dxil_fractal12_CSMainF) };
+            const D3D12_SHADER_BYTECODE dxilD = opts.DoublePrecisionFloatShaderOps
+                ? D3D12_SHADER_BYTECODE{ dxil_fractal12_CSMainD, sizeof(dxil_fractal12_CSMainD) }
+                : D3D12_SHADER_BYTECODE{};
+            OpenLibrary(dxilF, dxilD);
+            psoF_ = MakePso(dxilF, L"CSMainF_SM6");
+            if (psoF_) {
+                if (dxilD.pShaderBytecode) psoD_ = MakePso(dxilD, L"CSMainD_SM6");
+                SaveLibrary();
+                usingSm66 = true;
+            }
             lib_.Reset();
             device1_.Reset();
             libBlob_.clear();
             libBlob_.shrink_to_fit();
+            libDirty_ = false;
+        }
+#endif
+        if (!usingSm66) {
+            ComPtr<ID3DBlob> csF = CompileEntry("CSMainF");
+            ComPtr<ID3DBlob> csD = opts.DoublePrecisionFloatShaderOps ? CompileEntry("CSMainD") : nullptr;
+            if (csF) {
+                const D3D12_SHADER_BYTECODE bcF = { csF->GetBufferPointer(), csF->GetBufferSize() };
+                const D3D12_SHADER_BYTECODE bcD = csD
+                    ? D3D12_SHADER_BYTECODE{ csD->GetBufferPointer(), csD->GetBufferSize() }
+                    : D3D12_SHADER_BYTECODE{};
+                OpenLibrary(bcF, bcD);
+                psoF_ = MakePso(bcF, L"CSMainF");
+                if (csD) psoD_ = MakePso(bcD, L"CSMainD");
+                SaveLibrary();
+                lib_.Reset();
+                device1_.Reset();
+                libBlob_.clear();
+                libBlob_.shrink_to_fit();
+            }
         }
         if (!psoF_) return Fail("Shader compile");
+
+        capsSummary_ = std::string("Mesh ") + (caps_.meshShaderTier >= 10 ? "Tier 1" : "no") +
+                       ", WorkGraphs " + (caps_.workGraphsTier >= 10 ? "1.0" : "no") +
+                       (usingSm66 ? ", SM 6.6" : "");
+        name_ += " (" + capsSummary_ + ")";
 
         D3D12_QUERY_HEAP_DESC qh = {};
         qh.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
@@ -336,11 +376,11 @@ private:
 
     // Persistent pipeline library (ID3D12Device1), keyed by adapter + driver + the shader blobs + root signature.
     // Every failure path degrades to plain CreateComputePipelineState.
-    void OpenLibrary(ID3DBlob* csF, ID3DBlob* csD)
+    void OpenLibrary(const D3D12_SHADER_BYTECODE& csF, const D3D12_SHADER_BYTECODE& csD)
     {
-        if (!ShaderCache::Enabled() || FAILED(device_.As(&device1_))) return;
-        uint64_t h = ShaderCache::Hash64(csF->GetBufferPointer(), csF->GetBufferSize());
-        if (csD) h = ShaderCache::Hash64(csD->GetBufferPointer(), csD->GetBufferSize(), h);
+        if (!ShaderCache::Enabled() || !csF.pShaderBytecode || FAILED(device_.As(&device1_))) return;
+        uint64_t h = ShaderCache::Hash64(csF.pShaderBytecode, csF.BytecodeLength);
+        if (csD.pShaderBytecode) h = ShaderCache::Hash64(csD.pShaderBytecode, csD.BytecodeLength, h);
         char hs[40];
         std::snprintf(hs, sizeof(hs), "%016llx:%016llx", (unsigned long long)h, (unsigned long long)rootSigHash_);
         libKey_ = ShaderCache::MakeKey({ "d3d12lib", adapterId_, hs });
@@ -372,11 +412,11 @@ private:
         if (SUCCEEDED(lib_->Serialize(buf.data(), n))) ShaderCache::Store("d3d12lib", libKey_, buf.data(), n);
     }
 
-    ComPtr<ID3D12PipelineState> MakePso(ID3DBlob* cs, const wchar_t* name)
+    ComPtr<ID3D12PipelineState> MakePso(const D3D12_SHADER_BYTECODE& cs, const wchar_t* name)
     {
         D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {};
         pd.pRootSignature = rootSig_.Get();
-        pd.CS = { cs->GetBufferPointer(), cs->GetBufferSize() };
+        pd.CS = cs;
         ComPtr<ID3D12PipelineState> pso;
         if (lib_) {
             const HRESULT hr = lib_->LoadComputePipeline(name, &pd, IID_PPV_ARGS(&pso));

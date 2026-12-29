@@ -78,6 +78,7 @@ else()
     src/kernels/k_avx512_fp16.cpp
     src/kernels/k_avx10_1.cpp
     src/kernels/k_avx10_2.cpp
+    src/kernels/k_adx.asm
   )
 endif()
 
@@ -207,6 +208,19 @@ endfunction()
 simd_shader(workgraph FILES bind.hlsli workgraph.hlsl ENTRIES CSInitCores:cs CSEmitFallback:cs CSFractureFallback:cs CSSparkFallback:cs CSResolve:cs)
 simd_shader_lib(workgraph lib wg)
 simd_shader_table(simd_showcase)
+
+if(dxc)
+  foreach(entry CSMainF CSMainD)
+    set(sym dxil_fractal12_${entry})
+    set(out ${SHADER_GEN}/${sym}.h)
+    add_custom_command(OUTPUT ${out}
+      COMMAND "${dxc}" -nologo -T cs_6_6 -E ${entry} -O3 -HV 2018 -Vn ${sym} -Fh ${out} ${CMAKE_SOURCE_DIR}/src/shaders/fractal12_sm6.hlsl
+      DEPENDS ${CMAKE_SOURCE_DIR}/src/shaders/fractal12_sm6.hlsl
+      COMMENT "DXIL cs_6_6 fractal12 ${entry}" VERBATIM)
+    target_sources(simd_showcase PRIVATE ${out})
+  endforeach()
+  target_compile_definitions(simd_showcase PRIVATE SIMD_HAS_FRACTAL12_SM6=1)
+endif()
 
 target_include_directories(simd_showcase PRIVATE src ${CMAKE_BINARY_DIR}/generated)
 target_compile_definitions(simd_showcase PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
