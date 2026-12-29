@@ -797,3 +797,9 @@ const PcieTopologyInfo& GetPcieTopologyInfo()
     });
     return s_topo;
 }
+
+const StorageTopologyInfo& GetStorageTopologyInfo()
+{
+    static StorageTopologyInfo s;
+    return s;
+}

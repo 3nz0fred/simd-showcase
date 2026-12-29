@@ -47,6 +47,7 @@ enum class PcieLinkKind : int {
 
 struct PcieDeviceInfo {
     std::string name;
+    std::string attachedDriveName;   // Real NVMe SSD model attached to this controller (if any)
     std::string deviceClass;         // "Display", "SCSIAdapter", "Net", "USB", "System", etc.
     std::string manufacturer;
     uint32_t bus = 0;
@@ -75,8 +76,45 @@ struct PcieTopologyInfo {
     std::vector<PcieDeviceInfo> devices;
 };
 
-// Cached live system memory (SMBIOS Type 17 + GlobalMemoryStatusEx) and PCIe topology (SetupDi).
+struct StorageDriveInfo {
+    int driveIndex = -1;             // PhysicalDriveN index (if known)
+    std::string model;               // e.g. "Samsung SSD 990 PRO 2TB"
+    std::string vendor;
+    std::string firmware;
+    std::string serial;
+    std::string busType;             // "NVMe", "SATA", "USB", "SCSI", "SAS", "RAID", "Storage"
+    bool isSsd = true;               // false if rotational HDD (seek penalty)
+    bool isNvme = false;
+    bool trimSupported = false;
+    uint64_t sizeBytes = 0;
+    // Linked PCIe controller info (populated for NVMe / PCIe storage via CM_Get_Parent)
+    bool hasPcieLink = false;
+    uint32_t pcieBus = 0;
+    uint32_t pcieDevice = 0;
+    uint32_t pcieFunction = 0;
+    int pcieCurGen = 0;
+    int pcieCurWidth = 0;
+    int pcieMaxGen = 0;
+    int pcieMaxWidth = 0;
+    double pcieBwGBs = 0.0;
+};
+
+struct StorageTopologyInfo {
+    bool queried = false;
+    int totalDrives = 0;
+    int nvmeCount = 0;
+    int sataCount = 0;
+    int hddCount = 0;
+    int otherCount = 0;
+    uint64_t totalBytes = 0;
+    int highestNvmeGen = 0;
+    double totalNvmeBwGBs = 0.0;
+    std::vector<StorageDriveInfo> drives;
+};
+
+// Cached live system memory (SMBIOS Type 17 + GlobalMemoryStatusEx), PCIe topology (SetupDi), and Storage/NVMe drives.
 const SystemMemoryInfo& GetSystemMemoryInfo();
 void StartMemoryBenchmarkProbe(uint32_t l3TotalKB); // async one-shot DRAM latency + read bandwidth probe
 const PcieTopologyInfo& GetPcieTopologyInfo();
+const StorageTopologyInfo& GetStorageTopologyInfo();
 double PcieBandwidthGBs(int gen, int width);        // exact unidirectional GB/s accounting for encoding
