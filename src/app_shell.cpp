@@ -13,6 +13,7 @@
 #include "glass_ui.h"
 #include "hdr_output.h"
 #include "shader_cache.h"
+#include "silicon_view.h"
 #include "startup.h"
 #include "ui_common.h"
 #include "updater.h"
@@ -41,7 +42,7 @@ std::string Fit(const std::string& s, ImFont* font, float size, float width)
     return t + "...";
 }
 
-enum class Icon { Fractal, Visual, Demos, Bench, Labs, Info, Hide, Settings, Exit, Prev, Next, Reset, Up, Down };
+enum class Icon { Fractal, Visual, Demos, Bench, Labs, Silicon, Info, Hide, Settings, Exit, Prev, Next, Reset, Up, Down };
 
 // Line icons drawn with the draw list, so no icon font is needed.
 void DrawIcon(ImDrawList* dl, Icon icon, ImVec2 c, float r, ImU32 col)
@@ -75,6 +76,19 @@ void DrawIcon(ImDrawList* dl, Icon icon, ImVec2 c, float r, ImU32 col)
         dl->AddPolyline(p, 6, col, 0, th);
         dl->AddLine(ImVec2(c.x - r * 0.55f, c.y - r), ImVec2(c.x + r * 0.55f, c.y - r), col, th);
         dl->AddLine(ImVec2(c.x - r * 0.52f, c.y + r * 0.35f), ImVec2(c.x + r * 0.52f, c.y + r * 0.35f), col, th);
+        break;
+    }
+    case Icon::Silicon: { // chip die with pins
+        const float b = r * 0.58f;
+        dl->AddRect(ImVec2(c.x - b, c.y - b), ImVec2(c.x + b, c.y + b), col, r * 0.18f, 0, th * 1.15f);
+        dl->AddRectFilled(ImVec2(c.x - b * 0.45f, c.y - b * 0.45f), ImVec2(c.x + b * 0.45f, c.y + b * 0.45f), col, r * 0.08f);
+        for (int k = -1; k <= 1; ++k) {
+            const float o = k * b * 0.55f;
+            dl->AddLine(ImVec2(c.x + o, c.y - b), ImVec2(c.x + o, c.y - r * 0.98f), col, th);
+            dl->AddLine(ImVec2(c.x + o, c.y + b), ImVec2(c.x + o, c.y + r * 0.98f), col, th);
+            dl->AddLine(ImVec2(c.x - b, c.y + o), ImVec2(c.x - r * 0.98f, c.y + o), col, th);
+            dl->AddLine(ImVec2(c.x + b, c.y + o), ImVec2(c.x + r * 0.98f, c.y + o), col, th);
+        }
         break;
     }
     case Icon::Info:
@@ -464,7 +478,7 @@ App::Layout App::ComputeLayout() const
     l.inspW = std::floor(em * 23.0f);
     l.hudH = std::floor(em * 3.7f);
     static const float infoW[4] = { 34, 48, 40, 40 };
-    const float want = sheet_ == Sheet::Bench ? 36.0f : sheet_ == Sheet::Labs ? 56.0f : sheet_ == Sheet::Info ? infoW[std::clamp(infoTab_, 0, 3)] : 38.0f;
+    const float want = sheet_ == Sheet::Bench ? 36.0f : sheet_ == Sheet::Labs ? 56.0f : sheet_ == Sheet::Silicon ? 72.0f : sheet_ == Sheet::Info ? infoW[std::clamp(infoTab_, 0, 3)] : 38.0f;
     l.sheetW = std::floor(std::min(want * em, winW_ - l.inspX - l.m));
     l.sheetX = winW_ - l.m - l.sheetW;
     l.sheetH = winH_ - l.m * 2 - l.hudH;
@@ -598,6 +612,7 @@ void App::UiRail()
     divider();
     if (item("Bench", Icon::Bench, sheet_ == Sheet::Bench, Glass::kOrange, "Benchmark: every supported mode on a fixed scene, ranked against scalar code (B).")) ToggleSheet(Sheet::Bench);
     if (item("Labs", Icon::Labs, sheet_ == Sheet::Labs, Glass::kPink, "Extensions Lab (L) and Low-Precision Lab (Q).")) ToggleSheet(Sheet::Labs);
+    if (item("Silicon", Icon::Silicon, sheet_ == Sheet::Silicon, Glass::kTeal, "Interactive CPU & GPU Silicon Architecture Explorer: cores, clusters, all cache levels & dedicated hardware layers.")) ToggleSheet(Sheet::Silicon);
     if (item("Info", Icon::Info, sheet_ == Sheet::Info, Glass::kGreen, "CPU features, badges, this machine's hardware cards, and About: version, build, credits and system info.")) ToggleSheet(Sheet::Info);
 
     const float bottom = winH_ - l.m * 2 - pad * 2 - (h * 3 + pad);
@@ -1129,6 +1144,12 @@ void App::UiSheet()
             : "Tensor-core matrix multiplies from TF32 down to 4-bit floats, checked against a CPU reference. FP32 accumulate.");
         accent = labTab_ == 0 ? Glass::kPink : Glass::kYellow;
         break;
+    case Sheet::Silicon:
+        std::snprintf(title, sizeof(title), "Silicon Architecture###sheetSilicon");
+        std::snprintf(sub, sizeof(sub), "%s  \xC2\xB7  %s  \xC2\xB7  Live cores, caches, clusters & hardware layers",
+                      cpu_.microarch.empty() ? cpu_.vendor.c_str() : cpu_.microarch.c_str(), gpuCard_.model.c_str());
+        accent = Glass::kTeal;
+        break;
     case Sheet::Info:
         std::snprintf(title, sizeof(title), "Info###sheetInfo%d", infoTab_);
         if (infoTab_ == 0) std::snprintf(sub, sizeof(sub), "%s  \xC2\xB7  AVX10 version %d", cpu_.vendor.c_str(), cpu_.avx10Version);
@@ -1146,6 +1167,31 @@ void App::UiSheet()
         static const char* tabs[] = { "Extensions", "Low precision" };
         Glass::Segmented("labTabs", &labTab_, tabs, 2);
         if (labTab_ == 0) UiLabBody(); else UiPrecisionLabBody();
+    } else if (sheet_ == Sheet::Silicon) {
+        static GpuUnits s_gpuUnits;
+        static bool s_gpuUnitsInit = false;
+        if (!s_gpuUnitsInit) {
+            s_gpuUnits = QueryGpuUnits(gpuCard_.vendor, gpuCard_.model, gpuCard_.vramMB);
+            s_gpuUnitsInit = true;
+        }
+        std::string d3d12Summary;
+        if (Demos::Gpu12* gpu = demos_.D3D12()) {
+            const Demos::Caps12& c = gpu->Caps();
+            char buf[192];
+            std::snprintf(buf, sizeof(buf), "FL %s · SM %u.%u · DXR %s · Mesh T%d · VRS T%d · WorkGraphs %s",
+                          c.fl12_2 ? "12.2" : "12.0",
+                          (c.shaderModel >> 4) & 0xF, c.shaderModel & 0xF,
+                          c.raytracingTier >= 12 ? "1.2" : (c.raytracingTier >= 11 ? "1.1" : (c.raytracingTier >= 10 ? "1.0" : "No")),
+                          c.meshShaderTier / 10, c.vrsTier,
+                          c.workGraphsTier >= 10 ? "1.0" : "No");
+            d3d12Summary = buf;
+        }
+        const std::string fullGpuName = gpuCard_.vendor.empty() ? gpuCard_.model : (gpuCard_.vendor + " " + gpuCard_.model);
+        SiliconViewContext sctx{
+            cpu_, cpuCard_.threadLoad, s_gpuUnits, fullGpuName, gpuCard_.vendor,
+            gpuCard_.vramMB, gpuCard_.util, d3d12Summary, time_
+        };
+        DrawSiliconExplorer(sctx);
     } else if (sheet_ == Sheet::Info) {
         static const char* tabs[] = { "Features", "Badges", "This machine", "About" };
         Glass::Segmented("infoTabs", &infoTab_, tabs, 4);
@@ -1500,6 +1546,7 @@ void App::UiCommandPalette()
         items.push_back({ "Sheet", "Benchmark", "run all modes speed csv compare", "B", [this] { OpenSheet(Sheet::Bench); } });
         items.push_back({ "Sheet", "Extensions Lab", "isa microbenchmarks vnni sha aes sm3 sm4", "L", [this] { OpenSheet(Sheet::Labs, 0); } });
         items.push_back({ "Sheet", "Low-Precision Lab", "tensor cores fp16 bf16 fp8 fp6 fp4 vulkan coopmat", "Q", [this] { OpenSheet(Sheet::Labs, 1); } });
+        items.push_back({ "Sheet", "Silicon Architecture Explorer", "cpu gpu die cores caches l1 l2 l3 ccd ccx sm tensor rt", "", [this] { OpenSheet(Sheet::Silicon); } });
         items.push_back({ "Sheet", "Feature Wall", "cpu features cpuid info", "", [this] { OpenSheet(Sheet::Info, 0); } });
         items.push_back({ "Sheet", "Badge Gallery", "badges hardware cards", "", [this] { OpenSheet(Sheet::Info, 1); } });
         items.push_back({ "Sheet", "Settings", "general performance updates accessibility", "S", [this] { OpenSheet(Sheet::Settings, 0); } });

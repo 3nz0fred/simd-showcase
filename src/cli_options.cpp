@@ -168,6 +168,7 @@ CliOptions ParseCliOptions(const wchar_t* cmdLine)
             { L"bench", CliSheet::Bench, 0 },       { L"ext", CliSheet::Labs, 0 },
             { L"lowp", CliSheet::Labs, 1 },         { L"features", CliSheet::Info, 0 },
             { L"badges", CliSheet::Info, 1 },       { L"machine", CliSheet::Info, 2 },
+            { L"silicon", CliSheet::Silicon, 0 },
             { L"about", CliSheet::Info, 3 },        { L"general", CliSheet::Settings, 0 },
             { L"performance", CliSheet::Settings, 1 }, { L"updates", CliSheet::Settings, 2 }
         };

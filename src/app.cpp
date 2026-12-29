@@ -466,10 +466,11 @@ void App::ApplyArgs(const wchar_t* cmd)
     if (opts.setOffline) offline_ = opts.offline;
     if (opts.checkUpdates) checkUpdates_ = true;
     if (opts.sheet != CliSheet::None) {
-        const Sheet s = opts.sheet == CliSheet::Bench ? Sheet::Bench
-                      : opts.sheet == CliSheet::Labs  ? Sheet::Labs
-                      : opts.sheet == CliSheet::Info  ? Sheet::Info
-                                                      : Sheet::Settings;
+        const Sheet s = opts.sheet == CliSheet::Bench   ? Sheet::Bench
+                      : opts.sheet == CliSheet::Labs    ? Sheet::Labs
+                      : opts.sheet == CliSheet::Silicon ? Sheet::Silicon
+                      : opts.sheet == CliSheet::Info    ? Sheet::Info
+                                                        : Sheet::Settings;
         OpenSheet(s, opts.sheetTab);
     }
     if (opts.uiTabArg >= 0) uiTabArg_ = opts.uiTabArg;

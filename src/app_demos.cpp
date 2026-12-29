@@ -19,7 +19,7 @@ void App::UpdateDemos(float dt)
     const ImGuiIO& io = ImGui::GetIO();
     Demos::FrameArgs a;
     a.dt = dt; a.time = time_;
-    a.width = std::max(1, (int)winW_); a.height = std::max(1, (int)winH_);
+    a.width = RenderWidth(); a.height = RenderHeight();
     a.safe = SafeArea();
     a.audio = bands_;
 

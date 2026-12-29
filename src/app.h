@@ -98,7 +98,7 @@ private:
     bool IsCpuAllowed(int idx) const;
     // UI. The shell (app_shell.cpp) owns all layout: a labelled rail, one inspector for the current subject,
     // a HUD strip with the expandable Throughput card, and at most one sheet (tools, info, settings).
-    enum class Sheet { None, Bench, Labs, Info, Settings };
+    enum class Sheet { None, Bench, Labs, Silicon, Info, Settings };
     struct Layout { float m, railW, inspX, inspW, sheetX, sheetW, sheetH, hudH; };
     Layout ComputeLayout() const;
     Demos::Rect SafeArea() const;             // the part of the window the UI leaves uncovered

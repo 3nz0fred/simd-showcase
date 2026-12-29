@@ -10,6 +10,7 @@ enum class CliSheet {
     None,
     Bench,
     Labs,
+    Silicon,
     Info,
     Settings
 };

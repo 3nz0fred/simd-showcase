@@ -10,6 +10,16 @@ self-tests the exe, and publishes the release with this section as its notes.
 
 ## [Unreleased]
 
+### Added
+- **Interactive Silicon Architecture Explorer (`Silicon` sidebar tab, `--sheet=silicon`, `src/silicon_view.*`):** full-canvas interactive **CPU & GPU die explorer** covering all Windows 10/11 architectures — live per-thread SMT heatbars, CCD/CCX chiplet & Central I/O Die layouts (AMD Zen 1–5 + 3D V-Cache detection), Intel P-Core / E-Core / LP-E-Core hybrid & Ring/Mesh layouts, ARM64 Oryon/big.LITTLE clusters, exact **L1I / L1D / L2 / L3 / L4** cache hierarchy (`GetLogicalProcessorInformationEx` sizes, associativity, line size, sharing scope), dedicated Vector/Matrix/AI/Crypto/Interconnect hardware layers, plus interactive GPU die diagrams for **NVIDIA** (Maxwell–Blackwell GPCs → SMs, Tensor & RT Cores, L2, GDDR7/HBM, NVENC), **AMD** (GCN / RDNA 1–4 SEs → WGP/CUs, Infinity Cache), **Intel** (Gen9–Battlemage Render Slices → Xe-Cores, XMX), and **Qualcomm Adreno**.
+- **Always-Present Sidebar Controls (`src/app_shell.cpp`, `src/app.*`, `src/main.cpp`):**
+  - Pinned **`Exit`** button on the bottom of the left rail (plus a top-right `Show UI (H) | Exit` floating pill when the UI is hidden).
+  - **`Reset Mode`** (resets only the active Fractal, Demo, or Visualizer) and **`Full Reset`** (confirmation modal that wipes shader cache & app settings, optionally preserves benchmark results, and relaunches cleanly from scratch via `--waitpid`) right on the main sidebar.
+  - **Viewport Size Adjuster** right on the main sidebar for 8K / Dual-4K displays: **`Native`**, **32:9 Odyssey G95NC** (`2560×720`, `3840×1080`, `5120×1440`, `7680×2160`), **16:9** (`720p`–`4K`), **21:9** (`2560×1080`–`5K2K`), and **Custom `W×H` / `25%–100%` Scale**, applied across Fractals, all 17 Demos, and all 26 Visualizers.
+
+### Changed
+- **Defaults:** **Windows scRGB FP16 HDR** is now **ON by default** (auto-engaging on HDR10 displays and staying cleanly armed in SDR fallback on SDR monitors), and directional **Sun lighting** is now **ON by default** in Path Tracer and Ocean.
+
 ## [0.13.0] - 2026-12-29
 
 ### Added
