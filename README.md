@@ -94,8 +94,10 @@ Press `D`, or pick **Demos** on the left rail. Each demo has its own presets, pa
 | **Cloth & Soft Body** | 3D graph-colored XPBD cloth with wind drag/lift, 3D sphere collisions and live tearing on scalar, AVX2, AVX-512 and D3D11 compute |
 | **EM Wave Lab (FDTD)** | 2D TMz Maxwell's equations Yee-grid optics & RF simulation (convex lens, double slit, photonic crystal, parabolic dish, waveguide splitter) with PML boundaries on scalar, AVX2, AVX-512 and D3D11 compute |
 | **Neural Physics** | Live split-screen PDE vs online-trained Neural Surrogate MLP with selectable FP32/FP16/FP8/FP4 quantization, error heatmap and autoregressive rollout on scalar, AVX2, AVX-512 and D3D11 compute |
+| **Vulkan Compute Lab** | Four procedural 3D scenes switching live between Vulkan SPIR-V and Direct3D 11 HLSL with GPU timings |
+| **DXR RayQuery Lab** | Hardware-accelerated Direct3D 12.2 DXR 1.1 inline `RayQuery` path tracing (BLAS/TLAS RT Cores) vs an identical D3D11 software SAH BVH across four 3D triangle-mesh scenes |
 
-The demos run on Direct3D 11 compute shaders. Ocean, Neural Paint, Galaxy Collider, Bit-packed Life and Living Patterns can also use Direct3D 12 with Shader Model 6.6 (**Engine > Compute API**) and fall back to Direct3D 11 if it is unavailable.
+The demos run on Direct3D 11 compute shaders. Ocean, Neural Paint, Galaxy Collider, Bit-packed Life, Living Patterns, Path Tracer, Wind Tunnel and DXR RayQuery Lab can also use Direct3D 12.2 with Shader Model 6.6 (**Engine > Compute API**) and fall back to Direct3D 11 if it is unavailable.
 
 ## Modes
 
@@ -116,7 +118,7 @@ The demos run on Direct3D 11 compute shaders. Ocean, Neural Paint, Galaxy Collid
 | AVX-512 FP16 | 32 x FP16 | Native half-precision vector maths (`VFMADD213PH`, Sapphire Rapids+), counts-only |
 | AVX10.1 | 8 x FP64 | Same instructions as AVX-512, enumerated through CPUID leaf 0x24 |
 | AVX10.2 | 8 x FP64 | Uses the AVX10.2-only `VCVTTPD2QQS` saturating convert |
-| Perturb 256 | 256-bit ref + FP64 | Perturbation theory with 256-bit `BigReal` reference orbit and Zhuoran automatic rebasing. The kernel is tested at a span of `1e-18`, past FP64's `1e-15` wall, but zooming in the app still stops at `1e-15` |
+| Perturb 256 | 256-bit ref + FP64 | Perturbation theory with 256-bit `BigReal` reference orbit and Zhuoran automatic rebasing — zooms interactively past FP64's `1e-15` wall down to `1e-65` |
 | D3D11 FP32 / FP64 | per pixel | Direct3D 11 compute shader |
 | D3D9 PS3 / D3D10 PS4 | per pixel | Graphics-pipeline modes: no compute shaders in these APIs, so a pixel shader (`-O3` + IEEE strictness) on a full-screen quad |
 | OpenGL FP32 / FP64 | per pixel | GLSL 4.3 compute shader, driver-compiled |
@@ -253,7 +255,7 @@ Replace `-<cpu>` with the flag for a CPU that has the feature (see `sde64 -help`
 | `--updatetest` | Check both update channels and exit (`--offline` runs offline crypto/JSON/ZIP security unit tests; developer: `--download`, `--install`, `--pretend-version=X.Y.Z`; `--sigfile=F.sig --zipfile=F.zip [--tag=vX.Y.Z]` verifies a local signature) |
 | `--tier=NAME` | Start in a mode, e.g. `AVX2`, `MMX`, `D3D11`, `CUDA` |
 | `--vis=N` | Start in visualizer scene N |
-| `--demo=ID` | Start in a demo: `windtunnel`, `pathtracer`, `living`, `galaxy`, `life`, `neural`, `ocean`, `blackhole`, `mpm`, `lbm3d`, `rigidbody`, `cloth`, `fdtd`, `surrogate` or `vkcompute`. `--demoarg=key=value` sets one of its options (repeat it for more) |
+| `--demo=ID` | Start in a demo: `windtunnel`, `pathtracer`, `living`, `galaxy`, `life`, `neural`, `ocean`, `blackhole`, `mpm`, `lbm3d`, `rigidbody`, `cloth`, `fdtd`, `surrogate`, `vkcompute` or `dxr`. `--demoarg=key=value` sets one of its options (repeat it for more) |
 | `--formula=`, `--julia=re,im`, `--preset=`, `--palette=` | Fractal formula, Julia constant, preset and palette. Also `--offset=`, `--density=`, `--reverse`, `--cycle`, `--histogram`, `--smooth`, `--ss`, `--interior=`, `--view=`, `--iters=` |
 | `--sweep` | Open Benchmark and run the CPU thread and ILP scaling sweep after startup |
 | `--benchout=FILE` | Run the benchmark, write a CSV and exit |

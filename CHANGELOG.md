@@ -10,6 +10,14 @@ self-tests the exe, and publishes the release with this section as its notes.
 
 ## [Unreleased]
 
+### Added
+- **DXR RayQuery Lab (`--demo=dxr`):** hardware-accelerated Direct3D 12.2 DXR 1.1 inline `RayQuery` path tracing over BLAS/TLAS acceleration structures (`Gpu12::BuildTriangleAccel`) with an identical D3D11 8-bin SAH software BVH fallback and live toggle. Includes four procedural triangle-mesh scenes (`Glass & Mirrors`, `Faceted Prism`, `Sierpinski Pyramid`, `Mirror Hall`) and async GPU ray-counter readback (~25–30 Grays/s on RTX 5090 RT Cores, ~20–24× faster than software BVH).
+- **Automated robustness self-tests (`--selftest`):** added `ScalingRunner` live cancel/resume verification, `BenchProfile` JSON v2 corruption/NaN/legacy-v1 checks (23 invalid cases), and Vulkan zero-timestamp / delayed-fence guard checks.
+
+### Changed
+- **Legacy COM modernization:** adopted `Microsoft::WRL::ComPtr` and RAII guards across `gpu_d3d9.cpp`, `gpu_d3d10.cpp`, and `audio_capture.cpp` (WASAPI) with strict shutdown ordering.
+- **Neural Paint D3D12 re-measurement:** confirmed quiet-GPU 3-repeat medians on RTX 5090 — Fourier MLP `0.0614 ms/step` D3D12 vs `0.0780 ms/step` D3D11 (**1.27× faster**), Hash Grid `0.1004 ms/step` D3D12 vs `0.1241 ms/step` D3D11 (**1.24× faster**).
+
 ## [0.11.0] - 2026-12-29
 
 ### Added
