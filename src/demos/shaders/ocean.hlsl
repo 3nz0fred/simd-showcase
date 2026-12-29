@@ -29,6 +29,7 @@ cbuffer P : register(b0)
     float4 dirv;       // dst w, dst h, blur dx, blur dy
     float4 sky2;       // clouds on, overcast, time, saturation
     float4 gridExt;    // x margin factor
+    float4 postParams; // x = tonemap (0=ACES, 1=AgX, 2=HDR), y = highlightShoulder
 };
 SamplerState sLin : register(s0);
 
@@ -465,14 +466,70 @@ void CSBlur(uint3 id : SV_DispatchThreadID)
     dstTex[id.xy] = float4(acc / ws, 1);
 }
 
-float3 ACESFit(float3 x)
+float3 AcesTonemap(float3 x, float shoulder)
 {
-    const float3x3 inM = float3x3(0.59719, 0.35458, 0.04823, 0.07600, 0.90834, 0.01566, 0.02840, 0.13383, 0.83777);
-    const float3x3 outM = float3x3(1.60475, -0.53108, -0.07367, -0.10208, 1.10813, -0.00605, -0.00327, -0.07276, 1.07602);
-    float3 v = mul(inM, x);
-    float3 a = v * (v + 0.0245786) - 0.000090537;
-    float3 b = v * (0.983729 * v + 0.4329510) + 0.238081;
-    return saturate(mul(outM, a / b));
+    x = max(x, 0.0);
+    float3 hi = max(x - 0.5, 0.0);
+    float3 xAdj = min(x, 0.5) + hi / max(shoulder, 0.25);
+    return saturate((xAdj * (2.51 * xAdj + 0.03)) / (xAdj * (2.43 * xAdj + 0.59) + 0.14));
+}
+
+float3 AgxContrast(float3 x)
+{
+    float3 x2 = x * x;
+    float3 x4 = x2 * x2;
+    return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
+}
+
+float3 AgxTonemap(float3 v, float shoulder)
+{
+    const float3x3 agxMat = float3x3(
+        0.842479062253094, 0.0784335999999992, 0.0792237451477643,
+        0.0423282422610123, 0.878468636469772,  0.0791661274605434,
+        0.0423756549057051, 0.0784336,          0.879142973793104);
+    const float3x3 agxMatInv = float3x3(
+        1.19687900512017,  -0.0980208811401368, -0.0990297440797205,
+       -0.0528968517574562, 1.15190312990417,   -0.0989611768448433,
+       -0.0529716355144438,-0.0980434501171241,  1.15107367264116);
+
+    const float minEv = -12.47393;
+    const float midEv = -2.47393;
+    const float tMid  = 10.0 / 16.5;
+    const float hiSpan = 6.5 * max(shoulder, 0.25);
+
+    v = mul(agxMat, max(v, 0.0));
+    float3 ev = log2(max(v, 1e-10));
+    float3 tLo = (ev - minEv) / 16.5;
+    float3 tHi = tMid + (1.0 - tMid) * (ev - midEv) / hiSpan;
+    float3 t = saturate(lerp(tLo, tHi, step(midEv, ev)));
+    t = AgxContrast(t);
+    v = saturate(mul(agxMatInv, t));
+    return pow(v, 2.2);
+}
+
+float3 HdrShoulderTonemap(float3 x, float shoulder)
+{
+    x = max(x, 0.0);
+    float knee = 0.35;
+    float w = max(3.5 * shoulder, 1.25);
+    float l = dot(x, float3(0.2126, 0.7152, 0.0722));
+    if (l <= 1e-6) return 0.0;
+    float lOut;
+    if (l <= knee) {
+        lOut = l;
+    } else {
+        float over = (l - knee) / max(1.0 - knee, 1e-4);
+        float wOver = max((w - knee) / max(1.0 - knee, 1e-4), 1.05);
+        float comp = (over * (1.0 + over / (wOver * wOver))) / (1.0 + over);
+        lOut = knee + (1.0 - knee) * comp;
+    }
+    float3 scaled = x * (lOut / l);
+    float maxC = max(scaled.r, max(scaled.g, scaled.b));
+    if (maxC > 1.0) {
+        float sat = saturate((maxC - 1.0) / (maxC + 0.5));
+        scaled = lerp(scaled / maxC, float3(1.0, 1.0, 1.0), sat * 0.35);
+    }
+    return saturate(scaled);
 }
 
 [numthreads(8, 8, 1)]
@@ -484,7 +541,11 @@ void CSPost(uint3 id : SV_DispatchThreadID)
     float3 bl = bloomQ.SampleLevel(sLin, uv, 0).rgb * 0.5 + bloomS.SampleLevel(sLin, uv, 0).rgb * 0.9;
     c += bl * misc.z;
     c *= exposure;
-    c = ACESFit(c * 0.9);
+    int tm = (int)(postParams.x + 0.5);
+    float shoulder = max(postParams.y, 0.25);
+    if (tm == 1)      c = AgxTonemap(c, shoulder);
+    else if (tm == 2) c = HdrShoulderTonemap(c, shoulder);
+    else              c = AcesTonemap(c * 0.9, shoulder);
     float lum = dot(c, float3(0.2126, 0.7152, 0.0722));
     c = lerp(lum.xxx, c, sky2.w);
     c = pow(max(c, 0.0), 1.0 / 2.2);

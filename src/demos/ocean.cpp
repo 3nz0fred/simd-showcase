@@ -63,6 +63,7 @@ struct Params {
     float dirv[4];
     float sky2[4];
     float gridExt[4];
+    float postParams[4];
 };
 
 // A texture with a full mip chain: SRV (all mips), UAV (mip 0). GenerateMips() after writing mip 0.
@@ -389,7 +390,14 @@ public:
                 }
                 Glass::Secondary("Drag to look  -  wheel: camera height");
             }
-            if (Glass::Section("EXPOSURE", true)) {
+            if (Glass::Section("TONEMAPPING & EXPOSURE", true)) {
+                static const char* const kToneNames[3] = { "ACES", "AgX", "HDR" };
+                if (Glass::Segmented("tonemap", &tonemap_, kToneNames, 3, 0,
+                    "ACES: punchy filmic curve. AgX: preserves saturated hues in sun glints & sunset sky. HDR: extended highlight shoulder for wider specular headroom.")) {
+                    redraw_ = true;
+                }
+                if (Glass::SliderFloat("Highlight shoulder", &shoulder_, 0.5f, 2.5f, "%.2fx")) redraw_ = true;
+                Glass::Tip("Highlight compression knee / headroom. Higher values retain more detail and colour in sun glitter and bright sky gradients.");
                 Glass::ToggleRow("Auto exposure", &autoExp_);
                 Glass::Tip("Brightens the scene automatically as the sun sets so night and twilight stay readable.");
                 if (Glass::More(2)) {
@@ -430,9 +438,11 @@ public:
         io.Float("sss", sss_); io.Float("glint", glint_); io.Float("rough", rough_);
         io.Bool("drift", drift_); io.Float("height", height_); io.Float("yaw", yaw_); io.Float("pitch", pitch_); io.Float("fov", fov_);
         io.Float("exposure", exposure_); io.Bool("autoExp", autoExp_); io.Float("glow", glow_); io.Float("sat", sat_);
+        io.Int("tonemap", tonemap_); io.Float("shoulder", shoulder_);
         io.Int("api", api_); io.Int("fft", fftIdx_); io.Int("cascades", cascades_); io.Float("res", resScale_); io.Int("mesh", meshCells_);
         if (io.Loading()) {
             api_ = std::clamp(api_, 0, 1);
+            tonemap_ = std::clamp(tonemap_, 0, 2); shoulder_ = std::clamp(shoulder_, 0.5f, 2.5f);
             fftIdx_ = std::clamp(fftIdx_, 0, 2); cascades_ = std::clamp(cascades_, 1, 3);
             resScale_ = std::clamp(resScale_, 0.5f, 1.5f); meshCells_ = std::clamp(meshCells_, 192, 1536);
             height_ = std::clamp(height_, 1.5f, 400.0f); pitch_ = std::clamp(pitch_, -85.0f, 70.0f);
@@ -491,6 +501,15 @@ public:
             if (e && *e == ',') { p = std::strtof(e + 1, &e); if (e && *e == ',') h = std::strtof(e + 1, &e); }
             yaw_ = y; pitch_ = p; height_ = std::max(1.5f, h); drift_ = false;
         }
+        else if (k == "tonemap") {
+            std::string lv = v; for (char& ch : lv) ch = (char)std::tolower((unsigned char)ch);
+            if (lv == "aces") tonemap_ = 0;
+            else if (lv == "agx") tonemap_ = 1;
+            else if (lv == "hdr") tonemap_ = 2;
+            else tonemap_ = std::clamp(std::atoi(v.c_str()), 0, 2);
+            redraw_ = true;
+        }
+        else if (k == "shoulder") { shoulder_ = std::clamp(f, 0.5f, 2.5f); redraw_ = true; }
         else if (k == "preset") {
             static const char* const names[] = { "calm", "breezy", "storm", "dusk", "night" };
             for (int i = 0; i < 5; ++i) if (v == names[i]) ApplyPreset(i);
@@ -711,6 +730,7 @@ private:
         p.misc[0] = glint_; p.misc[1] = rough_; p.misc[2] = glow_ * 0.9f; p.misc[3] = 0.22f;
         p.res[0] = (float)w; p.res[1] = (float)h; p.res[2] = 1.0f / w; p.res[3] = 1.0f / h;
         p.sky2[0] = cloudCover_ > 0.01f ? 1.0f : 0.0f; p.sky2[1] = overcast; p.sky2[2] = animT_; p.sky2[3] = sat_;
+        p.postParams[0] = (float)tonemap_; p.postParams[1] = shoulder_; p.postParams[2] = 0.0f; p.postParams[3] = 0.0f;
     }
 
     void SetCascade(Params& p, int c, int nc, int n)
@@ -854,6 +874,7 @@ private:
     float sss_ = 1.3f, glint_ = 1.0f, rough_ = 0.0f;
     bool drift_ = true; float height_ = 7.0f, yaw_ = 0.0f, pitch_ = -5.0f, fov_ = 62.0f;
     float exposure_ = 1.0f; bool autoExp_ = true; float glow_ = 0.8f, sat_ = 1.05f;
+    int tonemap_ = 0; float shoulder_ = 1.0f;
     int fftIdx_ = 1, cascades_ = 3; float resScale_ = 1.0f; int meshCells_ = 768;
 
     // transient

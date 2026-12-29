@@ -379,6 +379,7 @@ struct PostCB {
     float bloom; float vig; int tone; int sel;
     float step; float phi; int denoise; int cnt;
     float bloomRad; float thr; float invSrc[2];
+    float shoulder; float pad0; float pad1; float pad2;
 };
 
 constexpr int kMaxObjs = 40;
@@ -611,8 +612,11 @@ public:
             }
         } else if (pane == Glass::kLook) {
             if (Glass::Section("POST", true)) {
-                static const char* tn[] = { "ACES", "AgX", "Reinhard", "None" };
-                pd |= Glass::Segmented("tone", &tone_, tn, 4, 0, "Tone mapping: ACES is punchy, AgX keeps saturated lights natural, Reinhard is soft, None just clips.");
+                static const char* const kToneNames[3] = { "ACES", "AgX", "HDR" };
+                pd |= Glass::Segmented("tonemap", &tonemap_, kToneNames, 3, 0,
+                    "ACES: punchy filmic curve. AgX: preserves saturated hues in bright caustics & neon emitters. HDR: extended highlight shoulder for wider specular headroom.");
+                pd |= Glass::SliderFloat("Highlight shoulder", &shoulder_, 0.5f, 2.5f, "%.2fx");
+                Glass::Tip("Highlight compression knee / headroom. Higher values retain more detail and colour in bright caustics and emitters.");
                 pd |= Glass::SliderFloat("Saturation", &sat_, 0, 2, "%.2f");
                 Glass::Tip("Colour intensity. 1 = unchanged.");
                 pd |= Glass::SliderFloat("Bloom", &bloom_, 0, 1.5f, "%.2f");
@@ -680,7 +684,7 @@ public:
         io.Int("bounces", bounces_); io.Bool("rr", rr_); io.Float("disp", disp_); io.Float("clamp", clamp_);
         io.Bool("autospp", autoSpp_); io.Bool("dynres", dynOn_); io.Int("spp", sppSetting_); io.Float("res", resScale_);
         io.Bool("stop", stopAtTarget_); io.Int("target", targetSpp_);
-        io.Int("tone", tone_); io.Float("expo", expo_); io.Float("sat", sat_); io.Float("bloom", bloom_);
+        io.Int("tonemap", tonemap_); io.Float("shoulder", shoulder_); io.Float("expo", expo_); io.Float("sat", sat_); io.Float("bloom", bloom_);
         io.Float("bloomrad", bloomRad_); io.Float("vig", vig_); io.Bool("denoise", denoise_);
         io.Float("dnstr", denoiseStr_); io.Int("dniter", denoiseIter_);
         if (io.Loading()) {
@@ -688,7 +692,8 @@ public:
             scene = std::clamp(scene, 0, kSceneCount - 1);
             centreSeg_ = std::clamp(centreSeg_, 0, 4);
             bounces_ = std::clamp(bounces_, 1, 32); sppSetting_ = std::clamp(sppSetting_, 1, 64);
-            targetSpp_ = std::clamp(targetSpp_, 16, 16384); tone_ = std::clamp(tone_, 0, 3); envMode_ = std::clamp(envMode_, 0, 2);
+            targetSpp_ = std::clamp(targetSpp_, 16, 16384);
+            tonemap_ = std::clamp(tonemap_, 0, 2); shoulder_ = std::clamp(shoulder_, 0.5f, 2.5f); envMode_ = std::clamp(envMode_, 0, 2);
             denoiseIter_ = std::clamp(denoiseIter_, 1, 5);
             scene_ = scene; BuildScene(scene_, objs_); ApplyCentre(); sel_ = -1;
             pitch_ = std::clamp(pitch_, 0.02f, 1.5f); dist_ = std::clamp(dist_, 0.5f, 60.0f);
@@ -743,9 +748,13 @@ public:
         else if (k == "fov") { fov_ = (float)std::atof(v.c_str()); Dirty(); }
         else if (k == "focus") { focus_ = (float)std::atof(v.c_str()); Dirty(); }
         else if (k == "tonemap") {
-            static const char* n[] = { "aces", "agx", "reinhard", "none" };
-            for (int i = 0; i < 4; ++i) if (lv == n[i]) tone_ = i;
+            if (lv == "aces") tonemap_ = 0;
+            else if (lv == "agx") tonemap_ = 1;
+            else if (lv == "hdr") tonemap_ = 2;
+            else tonemap_ = std::clamp(std::atoi(v.c_str()), 0, 2);
             postDirty_ = true;
+        } else if (k == "shoulder") {
+            shoulder_ = std::clamp((float)std::atof(v.c_str()), 0.5f, 2.5f); postDirty_ = true;
         } else if (k == "select") { sel_ = std::clamp(std::atoi(v.c_str()), -1, (int)objs_.size() - 1); postDirty_ = true; }
         else if (k == "denoise") { denoise_ = std::atoi(v.c_str()) != 0; postDirty_ = true; }
         else if (k == "sun") { sunOn_ = std::atoi(v.c_str()) != 0; Dirty(); }
@@ -1015,9 +1024,10 @@ private:
         Demos::XTex* src = &acc_.Src();
         const UINT gx = (UINT)(w + 7) / 8, gy = (UINT)(h + 7) / 8;
         PostCB p = {};
-        p.res[0] = (float)w; p.res[1] = (float)h; p.expo = expo_; p.sat = sat_; p.bloom = bloom_; p.vig = vig_; p.tone = tone_;
+        p.res[0] = (float)w; p.res[1] = (float)h; p.expo = expo_; p.sat = sat_; p.bloom = bloom_; p.vig = vig_; p.tone = tonemap_;
         p.sel = sel_; p.cnt = count_; p.bloomRad = bloomRad_; p.thr = 0.9f;
         p.invSrc[0] = 1.0f / w; p.invSrc[1] = 1.0f / h;
+        p.shoulder = shoulder_;
 
         // denoise (fades out with the sample count)
         if (denoise_ && count_ < 4096 && (kAtrous_.cs || kAtrous_.pso)) {
@@ -1077,7 +1087,7 @@ private:
     bool stopAtTarget_ = true; int targetSpp_ = 2048;
     bool logEnabled_ = false; std::vector<double> logMsPerSpp_;
     // post
-    int tone_ = 0; float expo_ = 0, sat_ = 1.0f, bloom_ = 0.25f;
+    int tonemap_ = 0; float shoulder_ = 1.0f, expo_ = 0, sat_ = 1.0f, bloom_ = 0.25f;
     float bloomRad_ = 1.5f, vig_ = 0.35f; bool denoise_ = true; float denoiseStr_ = 0.5f; int denoiseIter_ = 3;
 };
 

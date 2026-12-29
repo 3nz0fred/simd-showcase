@@ -11,6 +11,7 @@ cbuffer PC : register(b0)
     float bloomK; float vig; int tone; int sel;
     float stepSz; float phi; int denoiseOn; int cnt;
     float bloomRad; float thr; float2 invSrc;
+    float shoulder; float pad0; float pad1; float pad2;
 };
 
 float lum(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
@@ -78,27 +79,72 @@ void CSAtrous(uint3 id : SV_DispatchThreadID)
     dstT[p] = float4(ws > 1e-6 ? sum / ws : c0.rgb, 1);
 }
 
-float3 aces(float3 x) { return saturate((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)); }
-float3 agxContrast(float3 x)
+float3 AcesTonemap(float3 x, float sh)
 {
-    float3 x2 = x * x, x4 = x2 * x2;
+    x = max(x, 0.0);
+    float3 hi = max(x - 0.5, 0.0);
+    float3 xAdj = min(x, 0.5) + hi / max(sh, 0.25);
+    return saturate((xAdj * (2.51 * xAdj + 0.03)) / (xAdj * (2.43 * xAdj + 0.59) + 0.14));
+}
+
+float3 AgxContrast(float3 x)
+{
+    float3 x2 = x * x;
+    float3 x4 = x2 * x2;
     return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
 }
-float3 agx(float3 v)
+
+float3 AgxTonemap(float3 v, float sh)
 {
-    const float3x3 m = float3x3(0.842479062253094, 0.0784335999999992, 0.0792237451477643,
-                                0.0423282422610123, 0.878468636469772, 0.0791661274605434,
-                                0.0423756549057051, 0.0784336, 0.879142973793104);
-    const float3x3 mi = float3x3(1.19687900512017, -0.0980208811401368, -0.0990297440797205,
-                                 -0.0528968517574562, 1.15190312990417, -0.0989611768448433,
-                                 -0.0529716355144438, -0.0980434501171241, 1.15107367264116);
-    v = mul(m, max(v, 0.0));
-    v = clamp(log2(max(v, 1e-10)), -12.47393, 4.026069);
-    v = (v + 12.47393) / (4.026069 + 12.47393);
-    v = agxContrast(v);
-    v = mul(mi, v);
-    return pow(max(v, 0.0), 2.2);
+    const float3x3 agxMat = float3x3(
+        0.842479062253094, 0.0784335999999992, 0.0792237451477643,
+        0.0423282422610123, 0.878468636469772,  0.0791661274605434,
+        0.0423756549057051, 0.0784336,          0.879142973793104);
+    const float3x3 agxMatInv = float3x3(
+        1.19687900512017,  -0.0980208811401368, -0.0990297440797205,
+       -0.0528968517574562, 1.15190312990417,   -0.0989611768448433,
+       -0.0529716355144438,-0.0980434501171241,  1.15107367264116);
+
+    const float minEv = -12.47393;
+    const float midEv = -2.47393;
+    const float tMid  = 10.0 / 16.5;
+    const float hiSpan = 6.5 * max(sh, 0.25);
+
+    v = mul(agxMat, max(v, 0.0));
+    float3 ev = log2(max(v, 1e-10));
+    float3 tLo = (ev - minEv) / 16.5;
+    float3 tHi = tMid + (1.0 - tMid) * (ev - midEv) / hiSpan;
+    float3 t = saturate(lerp(tLo, tHi, step(midEv, ev)));
+    t = AgxContrast(t);
+    v = saturate(mul(agxMatInv, t));
+    return pow(v, 2.2);
 }
+
+float3 HdrShoulderTonemap(float3 x, float sh)
+{
+    x = max(x, 0.0);
+    float knee = 0.35;
+    float w = max(3.5 * sh, 1.25);
+    float l = dot(x, float3(0.2126, 0.7152, 0.0722));
+    if (l <= 1e-6) return 0.0;
+    float lOut;
+    if (l <= knee) {
+        lOut = l;
+    } else {
+        float over = (l - knee) / max(1.0 - knee, 1e-4);
+        float wOver = max((w - knee) / max(1.0 - knee, 1e-4), 1.05);
+        float comp = (over * (1.0 + over / (wOver * wOver))) / (1.0 + over);
+        lOut = knee + (1.0 - knee) * comp;
+    }
+    float3 scaled = x * (lOut / l);
+    float maxC = max(scaled.r, max(scaled.g, scaled.b));
+    if (maxC > 1.0) {
+        float satC = saturate((maxC - 1.0) / (maxC + 0.5));
+        scaled = lerp(scaled / maxC, float3(1.0, 1.0, 1.0), satC * 0.35);
+    }
+    return saturate(scaled);
+}
+
 float3 toSrgb(float3 c)
 {
     c = saturate(c);
@@ -115,9 +161,10 @@ void CSPost(uint3 id : SV_DispatchThreadID)
     c += bloomT.SampleLevel(lin, uv, 0).rgb * bloomK;
     float l = lum(c);
     c = max(lerp(float3(l, l, l), c, sat), 0.0);
-    if (tone == 0) c = aces(c * 0.85);
-    else if (tone == 1) c = agx(c);
-    else if (tone == 2) c = c * (1.0 + c / 16.0) / (1.0 + c);
+    float sh = max(shoulder, 0.25);
+    if (tone == 1)      c = AgxTonemap(c, sh);
+    else if (tone == 2) c = HdrShoulderTonemap(c, sh);
+    else                c = AcesTonemap(c * 0.85, sh);
     c = toSrgb(c);
     float2 q = uv;
     c *= lerp(1.0, pow(max(16.0 * q.x * q.y * (1.0 - q.x) * (1.0 - q.y), 1e-4), 0.22), vig);

@@ -34,7 +34,7 @@ struct SplatCB {
 };
 struct ResCB { uint32_t W, H, mode; float decay; float fix, densK, q0, q1; };
 struct BlurCB { uint32_t dw, dh; float dx, dy; float tx, ty, u0, u1; };
-struct ToneCB { uint32_t W, H, bg, split; float exposure, glow, yaw, gmix; float neb1[4]; float neb2[4]; float centre[2], pad1[2]; };
+struct ToneCB { uint32_t W, H, bg, split; float exposure, glow, yaw, gmix; float neb1[4]; float neb2[4]; float centre[2], tonemap, shoulder; };
 
 constexpr int kMassiveChoices[5] = { 1024, 2048, 4096, 8192, 16384 };
 
@@ -217,6 +217,13 @@ public:
                     Glass::SliderFloat("Star size", &size_, 0.5f, 3.0f, "%.2f px"); Glass::Tip("Radius of the Gaussian star sprite in pixels.");
                 }
             }
+            if (Glass::Section("TONEMAPPING", true)) {
+                static const char* const kToneNames[3] = { "ACES", "AgX", "HDR" };
+                Glass::Segmented("tonemap", &tonemap_, kToneNames, 3, 0,
+                    "ACES: punchy filmic curve. AgX: preserves saturated star & nebula hues in dense cores. HDR: extended highlight shoulder for wider core headroom.");
+                Glass::SliderFloat("Highlight shoulder", &shoulder_, 0.5f, 2.5f, "%.2fx");
+                Glass::Tip("Highlight compression knee / headroom. Higher values retain more detail and colour in bright galactic cores.");
+            }
             if (Glass::Section("CAMERA", true)) {
                 Glass::ToggleRow("Auto-frame", &autoFrame_, true, "Fit view to system");
                 Glass::Tip("Keeps the whole system filling the view as it spreads out (uses the RMS radius of the massive bodies). The wheel then adjusts the zoom relative to that.");
@@ -279,9 +286,11 @@ public:
         io.Int("precision", precision_); io.Bool("compare", compare_);
         io.Int("palette", palette_); io.Bool("reversed", reversed_); io.Int("colorby", colorMode_); io.Int("bg", bg_);
         io.Float("bright", bright_); io.Float("size", size_); io.Float("glow", glow_); io.Float("exposure", exposure_); io.Float("trails", trail_);
+        io.Int("tonemap", tonemap_); io.Float("shoulder", shoulder_);
         io.Bool("autoframe", autoFrame_); io.Float("autoorbit", autoOrbit_); io.Int("follow", follow_); io.Float("res", res_);
         if (io.Loading()) {
             api_ = std::clamp(api_, 0, 1); scenario_ = std::clamp(scenario_, 0, GalaxyIC::kScenarioCount - 1); massIdx_ = std::clamp(massIdx_, 0, 4);
+            tonemap_ = std::clamp(tonemap_, 0, 2); shoulder_ = std::clamp(shoulder_, 0.5f, 2.5f);
             tracers_ = std::clamp(tracers_, 1000, 4000000); palette_ = std::clamp(palette_, 0, Demos::kPaletteCount - 1);
             colorMode_ = std::clamp(colorMode_, 0, 2); bg_ = std::clamp(bg_, 0, 2); follow_ = std::clamp(follow_, 0, 3);
             precision_ = std::clamp(precision_, 0, 1); subs_ = std::clamp(subs_, 1, 8);
@@ -351,6 +360,14 @@ public:
         else if (k == "glow") { glow_ = f; }
         else if (k == "bright") { bright_ = f; }
         else if (k == "exposure") { exposure_ = f; }
+        else if (k == "tonemap") {
+            std::string lv = v; for (char& ch : lv) ch = (char)std::tolower((unsigned char)ch);
+            if (lv == "aces") tonemap_ = 0;
+            else if (lv == "agx") tonemap_ = 1;
+            else if (lv == "hdr") tonemap_ = 2;
+            else tonemap_ = std::clamp(std::atoi(v.c_str()), 0, 2);
+        }
+        else if (k == "shoulder") { shoulder_ = std::clamp(f, 0.5f, 2.5f); }
         else if (k == "size") { size_ = f; }
         else if (k == "subs") { subs_ = std::clamp(std::atoi(v.c_str()), 1, 8); }
         else if (k == "speed") { speed_ = f; }
@@ -689,6 +706,7 @@ private:
         float c1[3], c2[3]; Demos::PaletteColor(palette_, reversed_ ? 0.75f : 0.25f, c1); Demos::PaletteColor(palette_, reversed_ ? 0.25f : 0.8f, c2);
         for (int i = 0; i < 3; ++i) { tc.neb1[i] = c1[i] * 0.22f; tc.neb2[i] = c2[i] * 0.22f; }
         tc.centre[0] = 0.5f + shift_[0] / W; tc.centre[1] = 0.5f + shift_[2] / H;
+        tc.tonemap = (float)tonemap_; tc.shoulder = shoulder_;
         xc_.Run(kTone_, { hdr_[cur_], g1_, g2_ }, { out_ }, &tc, sizeof tc, (W + 7) / 8, (H + 7) / 8, 1, { lin });
     }
 
@@ -801,6 +819,7 @@ private:
     // settings
     int scenario_ = 0, massIdx_ = 2, tracers_ = 500000, subs_ = 2, precision_ = 0, palette_ = 0, colorMode_ = 0, bg_ = 1, follow_ = 0;
     float halo_ = 0.8f, eps_ = 0.07f, speed_ = 1.0f, bright_ = 1.0f, size_ = 1.0f, glow_ = 0.3f, exposure_ = 1.1f, trail_ = 0.0f, autoOrbit_ = 0.5f, res_ = 1.0f;
+    int tonemap_ = 0; float shoulder_ = 1.0f;
     bool autoFrame_ = true, compare_ = false, reversed_ = false, palDirty_ = true, freeze_ = false;
 };
 
