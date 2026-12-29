@@ -127,6 +127,268 @@ bool IconButton(const char* id, Icon icon, float size, const char* tip)
     return pressed;
 }
 
+void PickerVerticalShade(ImDrawList* dl, int v0, ImVec2 a, ImVec2 b, ImU32 top, ImU32 bottom)
+{
+    const ImVec4 t = ImGui::ColorConvertU32ToFloat4(top), u = ImGui::ColorConvertU32ToFloat4(bottom);
+    const float h = std::max(1.0f, b.y - a.y);
+    for (int i = v0; i < dl->VtxBuffer.Size; ++i) {
+        ImDrawVert& v = dl->VtxBuffer[i];
+        const float k = std::clamp((v.pos.y - a.y) / h, 0.0f, 1.0f);
+        const float fringe = ((v.col >> IM_COL32_A_SHIFT) & 0xFF) / 255.0f;
+        v.col = ImGui::ColorConvertFloat4ToU32(ImVec4(t.x + (u.x - t.x) * k, t.y + (u.y - t.y) * k, t.z + (u.z - t.z) * k,
+                                                      (t.w + (u.w - t.w) * k) * fringe));
+    }
+}
+
+void DrawPickerBackdrop(ImDrawList* dl, ImVec2 a, ImVec2 b, float r, float em, ImU32 accent, bool hc)
+{
+    dl->PushClipRectFullScreen();
+    dl->AddRectFilled(ImVec2(0, 0), ImGui::GetIO().DisplaySize, IM_COL32(8, 10, 14, 145));
+    for (int i = 6; i >= 1; --i) {
+        const float k = i / 6.0f;
+        const float g = em * 1.8f * k;
+        dl->AddRectFilled(ImVec2(a.x - g, a.y - g + em * 0.55f), ImVec2(b.x + g, b.y + g + em * 0.55f),
+                          IM_COL32(0, 0, 0, (int)(255 * 0.92f * (1.0f - k) * 0.35f)), r + g);
+    }
+    dl->PopClipRect();
+
+    dl->AddRectFilled(a, b, hc ? IM_COL32(10, 12, 18, 248) : IM_COL32(18, 20, 28, 238), r);
+    int v0 = dl->VtxBuffer.Size;
+    dl->AddRectFilled(a, ImVec2(b.x, a.y + std::min(b.y - a.y, em * 6.0f)), IM_COL32_WHITE, r, ImDrawFlags_RoundCornersTop);
+    PickerVerticalShade(dl, v0, a, ImVec2(b.x, a.y + std::min(b.y - a.y, em * 6.0f)),
+                        IM_COL32(255, 255, 255, hc ? 18 : 24), IM_COL32(255, 255, 255, 0));
+
+    v0 = dl->VtxBuffer.Size;
+    dl->AddRect(a, b, IM_COL32_WHITE, r, 0, hc ? 1.6f : 1.2f);
+    PickerVerticalShade(dl, v0, a, b,
+                        IM_COL32(255, 255, 255, hc ? 195 : 85),
+                        IM_COL32(255, 255, 255, hc ? 120 : 18));
+
+    const float halfW = (b.x - a.x) * 0.5f - r;
+    if (halfW > 1.0f && b.x - r > a.x + r) {
+        v0 = dl->VtxBuffer.Size;
+        dl->AddRectFilled(ImVec2(a.x + r, a.y), ImVec2(b.x - r, a.y + (hc ? 2.5f : 2.0f)), IM_COL32_WHITE);
+        for (int i = v0; i < dl->VtxBuffer.Size; ++i) {
+            ImDrawVert& v = dl->VtxBuffer[i];
+            const float k = 1.0f - std::fabs((v.pos.x - (a.x + b.x) * 0.5f) / halfW);
+            v.col = Glass::Alpha(accent, std::clamp(k, 0.0f, 1.0f) * (hc ? 1.0f : 0.85f));
+        }
+    }
+}
+
+struct PickerCardSpec {
+    const char* title = "";
+    const char* desc = "";
+    const char* pill = "";
+    const char* status = "";
+    const char* glyph = "";
+    ImU32 accent = Glass::kBlue;
+    bool active = false;
+    bool enabled = true;
+    float pulseTime = 0.0f;
+};
+
+struct PickerGridMetrics {
+    int cols = 3;
+    float gap = 8.0f;
+    float cardW = 200.0f;
+    float cardH = 68.0f;
+};
+
+PickerGridMetrics ComputePickerGrid(float availW, float em)
+{
+    PickerGridMetrics m;
+    const float w = std::max(em * 12.0f, availW - em * 0.45f);
+    m.cols = (w < em * 44.0f) ? 2 : 3;
+    m.gap = std::floor(em * 0.55f);
+    m.cardW = std::floor((w - m.gap * (m.cols - 1)) / m.cols);
+    m.cardH = std::floor(em * 4.65f);
+    return m;
+}
+
+float DrawMetadataPill(ImDrawList* dl, ImVec2 pos, const char* text, ImU32 accent, float em, bool hc, float alpha)
+{
+    if (!text || !*text) return 0.0f;
+    ImFont* semi = Glass::GetFonts().semibold ? Glass::GetFonts().semibold : ImGui::GetFont();
+    const float fs = em * 0.72f;
+    const ImVec2 ts = semi->CalcTextSizeA(fs, FLT_MAX, 0.0f, text);
+    const float padX = em * 0.48f;
+    const float h = em * 1.15f;
+    const float w = ts.x + padX * 2.0f;
+    const ImVec2 pb(pos.x + w, pos.y + h);
+    dl->AddRectFilled(pos, pb, Glass::Alpha(accent, (hc ? 0.30f : 0.18f) * alpha), h * 0.5f);
+    dl->AddRect(pos, pb, Glass::Alpha(accent, (hc ? 0.85f : 0.38f) * alpha), h * 0.5f, 0, 1.0f);
+    dl->AddText(semi, fs, ImVec2(pos.x + padX, pos.y + (h - ts.y) * 0.5f),
+                Glass::Alpha(Glass::Mix(accent, IM_COL32_WHITE, hc ? 0.78f : 0.58f), alpha), text);
+    return w;
+}
+
+bool DrawPickerCard(int id, const PickerCardSpec& spec, const PickerGridMetrics& gm,
+                    bool hasToggle, bool* toggleVal, bool toggleEnabled, const char* toggleTip,
+                    bool& outBodyHovered, bool scrollIntoViewIfActive)
+{
+    const float em = Glass::Em();
+    const bool hc = Glass::HighContrast();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImFont* body = Glass::GetFonts().body ? Glass::GetFonts().body : ImGui::GetFont();
+    ImFont* semi = Glass::GetFonts().semibold ? Glass::GetFonts().semibold : body;
+    ImFont* bold = Glass::GetFonts().bold ? Glass::GetFonts().bold : semi;
+
+    ImGui::PushID(id);
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const ImVec2 b(p.x + gm.cardW, p.y + gm.cardH);
+
+    if (scrollIntoViewIfActive && spec.active) {
+        const float winTop = ImGui::GetWindowPos().y;
+        const float winBot = winTop + ImGui::GetWindowHeight();
+        if (p.y < winTop || b.y > winBot) ImGui::SetScrollHereY(0.45f);
+    }
+
+    const float tw = em * 1.35f * 1.72f;
+    const float th = Glass::Hit(em * 1.35f);
+    const float padX = em * 0.65f;
+    const ImVec2 togglePos(b.x - padX - tw, p.y + em * 0.32f);
+    const ImVec2 toggleMax(togglePos.x + tw, togglePos.y + th);
+    const bool overToggle = hasToggle && ImGui::IsMouseHoveringRect(togglePos, toggleMax);
+
+    if (hasToggle) ImGui::SetNextItemAllowOverlap();
+    const bool rawPressed = ImGui::InvisibleButton("##card", ImVec2(gm.cardW, gm.cardH));
+    const bool cardHov = ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenOverlappedByItem);
+    outBodyHovered = cardHov && !overToggle;
+    const bool clicked = rawPressed && spec.enabled && !overToggle;
+
+    const float round = em * 0.65f;
+    if (spec.active) {
+        dl->AddRectFilled(p, b, Glass::Alpha(spec.accent, hc ? 0.28f : 0.20f), round);
+        dl->AddRect(p, b, Glass::Alpha(spec.accent, hc ? 0.96f : 0.82f), round, 0, 1.5f);
+    } else if (cardHov) {
+        dl->AddRectFilled(p, b, IM_COL32(255, 255, 255, hc ? 32 : 20), round);
+        dl->AddRect(p, b, IM_COL32(255, 255, 255, hc ? 140 : 54), round, 0, 1.0f);
+    } else {
+        dl->AddRectFilled(p, b, IM_COL32(255, 255, 255, spec.enabled ? (hc ? 18 : 9) : 5), round);
+        dl->AddRect(p, b, IM_COL32(255, 255, 255, spec.enabled ? (hc ? 70 : 22) : 14), round, 0, 1.0f);
+    }
+
+    const float iconAlpha = spec.enabled ? 1.0f : 0.35f;
+    const float iconSz = em * 2.35f;
+    const ImVec2 iconPos(p.x + padX, p.y + (gm.cardH - iconSz) * 0.5f);
+    IconSquare(dl, iconPos, iconSz, spec.accent, spec.glyph, iconAlpha);
+
+    if (spec.active) {
+        const float k = 0.5f + 0.5f * std::sin(spec.pulseTime * 4.0f);
+        const ImVec2 dotC(iconPos.x + iconSz - em * 0.08f, iconPos.y + em * 0.08f);
+        dl->AddCircleFilled(dotC, em * 0.28f + k * 1.1f, IM_COL32(14, 16, 22, 230));
+        dl->AddCircleFilled(dotC, em * 0.20f + k * 1.1f, Glass::kGreen);
+    }
+
+    const float tx = iconPos.x + iconSz + em * 0.62f;
+    const float rightEdge = b.x - padX;
+    float headerRight = rightEdge;
+    if (hasToggle) {
+        const float autoFs = em * 0.68f;
+        const ImVec2 autoSz = semi->CalcTextSizeA(autoFs, FLT_MAX, 0.0f, "Auto");
+        const float autoX = togglePos.x - em * 0.28f - autoSz.x;
+        dl->AddText(semi, autoFs, ImVec2(autoX, togglePos.y + (th - autoSz.y) * 0.5f),
+                    IM_COL32(255, 255, 255, spec.enabled ? (hc ? 210 : 140) : 75), "Auto");
+        headerRight = autoX - em * 0.40f;
+    }
+
+    const float titleMaxW = std::max(em * 4.0f, headerRight - tx);
+    const float fullMaxW = std::max(em * 4.0f, rightEdge - tx);
+
+    const float titleFs = em * 0.98f;
+    const std::string titleText = Fit(spec.title, bold, titleFs, titleMaxW);
+    dl->AddText(bold, titleFs, ImVec2(tx, p.y + em * 0.48f),
+                IM_COL32(255, 255, 255, spec.enabled ? (hc || spec.active ? 255 : 242) : 120),
+                titleText.c_str());
+
+    const float descFs = em * 0.79f;
+    const float descY = p.y + em * 1.98f;
+    const std::string descText = Fit(spec.desc, body, descFs, fullMaxW);
+    dl->AddText(body, descFs, ImVec2(tx, descY),
+                IM_COL32(255, 255, 255, spec.enabled ? (hc ? 225 : 178) : 95),
+                descText.c_str());
+
+    const float pillY = p.y + em * 3.12f;
+    const float pillW = DrawMetadataPill(dl, ImVec2(tx, pillY), spec.pill, spec.accent, em, hc, spec.enabled ? 1.0f : 0.45f);
+    if (spec.status && *spec.status) {
+        const float statX = tx + (pillW > 0.0f ? pillW + em * 0.48f : 0.0f);
+        const float statMaxW = rightEdge - statX;
+        if (statMaxW > em * 2.5f) {
+            const float statFs = em * 0.74f;
+            const std::string statText = Fit(spec.status, semi, statFs, statMaxW);
+            dl->AddText(semi, statFs, ImVec2(statX, pillY + (em * 1.15f - statFs) * 0.5f),
+                        IM_COL32(255, 255, 255, spec.enabled ? (hc ? 200 : 140) : 85),
+                        statText.c_str());
+        }
+    }
+
+    if (hasToggle && toggleVal) {
+        ImGui::SetCursorScreenPos(togglePos);
+        Glass::Toggle("en", toggleVal, toggleEnabled);
+        Glass::Tip(toggleTip);
+    }
+
+    ImGui::SetCursorScreenPos(p);
+    ImGui::Dummy(ImVec2(gm.cardW, gm.cardH));
+    ImGui::PopID();
+    return clicked;
+}
+
+int TierCategory(Tier t)
+{
+    switch (TierGpuApi(t)) {
+    case GpuApi::None: return 1;
+    case GpuApi::D3D9: case GpuApi::D3D10: case GpuApi::D3D11: case GpuApi::D3D12: return 2;
+    case GpuApi::Vulkan: case GpuApi::OpenGL: return 3;
+    case GpuApi::Cuda: case GpuApi::OpenCL: case GpuApi::Hip: return 4;
+    default: return 1;
+    }
+}
+
+struct DemoMeta { int cat; const char* pill; const char* catName; };
+
+DemoMeta LookupDemoMeta(const char* id)
+{
+    struct Entry { const char* id; int cat; const char* pill; };
+    static constexpr Entry kTable[] = {
+        { "windtunnel", 1, "Fluids" },
+        { "pathtracer", 2, "Path Trace" },
+        { "living",     4, "Physarum" },
+        { "galaxy",     1, "N-Body" },
+        { "life",       4, "Bit-SIMD" },
+        { "neural",     3, "FP8 \xC2\xB7 AI" },
+        { "ocean",      1, "FFT Ocean" },
+        { "blackhole",  2, "Geodesic" },
+        { "mpm",        1, "MLS-MPM" },
+        { "lbm3d",      1, "3D LBM" },
+        { "rigidbody",  1, "XPBD" },
+        { "cloth",      1, "XPBD 3D" },
+        { "fdtd",       1, "Maxwell" },
+        { "surrogate",  3, "FP4 \xC2\xB7 AI" },
+        { "vkcompute",  2, "Vulkan" },
+        { "dxr",        2, "DXR 1.1" },
+        { "workgraph",  2, "D3D12.2" },
+    };
+    static const char* const kCatNames[5] = { "", "Physics & Fluids", "Ray Tracing & GPU", "Neural & AI", "Cellular" };
+    for (const auto& e : kTable) {
+        if (id && std::strcmp(id, e.id) == 0) return { e.cat, e.pill, kCatNames[e.cat] };
+    }
+    return { 1, "Simulation", kCatNames[1] };
+}
+
+bool g_pickerOpen = false;
+
+const char* PickerTierGlyph(Tier t)
+{
+    switch (t) {
+    case Tier::AVX512FP16: return "F16";
+    case Tier::Perturb:    return "256";
+    case Tier::NEON:       return "ARM";
+    default:               return TierGlyph(t);
+    }
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -154,6 +416,11 @@ Demos::Rect App::SafeArea() const
     if (uiHidden_) return { 0, 0, winW_, winH_ };
     const Layout l = ComputeLayout();
     Demos::Rect r{ inspectorOpen_ ? l.inspX + l.inspW : l.m + l.railW, 0, winW_, winH_ - l.hudH - l.m };
+    if (g_pickerOpen) {
+        r.x0 = winW_;
+        r.x1 = winW_;
+        return r;
+    }
     if (sheet_ != Sheet::None) r.x1 = l.sheetX;
     else if (pinWall_ && !noWall_) r.x1 = winW_ - l.m - l.inspW;
     if (r.x1 - r.x0 < winW_ * 0.2f) r.x1 = winW_;   // a sheet that covers nearly everything: ignore it
@@ -215,6 +482,7 @@ void App::ResetSubject()
 // ---------------------------------------------------------------------------
 void App::UiRail()
 {
+    g_pickerOpen = false;
     const float em = Glass::Em();
     const Layout l = ComputeLayout();
     ImGui::SetNextWindowPos(ImVec2(l.m, l.m));
@@ -389,28 +657,132 @@ void App::UiInspector()
 }
 
 // ---------------------------------------------------------------------------
-// Subject picker popup (tiers, scenes, demos)
+// Subject picker popup (wide frosted-glass card-grid browser)
 // ---------------------------------------------------------------------------
 void App::UiPicker()
 {
     const float em = Glass::Em();
     const Layout l = ComputeLayout();
+    const bool hc = Glass::HighContrast();
     static ImGuiTextFilter filter;
     if (pickerArg_ && !Startup::SplashActive() && ImGui::GetFrameCount() > 10) { pickerArg_ = false; ImGui::OpenPopup("##picker"); }
-    const float top = l.m + em * 4.2f;
-    ImGui::SetNextWindowPos(ImVec2(l.inspX + em * 0.4f, top));
-    ImGui::SetNextWindowSizeConstraints(ImVec2(l.inspW - em * 0.8f, 0), ImVec2(l.inspW - em * 0.8f, winH_ - top - l.m));
-    // Opaque: the list sits on top of the inspector's own text.
-    ImGui::PushStyleColor(ImGuiCol_PopupBg, IM_COL32(24, 25, 31, 255));
-    const bool shown = ImGui::BeginPopup("##picker", ImGuiWindowFlags_AlwaysAutoResize);
-    ImGui::PopStyleColor();
+
+    const float popW = std::floor(std::max(em * 26.0f, std::min(winW_ - l.railW - l.m * 3.0f, em * 62.0f)));
+    const float maxPopH = std::max(em * 18.0f, winH_ - l.m * 3.0f);
+    const float pad = std::floor(em * 1.15f);
+    const PickerGridMetrics est = ComputePickerGrid(popW - pad * 2.0f, em);
+
+    int visibleDemos = 0;
+    if (demoMode_) {
+        for (int i = 0; i < demos_.Count(); ++i)
+            if (demos_.Visible(i) || i == demos_.Current()) ++visibleDemos;
+    }
+
+    float desiredGridH = maxPopH;
+    if (demoMode_) {
+        const int rows = std::max(1, (visibleDemos + est.cols - 1) / est.cols);
+        desiredGridH = rows * est.cardH + std::max(0, rows - 1) * est.gap + em * 0.6f;
+    }
+    const float chromeH = em * 6.5f + pad * 2.0f;
+    const float popH = std::floor(std::min(maxPopH, std::max(em * 20.0f, chromeH + desiredGridH)));
+
+    const float contentW = winW_ - l.inspX - l.m;
+    const float popX = std::floor(l.inspX + std::max(0.0f, (contentW - popW) * 0.5f));
+    const float popY = std::floor(l.m * 1.5f + std::max(0.0f, (winH_ - l.m * 3.0f - popH) * 0.5f));
+
+    ImGui::SetNextWindowPos(ImVec2(popX, popY), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(popW, popH), ImGuiCond_Always);
+
+    const float rounding = em * 0.9f;
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, IM_COL32(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(0, 0, 0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(pad, pad));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, rounding);
+    const bool shown = ImGui::BeginPopup("##picker",
+        ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings |
+        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    ImGui::PopStyleVar(3);
+    ImGui::PopStyleColor(2);
+    g_pickerOpen = shown;
     if (!shown) return;
-    if (ImGui::IsWindowAppearing()) filter.Clear();
-    ImGui::SetNextItemWidth(-1);
-    if (ImGui::InputTextWithHint("##filter", "Filter...", filter.InputBuf, IM_ARRAYSIZE(filter.InputBuf))) filter.Build();
+
+    const ImU32 accent = demoMode_ ? demos_.InfoAt(demos_.Current()).accent
+                       : visMode_  ? GetVisScene(scene_).color
+                                   : TierAccent(ActiveTier());
+    ImGuiWindow* win = ImGui::GetCurrentWindow();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    DrawPickerBackdrop(dl, win->Pos, ImVec2(win->Pos.x + win->Size.x, win->Pos.y + win->Size.y), rounding, em, accent, hc);
+
+    const bool appearing = ImGui::IsWindowAppearing();
+    if (appearing) filter.Clear();
+
+    const Glass::Fonts& fonts = Glass::GetFonts();
+    ImFont* bold = fonts.bold ? fonts.bold : ImGui::GetFont();
+    const float availW = ImGui::GetContentRegionAvail().x;
+    const ImVec2 hdrTop = ImGui::GetCursorScreenPos();
+
+    char titleBuf[64];
+    if (demoMode_) std::snprintf(titleBuf, sizeof(titleBuf), "Choose Demo (%d)", visibleDemos);
+    else if (visMode_) std::snprintf(titleBuf, sizeof(titleBuf), "Choose Visualizer (%d)", kVisSceneCount);
+    else std::snprintf(titleBuf, sizeof(titleBuf), "Choose Compute Mode");
+
+    const float titleFs = em * 1.32f;
+    const ImVec2 titleSz = bold->CalcTextSizeA(titleFs, FLT_MAX, 0.0f, titleBuf);
+    const float closeSz = em * 1.65f;
+    const float searchW = std::clamp(availW * 0.34f, em * 10.5f, em * 20.0f);
+    const float searchH = ImGui::GetFrameHeight();
+    const float hdrH = std::max({ titleSz.y, closeSz, searchH });
+
+    const ImVec2 closePos(hdrTop.x + availW - closeSz, hdrTop.y + (hdrH - closeSz) * 0.5f);
+    const ImVec2 searchPos(closePos.x - em * 0.65f - searchW, hdrTop.y + (hdrH - searchH) * 0.5f);
+    const float iconW = em * 1.35f;
+    const float titleMaxW = std::max(em * 6.0f, searchPos.x - iconW - hdrTop.x - em * 0.6f);
+    const std::string titleFit = Fit(titleBuf, bold, titleFs, titleMaxW);
+    dl->AddText(bold, titleFs, ImVec2(hdrTop.x, hdrTop.y + (hdrH - titleSz.y) * 0.5f), IM_COL32_WHITE, titleFit.c_str());
+
+    // Magnifying glass icon next to search box
+    {
+        const ImVec2 c(searchPos.x - iconW * 0.52f, searchPos.y + searchH * 0.5f - em * 0.04f);
+        const float r = em * 0.31f;
+        const ImU32 ic = IM_COL32(255, 255, 255, hc ? 235 : 175);
+        dl->AddCircle(c, r, ic, 18, 1.6f);
+        dl->AddLine(ImVec2(c.x + r * 0.72f, c.y + r * 0.72f), ImVec2(c.x + r * 1.38f, c.y + r * 1.38f), ic, 1.8f);
+    }
+
+    ImGui::SetCursorScreenPos(searchPos);
+    ImGui::SetNextItemWidth(searchW);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, em * 0.55f);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, hc ? 1.3f : 1.0f);
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, hc ? ImVec4(0.12f, 0.15f, 0.22f, 0.96f) : ImVec4(1, 1, 1, 0.08f));
+    ImGui::PushStyleColor(ImGuiCol_Border, hc ? ImVec4(0.45f, 0.78f, 1.0f, 0.75f) : ImVec4(1, 1, 1, 0.18f));
+    if (appearing) ImGui::SetKeyboardFocusHere();
+    if (ImGui::InputTextWithHint("##filter", "Search...", filter.InputBuf, IM_ARRAYSIZE(filter.InputBuf))) filter.Build();
+    ImGui::PopStyleColor(2);
+    ImGui::PopStyleVar(2);
+
+    ImGui::SetCursorScreenPos(closePos);
+    ImGui::PushID("##close");
+    if (ImGui::InvisibleButton("x", ImVec2(closeSz, closeSz))) ImGui::CloseCurrentPopup();
+    const bool closeHov = ImGui::IsItemHovered();
+    ImGui::PopID();
+    {
+        const ImVec2 cc(closePos.x + closeSz * 0.5f, closePos.y + closeSz * 0.5f);
+        dl->AddCircleFilled(cc, closeSz * 0.5f, IM_COL32(255, 255, 255, closeHov ? (hc ? 95 : 50) : (hc ? 46 : 24)));
+        if (hc) dl->AddCircle(cc, closeSz * 0.5f, IM_COL32(255, 255, 255, closeHov ? 225 : 140));
+        const float k = closeSz * 0.18f;
+        const ImU32 xc = IM_COL32(255, 255, 255, hc ? 255 : 210);
+        dl->AddLine(ImVec2(cc.x - k, cc.y - k), ImVec2(cc.x + k, cc.y + k), xc, 1.6f);
+        dl->AddLine(ImVec2(cc.x - k, cc.y + k), ImVec2(cc.x + k, cc.y - k), xc, 1.6f);
+    }
+
+    ImGui::SetCursorScreenPos(ImVec2(hdrTop.x, hdrTop.y + hdrH + em * 0.65f));
+    ImGui::Dummy(ImVec2(0, 0));
+
     if (demoMode_) UiDemoPicker(filter);
     else if (visMode_) UiScenePicker(filter);
     else UiTierPicker(filter);
+
     if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) ImGui::CloseCurrentPopup();
     ImGui::EndPopup();
 }
@@ -419,30 +791,72 @@ void App::UiTierPicker(const ImGuiTextFilter& filter)
 {
     const float em = Glass::Em();
     const Tier active = ActiveTier();
-    static const struct { const char* name; GpuApi a, b; } groups[] = {
-        { "CPU SIMD", GpuApi::None, GpuApi::None }, { "DIRECT3D", GpuApi::D3D9, GpuApi::D3D12 }, { "OPENGL", GpuApi::OpenGL, GpuApi::OpenGL },
-        { "OPENCL", GpuApi::OpenCL, GpuApi::OpenCL }, { "VULKAN", GpuApi::Vulkan, GpuApi::Vulkan }, { "CUDA", GpuApi::Cuda, GpuApi::Cuda },
-        { "HIP", GpuApi::Hip, GpuApi::Hip } };
-    const float rowH = em * 2.4f, icon = em * 1.75f, th = Glass::Hit(em * 1.35f), tw = em * 1.35f * 1.72f;
-    for (const auto& g : groups) {
-        bool header = false;
+    static int catFilter = 0;
+    const bool appearing = ImGui::IsWindowAppearing();
+    if (appearing) catFilter = 0;
+
+    static const char* const kCatLabels[5] = { "All", "CPU SIMD", "Direct3D", "Vulkan & GL", "CUDA / CL / HIP" };
+    Glass::Segmented("##modecat", &catFilter, kCatLabels, 5);
+    ImGui::Dummy(ImVec2(0, em * 0.25f));
+    {
+        const ImVec2 sp = ImGui::GetCursorScreenPos();
+        ImGui::GetWindowDrawList()->AddLine(sp, ImVec2(sp.x + ImGui::GetContentRegionAvail().x, sp.y),
+                                            IM_COL32(255, 255, 255, Glass::HighContrast() ? 90 : 26));
+    }
+    ImGui::Dummy(ImVec2(0, em * 0.25f));
+
+    static const char* const kSecTitles[5] = { "", "CPU SIMD", "DIRECT3D", "VULKAN & OPENGL", "CUDA / OPENCL / HIP" };
+
+    ImGui::BeginChild("##grid", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None);
+    const PickerGridMetrics gm = ComputePickerGrid(ImGui::GetContentRegionAvail().x, em);
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(gm.gap, gm.gap));
+
+    int totalShown = 0;
+    const int catStart = (catFilter == 0) ? 1 : catFilter;
+    const int catEnd = (catFilter == 0) ? 4 : catFilter;
+
+    for (int cat = catStart; cat <= catEnd; ++cat) {
+        bool secDrawn = false;
+        int col = 0;
         for (int i = 0; i < kTierCount; ++i) {
             const Tier t = (Tier)i;
-            const GpuApi api = TierGpuApi(t);
-            if ((int)api < (int)g.a || (int)api > (int)g.b) continue;
+            if (TierCategory(t) != cat) continue;
             const TierInfo& ti = GetTier(t);
-            const std::string hay = std::string(ti.name) + " " + g.name + " " + ti.vendor + " " + ti.precision + " " + ti.year;
+            const std::string hay = std::string(ti.name) + " " + kSecTitles[cat] + " " + ti.vendor + " " + ti.precision + " " + ti.lanes + " " + ti.year;
             if (!filter.PassFilter(hay.c_str())) continue;
-            if (!header) { Glass::Section(g.name); header = true; }
+
+            if (catFilter == 0 && !secDrawn) {
+                if (totalShown > 0) ImGui::Dummy(ImVec2(0, em * 0.1f));
+                Glass::Section(kSecTitles[cat]);
+                secDrawn = true;
+            }
+            if (col > 0) ImGui::SameLine(0.0f, gm.gap);
+
             const bool sup = TierSupported(t, cpu_, caps_);
-            const ImU32 acc = TierAccent(t);
-            ImDrawList* dl = ImGui::GetWindowDrawList();
-            ImGui::PushID(i);
-            const ImVec2 p = ImGui::GetCursorScreenPos();
-            const float w = ImGui::GetContentRegionAvail().x;
-            if (ImGui::InvisibleButton("row", ImVec2(w - tw - em * 0.6f, rowH)) && sup) { manualTier_ = t; autoTier_ = false; ImGui::CloseCurrentPopup(); }
-            const bool hov = ImGui::IsItemHovered();
-            if (hov && Glass::TipBegin()) {
+            char descBuf[128];
+            if (sup) std::snprintf(descBuf, sizeof(descBuf), "%s  \xC2\xB7  %s", ti.year, ti.lanes);
+            else std::snprintf(descBuf, sizeof(descBuf), "%s  \xC2\xB7  not on this machine", ti.year);
+
+            PickerCardSpec spec;
+            spec.title = ti.name;
+            spec.desc = descBuf;
+            spec.pill = ti.precision;
+            spec.status = ti.vendor;
+            spec.glyph = PickerTierGlyph(t);
+            spec.accent = TierAccent(t);
+            spec.active = (t == active);
+            spec.enabled = sup;
+            spec.pulseTime = time_;
+
+            bool bodyHov = false;
+            if (DrawPickerCard(i, spec, gm, true, &enabled_[i], sup,
+                               "Include this mode when Automatic picks the fastest one. Switch off to skip it in auto and the benchmark.",
+                               bodyHov, appearing)) {
+                manualTier_ = t;
+                autoTier_ = false;
+                ImGui::CloseCurrentPopup();
+            }
+            if (bodyHov && Glass::TipBegin()) {
                 ImGui::Text("%s  \xC2\xB7  %s  \xC2\xB7  %s", ti.name, ti.vendor, ti.year);
                 Glass::Secondary("%s  |  %s", ti.lanes, ti.precision);
                 ImGui::TextUnformatted(ti.blurb);
@@ -450,119 +864,163 @@ void App::UiTierPicker(const ImGuiTextFilter& filter)
                 if (!sup) Glass::Secondary("Not available on this machine.");
                 Glass::TipEnd();
             }
-            const ImVec2 b(p.x + w, p.y + rowH);
-            if (t == active) {
-                dl->AddRectFilled(p, b, Glass::Alpha(acc, 0.22f), em * 0.7f);
-                dl->AddRect(p, b, Glass::Alpha(acc, 0.55f), em * 0.7f, 0, 1.2f);
-            } else if (hov) dl->AddRectFilled(p, b, IM_COL32(255, 255, 255, 14), em * 0.7f);
-            IconSquare(dl, ImVec2(p.x + em * 0.35f, p.y + (rowH - icon) * 0.5f), icon, acc, TierGlyph(t), sup ? 1.0f : 0.35f);
-            const float tx = p.x + em * 0.35f + icon + em * 0.6f;
-            dl->AddText(Glass::GetFonts().semibold, em, ImVec2(tx, p.y + em * 0.25f), IM_COL32(255, 255, 255, sup ? 240 : 120), ti.name);
-            char subText[96];
-            if (sup) std::snprintf(subText, sizeof(subText), "%s  \xC2\xB7  %s", ti.year, ti.lanes);
-            else std::snprintf(subText, sizeof(subText), "%s  \xC2\xB7  not on this machine", ti.year);
-            dl->AddText(nullptr, em * 0.82f, ImVec2(tx, p.y + em * 1.33f), IM_COL32(255, 255, 255, sup ? 190 : 105), subText);
-            if (t == active) {   // live "engaged" dot
-                const float k = 0.5f + 0.5f * std::sin(time_ * 4.0f);
-                dl->AddCircleFilled(ImVec2(p.x + em * 0.35f + icon - 2, p.y + (rowH - icon) * 0.5f + 2), em * 0.22f + k * 1.5f, Glass::kGreen);
-            }
-            ImGui::SetCursorScreenPos(ImVec2(b.x - tw - em * 0.3f, p.y + (rowH - th) * 0.5f));
-            Glass::Toggle("en", &enabled_[i], sup);
-            Glass::Tip("Include this mode when Automatic picks the fastest one. Switch off to skip it in auto and the benchmark.");
-            ImGui::SetCursorScreenPos(ImVec2(p.x, b.y + em * 0.15f));
-            ImGui::Dummy(ImVec2(0, 0));
-            ImGui::PopID();
+            col = (col + 1) % gm.cols;
+            ++totalShown;
         }
     }
+    if (totalShown == 0) {
+        ImGui::Dummy(ImVec2(0, em * 2.0f));
+        Glass::Secondary("No matching compute modes.");
+    }
+    ImGui::PopStyleVar();
+    ImGui::EndChild();
 }
 
 void App::UiScenePicker(const ImGuiTextFilter& filter)
 {
     const float em = Glass::Em();
-    const Layout l = ComputeLayout();
     static int catFilter = 0;
+    const bool appearing = ImGui::IsWindowAppearing();
+    if (appearing) catFilter = 0;
+
     static const char* const kCatLabels[4] = { "All (26)", "Original (6)", "Classic (10)", "Modern (10)" };
     Glass::Segmented("##viscat", &catFilter, kCatLabels, 4);
-    ImGui::Dummy(ImVec2(0, em * 0.15f));
+    ImGui::Dummy(ImVec2(0, em * 0.25f));
+    {
+        const ImVec2 sp = ImGui::GetCursorScreenPos();
+        ImGui::GetWindowDrawList()->AddLine(sp, ImVec2(sp.x + ImGui::GetContentRegionAvail().x, sp.y),
+                                            IM_COL32(255, 255, 255, Glass::HighContrast() ? 90 : 26));
+    }
+    ImGui::Dummy(ImVec2(0, em * 0.25f));
 
     static const char* const kCatNames[3] = { "Original", "Classic", "Modern" };
     static const char* const kSecNames[3] = { "ORIGINAL (6)", "CLASSIC (10)", "MODERN (10)" };
-    auto matches = [&](const VisSceneInfo& si) {
-        if (catFilter > 0 && (int)si.category != catFilter - 1) return false;
-        const std::string hay = std::string(si.name) + " " + kCatNames[(int)si.category] + " " + si.metric + " " + si.blurb;
-        return filter.PassFilter(hay.c_str());
-    };
-    int count = 0;
-    bool hasCat[3] = {};
+
+    ImGui::BeginChild("##grid", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None);
+    const PickerGridMetrics gm = ComputePickerGrid(ImGui::GetContentRegionAvail().x, em);
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(gm.gap, gm.gap));
+
+    int totalShown = 0;
+    int lastCat = -1;
+    int col = 0;
     for (int i = 0; i < kVisSceneCount; ++i) {
         const VisSceneInfo& si = GetVisScene((VisScene)i);
-        if (matches(si)) { ++count; hasCat[(int)si.category] = true; }
-    }
-    int headers = 0;
-    if (catFilter == 0) for (bool h : hasCat) if (h) ++headers;
+        if (catFilter > 0 && (int)si.category != catFilter - 1) continue;
+        const std::string hay = std::string(si.name) + " " + kCatNames[(int)si.category] + " " + si.metric + " " + si.blurb;
+        if (!filter.PassFilter(hay.c_str())) continue;
 
-    const float rowH = em * 2.4f, rowGap = em * 0.15f, icon = em * 1.75f;
-    const float maxListH = std::max(em * 8.0f, winH_ - (l.m + em * 4.2f) - l.m - em * 5.6f);
-    const float desiredH = count > 0 ? (count * (rowH + rowGap) + headers * (em * 1.65f) + em * 0.25f) : em * 3.0f;
-    const float listH = std::min(maxListH, desiredH);
-
-    ImGui::BeginChild("##vislist", ImVec2(0.0f, listH), ImGuiChildFlags_None);
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    if (count == 0) {
-        Glass::Secondary("No matching visualizer scenes.");
-    } else {
-        int lastCat = -1;
-        for (int i = 0; i < kVisSceneCount; ++i) {
-            const VisSceneInfo& si = GetVisScene((VisScene)i);
-            if (!matches(si)) continue;
-            if (catFilter == 0 && (int)si.category != lastCat) {
-                lastCat = (int)si.category;
-                Glass::Section(kSecNames[lastCat]);
-            }
-            ImGui::PushID(i);
-            const ImVec2 p = ImGui::GetCursorScreenPos();
-            const float w = ImGui::GetContentRegionAvail().x;
-            if (ImGui::InvisibleButton("scene", ImVec2(w, rowH))) { scene_ = (VisScene)i; sceneTitleT_ = 0; visCycleT_ = 0; ImGui::CloseCurrentPopup(); }
-            const bool hov = ImGui::IsItemHovered();
-            Glass::Tip(si.blurb);
-            const ImVec2 b(p.x + w, p.y + rowH);
-            if ((int)scene_ == i) {
-                dl->AddRectFilled(p, b, Glass::Alpha(si.color, 0.22f), em * 0.7f);
-                dl->AddRect(p, b, Glass::Alpha(si.color, 0.55f), em * 0.7f, 0, 1.2f);
-            } else if (hov) dl->AddRectFilled(p, b, IM_COL32(255, 255, 255, 14), em * 0.7f);
-            IconSquare(dl, ImVec2(p.x + em * 0.35f, p.y + (rowH - icon) * 0.5f), icon, si.color, si.glyph);
-            const float tx = p.x + em * 0.35f + icon + em * 0.6f;
-            const float tw = std::max(em * 4.0f, b.x - tx - em * 0.4f);
-            dl->AddText(Glass::GetFonts().semibold, em, ImVec2(tx, p.y + em * 0.25f), IM_COL32(255, 255, 255, 240),
-                        Fit(si.name, Glass::GetFonts().semibold, em, tw).c_str());
-            char subText[80]; std::snprintf(subText, sizeof(subText), "%s  \xC2\xB7  %s", kCatNames[(int)si.category], si.metric);
-            dl->AddText(nullptr, em * 0.82f, ImVec2(tx, p.y + em * 1.33f), IM_COL32(255, 255, 255, 190),
-                        Fit(subText, ImGui::GetFont(), em * 0.82f, tw).c_str());
-            ImGui::SetCursorScreenPos(ImVec2(p.x, b.y + rowGap));
-            ImGui::Dummy(ImVec2(0, 0));
-            ImGui::PopID();
+        if (catFilter == 0 && (int)si.category != lastCat) {
+            lastCat = (int)si.category;
+            if (totalShown > 0) ImGui::Dummy(ImVec2(0, em * 0.1f));
+            Glass::Section(kSecNames[lastCat]);
+            col = 0;
         }
+        if (col > 0) ImGui::SameLine(0.0f, gm.gap);
+
+        PickerCardSpec spec;
+        spec.title = si.name;
+        spec.desc = si.blurb;
+        spec.pill = kCatNames[(int)si.category];
+        spec.status = si.metric;
+        spec.glyph = si.glyph;
+        spec.accent = si.color;
+        spec.active = ((int)scene_ == i);
+        spec.enabled = true;
+        spec.pulseTime = time_;
+
+        bool bodyHov = false;
+        if (DrawPickerCard(i, spec, gm, false, nullptr, true, nullptr, bodyHov, appearing)) {
+            scene_ = (VisScene)i;
+            sceneTitleT_ = 0;
+            visCycleT_ = 0;
+            ImGui::CloseCurrentPopup();
+        }
+        if (bodyHov && Glass::TipBegin()) {
+            ImGui::Text("%s  \xC2\xB7  %s", si.name, kCatNames[(int)si.category]);
+            Glass::Secondary("Metric: %s", si.metric);
+            ImGui::TextUnformatted(si.blurb);
+            Glass::TipEnd();
+        }
+        col = (col + 1) % gm.cols;
+        ++totalShown;
     }
+    if (totalShown == 0) {
+        ImGui::Dummy(ImVec2(0, em * 2.0f));
+        Glass::Secondary("No matching visualizer scenes.");
+    }
+    ImGui::PopStyleVar();
     ImGui::EndChild();
 }
 
 void App::UiDemoPicker(const ImGuiTextFilter& filter)
 {
     const float em = Glass::Em();
-    const float gap = ImGui::GetStyle().ItemSpacing.x;
-    const float tw = (ImGui::GetContentRegionAvail().x - gap) * 0.5f;
-    int shown = 0;
+    static int catFilter = 0;
+    const bool appearing = ImGui::IsWindowAppearing();
+    if (appearing) catFilter = 0;
+
+    int visibleCount = 0;
+    for (int i = 0; i < demos_.Count(); ++i)
+        if (demos_.Visible(i) || i == demos_.Current()) ++visibleCount;
+
+    char allLabel[24];
+    std::snprintf(allLabel, sizeof(allLabel), "All (%d)", visibleCount);
+    const char* const catLabels[5] = { allLabel, "Physics & Fluids", "Ray Tracing & GPU", "Neural & AI", "Cellular" };
+    Glass::Segmented("##democat", &catFilter, catLabels, 5);
+    ImGui::Dummy(ImVec2(0, em * 0.25f));
+    {
+        const ImVec2 sp = ImGui::GetCursorScreenPos();
+        ImGui::GetWindowDrawList()->AddLine(sp, ImVec2(sp.x + ImGui::GetContentRegionAvail().x, sp.y),
+                                            IM_COL32(255, 255, 255, Glass::HighContrast() ? 90 : 26));
+    }
+    ImGui::Dummy(ImVec2(0, em * 0.25f));
+
+    ImGui::BeginChild("##grid", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None);
+    const PickerGridMetrics gm = ComputePickerGrid(ImGui::GetContentRegionAvail().x, em);
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(gm.gap, gm.gap));
+
+    int totalShown = 0;
+    int col = 0;
     for (int i = 0; i < demos_.Count(); ++i) {
         if (!demos_.Visible(i) && i != demos_.Current()) continue;
         const Demos::Info& inf = demos_.InfoAt(i);
-        if (!filter.PassFilter((std::string(inf.name) + " " + inf.blurb).c_str())) continue;
-        bool on = i == demos_.Current();
-        if (shown++ % 2) ImGui::SameLine(0, gap);
-        ImGui::PushID(i);
-        if (Glass::Tile(inf.name, inf.glyph, &on, ImVec2(tw, em * 2.6f), inf.accent)) { demos_.Select(i); ImGui::CloseCurrentPopup(); }
-        Glass::Tip(inf.blurb);
-        ImGui::PopID();
+        const DemoMeta meta = LookupDemoMeta(inf.id);
+        if (catFilter > 0 && meta.cat != catFilter) continue;
+        const std::string hay = std::string(inf.name) + " " + inf.id + " " + meta.catName + " " + meta.pill + " " + inf.blurb;
+        if (!filter.PassFilter(hay.c_str())) continue;
+
+        if (col > 0) ImGui::SameLine(0.0f, gm.gap);
+
+        PickerCardSpec spec;
+        spec.title = inf.name;
+        spec.desc = inf.blurb;
+        spec.pill = meta.pill;
+        spec.status = meta.catName;
+        spec.glyph = inf.glyph;
+        spec.accent = inf.accent;
+        spec.active = (i == demos_.Current());
+        spec.enabled = true;
+        spec.pulseTime = time_;
+
+        bool bodyHov = false;
+        if (DrawPickerCard(i, spec, gm, false, nullptr, true, nullptr, bodyHov, appearing)) {
+            demos_.Select(i);
+            ImGui::CloseCurrentPopup();
+        }
+        if (bodyHov && Glass::TipBegin()) {
+            ImGui::Text("%s  \xC2\xB7  %s", inf.name, meta.catName);
+            ImGui::TextUnformatted(inf.blurb);
+            Glass::TipEnd();
+        }
+        col = (col + 1) % gm.cols;
+        ++totalShown;
     }
+    if (totalShown == 0) {
+        ImGui::Dummy(ImVec2(0, em * 2.0f));
+        Glass::Secondary("No matching demos.");
+    }
+    ImGui::PopStyleVar();
+    ImGui::EndChild();
 }
 
 // ---------------------------------------------------------------------------
