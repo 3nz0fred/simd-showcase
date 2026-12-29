@@ -667,6 +667,58 @@ int RunSelfTest()
             Out("Perturb 256 deep zoom (span=1e-18): %d distinct iters [%u..%u]   %s\n",
                 distinct, minIt, maxIt, deepOk ? "OK" : "FAIL");
         }
+
+        // Perturbation BigReal pan/zoom + Perturb_SetViewCenter hook check at span = 1e-20.
+        {
+            const BigReal dcx = BigReal::FromString("-0.743643887037158704752191506114774");
+            const BigReal dcy = BigReal::FromString("0.131825904205311970493132056385139");
+            const BigReal dspan = BigReal::FromString("1e-20");
+            const BigReal step1px = dspan / BigReal::FromDouble(1920.0);
+            const BigReal panCx = dcx - step1px;
+            const BigReal backCx = panCx + step1px;
+
+            auto hashBig = [](uint64_t seed, const BigReal& v) {
+                struct { uint64_t l[4]; int32_t exp; uint32_t neg; } b{
+                    { v.limb[0], v.limb[1], v.limb[2], v.limb[3] }, v.exp, v.neg ? 1u : 0u
+                };
+                return ShaderCache::Hash64(&b, sizeof(b), seed);
+            };
+            const uint64_t k0 = hashBig(hashBig(hashBig(1u, dcx), dcy), dspan) | 1;
+            const uint64_t k1 = hashBig(hashBig(hashBig(1u, panCx), dcy), dspan) | 1;
+            const bool keyDiff = (panCx != dcx) && (k0 != k1);
+            const bool roundTripOk = (backCx - dcx).Abs() < BigReal::FromString("1e-70");
+
+            FractalParams dp{};
+            dp.width = 64; dp.height = 64;
+            dp.scale = (dspan / BigReal::FromUInt64((uint64_t)dp.width)).ToDouble();
+            dp.maxIter = 16384; dp.unroll = 1;
+            dp.cx = dcx.ToDouble();
+            dp.cy = dcy.ToDouble();
+
+            std::vector<uint16_t> baseOut((size_t)dp.width * dp.height, 0xFFFF);
+            std::vector<uint16_t> panOut((size_t)dp.width * dp.height, 0xFFFF);
+            Perturb_SetViewCenter(dp.cx, dp.cy, dcx, dcy);
+            kernel_perturb(dp, 0, 0, dp.width, dp.height, baseOut.data());
+
+            uint16_t minIt = 65535, maxIt = 0;
+            std::vector<uint8_t> seen(dp.maxIter + 1, 0);
+            int distinct = 0;
+            for (uint16_t v : baseOut) {
+                if (v < minIt) minIt = v;
+                if (v > maxIt) maxIt = v;
+                if (v <= dp.maxIter && !seen[v]) { seen[v] = 1; ++distinct; }
+            }
+
+            Perturb_SetViewCenter(dp.cx, dp.cy, panCx, dcy);
+            kernel_perturb(dp, 0, 0, dp.width, dp.height, panOut.data());
+            Perturb_ClearViewCenter();
+
+            const bool panPixelChanged = (baseOut != panOut);
+            const bool hookOk = keyDiff && roundTripOk && distinct >= 20 && maxIt > minIt + 20 && panPixelChanged;
+            if (!hookOk) ++failures;
+            Out("Perturb 256 view hook + 1px pan (span=1e-20): %d distinct iters [%u..%u], keyDiff=%d, panDiff=%d   %s\n",
+                distinct, minIt, maxIt, keyDiff ? 1 : 0, panPixelChanged ? 1 : 0, hookOk ? "OK" : "FAIL");
+        }
     }
 
     if (only.empty()) failures += Demos::Gpu12SelfTest(Out);

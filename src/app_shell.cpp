@@ -761,7 +761,7 @@ void App::UiHud()
         const Tier t = ActiveTier();
         const TierInfo& ti = GetTier(t);
         const double pixelStep = span_ / std::max(64.0f, winW_ * resScale_);
-        if (ti.epsilon > 0.0 && pixelStep < ti.epsilon * 2.0) {
+        if (ti.epsilon > 0.0 && pixelStep < ti.epsilon * 2.0 && !(t == Tier::Perturb && pixelStep >= 1e-70)) {
             char tip[256];
             if (ti.epsilon >= 1e-12) {
                 std::snprintf(tip, sizeof(tip),
@@ -791,7 +791,7 @@ void App::UiHud()
                     "%s (%s) numeric precision limit reached at this zoom (pixel step %.2e). "
                     "Click to reset zoom and restore detail.",
                     ti.name, ti.precision, pixelStep);
-                if (chip("Zoom limit", Glass::kOrange, tip)) span_ = 3.5;
+                if (chip("Zoom limit", Glass::kOrange, tip)) { span_ = 3.5; SyncBigFromDoubleView(); }
             }
         }
     }

@@ -25,6 +25,59 @@
 
 namespace fs = std::filesystem;
 
+namespace {
+
+int CountSigDigits(const std::string& s)
+{
+    int digits = 0;
+    bool started = false;
+    for (unsigned char c : s) {
+        if (c == 'e' || c == 'E') break;
+        if (c == '+' || c == '-' || c == '.') continue;
+        if (c < '0' || c > '9') break;
+        if (c != '0' || started) { started = true; ++digits; }
+    }
+    return digits;
+}
+
+bool ParseBigViewArg(const std::wstring& cmd, BigReal& outCx, BigReal& outCy, BigReal& outSpan, bool& outWantBig)
+{
+    const size_t p = cmd.find(L"--view=");
+    if (p == std::wstring::npos) return false;
+    std::string raw;
+    for (size_t i = p + 7; i < cmd.size() && cmd[i] != L' ' && cmd[i] != L'"'; ++i) raw += (char)cmd[i];
+    const size_t c1 = raw.find(',');
+    const size_t c2 = c1 == std::string::npos ? std::string::npos : raw.find(',', c1 + 1);
+    if (c1 == std::string::npos || c2 == std::string::npos || raw.find(',', c2 + 1) != std::string::npos) return false;
+    const std::string sx = raw.substr(0, c1);
+    const std::string sy = raw.substr(c1 + 1, c2 - c1 - 1);
+    const std::string ss = raw.substr(c2 + 1);
+    if (sx.empty() || sy.empty() || ss.empty()) return false;
+    const BigReal bx = BigReal::FromString(sx);
+    const BigReal by = BigReal::FromString(sy);
+    BigReal bs = BigReal::FromString(ss);
+    if (bs <= BigReal::FromDouble(0.0) || !std::isfinite(bx.ToDouble()) || !std::isfinite(by.ToDouble())) return false;
+    const BigReal minSpan = BigReal::FromString("1e-65");
+    const BigReal maxSpan = BigReal::FromDouble(8.0);
+    if (bs < minSpan) bs = minSpan;
+    if (bs > maxSpan) bs = maxSpan;
+    outCx = bx;
+    outCy = by;
+    outSpan = bs;
+    outWantBig = (bs < BigReal::FromString("1e-12")) || CountSigDigits(sx) > 15 || CountSigDigits(sy) > 15;
+    return true;
+}
+
+uint64_t HashBigReal(uint64_t seed, const BigReal& v)
+{
+    struct { uint64_t l[4]; int32_t exp; uint32_t neg; } b{
+        { v.limb[0], v.limb[1], v.limb[2], v.limb[3] }, v.exp, v.neg ? 1u : 0u
+    };
+    return ShaderCache::Hash64(&b, sizeof(b), seed);
+}
+
+} // namespace
+
 std::string FormatGpuDeviceName(const GpuCardData& gpu)
 {
     if (gpu.vendor.empty()) return gpu.model;
@@ -321,10 +374,20 @@ void App::ApplyArgs(const wchar_t* cmd)
             { L"AVX512VL", Tier::AVX512VL }, { L"AVX512FP16", Tier::AVX512FP16 }, { L"AVX512-FP16", Tier::AVX512FP16 },
             { L"D3D9", Tier::D3D9FP32 }, { L"D3D10", Tier::D3D10FP32 },
             { L"OPENGL", Tier::OpenGLFP32 }, { L"OPENGL-64", Tier::OpenGLFP64 }, { L"OPENCL", Tier::OpenCLFP32 }, { L"OPENCL-64", Tier::OpenCLFP64 },
-            { L"VULKAN", Tier::VulkanFP32 }, { L"VULKAN-64", Tier::VulkanFP64 }, { L"VULKAN-FP16", Tier::VulkanFP16 }, { L"HIP", Tier::HipFP32 }, { L"HIP-64", Tier::HipFP64 } };
+            { L"VULKAN", Tier::VulkanFP32 }, { L"VULKAN-64", Tier::VulkanFP64 }, { L"VULKAN-FP16", Tier::VulkanFP16 }, { L"HIP", Tier::HipFP32 }, { L"HIP-64", Tier::HipFP64 },
+            { L"PERTURB", Tier::Perturb }, { L"PERTURB256", Tier::Perturb }, { L"PERTURB-256", Tier::Perturb } };
         for (auto& a : aliases) if (v == a.alias) { manualTier_ = a.t; autoTier_ = false; }
     }
     fxArgs_ = s;   // fractal switches are applied after the ini has loaded (UpdateFractalOptions)
+    if (ParseBigViewArg(s, cliBigCx_, cliBigCy_, cliBigSpan_, cliWantBigView_)) {
+        hasCliBigView_ = true;
+        bigCx_ = cliBigCx_;
+        bigCy_ = cliBigCy_;
+        bigSpan_ = cliBigSpan_;
+        useBigView_ = cliWantBigView_;
+        SyncDoubleFromBigView();
+        autoZoom_ = false;
+    }
     if (s.find(L"--gpudie") != std::wstring::npos) { gpuCard_.dieView = true; dieArg_ = true; }
     if (const size_t tp = s.find(L"--threads="); tp != std::wstring::npos)
         threads_ = std::clamp(_wtoi(s.c_str() + tp + 10), 1, std::max(1, (int)cpu_.logical.size()));
@@ -681,10 +744,18 @@ void App::StartJob()
         p.maxIter = kBenchIter;
     } else {
         t = ActiveTier();
-        p.cx = cx_; p.cy = cy_;
-        p.width = std::max(64, (int)(winW_ * resScale_));
-        p.height = std::max(64, (int)(winH_ * resScale_));
-        p.scale = span_ / p.width;
+        if (t == Tier::Perturb || useBigView_) {
+            p.cx = bigCx_.ToDouble();
+            p.cy = bigCy_.ToDouble();
+            p.width = std::max(64, (int)(winW_ * resScale_));
+            p.height = std::max(64, (int)(winH_ * resScale_));
+            p.scale = (bigSpan_ / BigReal::FromUInt64((uint64_t)p.width)).ToDouble();
+        } else {
+            p.cx = cx_; p.cy = cy_;
+            p.width = std::max(64, (int)(winW_ * resScale_));
+            p.height = std::max(64, (int)(winH_ * resScale_));
+            p.scale = span_ / p.width;
+        }
         p.maxIter = maxIter_;
     }
     p.unroll = unroll_;
@@ -708,7 +779,13 @@ void App::StartJob()
         jobFx_.jx, jobFx_.jy, phase, look.density, look.interior[0], look.interior[1], look.interior[2], jobFx_.formula, look.palette,
         (look.reverse ? 1 : 0) | (look.histogram ? 2 : 0) | (look.supersample ? 4 : 0) | (look.smooth ? 8 : 0) };
     uint64_t key = ShaderCache::Hash64(&k, offsetof(decltype(k), pin) + sizeof(k.pin));
-    key = ShaderCache::Hash64(&fk, offsetof(decltype(fk), flags) + sizeof(fk.flags), key) | 1;
+    key = ShaderCache::Hash64(&fk, offsetof(decltype(fk), flags) + sizeof(fk.flags), key);
+    if (!benchRunning_ && (t == Tier::Perturb || useBigView_)) {
+        key = HashBigReal(key, bigCx_);
+        key = HashBigReal(key, bigCy_);
+        key = HashBigReal(key, bigSpan_);
+    }
+    key |= 1;
     if (paused_ && !benchRunning_ && key == renderedKey_) return;
     const uint64_t startedKey = benchRunning_ ? 0 : key;   // after a benchmark the user's own view is redrawn
     jobTier_ = t;
@@ -754,6 +831,18 @@ void App::StartJob()
             VariantUnavailable(TierGpuApi(t), be->Error());
         } else GpuBeginRefused(TierGpuApi(t), be->Error());
         return;
+    }
+    if (!benchRunning_ && t == Tier::Perturb) {
+        BigReal jobCx = bigCx_;
+        BigReal jobCy = bigCy_;
+        if (look.supersample) {
+            const BigReal halfScale = BigReal::FromDouble(p.scale * 0.5);
+            jobCx -= halfScale;
+            jobCy += halfScale;
+        }
+        Perturb_SetViewCenter(p.cx, p.cy, jobCx, jobCy);
+    } else {
+        Perturb_ClearViewCenter();
     }
     StartCpuJob(t, p);
     watchedJob_ = job_;
@@ -1205,12 +1294,27 @@ void App::Frame()
         restartForUpdate_ = false;
         if (Updater::InstallAndRestart()) PostQuitMessage(0);   // the new exe is already starting
     }
+    const bool hadFxArgs = !fxArgs_.empty();
     if (ImGui::GetFrameCount() >= 2) UpdateFractalOptions(dt);
+    if (hadFxArgs && fxArgs_.empty() && hasCliBigView_) {
+        bigCx_ = cliBigCx_;
+        bigCy_ = cliBigCy_;
+        bigSpan_ = cliBigSpan_;
+        useBigView_ = cliWantBigView_;
+        SyncDoubleFromBigView();
+        autoZoom_ = false;
+        hasCliBigView_ = false;
+    }
+    SyncBigViewFromExternal();
     HandleInput(dt);
     UpdateHardwareCards(dt);
     UpdateVisualizer(dt);
     UpdateDemos(dt);
-    if (autoIter_) maxIter_ = std::clamp((int)(200 + 80 * std::log2(3.5 / span_)), 200, 8000);
+    if (autoIter_) {
+        const int maxCap = (ActiveTier() == Tier::Perturb) ? 32768 : 8000;
+        const double mult = (ActiveTier() == Tier::Perturb && span_ < 1e-12) ? 160.0 : 80.0;
+        maxIter_ = std::clamp((int)(200 + mult * std::log2(3.5 / span_)), 200, maxCap);
+    }
 
     PollJob();
     BenchFinishCli();
@@ -1249,13 +1353,49 @@ void App::Frame()
     }
 }
 
+void App::SyncDoubleFromBigView()
+{
+    cx_ = bigCx_.ToDouble();
+    cy_ = bigCy_.ToDouble();
+    span_ = std::max(1e-300, bigSpan_.ToDouble());
+    syncedCx_ = cx_;
+    syncedCy_ = cy_;
+    syncedSpan_ = span_;
+}
+
+void App::SyncBigFromDoubleView()
+{
+    bigCx_ = BigReal::FromDouble(cx_);
+    bigCy_ = BigReal::FromDouble(cy_);
+    bigSpan_ = BigReal::FromDouble(span_);
+    useBigView_ = false;
+    syncedCx_ = cx_;
+    syncedCy_ = cy_;
+    syncedSpan_ = span_;
+}
+
+void App::SyncBigViewFromExternal()
+{
+    if (cx_ != syncedCx_ || cy_ != syncedCy_ || span_ != syncedSpan_) SyncBigFromDoubleView();
+}
+
 void App::HandleInput(float dt)
 {
     if (winW_ <= 0 || winH_ <= 0) return;
     ImGuiIO& io = ImGui::GetIO();
+    const bool bigNav = (ActiveTier() == Tier::Perturb) || useBigView_;
     if (autoZoom_ && !Measuring() && !paused_) {
-        span_ *= std::exp(-zoomSpeed_ * dt);
-        if (span_ < 2e-13) span_ = 3.5;
+        if (bigNav) {
+            const BigReal minSpan = (ActiveTier() == Tier::Perturb) ? BigReal::FromString("1e-65") : BigReal::FromDouble(2e-13);
+            bigSpan_ *= BigReal::FromDouble(std::exp(-zoomSpeed_ * dt));
+            if (bigSpan_ < minSpan) bigSpan_ = BigReal::FromDouble(3.5);
+            if (bigSpan_ < BigReal::FromString("1e-12")) useBigView_ = true;
+            SyncDoubleFromBigView();
+        } else {
+            span_ *= std::exp(-zoomSpeed_ * dt);
+            if (span_ < 2e-13) span_ = 3.5;
+            SyncBigFromDoubleView();
+        }
     }
     if (!io.WantCaptureKeyboard) {
         static const ImGuiKey keys[10] = { ImGuiKey_1, ImGuiKey_2, ImGuiKey_3, ImGuiKey_4, ImGuiKey_5,
@@ -1284,16 +1424,40 @@ void App::HandleInput(float dt)
     if (io.WantCaptureMouse || benchRunning_ || demoMode_) return;   // demos read the mouse themselves (UpdateDemos)
     const double aspect = (double)winH_ / winW_;
     if (io.MouseWheel != 0) {
-        const double mx = cx_ + (io.MousePos.x / winW_ - 0.5) * span_;
-        const double my = cy_ - (io.MousePos.y / winH_ - 0.5) * span_ * aspect;
         const double f = std::pow(0.8, (double)io.MouseWheel);
-        cx_ = mx + (cx_ - mx) * f; cy_ = my + (cy_ - my) * f;
-        span_ = std::clamp(span_ * f, 1e-15, 8.0);
+        if (bigNav) {
+            const double u = io.MousePos.x / winW_ - 0.5;
+            const double v = (io.MousePos.y / winH_ - 0.5) * aspect;
+            const BigReal minSpan = (ActiveTier() == Tier::Perturb) ? BigReal::FromString("1e-65") : BigReal::FromDouble(1e-15);
+            const BigReal maxSpan = BigReal::FromDouble(8.0);
+            BigReal newSpan = bigSpan_ * BigReal::FromDouble(f);
+            if (newSpan < minSpan) newSpan = minSpan;
+            if (newSpan > maxSpan) newSpan = maxSpan;
+            const BigReal k = BigReal::FromDouble(1.0) - (newSpan / bigSpan_);
+            bigCx_ += bigSpan_ * BigReal::FromDouble(u) * k;
+            bigCy_ -= bigSpan_ * BigReal::FromDouble(v) * k;
+            bigSpan_ = newSpan;
+            if (bigSpan_ < BigReal::FromString("1e-12")) useBigView_ = true;
+            SyncDoubleFromBigView();
+        } else {
+            const double mx = cx_ + (io.MousePos.x / winW_ - 0.5) * span_;
+            const double my = cy_ - (io.MousePos.y / winH_ - 0.5) * span_ * aspect;
+            cx_ = mx + (cx_ - mx) * f; cy_ = my + (cy_ - my) * f;
+            span_ = std::clamp(span_ * f, 1e-15, 8.0);
+            SyncBigFromDoubleView();
+        }
     }
     FractalMouse();
     if (ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
-        cx_ -= io.MouseDelta.x / winW_ * span_;
-        cy_ += io.MouseDelta.y / winH_ * span_ * aspect;
+        if (bigNav) {
+            bigCx_ -= bigSpan_ * BigReal::FromDouble((double)io.MouseDelta.x / winW_);
+            bigCy_ += bigSpan_ * BigReal::FromDouble((double)io.MouseDelta.y / winH_ * aspect);
+            SyncDoubleFromBigView();
+        } else {
+            cx_ -= io.MouseDelta.x / winW_ * span_;
+            cy_ += io.MouseDelta.y / winH_ * span_ * aspect;
+            SyncBigFromDoubleView();
+        }
         autoZoom_ = false;
     }
 }

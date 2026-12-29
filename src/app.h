@@ -23,6 +23,7 @@
 #include "gpu_backend.h"
 #include "gpu_fractal.h"
 #include "hw_stats.h"
+#include "perturb.h"
 #include "tensor_lab.h"
 #include "thread_pool.h"
 #include "tiers.h"
@@ -240,6 +241,16 @@ private:
 
     // view
     double cx_ = -0.743643887037151, cy_ = 0.131825904205330, span_ = 3.5;
+    BigReal bigCx_ = BigReal::FromDouble(-0.743643887037151);
+    BigReal bigCy_ = BigReal::FromDouble(0.131825904205330);
+    BigReal bigSpan_ = BigReal::FromDouble(3.5);
+    bool useBigView_ = false;
+    double syncedCx_ = -0.743643887037151, syncedCy_ = 0.131825904205330, syncedSpan_ = 3.5;
+    bool hasCliBigView_ = false, cliWantBigView_ = false;
+    BigReal cliBigCx_, cliBigCy_, cliBigSpan_;
+    void SyncDoubleFromBigView();
+    void SyncBigFromDoubleView();
+    void SyncBigViewFromExternal();
     float winW_ = 1, winH_ = 1;
 
     // current job
