@@ -15,6 +15,7 @@
 
 #include "app_paths.h"
 #include "glass_ui.h"
+#include "hdr_output.h"
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "logo.h"
@@ -240,6 +241,52 @@ void App::UiSettingsBody(int tab)
             int s = gpuCard_.dieView ? 1 : 0;
             if (Glass::Segmented("cardStyle", &s, styles, 2, em * 10)) { gpuCard_.dieView = s == 1; dirty = true; }
         }
+        Glass::Section("HDR DISPLAY (scRGB FP16)");
+        {
+            const HdrDisplayInfo& hdrInfo = HdrOutput::Info();
+            HdrConfig& hdrCfg = HdrOutput::Config();
+            if (hdrInfo.hdrSupported) {
+                char statusBuf[128];
+                std::snprintf(statusBuf, sizeof(statusBuf),
+                              "HDR Ready \xC2\xB7 Max %.0f nits \xC2\xB7 SDR White %.0f nits",
+                              hdrInfo.maxNits, hdrInfo.sdrWhiteNits);
+                Glass::Capsule(statusBuf, hdrInfo.hdrActive ? Glass::kGreen : Glass::kTeal, hdrInfo.hdrActive);
+            } else {
+                Glass::Capsule("SDR Display \xE2\x80\x94 enable HDR in Windows Display Settings", Glass::kOrange);
+            }
+            if (!hdrInfo.monitorName.empty()) {
+                ImGui::SameLine();
+                Glass::Secondary("%s", hdrInfo.monitorName.c_str());
+            }
+
+            bool hdrEnabledUi = hdrCfg.enabled && hdrInfo.hdrSupported;
+            if (Glass::ToggleRow("Enable HDR output (scRGB FP16)", &hdrEnabledUi, hdrInfo.hdrSupported,
+                                 hdrInfo.hdrSupported
+                                     ? "Switches the swapchain to 16-bit floating-point scRGB with calibrated UI paper white and luminous specular highlights."
+                                     : "Disabled because Windows HDR is off on this display. Enable 'Use HDR' in Windows Settings > System > Display.")) {
+                hdrCfg.enabled = hdrEnabledUi;
+                hdrCfg.dirty = true;
+                HdrOutput::MarkUserModified();
+                dirty = true;
+            }
+
+            const bool slidersEnabled = hdrInfo.hdrSupported && hdrCfg.enabled;
+            if (Glass::SliderFloat("Peak brightness (nits)", &hdrCfg.peakNits, 200.0f, 2000.0f, "%.0f nits", false, slidersEnabled)) {
+                HdrOutput::MarkUserModified();
+                dirty = true;
+            }
+            Glass::Tip("Maximum display peak luminance targeted by HDR highlight expansion (auto-seeded from monitor capabilities when available).");
+
+            if (Glass::SliderFloat("UI paper white (nits)", &hdrCfg.paperWhiteNits, 80.0f, 400.0f, "%.0f nits", false, slidersEnabled)) {
+                dirty = true;
+            }
+            Glass::Tip("Calibrated white level in nits for UI panels and SDR midtones (Windows default is 200 nits).");
+
+            if (Glass::SliderFloat("Highlight boost", &hdrCfg.highlightBoost, 1.0f, 2.5f, "%.2fx", false, slidersEnabled)) {
+                dirty = true;
+            }
+            Glass::Tip("Smooth soft-knee boost for bright emissive and specular highlights above 0.78 luminance.");
+        }
         Glass::Section("ACCESSIBILITY");
         {
             bool hc = Glass::HighContrast();
@@ -297,6 +344,7 @@ void App::UiSettingsBody(int tab)
             showCacheHud_ = false;
             ShaderCache::SetDisabledMask(0);
             checkUpdates_ = true; updateChannel_ = 0;
+            HdrOutput::ResetToDefaults();
             dirty = true;
         }
         Glass::Tip("Restores the options in this sheet. Window layout and demo settings are kept.");

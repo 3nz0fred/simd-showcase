@@ -112,6 +112,7 @@ add_executable(simd_showcase WIN32
   src/badges.cpp
   src/hw_stats.cpp
   src/glass_ui.cpp
+  src/hdr_output.cpp
   src/app_ui.cpp
   src/app_shell.cpp
   src/bench_profile.cpp

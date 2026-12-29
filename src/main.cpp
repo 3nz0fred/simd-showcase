@@ -17,6 +17,7 @@
 #include "tensor_lab.h"
 #include "updater.h"
 #include "glass_ui.h"
+#include "hdr_output.h"
 #include "shader_cache.h"
 #include "gpu_adapter.h"
 #include "startup.h"
@@ -26,6 +27,8 @@
 
 #include <wincodec.h>
 #include <wrl/client.h>
+#include <algorithm>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -38,6 +41,49 @@ __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 }
 
 int RunSelfTest();
+
+static float HalfToFloat(uint16_t h)
+{
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    const uint32_t exp = (h >> 10) & 0x1Fu;
+    const uint32_t mant = h & 0x03FFu;
+    uint32_t bits = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign;
+        } else {
+            uint32_t m = mant;
+            uint32_t e = 127 - 14;
+            while ((m & 0x0400u) == 0) {
+                m <<= 1;
+                --e;
+            }
+            m &= 0x03FFu;
+            bits = sign | (e << 23) | (m << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+static uint8_t ScRgbChannelToSrgb8(float linearVal, float paperScale)
+{
+    if (!std::isfinite(linearVal) || linearVal <= 0.0f) return 0;
+    float v = linearVal / std::max(paperScale, 1.0f);
+    constexpr float kKnee = 0.85f;
+    if (v > kKnee) {
+        const float over = v - kKnee;
+        v = kKnee + (1.0f - kKnee) * (over / (over + (1.0f - kKnee)));
+    }
+    v = std::clamp(v, 0.0f, 1.0f);
+    const float s = (v <= 0.0031308f) ? (12.92f * v) : (1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f);
+    return static_cast<uint8_t>(std::clamp(std::lround(s * 255.0f), 0l, 255l));
+}
 
 // Saves the current back buffer as PNG (used by --capture for screenshots).
 static bool SaveBackbufferPng(IDXGISwapChain* swap, ID3D11Device* dev, ID3D11DeviceContext* ctx, const std::wstring& path)
@@ -53,10 +99,33 @@ static bool SaveBackbufferPng(IDXGISwapChain* swap, ID3D11Device* dev, ID3D11Dev
     D3D11_MAPPED_SUBRESOURCE m;
     if (FAILED(ctx->Map(st.Get(), 0, D3D11_MAP_READ, 0, &m))) return false;
     std::vector<uint8_t> px((size_t)td.Width * td.Height * 4);
-    for (UINT y = 0; y < td.Height; ++y) {
-        uint8_t* row = px.data() + (size_t)y * td.Width * 4;
-        std::memcpy(row, (uint8_t*)m.pData + (size_t)y * m.RowPitch, td.Width * 4);
-        for (UINT x = 0; x < td.Width; ++x) { std::swap(row[x * 4], row[x * 4 + 2]); row[x * 4 + 3] = 255; }   // RGBA -> BGRA
+    if (td.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+        const float paperScale = std::clamp(HdrOutput::Config().paperWhiteNits, 80.0f, 400.0f) / 80.0f;
+        for (UINT y = 0; y < td.Height; ++y) {
+            const uint16_t* srcRow = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(m.pData) + (size_t)y * m.RowPitch);
+            uint8_t* dstRow = px.data() + (size_t)y * td.Width * 4;
+            for (UINT x = 0; x < td.Width; ++x) {
+                const float r = HalfToFloat(srcRow[x * 4 + 0]);
+                const float g = HalfToFloat(srcRow[x * 4 + 1]);
+                const float b = HalfToFloat(srcRow[x * 4 + 2]);
+                dstRow[x * 4 + 0] = ScRgbChannelToSrgb8(b, paperScale);
+                dstRow[x * 4 + 1] = ScRgbChannelToSrgb8(g, paperScale);
+                dstRow[x * 4 + 2] = ScRgbChannelToSrgb8(r, paperScale);
+                dstRow[x * 4 + 3] = 255;
+            }
+        }
+    } else if (td.Format == DXGI_FORMAT_B8G8R8A8_UNORM || td.Format == DXGI_FORMAT_B8G8R8X8_UNORM) {
+        for (UINT y = 0; y < td.Height; ++y) {
+            uint8_t* row = px.data() + (size_t)y * td.Width * 4;
+            std::memcpy(row, (uint8_t*)m.pData + (size_t)y * m.RowPitch, td.Width * 4);
+            for (UINT x = 0; x < td.Width; ++x) row[x * 4 + 3] = 255;
+        }
+    } else {
+        for (UINT y = 0; y < td.Height; ++y) {
+            uint8_t* row = px.data() + (size_t)y * td.Width * 4;
+            std::memcpy(row, (uint8_t*)m.pData + (size_t)y * m.RowPitch, td.Width * 4);
+            for (UINT x = 0; x < td.Width; ++x) { std::swap(row[x * 4], row[x * 4 + 2]); row[x * 4 + 3] = 255; }   // RGBA -> BGRA
+        }
     }
     ctx->Unmap(st.Get(), 0);
     st.Reset();
@@ -101,23 +170,92 @@ static std::wstring ArgValue(const wchar_t* cmd, const wchar_t* key)
     return s.substr(b, s.find(L' ', b) - b);
 }
 
+static bool HasCliFlag(const wchar_t* cmd, const wchar_t* flag)
+{
+    if (!cmd || !flag) return false;
+    const std::wstring s(cmd);
+    const size_t len = std::wcslen(flag);
+    for (size_t p = s.find(flag); p != std::wstring::npos; p = s.find(flag, p + 1)) {
+        const bool leftOk = (p == 0 || s[p - 1] == L' ' || s[p - 1] == L'\t' || s[p - 1] == L'"');
+        const size_t e = p + len;
+        const bool rightOk = (e >= s.size() || s[e] == L' ' || s[e] == L'\t' || s[e] == L'"');
+        if (leftOk && rightOk) return true;
+    }
+    return false;
+}
+
 static ComPtr<ID3D11Device> g_device;
 static ComPtr<ID3D11DeviceContext> g_ctx;
 static ComPtr<IDXGISwapChain> g_swap;
 static ComPtr<ID3D11RenderTargetView> g_rtv;
+static HdrCompositor g_hdrCompositor;
+static UINT g_bbW = 0, g_bbH = 0;
 static UINT g_resizeW = 0, g_resizeH = 0;
 static bool g_occluded = false;
 static float g_dpi = 1.0f;
 static float g_pendingDpi = 0.0f;
+static bool g_displayCheckPending = false;
+static ULONGLONG g_lastDisplayCheckTick = 0;
 
 static bool CreateRenderTarget()
 {
     ComPtr<ID3D11Texture2D> bb;
     if (FAILED(g_swap->GetBuffer(0, IID_PPV_ARGS(&bb))) || !bb) return false;
+    D3D11_TEXTURE2D_DESC td = {};
+    bb->GetDesc(&td);
+    g_bbW = td.Width;
+    g_bbH = td.Height;
     const HRESULT hr = g_device->CreateRenderTargetView(bb.Get(), nullptr, &g_rtv);
     return SUCCEEDED(hr) && g_rtv != nullptr;
 }
 static void CleanupRenderTarget() { g_rtv.Reset(); }
+
+static void UpdateSwapchainFormatAndSize()
+{
+    if (g_ctx) g_ctx->OMSetRenderTargets(0, nullptr, nullptr);
+    CleanupRenderTarget();
+    g_hdrCompositor.ReleaseTargets();
+
+    const UINT w = g_resizeW;
+    const UINT h = g_resizeH;
+    g_resizeW = g_resizeH = 0;
+
+    const bool wantHdr = HdrOutput::Config().enabled && HdrOutput::Info().hdrSupported;
+    const DXGI_FORMAT targetFmt = wantHdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
+    HRESULT rhr = g_swap->ResizeBuffers(0, w, h, targetFmt, 0);
+
+    bool hdrActive = false;
+    if (SUCCEEDED(rhr) && wantHdr) {
+        ComPtr<IDXGISwapChain3> swap3;
+        UINT colorSpaceSupport = 0;
+        if (SUCCEEDED(g_swap.As(&swap3)) && swap3 &&
+            SUCCEEDED(swap3->CheckColorSpaceSupport(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, &colorSpaceSupport)) &&
+            (colorSpaceSupport & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT) &&
+            SUCCEEDED(swap3->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709))) {
+            hdrActive = true;
+        } else {
+            rhr = g_swap->ResizeBuffers(0, w, h, DXGI_FORMAT_R8G8B8A8_UNORM, 0);
+            if (swap3) swap3->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+            HdrOutput::Config().enabled = false;
+        }
+    } else if (SUCCEEDED(rhr) && !wantHdr) {
+        ComPtr<IDXGISwapChain3> swap3;
+        if (SUCCEEDED(g_swap.As(&swap3)) && swap3) {
+            swap3->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+        }
+    } else if (FAILED(rhr) && wantHdr) {
+        rhr = g_swap->ResizeBuffers(0, w, h, DXGI_FORMAT_R8G8B8A8_UNORM, 0);
+        ComPtr<IDXGISwapChain3> swap3;
+        if (SUCCEEDED(g_swap.As(&swap3)) && swap3) {
+            swap3->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+        }
+        HdrOutput::Config().enabled = false;
+    }
+
+    HdrOutput::Info().hdrActive = hdrActive;
+    HdrOutput::Config().dirty = false;
+    if (SUCCEEDED(rhr)) CreateRenderTarget();
+}
 
 static bool CreateDevice(HWND hwnd)
 {
@@ -156,6 +294,7 @@ static bool CreateDevice(HWND hwnd)
 
 static void CleanupDevice()
 {
+    g_hdrCompositor.Shutdown();
     CleanupRenderTarget();
     g_swap.Reset();
     g_ctx.Reset();
@@ -171,6 +310,13 @@ static LRESULT WINAPI WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_SIZE:
         if (wp == SIZE_MINIMIZED) return 0;
         g_resizeW = LOWORD(lp); g_resizeH = HIWORD(lp);
+        return 0;
+    case WM_DISPLAYCHANGE:
+        g_displayCheckPending = true;
+        g_lastDisplayCheckTick = 0;
+        return 0;
+    case WM_MOVE:
+        g_displayCheckPending = true;
         return 0;
     case WM_DPICHANGED: {
         const float newDpi = (float)HIWORD(wp) / 96.0f;
@@ -241,6 +387,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
         return 1;
     }
     GpuAdapter::SetFromD3D11(g_device.Get());
+    HdrOutput::QueryDisplay(hwnd, g_swap.Get());
     ShowWindow(hwnd, SW_SHOWDEFAULT);
     UpdateWindow(hwnd);
 
@@ -248,6 +395,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = AppPaths::IniPathUtf8();   // absolute; storage is static for the process lifetime
+    HdrOutput::RegisterSettings();
     Glass::ApplyStyle(dpi);
     Glass::LoadFonts(dpi);
     Glass::Init(g_device.Get(), g_ctx.Get());   // the blur shaders compile on a startup worker
@@ -269,6 +417,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
         App app;
         app.Init(g_device.Get(), g_ctx.Get(), fonts);
         app.ApplyArgs(cmdLine);
+        if (HasCliFlag(cmdLine, L"--hdr")) {
+            HdrOutput::SetCliForced(true);
+        }
 
         const std::wstring capturePath = ArgValue(cmdLine, L"--capture=");
         const std::wstring captureAt = ArgValue(cmdLine, L"--at=");
@@ -290,11 +441,20 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
             if (IsIconic(hwnd)) { Sleep(16); continue; }
             if (g_occluded && g_swap->Present(0, DXGI_PRESENT_TEST) == DXGI_STATUS_OCCLUDED) { Sleep(10); continue; }
             g_occluded = false;
-            if (g_resizeW && g_resizeH) {
-                CleanupRenderTarget();
-                const HRESULT rhr = g_swap->ResizeBuffers(0, g_resizeW, g_resizeH, DXGI_FORMAT_UNKNOWN, 0);
-                g_resizeW = g_resizeH = 0;
-                if (SUCCEEDED(rhr)) CreateRenderTarget();
+            if (g_displayCheckPending) {
+                const ULONGLONG nowTick = GetTickCount64();
+                if (g_lastDisplayCheckTick == 0 || nowTick - g_lastDisplayCheckTick >= 250) {
+                    g_displayCheckPending = false;
+                    g_lastDisplayCheckTick = nowTick;
+                    HdrOutput::QueryDisplay(hwnd, g_swap.Get());
+                    const bool wantHdr = HdrOutput::Config().enabled && HdrOutput::Info().hdrSupported;
+                    if (wantHdr != HdrOutput::Info().hdrActive) {
+                        HdrOutput::Config().dirty = true;
+                    }
+                }
+            }
+            if ((g_resizeW && g_resizeH) || HdrOutput::Config().dirty) {
+                UpdateSwapchainFormatAndSize();
             }
             if (g_pendingDpi > 0.0f) {
                 if (std::fabs(g_pendingDpi - g_dpi) > 0.001f) {
@@ -307,15 +467,27 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
             ImGui_ImplDX11_NewFrame();
             ImGui_ImplWin32_NewFrame();
             ImGui::NewFrame();
+            // On the first frame, ImGui::NewFrame() loads the INI ([HdrOutput][Settings]) and may mark Config().dirty.
+            if (HdrOutput::Config().dirty) {
+                UpdateSwapchainFormatAndSize();
+            }
             app.Frame();
             ImGui::Render();
 
             if (g_rtv) {
                 const float clear[4] = { 0, 0, 0, 1 };
-                ID3D11RenderTargetView* rtv = g_rtv.Get();
-                g_ctx->OMSetRenderTargets(1, &rtv, nullptr);
-                g_ctx->ClearRenderTargetView(rtv, clear);
-                ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+                if (HdrOutput::Info().hdrActive && g_hdrCompositor.EnsureSize(g_device.Get(), g_bbW, g_bbH)) {
+                    ID3D11RenderTargetView* interRtv = g_hdrCompositor.IntermediateRtv();
+                    g_ctx->OMSetRenderTargets(1, &interRtv, nullptr);
+                    g_ctx->ClearRenderTargetView(interRtv, clear);
+                    ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+                    g_hdrCompositor.PresentToScRgb(g_ctx.Get(), g_rtv.Get());
+                } else {
+                    ID3D11RenderTargetView* rtv = g_rtv.Get();
+                    g_ctx->OMSetRenderTargets(1, &rtv, nullptr);
+                    g_ctx->ClearRenderTargetView(rtv, clear);
+                    ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+                }
             }
             if (!capturePath.empty() && (GetTickCount64() - startTick) / 1000.0 >= captureSeconds) {
                 SaveBackbufferPng(g_swap.Get(), g_device.Get(), g_ctx.Get(), capturePath);

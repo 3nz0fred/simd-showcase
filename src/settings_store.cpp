@@ -39,6 +39,7 @@ std::string NormalizeSection(const std::string& header)
     if (header == "[SimdShowcase][Cards]" || header == "[Cards]") return "Cards";
     if (header == "[SimdShowcase][Settings]" || header == "[Settings]") return "Settings";
     if (header == "[SimdShowcase][UI]" || header == "[UI]") return "UI";
+    if (header == "[HdrOutput][Settings]") return "HdrOutput";
     return {};
 }
 
@@ -118,9 +119,10 @@ bool ParseLine(const std::string& section, const std::string& line, SettingsData
     if (line.empty() || line[0] == ';' || line[0] == '#') return false;
     int v = 0;
     unsigned u = 0;
+    float f = 0.0f;
     if (section == "Cards") {
         if (sscanf_s(line.c_str(), "GpuDie=%d", &v) == 1) { data.gpuDie = (v != 0); return true; }
-    } else if (section == "Settings") {
+    } else if (section == "Settings" || section == "HdrOutput") {
         if (sscanf_s(line.c_str(), "VSync=%d", &v) == 1) { data.vsync = (v != 0); return true; }
         if (sscanf_s(line.c_str(), "FpsCap=%d", &v) == 1) { data.fpsCap = std::clamp(v, 0, 1000); return true; }
         if (sscanf_s(line.c_str(), "Priority=%d", &v) == 1) { data.priority = std::clamp(v, 0, 2); return true; }
@@ -129,6 +131,10 @@ bool ParseLine(const std::string& section, const std::string& line, SettingsData
         if (sscanf_s(line.c_str(), "CheckUpdates=%d", &v) == 1) { data.checkUpdates = (v != 0); return true; }
         if (sscanf_s(line.c_str(), "UpdateChannel=%d", &v) == 1) { data.updateChannel = std::clamp(v, 0, 1); return true; }
         if (sscanf_s(line.c_str(), "ShaderCacheDisabled=%u", &u) == 1) { data.shaderCacheDisabledMask = u; return true; }
+        if (sscanf_s(line.c_str(), "HdrEnabled=%d", &v) == 1 || sscanf_s(line.c_str(), "hdr_enabled=%d", &v) == 1) { data.hdr_enabled = (v != 0); return true; }
+        if (sscanf_s(line.c_str(), "HdrPeakNits=%f", &f) == 1 || sscanf_s(line.c_str(), "hdr_peak_nits=%f", &f) == 1) { data.hdr_peak_nits = std::clamp(f, 200.0f, 2000.0f); return true; }
+        if (sscanf_s(line.c_str(), "HdrPaperWhiteNits=%f", &f) == 1 || sscanf_s(line.c_str(), "hdr_paper_white_nits=%f", &f) == 1) { data.hdr_paper_white_nits = std::clamp(f, 80.0f, 400.0f); return true; }
+        if (sscanf_s(line.c_str(), "HdrHighlightBoost=%f", &f) == 1 || sscanf_s(line.c_str(), "hdr_highlight_boost=%f", &f) == 1) { data.hdr_highlight_boost = std::clamp(f, 1.0f, 2.5f); return true; }
     } else if (section == "UI") {
         if (sscanf_s(line.c_str(), "Inspector=%d", &v) == 1) { data.inspectorOpen = (v != 0); return true; }
         if (sscanf_s(line.c_str(), "Tab=%d", &v) == 1) { data.pane = std::clamp(v, 1, 3); return true; }
@@ -141,15 +147,20 @@ bool ParseLine(const std::string& section, const std::string& line, SettingsData
 std::string Serialize(const SettingsData& data, const char* typeName)
 {
     const char* name = (typeName && *typeName) ? typeName : "SimdShowcase";
-    char buf[1024];
+    char buf[1536];
     std::snprintf(
         buf, sizeof(buf),
         "[%s][Cards]\nGpuDie=%d\n\n"
-        "[%s][Settings]\nVSync=%d\nFpsCap=%d\nPriority=%d\nHiResTimer=%d\nCheckUpdates=%d\nUpdateChannel=%d\nShowCacheHud=%d\nShaderCacheDisabled=%u\n\n"
+        "[%s][Settings]\nVSync=%d\nFpsCap=%d\nPriority=%d\nHiResTimer=%d\nCheckUpdates=%d\nUpdateChannel=%d\nShowCacheHud=%d\nShaderCacheDisabled=%u\n"
+        "HdrEnabled=%d\nHdrPeakNits=%.1f\nHdrPaperWhiteNits=%.1f\nHdrHighlightBoost=%.2f\n\n"
         "[%s][UI]\nInspector=%d\nTab=%d\nThroughput=%d\nPinWall=%d\n\n",
         name, data.gpuDie ? 1 : 0,
         name, data.vsync ? 1 : 0, data.fpsCap, data.priority, data.hiResTimer ? 1 : 0,
         data.checkUpdates ? 1 : 0, data.updateChannel, data.showCacheHud ? 1 : 0, data.shaderCacheDisabledMask,
+        data.hdr_enabled ? 1 : 0,
+        std::clamp(data.hdr_peak_nits, 200.0f, 2000.0f),
+        std::clamp(data.hdr_paper_white_nits, 80.0f, 400.0f),
+        std::clamp(data.hdr_highlight_boost, 1.0f, 2.5f),
         name, data.inspectorOpen ? 1 : 0, std::clamp(data.pane, 1, 3),
         data.statsOpen ? 1 : 0, data.pinWall ? 1 : 0);
     return std::string(buf);
