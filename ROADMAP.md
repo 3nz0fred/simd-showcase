@@ -16,17 +16,17 @@ them off or move them to "Done" when they ship.
 - [ ] Test the Direct3D 12 demos on AMD and Intel GPUs, and with the D3D12 debug layer.
 
 ### Next: new demos & cutting-edge GPU APIs
-- [ ] **Optional dynamic PhysX 5 GPU adapter:** plug into `RigidBodyDemo`'s `RigidBackend` when `PhysXGpu_64.dll` is present next to the exe (keeping zero bundled dependencies).
-- [x] **Hardware Ray Tracing (`DXR` / SM 6.5 `RayQuery`)** (`--demo=dxr`, BLAS/TLAS RT-Core path tracer vs identical D3D11 software SAH BVH, ~20–24× RT-Core speedup on RTX 5090); ReSTIR GI remains open.
+- [ ] **Optional dynamic PhysX 5 GPU adapter:** plug into `RigidBodyDemo`'s `RigidBackend` when `PhysXGpu_64.dll` is present next to the exe (DLL/version/symbol runtime probe done; full simulation bridge remains open, keeping zero bundled dependencies).
+- [x] **Hardware Ray Tracing (`DXR` / SM 6.5 `RayQuery`) & ReSTIR GI** (`--demo=dxr`, BLAS/TLAS RT-Core path tracer vs identical D3D11 software SAH BVH, ~20–24× RT-Core speedup on RTX 5090, plus temporal + spatial ReSTIR GI with visibility validation, split-screen compare, and animated area light).
 - [ ] **D3D12 Work Graphs (SM 6.8) / Mesh Shaders** adaptive GPU-driven physics & fracture.
 
 ### Next: architecture support
 - [ ] A Windows on ARM (ARM64, NEON) build.
 
 ### Maintenance
-- [ ] Decompose `App` into focused subsystems (`FractalEngine`, `BenchmarkSuite`, `HardwareMonitor`, `SettingsStore`, `CliOptions`, and stateless UI views).
-- [ ] Adopt `Microsoft::WRL::ComPtr` in the older D3D9/10/11/12, DXGI, WIC and WASAPI code (`gpu_d3d9.cpp`, `gpu_d3d10.cpp`, and `audio_capture.cpp` done; `gpu_fractal.cpp`, `gpu_d3d12.cpp`, and WIC remain); extract a shared `CudaDriver` loader and `ComputeBackend` base helper.
-- [ ] Add an optional Intel SDE CI matrix job for AVX-512 / AVX10.1 / AVX10.2 / AMX.
+- [ ] Decompose `App` into focused subsystems (`SettingsStore` extracted; `FractalEngine`, `BenchmarkSuite`, `HardwareMonitor`, `CliOptions`, and stateless UI views remain).
+- [ ] Adopt `Microsoft::WRL::ComPtr` in the remaining COM code (`gpu_d3d9.cpp`, `gpu_d3d10.cpp`, `audio_capture.cpp`, `gpu_fractal.cpp`, `gpu_d3d12.cpp`, `gpu_adapter.cpp`, and `logo_export.cpp` WIC done; `main.cpp` / `app.cpp` / `glass_ui.cpp` / `visualizer.cpp` remain); extract a shared `CudaDriver` loader and `ComputeBackend` base helper.
+- [x] Add an optional Intel SDE CI matrix job for AVX-512 / AVX10.1 / AVX10.2 / AMX (`intel-sde-selftest` opt-in/nightly job in `.github/workflows/windows-build.yml`).
 - [ ] Test P/E-core styling and SMT-off hatching on a hybrid Intel CPU, and test the HIP shader cache on an AMD GPU.
 
 ## 1.0.0 ideas

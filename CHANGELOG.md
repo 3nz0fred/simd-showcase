@@ -11,11 +11,12 @@ self-tests the exe, and publishes the release with this section as its notes.
 ## [Unreleased]
 
 ### Added
-- **DXR RayQuery Lab (`--demo=dxr`):** hardware-accelerated Direct3D 12.2 DXR 1.1 inline `RayQuery` path tracing over BLAS/TLAS acceleration structures (`Gpu12::BuildTriangleAccel`) with an identical D3D11 8-bin SAH software BVH fallback and live toggle. Includes four procedural triangle-mesh scenes (`Glass & Mirrors`, `Faceted Prism`, `Sierpinski Pyramid`, `Mirror Hall`) and async GPU ray-counter readback (~25–30 Grays/s on RTX 5090 RT Cores, ~20–24× faster than software BVH).
+- **DXR RayQuery Lab (`--demo=dxr`) + ReSTIR GI:** hardware-accelerated Direct3D 12.2 DXR 1.1 inline `RayQuery` path tracing over BLAS/TLAS acceleration structures (`Gpu12::BuildTriangleAccel`) with an identical D3D11 8-bin SAH software BVH fallback and live toggle. Includes four procedural triangle-mesh scenes (`Glass & Mirrors`, `Faceted Prism`, `Sierpinski Pyramid`, `Mirror Hall`), async GPU ray-counter readback (~25–30 Grays/s on RTX 5090 RT Cores, ~20–24× faster than software BVH), and live **ReSTIR GI** (temporal + spatial reservoir resampling with DXR 1.1 visibility validation rays, split-screen `1-spp PT | ReSTIR GI` comparison, and an animated orbiting emissive light; `1.30–1.69 ms`, `14–15 Grays/s` at 2378×1354 on RTX 5090).
 - **Automated robustness self-tests (`--selftest`):** added `ScalingRunner` live cancel/resume verification, `BenchProfile` JSON v2 corruption/NaN/legacy-v1 checks (23 invalid cases), and Vulkan zero-timestamp / delayed-fence guard checks.
+- **Optional Intel SDE CI validation job (`.github/workflows/windows-build.yml`):** added an opt-in (`workflow_dispatch` `run_sde`) and nightly (`schedule`) `intel-sde-selftest` job running `--selftest` under Intel SDE (`-gnr`) to exercise AVX-512 FP16, AVX-VNNI-INT8/16, SHA-512, SM3, and SM4 codepaths in CI.
 
 ### Changed
-- **Legacy COM modernization:** adopted `Microsoft::WRL::ComPtr` and RAII guards across `gpu_d3d9.cpp`, `gpu_d3d10.cpp`, and `audio_capture.cpp` (WASAPI) with strict shutdown ordering.
+- **COM & `App` modernization:** adopted `Microsoft::WRL::ComPtr` and RAII guards across `gpu_d3d9.cpp`, `gpu_d3d10.cpp`, `audio_capture.cpp` (WASAPI), `gpu_fractal.cpp`, `gpu_d3d12.cpp`, `gpu_adapter.cpp`, and `logo_export.cpp` (WIC); reported D3D12.2 Mesh Shaders (`Tier 1`) & Work Graphs (`1.0`) tiers in `D3D12Backend`; extracted `SettingsStore` (`src/settings_store.*`) with atomic INI persistence; hardened the zero-dependency dynamic PhysX 5 runtime probe in `RigidBodyDemo` (`PhysXFoundation_64.dll` / `PhysXCommon_64.dll` / `PhysX_64.dll` / `PhysXGpu_64.dll`, version & symbol checks).
 - **Neural Paint D3D12 re-measurement:** confirmed quiet-GPU 3-repeat medians on RTX 5090 — Fourier MLP `0.0614 ms/step` D3D12 vs `0.0780 ms/step` D3D11 (**1.27× faster**), Hash Grid `0.1004 ms/step` D3D12 vs `0.1241 ms/step` D3D11 (**1.24× faster**).
 
 ## [0.11.0] - 2026-12-29
