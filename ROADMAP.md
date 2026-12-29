@@ -4,23 +4,20 @@ A floating list of ideas for upcoming versions. Nothing here is committed to a
 release until it moves into [CHANGELOG.md](CHANGELOG.md). Add ideas freely; tick
 them off or move them to "Done" when they ship.
 
-## Next version (0.13.0)
+## Next version (0.14.0)
 
 ### Hardware validation & follow-on work
 - [ ] Validate on AMD, Intel and NVIDIA hardware matrix (D3D11 fallback, Vulkan FP16 availability, zero-timestamp handling, D3D12 debug layer, hybrid Intel P/E-core styling, AMD HIP shader cache, ARM64 NEON hardware).
 
 ### Next: newest graphics APIs
 - [ ] Direct3D 12 for the six original visualizer scenes (and/or Classic/Modern visualizer packs). Expected performance gains are small.
-- [ ] Test the Direct3D 12 demos on AMD and Intel GPUs, and with the D3D12 debug layer.
+- [ ] Test the Direct3D 12 demos on AMD and Intel GPUs, and with the D3D12 debug layer (`--d3d12debug`).
 
 ### Next: new demos & cutting-edge GPU APIs
 - [ ] **Optional dynamic PhysX 5 GPU adapter:** plug into `RigidBodyDemo`'s `RigidBackend` when `PhysXGpu_64.dll` is present next to the exe (DLL/version/symbol runtime probe done; full simulation bridge remains open, keeping zero bundled dependencies).
 
 ### Maintenance
 - [ ] Finish decomposing `App` into focused subsystems (`SettingsStore`, `CliOptions`, and `BenchmarkSuite` extracted; `FractalEngine`, `HardwareMonitor`, and stateless UI views remain).
-- [x] Windows scRGB FP16 HDR output, `IDXGIOutput6` display diagnostics, always-interactive HDR toggle (`Settings > General` & `Ctrl+K`), `ACES | AgX | HDR` filmic tonemapping across 6 flagship demos (`dxr`, `workgraph`, `blackhole`, `pathtracer`, `ocean`, `galaxy`), and `Standard | AgX | HDR Vivid` tone grading across all 26 visualizers.
-- [x] Replace narrow dropdown picker with wide frosted-glass 3-column Card-Grid Browser (`src/app_shell.cpp`).
-- [x] Add `--d3d12debug` / `SIMD_D3D12_DEBUG=1` dynamic D3D12 debug layer & `ID3D12InfoQueue` diagnostics (`src/demos/demo_gpu12.*`).
 - [ ] Test P/E-core styling and SMT-off hatching on a hybrid Intel CPU, and test the HIP shader cache on an AMD GPU.
 
 ## 1.0.0 ideas
@@ -33,6 +30,7 @@ them off or move them to "Done" when they ship.
 ## Done
 _Moved here when shipped (see the changelog for details)._
 
+- [x] **v0.13.0 (2026-12-29):** Wide frosted-glass 3-column Card-Grid Browser replacing the narrow dropdown picker; 3-mode display system (**Windowed**, **Borderless Fullscreen** `F11`, **Exclusive Fullscreen** `Alt+Enter`) with VRR/tearing support; **VSync sync intervals** (`Off | 1x | 1/2 | 1/3 | 1/4`) and **24 Hz – 1 kHz** frame-rate cap presets + manual control; **Windows scRGB FP16 HDR output** with live `Win+Alt+B` detection, calibrated paper white, DWM-safe highlight expansion, always-interactive Settings toggle & FP16 `--selftest`; `ACES | AgX | HDR` filmic tonemapping across 6 flagship demos + `Standard | AgX | HDR Vivid` across all 26 visualizers; Shader Model 6.6 D3D12 fractals (`WaveActiveAllTrue` early exit, native FP64); true dual-chain `MULX`/`ADCX`/`ADOX` MASM64 kernel (`2.97×` speedup); `CliOptions` + `BenchmarkSuite` decomposition and `--d3d12debug`.
 - [x] **v0.12.0 (2026-12-29):** DXR 1.1 inline `RayQuery` Lab (`--demo=dxr`, BLAS/TLAS RT Cores ~20–24× faster than D3D11 SAH BVH) + temporal/spatial **ReSTIR GI** with split-screen compare & animated area light; Direct3D 12.2 **Work Graphs (SM 6.8)** Lab (`--demo=workgraph`, `lib_6_8` 3-node GPU amplification + D3D11 compute fallback); **20 new audio visualizers** (10 Classic + 10 Modern, 26 total) with stereo `waveL/R`, `flux`, `centroid`, `peakHold` DSP upgrade and categorized picker; **Windows on ARM64 (NEON)** kernels & CMake/CPUID support; complete `ComPtr` modernization (0 remaining raw `->Release()` across `src/*.cpp`), shared `CudaDriver`, `SettingsStore` extraction, hardened PhysX 5 dynamic runtime probe, automated robustness `--selftest` checks, D3D12.2 Mesh Shaders / Work Graphs tier reporting, and opt-in/nightly Intel SDE CI job.
 - [x] **v0.11.0 (2026-12-29):** Compact Glass interface, `Ctrl+K` Command Palette, High-Contrast Glass & Reduced Motion, 6 fractal formulas + 11 palettes + 11 presets + interactive 1×1 supersampling guard + background D3D11 variant prewarm & double-buffering, `Perturb 256` interactive deep zoom past `1e-15` (down to `1e-65`), `AVX-512 FP16` (32× FP16) & `Vulkan FP16` fractal modes, Extensions Lab (`AVX-VNNI-INT8/16`, `SHA-512`, `SM3`, `SM4`), zero-SDK Vulkan Cooperative Matrix (`VK_KHR_cooperative_matrix` FP16/BF16/INT8), Direct3D 12.2 Ultimate reporting & SM 6.6 ports of all 7 original demos (`Ocean`, `Neural Paint`, `Galaxy Collider`, `Bit-packed Life`, `Living Patterns`, `Path Tracer`, `Wind Tunnel`) with automatic D3D11 fallback, 8 new demos (`Black Hole`, `Material Lab MLS-MPM`, `3D Airflow LBM`, `Rigid-Body Lab`, `Cloth & Soft Body`, `EM Wave Lab FDTD`, `Neural Physics Surrogate`, `Vulkan Compute Lab`), JSON v2 benchmark profiles & Thread/ILP scaling charts, shader cache master/per-backend toggles & HUD telemetry, unified DXGI LUID adapter selection, Dear ImGui static lib + Release PDBs, and all 7 review findings (R1–R7) closed.
 

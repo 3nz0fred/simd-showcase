@@ -199,6 +199,8 @@ Press `Q` for matrix-multiply benchmarks across every tensor-core format the GPU
 | `R` | Reset the current demo |
 | `P` / `Pause` | Pause the picture; panels, benchmark and labs keep working |
 | `S` | Settings |
+| `F11` | Toggle Borderless Fullscreen |
+| `Alt+Enter` | Toggle Exclusive Fullscreen |
 | `H` | Hide / show the whole interface |
 | `Ctrl+K` | Command palette: fuzzy search across all modes, demos, visualizers, labs and settings |
 | `Esc` | Close the open sheet |
@@ -211,7 +213,7 @@ Open **Info > This machine** to see feature level 12_2, DXR, mesh shaders, varia
 
 **Settings > Performance** saves the shader cache master switch, individual backend switches and optional HUD counter. The hit rate counts hits and misses only. Bypassed lookups are listed separately. Reset counters leaves the cached files in place.
 
-**Settings** at the bottom of the left rail (or `S`) has VSync, a frame-rate cap, process priority, the shader cache and a background self-test. **Info > About** has the credits and a "Copy system info" button for bug reports.
+**Settings** at the bottom of the left rail (or `S`) has display mode (**Windowed / Borderless / Exclusive**), **Windows scRGB FP16 HDR** controls (auto-detecting HDR10/scRGB monitors and `Win+Alt+B`), **VSync sync intervals** (`Off`, `1x`, `1/2`, `1/3`, `1/4`), a **24 Hz – 1 kHz** frame-rate cap (12 presets + manual Hz input), process priority, the shader cache and a background self-test. **Info > This machine** reports D3D12.2 Ultimate capabilities and live display/HDR luminance; **Info > About** has the credits and a "Copy system info" button for bug reports.
 
 The app can update itself from this repository's releases. It checks at start-up (you can turn that off), shows an **Update available** chip, then downloads the release zip, verifies its SHA-256, swaps the files in and restarts. The old files are kept as `.old` until the next launch. Choose **Stable** for tagged releases or **Nightly** for the latest build of `main`.
 
@@ -277,6 +279,8 @@ Replace `-<cpu>` with the flag for a CPU that has the feature (see `sde64 -help`
 | `--tier=VULKAN-FP16` | Start in half precision on a Vulkan device with shaderFloat16 support |
 | `--capture=out.png --at=SECONDS` | Save a screenshot after N seconds and exit (no update check; add `--checkupdates` to allow one) |
 | `--picker`, `--pinwall`, `--statscard`, `--uiexpand`, `--rendericon=DIR` | Developer/screenshot switches: open the mode picker, pin the feature wall, open the Throughput card, expand "More" sections, or export logo PNGs and `.ico` |
+| `--borderless`, `--fullscreen`, `--hdr` | Start in Borderless Fullscreen, Exclusive Fullscreen, or with scRGB FP16 HDR output armed |
+| `--d3d12debug` | Enable the Direct3D 12 debug layer & `ID3D12InfoQueue` diagnostics (when Windows Graphics Tools are installed) |
 | `--modeflip` | Stress test: flip modes, scenes and sizes quickly and log any bad frame to `modeflip.txt` |
 
 The badges are original procedural artwork in era-inspired styles. No vendor logos are reproduced.
