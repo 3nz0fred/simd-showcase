@@ -104,6 +104,7 @@ add_executable(simd_showcase WIN32
   src/tensor_lab.cpp
   src/updater.cpp
   src/settings_store.cpp
+  src/cli_options.cpp
   src/settings_ui.cpp
   src/cuda_driver.cpp
   src/gpu_cuda.cpp

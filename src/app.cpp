@@ -17,6 +17,7 @@
 #include "imgui_internal.h"
 #include "app_paths.h"
 #include "bench_profile.h"
+#include "cli_options.h"
 #include "glass_ui.h"
 #include "settings_store.h"
 #include "shader_cache.h"
@@ -35,47 +36,6 @@ void ReleaseComPtr(T*& p)
     ComPtr<T> tmp;
     tmp.Attach(p);
     p = nullptr;
-}
-
-int CountSigDigits(const std::string& s)
-{
-    int digits = 0;
-    bool started = false;
-    for (unsigned char c : s) {
-        if (c == 'e' || c == 'E') break;
-        if (c == '+' || c == '-' || c == '.') continue;
-        if (c < '0' || c > '9') break;
-        if (c != '0' || started) { started = true; ++digits; }
-    }
-    return digits;
-}
-
-bool ParseBigViewArg(const std::wstring& cmd, BigReal& outCx, BigReal& outCy, BigReal& outSpan, bool& outWantBig)
-{
-    const size_t p = cmd.find(L"--view=");
-    if (p == std::wstring::npos) return false;
-    std::string raw;
-    for (size_t i = p + 7; i < cmd.size() && cmd[i] != L' ' && cmd[i] != L'"'; ++i) raw += (char)cmd[i];
-    const size_t c1 = raw.find(',');
-    const size_t c2 = c1 == std::string::npos ? std::string::npos : raw.find(',', c1 + 1);
-    if (c1 == std::string::npos || c2 == std::string::npos || raw.find(',', c2 + 1) != std::string::npos) return false;
-    const std::string sx = raw.substr(0, c1);
-    const std::string sy = raw.substr(c1 + 1, c2 - c1 - 1);
-    const std::string ss = raw.substr(c2 + 1);
-    if (sx.empty() || sy.empty() || ss.empty()) return false;
-    const BigReal bx = BigReal::FromString(sx);
-    const BigReal by = BigReal::FromString(sy);
-    BigReal bs = BigReal::FromString(ss);
-    if (bs <= BigReal::FromDouble(0.0) || !std::isfinite(bx.ToDouble()) || !std::isfinite(by.ToDouble())) return false;
-    const BigReal minSpan = BigReal::FromString("1e-65");
-    const BigReal maxSpan = BigReal::FromDouble(8.0);
-    if (bs < minSpan) bs = minSpan;
-    if (bs > maxSpan) bs = maxSpan;
-    outCx = bx;
-    outCy = by;
-    outSpan = bs;
-    outWantBig = (bs < BigReal::FromString("1e-12")) || CountSigDigits(sx) > 15 || CountSigDigits(sy) > 15;
-    return true;
 }
 
 uint64_t HashBigReal(uint64_t seed, const BigReal& v)
@@ -494,30 +454,15 @@ void App::DrawVisualizerOverlay()
 
 void App::ApplyArgs(const wchar_t* cmd)
 {
-    if (!cmd) return;
-    const std::wstring s(cmd);
-    const size_t p = s.find(L"--tier=");
-    if (p != std::wstring::npos) {
-        const std::wstring v = s.substr(p + 7, s.find(L' ', p) - (p + 7));
-        for (int i = 0; i < kTierCount; ++i) {
-            const char* n = GetTier((Tier)i).name;
-            if (std::wstring(n, n + std::strlen(n)) == v) { manualTier_ = (Tier)i; autoTier_ = false; }
-        }
-        static const struct { const wchar_t* alias; Tier t; } aliases[] = {
-            { L"D3D11", Tier::D3D11FP32 }, { L"D3D11-64", Tier::D3D11FP64 }, { L"D3D12", Tier::D3D12FP32 },
-            { L"D3D12-64", Tier::D3D12FP64 }, { L"CUDA", Tier::CudaFP32 }, { L"CUDA-64", Tier::CudaFP64 },
-            { L"CUDA-FP16", Tier::CudaFP16 }, { L"CUDA-BF16", Tier::CudaBF16 }, { L"CUDA-FP8", Tier::CudaFP8 },
-            { L"CUDA-FP6", Tier::CudaFP6 }, { L"CUDA-FP4", Tier::CudaFP4 },
-            { L"AVX512VL", Tier::AVX512VL }, { L"AVX512FP16", Tier::AVX512FP16 }, { L"AVX512-FP16", Tier::AVX512FP16 },
-            { L"D3D9", Tier::D3D9FP32 }, { L"D3D10", Tier::D3D10FP32 },
-            { L"OPENGL", Tier::OpenGLFP32 }, { L"OPENGL-64", Tier::OpenGLFP64 }, { L"OPENCL", Tier::OpenCLFP32 }, { L"OPENCL-64", Tier::OpenCLFP64 },
-            { L"VULKAN", Tier::VulkanFP32 }, { L"VULKAN-64", Tier::VulkanFP64 }, { L"VULKAN-FP16", Tier::VulkanFP16 }, { L"HIP", Tier::HipFP32 }, { L"HIP-64", Tier::HipFP64 },
-            { L"PERTURB", Tier::Perturb }, { L"PERTURB256", Tier::Perturb }, { L"PERTURB-256", Tier::Perturb } };
-        for (auto& a : aliases) if (v == a.alias) { manualTier_ = a.t; autoTier_ = false; }
-    }
-    fxArgs_ = s;   // fractal switches are applied after the ini has loaded (UpdateFractalOptions)
-    if (ParseBigViewArg(s, cliBigCx_, cliBigCy_, cliBigSpan_, cliWantBigView_)) {
+    const CliOptions opts = ParseCliOptions(cmd);
+    fxArgs_ = opts.rawCmdLine;   // fractal switches are applied after the ini has loaded (UpdateFractalOptions)
+    if (opts.hasTier) { manualTier_ = opts.tier; autoTier_ = false; }
+    if (opts.hasView) {
         hasCliBigView_ = true;
+        cliBigCx_ = opts.viewCx;
+        cliBigCy_ = opts.viewCy;
+        cliBigSpan_ = opts.viewSpan;
+        cliWantBigView_ = opts.viewWantBig;
         bigCx_ = cliBigCx_;
         bigCy_ = cliBigCy_;
         bigSpan_ = cliBigSpan_;
@@ -525,72 +470,46 @@ void App::ApplyArgs(const wchar_t* cmd)
         SyncDoubleFromBigView();
         autoZoom_ = false;
     }
-    if (s.find(L"--gpudie") != std::wstring::npos) { gpuCard_.dieView = true; dieArg_ = true; }
-    if (const size_t tp = s.find(L"--threads="); tp != std::wstring::npos)
-        threads_ = std::clamp(_wtoi(s.c_str() + tp + 10), 1, std::max(1, (int)cpu_.logical.size()));
-    if (s.find(L"--nosmt") != std::wstring::npos) smt_ = false;
-    if (s.find(L"--tiles") != std::wstring::npos) showTiles_ = true;
-    if (s.find(L"--paused") != std::wstring::npos) paused_ = true;
-    if (s.find(L"--gallery") != std::wstring::npos) OpenSheet(Sheet::Info, 1);
-    if (s.find(L"--nowall") != std::wstring::npos) noWall_ = true;
-    if (s.find(L"--sweep") != std::wstring::npos) { OpenSheet(Sheet::Bench); RequestScalingSweep(); }
-    if (s.find(L"--bench") != std::wstring::npos) { OpenSheet(Sheet::Bench); benchPending_ = true; }   // started once the GPU backends are in
-    if (const size_t bo = s.find(L"--benchout="); bo != std::wstring::npos) {
-        benchOut_ = s.substr(bo + 11, s.find(L' ', bo) - (bo + 11));
-        OpenSheet(Sheet::Bench); benchPending_ = true; offline_ = true;
+    if (opts.gpuDie) { gpuCard_.dieView = true; dieArg_ = true; }
+    if (opts.hasThreads) threads_ = std::clamp(opts.threads, 1, std::max(1, (int)cpu_.logical.size()));
+    if (opts.noSmt) smt_ = false;
+    if (opts.showTiles) showTiles_ = true;
+    if (opts.paused) paused_ = true;
+    if (opts.noWall) noWall_ = true;
+    if (opts.sweep) RequestScalingSweep();
+    if (opts.benchPending) benchPending_ = true;
+    if (!opts.benchOut.empty()) benchOut_ = opts.benchOut;
+    if (opts.labPending) labPending_ = true;
+    if (opts.precPending) precPending_ = true;
+    if (opts.setOffline) offline_ = opts.offline;
+    if (opts.checkUpdates) checkUpdates_ = true;
+    if (opts.sheet != CliSheet::None) {
+        const Sheet s = opts.sheet == CliSheet::Bench ? Sheet::Bench
+                      : opts.sheet == CliSheet::Labs  ? Sheet::Labs
+                      : opts.sheet == CliSheet::Info  ? Sheet::Info
+                                                      : Sheet::Settings;
+        OpenSheet(s, opts.sheetTab);
     }
-    if (s.find(L"--lab") != std::wstring::npos) { OpenSheet(Sheet::Labs, 0); labPending_ = true; }
-    if (s.find(L"--lowp") != std::wstring::npos) { OpenSheet(Sheet::Labs, 1); precPending_ = true; }
-    if (s.find(L"--capture") != std::wstring::npos || s.find(L"--modeflip") != std::wstring::npos) offline_ = true;
-    if (s.find(L"--checkupdates") != std::wstring::npos) { offline_ = false; checkUpdates_ = true; }
-    if (s.find(L"--settings") != std::wstring::npos) OpenSheet(Sheet::Settings);
-    if (const size_t st = s.find(L"--settingstab="); st != std::wstring::npos) {
-        const int tab = std::clamp(_wtoi(s.c_str() + st + 14), 0, 3);
-        if (tab == 3) OpenSheet(Sheet::Info, 3);   // About lives in the Info sheet
-        else OpenSheet(Sheet::Settings, tab);
-    }
-    // UI switches for screenshots and tests.
-    auto value = [&](const wchar_t* key) {
-        const size_t at = s.find(key);
-        if (at == std::wstring::npos) return std::wstring();
-        const size_t from = at + std::wcslen(key);
-        return s.substr(from, s.find(L' ', from) - from);
-    };
-    if (const std::wstring v = value(L"--uitab="); !v.empty()) {
-        uiTabArg_ = v == L"quick" ? Glass::kQuick : v == L"look" ? Glass::kLook : v == L"engine" ? Glass::kEngine : Glass::kMain;
-    }
-    if (const std::wstring v = value(L"--sheet="); !v.empty()) {
-        static const struct { const wchar_t* name; Sheet sheet; int tab; } sheets[] = {
-            { L"bench", Sheet::Bench, 0 }, { L"ext", Sheet::Labs, 0 }, { L"lowp", Sheet::Labs, 1 }, { L"features", Sheet::Info, 0 },
-            { L"badges", Sheet::Info, 1 }, { L"machine", Sheet::Info, 2 }, { L"about", Sheet::Info, 3 }, { L"general", Sheet::Settings, 0 },
-            { L"performance", Sheet::Settings, 1 }, { L"updates", Sheet::Settings, 2 } };
-        for (const auto& e : sheets) if (v == e.name) OpenSheet(e.sheet, e.tab);
-    }
-    if (s.find(L"--hideui") != std::wstring::npos) { uiHidden_ = true; restoreHintT_ = 600.0f; }
-    if (s.find(L"--picker") != std::wstring::npos) pickerArg_ = true;
-    if (s.find(L"--statscard") != std::wstring::npos) statsArg_ = true;
-    if (s.find(L"--pinwall") != std::wstring::npos) wallArg_ = true;
-    if (s.find(L"--uiexpand") != std::wstring::npos) Glass::expandAll = true;
-    if (s.find(L"--modeflip") != std::wstring::npos) {
+    if (opts.uiTabArg >= 0) uiTabArg_ = opts.uiTabArg;
+    if (opts.hideUi) { uiHidden_ = true; restoreHintT_ = 600.0f; }
+    if (opts.picker) pickerArg_ = true;
+    if (opts.statsCard) statsArg_ = true;
+    if (opts.pinWall) wallArg_ = true;
+    if (opts.uiExpand) Glass::expandAll = true;
+    if (opts.modeFlip) {
         modeFlip_ = true; noWall_ = true; autoZoom_ = false; g_poisonNewTextures = true;
         wchar_t buf[MAX_PATH];
         GetModuleFileNameW(nullptr, buf, MAX_PATH);
         std::error_code ec;
         fs::remove(fs::path(buf).parent_path() / "modeflip.txt", ec);
     }
-    if (const size_t dp = s.find(L"--demo="); dp != std::wstring::npos) {
-        const std::wstring id = s.substr(dp + 7, s.find(L' ', dp) - (dp + 7));
-        demoMode_ = true; visMode_ = false; { std::string a; for (wchar_t ch : id) a += (char)ch; demos_.ForceId(a); }
-    }
-    for (size_t da = s.find(L"--demoarg="); da != std::wstring::npos; da = s.find(L"--demoarg=", da + 10)) {
-        const std::wstring kv = s.substr(da + 10, s.find(L' ', da) - (da + 10));
-        { std::string a; for (wchar_t ch : kv) a += (char)ch; demos_.QueueArg(a); }
-    }
-    const size_t vp = s.find(L"--vis=");
-    if (vp != std::wstring::npos) {
+    if (opts.hasDemo) { demoMode_ = true; visMode_ = false; demos_.ForceId(opts.demoId); }
+    for (const std::string& a : opts.demoArgs) demos_.QueueArg(a);
+    if (opts.hasVis) {
         visMode_ = true; visCycle_ = false;
-        scene_ = (VisScene)std::clamp(_wtoi(s.c_str() + vp + 6), 0, kVisSceneCount - 1);
+        scene_ = (VisScene)std::clamp(opts.visScene, 0, kVisSceneCount - 1);
     }
+    if (opts.d3d12Debug) Demos::Gpu12::SetDebugLayer(true);
 }
 
 // ---------------------------------------------------------------------------

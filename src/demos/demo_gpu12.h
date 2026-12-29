@@ -83,6 +83,9 @@ struct Accel12 {
 
 class Gpu12 {
 public:
+    // Enables the D3D12 SDK debug layer on future Gpu12::Create() calls (also honored via SIMD_D3D12_DEBUG=1).
+    static void SetDebugLayer(bool enable);
+
     // Null (with the reason in *why) when the build has no DXIL or this machine cannot run it.
     static std::unique_ptr<Gpu12> Create(ID3D11Device* dev, ID3D11DeviceContext* ctx, std::string* why = nullptr);
     ~Gpu12();                                   // waits for the GPU first
@@ -160,11 +163,13 @@ private:
     void Transition(Res12& r, D3D12_RESOURCE_STATES to);
     void UavBarrier(Res12& r);
     void Touch(Res12& r);
+    void DrainDebugMessages();
     D3D12_CPU_DESCRIPTOR_HANDLE CpuView(int i) const;    // mirror heap for UAV clears
     D3D12_GPU_DESCRIPTOR_HANDLE GpuView(int i) const;
     void MakeViews(Res12& r, UINT stride, bool raw);
 
     Microsoft::WRL::ComPtr<ID3D12Device> dev_;
+    Microsoft::WRL::ComPtr<ID3D12InfoQueue> infoQueue_;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue_;
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list_;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> rsCompute_, rsGraphics_;

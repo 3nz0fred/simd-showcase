@@ -40,7 +40,7 @@ public:
     bool Init(ID3D11Device* dev, ID3D11DeviceContext* ctx, const BadgeFonts& fonts);
     void Shutdown();
     void Frame();   // between ImGui::NewFrame() and ImGui::Render()
-    // Demo/capture switches from the command line: --tier=AVX2 --tiles --gallery --bench --nowall
+    // Demo/capture switches from the command line (parsed via ParseCliOptions).
     void ApplyArgs(const wchar_t* cmdLine);
     // Settings persistence (delegated to SettingsStore).
     bool LoadSettings(const std::wstring& path = {});

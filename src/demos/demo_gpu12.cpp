@@ -1,5 +1,6 @@
 #include "demo_gpu12.h"
 
+#include <d3d12sdklayers.h>
 #include <dxgi1_6.h>
 
 #include <algorithm>
@@ -49,10 +50,33 @@ D3D12_STATIC_SAMPLER_DESC Sampler(UINT reg, D3D12_FILTER f, D3D12_TEXTURE_ADDRES
 }
 
 typedef HRESULT(WINAPI* SerializeFn)(const D3D12_ROOT_SIGNATURE_DESC*, D3D_ROOT_SIGNATURE_VERSION, ID3DBlob**, ID3DBlob**);
+typedef HRESULT(WINAPI* DebugInterfaceFn)(REFIID, void**);
+
+std::atomic<bool> g_debugLayer{ false };
+
+bool IsDebugLayerEnabled()
+{
+    if (g_debugLayer.load(std::memory_order_relaxed)) return true;
+    char buf[16] = {};
+    const DWORD n = GetEnvironmentVariableA("SIMD_D3D12_DEBUG", buf, sizeof(buf));
+    return n > 0 && std::strcmp(buf, "1") == 0;
+}
+
+void LogDebug(const char* msg)
+{
+    OutputDebugStringA(msg);
+    OutputDebugStringA("\n");
+    std::fprintf(stderr, "%s\n", msg);
+}
 
 } // namespace
 
 // ------------------------------------------------------------------------------------------------ device
+
+void Gpu12::SetDebugLayer(bool enable)
+{
+    g_debugLayer.store(enable, std::memory_order_relaxed);
+}
 
 std::unique_ptr<Gpu12> Gpu12::Create(ID3D11Device* dev, ID3D11DeviceContext* ctx, std::string* why)
 {
@@ -77,8 +101,35 @@ bool Gpu12::Init(ID3D11Device* dev, ID3D11DeviceContext* ctx, std::string* why)
     DXGI_ADAPTER_DESC1 d1 = {};
     if (FAILED(adapter.As(&a1)) || FAILED(a1->GetDesc1(&d1)) || (d1.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
         return fail("software adapter");
+
+    bool debugActive = false;
+    if (IsDebugLayerEnabled()) {
+        HMODULE d3d12Mod = GetModuleHandleW(L"d3d12.dll");
+        if (!d3d12Mod) d3d12Mod = LoadLibraryW(L"d3d12.dll");
+        const auto getDebug = d3d12Mod ? reinterpret_cast<DebugInterfaceFn>(GetProcAddress(d3d12Mod, "D3D12GetDebugInterface")) : nullptr;
+        ComPtr<ID3D12Debug> debug;
+        if (getDebug && SUCCEEDED(getDebug(IID_PPV_ARGS(&debug))) && debug) {
+            debug->EnableDebugLayer();
+            debugActive = true;
+            LogDebug("D3D12 debug layer enabled");
+        } else {
+            LogDebug("D3D12 debug layer unavailable (Graphics Tools optional feature not installed)");
+        }
+    }
+
     if (FAILED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev_)))) return fail("no D3D12 device");
     if (dev_->GetDeviceRemovedReason() != S_OK) return fail("D3D12 device is removed");
+
+    if (debugActive && SUCCEEDED(dev_.As(&infoQueue_)) && infoQueue_) {
+        D3D12_MESSAGE_SEVERITY denySev[] = { D3D12_MESSAGE_SEVERITY_INFO };
+        D3D12_INFO_QUEUE_FILTER filter = {};
+        filter.DenyList.NumSeverities = _countof(denySev);
+        filter.DenyList.pSeverityList = denySev;
+        infoQueue_->PushStorageFilter(&filter);
+        infoQueue_->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_CORRUPTION, FALSE);
+        infoQueue_->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_ERROR, FALSE);
+        LogDebug("D3D12 InfoQueue severity filter configured (INFO suppressed)");
+    }
 
     char name[256] = {};
     WideCharToMultiByte(CP_UTF8, 0, ad.Description, -1, name, sizeof name - 1, nullptr, nullptr);
@@ -207,13 +258,40 @@ Gpu12::~Gpu12()
     if (!dev_) return;
     if (recording_) { list_->Close(); recording_ = false; }
     WaitIdle();
+    DrainDebugMessages();
+    infoQueue_.Reset();
     retired_.clear();
     if (event_) CloseHandle(event_);
 }
 
+void Gpu12::DrainDebugMessages()
+{
+    if (!infoQueue_) return;
+    const UINT64 count = infoQueue_->GetNumStoredMessages();
+    for (UINT64 i = 0; i < count; ++i) {
+        SIZE_T len = 0;
+        if (FAILED(infoQueue_->GetMessage(i, nullptr, &len)) || len == 0) continue;
+        std::vector<uint8_t> buf(len);
+        auto* msg = reinterpret_cast<D3D12_MESSAGE*>(buf.data());
+        if (SUCCEEDED(infoQueue_->GetMessage(i, msg, &len)) && msg->pDescription) {
+            const char* sev = msg->Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION ? "CORRUPTION"
+                            : msg->Severity == D3D12_MESSAGE_SEVERITY_ERROR      ? "ERROR"
+                            : msg->Severity == D3D12_MESSAGE_SEVERITY_WARNING    ? "WARNING"
+                                                                                 : "MSG";
+            char line[1024];
+            std::snprintf(line, sizeof(line), "D3D12 [%s #%d]: %s", sev, static_cast<int>(msg->ID), msg->pDescription);
+            LogDebug(line);
+        }
+    }
+    infoQueue_->ClearStoredMessages();
+}
+
 bool Gpu12::CheckLost()
 {
-    if (!lost_ && dev_->GetDeviceRemovedReason() != S_OK) lost_ = true;
+    if (!lost_ && dev_->GetDeviceRemovedReason() != S_OK) {
+        lost_ = true;
+        DrainDebugMessages();
+    }
     return lost_;
 }
 
@@ -938,6 +1016,7 @@ void Gpu12::Submit()
     }
     if (FAILED(queue_->Signal(fenceOut_.Get(), next_)) || CheckLost()) { lost_ = true; return; }
     ctx11_->Wait(fenceOut11_.Get(), next_);   // GPU wait: the CPU does not block
+    DrainDebugMessages();
 }
 
 bool Gpu12::ReadNow(Res12& src, void* out, uint64_t bytes)
