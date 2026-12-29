@@ -187,139 +187,142 @@ struct UnitRow {
     const char* key;
     int units, groups;
     const char* archName;
-    int coresPerUnit, tensorPerUnit, rtPerUnit, l2CacheMB;
+    int coresPerUnit, tensorPerUnit, rtPerUnit, l2CacheMB, l1PerUnitKB, memBusBits;
+    int encodeEngines, decodeEngines, displayEngines;
     const char* memType;
+    const char* displayOutputs;
+    const char* maxDisplaySpec;
 };
 
 // Marketed unit counts by adapter name; the first matching row wins, so list specific names first.
 const UnitRow kNvidia[] = {   // groups = GPCs
     // Blackwell (RTX 50xx)
-    { "5090",     170, 11, "Blackwell",    128, 4, 1, 96, "GDDR7" },
-    { "5080",      84,  7, "Blackwell",    128, 4, 1, 64, "GDDR7" },
-    { "5070 Ti",   70,  6, "Blackwell",    128, 4, 1, 48, "GDDR7" },
-    { "5070",      48,  5, "Blackwell",    128, 4, 1, 48, "GDDR7" },
-    { "5060 Ti",   36,  3, "Blackwell",    128, 4, 1, 32, "GDDR7" },
-    { "5060",      30,  3, "Blackwell",    128, 4, 1, 32, "GDDR7" },
+    { "5090",     170, 11, "Blackwell",    128, 4, 1, 96, 128, 512, 3, 2, 4, "GDDR7",  "DP 2.1b UHBR20 / HDMI 2.1b", "4K 480Hz · 8K 165Hz DSC · Dual-4K 240Hz" },
+    { "5080",      84,  7, "Blackwell",    128, 4, 1, 64, 128, 256, 2, 2, 4, "GDDR7",  "DP 2.1b UHBR20 / HDMI 2.1b", "4K 480Hz · 8K 165Hz DSC · Dual-4K 240Hz" },
+    { "5070 Ti",   70,  6, "Blackwell",    128, 4, 1, 48, 128, 256, 2, 1, 4, "GDDR7",  "DP 2.1b UHBR20 / HDMI 2.1b", "4K 480Hz · 8K 165Hz DSC · Dual-4K 240Hz" },
+    { "5070",      48,  5, "Blackwell",    128, 4, 1, 48, 128, 192, 1, 1, 4, "GDDR7",  "DP 2.1b UHBR20 / HDMI 2.1b", "4K 480Hz · 8K 165Hz DSC · Dual-4K 240Hz" },
+    { "5060 Ti",   36,  3, "Blackwell",    128, 4, 1, 32, 128, 128, 1, 1, 4, "GDDR7",  "DP 2.1b UHBR20 / HDMI 2.1b", "4K 480Hz · 8K 165Hz DSC · Dual-4K 240Hz" },
+    { "5060",      30,  3, "Blackwell",    128, 4, 1, 32, 128, 128, 1, 1, 4, "GDDR7",  "DP 2.1b UHBR20 / HDMI 2.1b", "4K 480Hz · 8K 165Hz DSC · Dual-4K 240Hz" },
     // Ada Lovelace (RTX 40xx)
-    { "4090",     128, 11, "Ada Lovelace", 128, 4, 1, 72, "GDDR6X" },
-    { "4080 Super",80,  7, "Ada Lovelace", 128, 4, 1, 64, "GDDR6X" },
-    { "4080",      76,  7, "Ada Lovelace", 128, 4, 1, 64, "GDDR6X" },
-    { "4070 Ti Super",66,6,"Ada Lovelace", 128, 4, 1, 48, "GDDR6X" },
-    { "4070 Ti",   60,  5, "Ada Lovelace", 128, 4, 1, 48, "GDDR6X" },
-    { "4070 Super",56,  5, "Ada Lovelace", 128, 4, 1, 48, "GDDR6X" },
-    { "4070",      46,  5, "Ada Lovelace", 128, 4, 1, 36, "GDDR6X" },
-    { "4060 Ti",   34,  3, "Ada Lovelace", 128, 4, 1, 32, "GDDR6" },
-    { "4060",      24,  3, "Ada Lovelace", 128, 4, 1, 24, "GDDR6" },
-    { "4050",      20,  2, "Ada Lovelace", 128, 4, 1, 12, "GDDR6" },
+    { "4090",     128, 11, "Ada Lovelace", 128, 4, 1, 72, 128, 384, 2, 1, 4, "GDDR6X", "DP 1.4a / HDMI 2.1a",        "4K 240Hz · 8K 60Hz DSC" },
+    { "4080 Super",80,  7, "Ada Lovelace", 128, 4, 1, 64, 128, 256, 2, 1, 4, "GDDR6X", "DP 1.4a / HDMI 2.1a",        "4K 240Hz · 8K 60Hz DSC" },
+    { "4080",      76,  7, "Ada Lovelace", 128, 4, 1, 64, 128, 256, 2, 1, 4, "GDDR6X", "DP 1.4a / HDMI 2.1a",        "4K 240Hz · 8K 60Hz DSC" },
+    { "4070 Ti Super",66,6,"Ada Lovelace", 128, 4, 1, 48, 128, 256, 2, 1, 4, "GDDR6X", "DP 1.4a / HDMI 2.1a",        "4K 240Hz · 8K 60Hz DSC" },
+    { "4070 Ti",   60,  5, "Ada Lovelace", 128, 4, 1, 48, 128, 192, 2, 1, 4, "GDDR6X", "DP 1.4a / HDMI 2.1a",        "4K 240Hz · 8K 60Hz DSC" },
+    { "4070 Super",56,  5, "Ada Lovelace", 128, 4, 1, 48, 128, 192, 1, 1, 4, "GDDR6X", "DP 1.4a / HDMI 2.1a",        "4K 240Hz · 8K 60Hz DSC" },
+    { "4070",      46,  5, "Ada Lovelace", 128, 4, 1, 36, 128, 192, 1, 1, 4, "GDDR6X", "DP 1.4a / HDMI 2.1a",        "4K 240Hz · 8K 60Hz DSC" },
+    { "4060 Ti",   34,  3, "Ada Lovelace", 128, 4, 1, 32, 128, 128, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.1a",        "4K 240Hz · 8K 60Hz DSC" },
+    { "4060",      24,  3, "Ada Lovelace", 128, 4, 1, 24, 128, 128, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.1a",        "4K 240Hz · 8K 60Hz DSC" },
+    { "4050",      20,  2, "Ada Lovelace", 128, 4, 1, 12, 128,  96, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.1a",        "4K 240Hz · 8K 60Hz DSC" },
     // Ampere (RTX 30xx)
-    { "3090 Ti",   84,  7, "Ampere",       128, 4, 1,  6, "GDDR6X" },
-    { "3090",      82,  7, "Ampere",       128, 4, 1,  6, "GDDR6X" },
-    { "3080 Ti",   80,  7, "Ampere",       128, 4, 1,  6, "GDDR6X" },
-    { "3080",      68,  6, "Ampere",       128, 4, 1,  5, "GDDR6X" },
-    { "3070 Ti",   48,  6, "Ampere",       128, 4, 1,  4, "GDDR6X" },
-    { "3070",      46,  6, "Ampere",       128, 4, 1,  4, "GDDR6" },
-    { "3060 Ti",   38,  5, "Ampere",       128, 4, 1,  4, "GDDR6" },
-    { "3060",      28,  3, "Ampere",       128, 4, 1,  3, "GDDR6" },
-    { "3050",      20,  2, "Ampere",       128, 4, 1,  2, "GDDR6" },
+    { "3090 Ti",   84,  7, "Ampere",       128, 4, 1,  6, 128, 384, 1, 1, 4, "GDDR6X", "DP 1.4a / HDMI 2.1",         "4K 240Hz · 8K 60Hz DSC" },
+    { "3090",      82,  7, "Ampere",       128, 4, 1,  6, 128, 384, 1, 1, 4, "GDDR6X", "DP 1.4a / HDMI 2.1",         "4K 240Hz · 8K 60Hz DSC" },
+    { "3080 Ti",   80,  7, "Ampere",       128, 4, 1,  6, 128, 384, 1, 1, 4, "GDDR6X", "DP 1.4a / HDMI 2.1",         "4K 240Hz · 8K 60Hz DSC" },
+    { "3080",      68,  6, "Ampere",       128, 4, 1,  5, 128, 320, 1, 1, 4, "GDDR6X", "DP 1.4a / HDMI 2.1",         "4K 240Hz · 8K 60Hz DSC" },
+    { "3070 Ti",   48,  6, "Ampere",       128, 4, 1,  4, 128, 256, 1, 1, 4, "GDDR6X", "DP 1.4a / HDMI 2.1",         "4K 240Hz · 8K 60Hz DSC" },
+    { "3070",      46,  6, "Ampere",       128, 4, 1,  4, 128, 256, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.1",         "4K 240Hz · 8K 60Hz DSC" },
+    { "3060 Ti",   38,  5, "Ampere",       128, 4, 1,  4, 128, 256, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.1",         "4K 240Hz · 8K 60Hz DSC" },
+    { "3060",      28,  3, "Ampere",       128, 4, 1,  3, 128, 192, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.1",         "4K 240Hz · 8K 60Hz DSC" },
+    { "3050",      20,  2, "Ampere",       128, 4, 1,  2, 128, 128, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.1",         "4K 240Hz · 8K 60Hz DSC" },
     // Turing (RTX 20xx / GTX 16xx)
-    { "2080 Ti",   68,  6, "Turing",        64, 8, 1,  6, "GDDR6" },
-    { "2080 Super",48,  6, "Turing",        64, 8, 1,  4, "GDDR6" },
-    { "2080",      46,  6, "Turing",        64, 8, 1,  4, "GDDR6" },
-    { "2070 Super",40,  5, "Turing",        64, 8, 1,  4, "GDDR6" },
-    { "2070",      36,  3, "Turing",        64, 8, 1,  4, "GDDR6" },
-    { "2060 Super",34,  3, "Turing",        64, 8, 1,  4, "GDDR6" },
-    { "2060",      30,  3, "Turing",        64, 8, 1,  3, "GDDR6" },
-    { "1660 Ti",   24,  3, "Turing",        64, 0, 0,  2, "GDDR6" },
-    { "1660 Super",22,  3, "Turing",        64, 0, 0,  2, "GDDR6" },
-    { "1660",      22,  3, "Turing",        64, 0, 0,  2, "GDDR5" },
-    { "1650",      14,  2, "Turing",        64, 0, 0,  1, "GDDR5" },
+    { "2080 Ti",   68,  6, "Turing",        64, 8, 1,  6,  96, 352, 1, 2, 4, "GDDR6",  "DP 1.4a / HDMI 2.0b",        "4K 144Hz · 8K 30Hz" },
+    { "2080 Super",48,  6, "Turing",        64, 8, 1,  4,  96, 256, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.0b",        "4K 144Hz · 8K 30Hz" },
+    { "2080",      46,  6, "Turing",        64, 8, 1,  4,  96, 256, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.0b",        "4K 144Hz · 8K 30Hz" },
+    { "2070 Super",40,  5, "Turing",        64, 8, 1,  4,  96, 256, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.0b",        "4K 144Hz · 8K 30Hz" },
+    { "2070",      36,  3, "Turing",        64, 8, 1,  4,  96, 256, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.0b",        "4K 144Hz · 8K 30Hz" },
+    { "2060 Super",34,  3, "Turing",        64, 8, 1,  4,  96, 256, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.0b",        "4K 144Hz · 8K 30Hz" },
+    { "2060",      30,  3, "Turing",        64, 8, 1,  3,  96, 192, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.0b",        "4K 144Hz · 8K 30Hz" },
+    { "1660 Ti",   24,  3, "Turing",        64, 0, 0,  2,  96, 192, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.0b",        "4K 144Hz · 8K 30Hz" },
+    { "1660 Super",22,  3, "Turing",        64, 0, 0,  2,  96, 192, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.0b",        "4K 144Hz · 8K 30Hz" },
+    { "1660",      22,  3, "Turing",        64, 0, 0,  2,  96, 192, 1, 1, 4, "GDDR5",  "DP 1.4a / HDMI 2.0b",        "4K 144Hz · 8K 30Hz" },
+    { "1650",      14,  2, "Turing",        64, 0, 0,  1,  96, 128, 1, 1, 4, "GDDR5",  "DP 1.4a / HDMI 2.0b",        "4K 144Hz · 8K 30Hz" },
     // Pascal (GTX 10xx)
-    { "1080 Ti",   28,  6, "Pascal",       128, 0, 0,  3, "GDDR5X" },
-    { "1080",      20,  4, "Pascal",       128, 0, 0,  2, "GDDR5X" },
-    { "1070 Ti",   19,  4, "Pascal",       128, 0, 0,  2, "GDDR5" },
-    { "1070",      15,  3, "Pascal",       128, 0, 0,  2, "GDDR5" },
-    { "1060",      10,  2, "Pascal",       128, 0, 0,  2, "GDDR5" },
-    { "1050 Ti",    6,  2, "Pascal",       128, 0, 0,  1, "GDDR5" },
-    { "1050",       5,  2, "Pascal",       128, 0, 0,  1, "GDDR5" },
+    { "1080 Ti",   28,  6, "Pascal",       128, 0, 0,  3,  96, 352, 2, 1, 4, "GDDR5X", "DP 1.4 / HDMI 2.0b",         "4K 120Hz · 8K 30Hz" },
+    { "1080",      20,  4, "Pascal",       128, 0, 0,  2,  96, 256, 2, 1, 4, "GDDR5X", "DP 1.4 / HDMI 2.0b",         "4K 120Hz · 8K 30Hz" },
+    { "1070 Ti",   19,  4, "Pascal",       128, 0, 0,  2,  96, 256, 2, 1, 4, "GDDR5",  "DP 1.4 / HDMI 2.0b",         "4K 120Hz · 8K 30Hz" },
+    { "1070",      15,  3, "Pascal",       128, 0, 0,  2,  96, 256, 2, 1, 4, "GDDR5",  "DP 1.4 / HDMI 2.0b",         "4K 120Hz · 8K 30Hz" },
+    { "1060",      10,  2, "Pascal",       128, 0, 0,  2,  96, 192, 1, 1, 4, "GDDR5",  "DP 1.4 / HDMI 2.0b",         "4K 120Hz · 8K 30Hz" },
+    { "1050 Ti",    6,  2, "Pascal",       128, 0, 0,  1,  96, 128, 1, 1, 4, "GDDR5",  "DP 1.4 / HDMI 2.0b",         "4K 120Hz · 8K 30Hz" },
+    { "1050",       5,  2, "Pascal",       128, 0, 0,  1,  96, 128, 1, 1, 4, "GDDR5",  "DP 1.4 / HDMI 2.0b",         "4K 120Hz · 8K 30Hz" },
     // Maxwell (GTX 9xx)
-    { "980 Ti",    22,  6, "Maxwell",      128, 0, 0,  3, "GDDR5" },
-    { "980",       16,  4, "Maxwell",      128, 0, 0,  2, "GDDR5" },
-    { "970",       13,  4, "Maxwell",      128, 0, 0,  2, "GDDR5" },
-    { "960",        8,  2, "Maxwell",      128, 0, 0,  1, "GDDR5" },
-    { "950",        6,  2, "Maxwell",      128, 0, 0,  1, "GDDR5" },
+    { "980 Ti",    22,  6, "Maxwell",      128, 0, 0,  3,  96, 384, 2, 1, 4, "GDDR5",  "DP 1.2 / HDMI 2.0",          "4K 60Hz · 5K 60Hz" },
+    { "980",       16,  4, "Maxwell",      128, 0, 0,  2,  96, 256, 2, 1, 4, "GDDR5",  "DP 1.2 / HDMI 2.0",          "4K 60Hz · 5K 60Hz" },
+    { "970",       13,  4, "Maxwell",      128, 0, 0,  2,  96, 256, 2, 1, 4, "GDDR5",  "DP 1.2 / HDMI 2.0",          "4K 60Hz · 5K 60Hz" },
+    { "960",        8,  2, "Maxwell",      128, 0, 0,  1,  96, 128, 1, 1, 4, "GDDR5",  "DP 1.2 / HDMI 2.0",          "4K 60Hz · 5K 60Hz" },
+    { "950",        6,  2, "Maxwell",      128, 0, 0,  1,  96, 128, 1, 1, 4, "GDDR5",  "DP 1.2 / HDMI 2.0",          "4K 60Hz · 5K 60Hz" },
     // Data Center / Workstation
-    { "H200",     132,  8, "Hopper",       128, 4, 0, 50, "HBM3e" },
-    { "H100",     132,  8, "Hopper",       128, 4, 0, 50, "HBM3" },
-    { "A100",     108,  8, "Ampere",        64, 4, 0, 40, "HBM2e" },
+    { "H200",     132,  8, "Hopper",       128, 4, 0, 50, 256,6144, 0, 7, 0, "HBM3e",  "None",                       "Headless Compute" },
+    { "H100",     132,  8, "Hopper",       128, 4, 0, 50, 256,5120, 0, 7, 0, "HBM3",   "None",                       "Headless Compute" },
+    { "A100",     108,  8, "Ampere",        64, 4, 0, 40, 192,5120, 0, 5, 0, "HBM2e",  "None",                       "Headless Compute" },
 };
 const UnitRow kAmd[] = {      // CUs, groups = Shader Engines
     // RDNA 4 (RX 9000)
-    { "9070 XT",   64,  4, "RDNA 4",        64, 2, 1, 64, "GDDR6" },
-    { "9070",      56,  4, "RDNA 4",        64, 2, 1, 64, "GDDR6" },
-    { "9060 XT",   32,  2, "RDNA 4",        64, 2, 1, 32, "GDDR6" },
-    { "9060",      32,  2, "RDNA 4",        64, 2, 1, 32, "GDDR6" },
+    { "9070 XT",   64,  4, "RDNA 4",        64, 2, 1, 64, 128, 256, 2, 2, 4, "GDDR6",  "DP 2.1a / HDMI 2.1b",        "4K 480Hz · 8K 165Hz DSC" },
+    { "9070",      56,  4, "RDNA 4",        64, 2, 1, 64, 128, 256, 2, 2, 4, "GDDR6",  "DP 2.1a / HDMI 2.1b",        "4K 480Hz · 8K 165Hz DSC" },
+    { "9060 XT",   32,  2, "RDNA 4",        64, 2, 1, 32, 128, 128, 1, 1, 4, "GDDR6",  "DP 2.1a / HDMI 2.1b",        "4K 240Hz · 8K 60Hz DSC" },
+    { "9060",      32,  2, "RDNA 4",        64, 2, 1, 32, 128, 128, 1, 1, 4, "GDDR6",  "DP 2.1a / HDMI 2.1b",        "4K 240Hz · 8K 60Hz DSC" },
     // RDNA 3 / 3.5 (RX 7000 & Radeon 700M/800M/8060S)
-    { "7900 XTX",  96,  6, "RDNA 3",        64, 2, 1, 96, "GDDR6" },
-    { "7900 XT",   84,  6, "RDNA 3",        64, 2, 1, 80, "GDDR6" },
-    { "7900 GRE",  80,  6, "RDNA 3",        64, 2, 1, 64, "GDDR6" },
-    { "7800 XT",   60,  3, "RDNA 3",        64, 2, 1, 64, "GDDR6" },
-    { "7700 XT",   54,  3, "RDNA 3",        64, 2, 1, 48, "GDDR6" },
-    { "7600",      32,  2, "RDNA 3",        64, 2, 1, 32, "GDDR6" },
-    { "8060S",     40,  2, "RDNA 3",        64, 2, 1, 32, "Unified LPDDR5X" },
-    { "890M",      16,  2, "RDNA 3",        64, 2, 1,  4, "Unified LPDDR5X" },
-    { "880M",      12,  1, "RDNA 3",        64, 2, 1,  4, "Unified LPDDR5X" },
-    { "780M",      12,  1, "RDNA 3",        64, 2, 1,  4, "Unified LPDDR5X" },
-    { "760M",       8,  1, "RDNA 3",        64, 2, 1,  2, "Unified LPDDR5X" },
+    { "7900 XTX",  96,  6, "RDNA 3",        64, 2, 1, 96, 128, 384, 2, 2, 4, "GDDR6",  "DP 2.1 / HDMI 2.1a",         "4K 480Hz · 8K 165Hz" },
+    { "7900 XT",   84,  6, "RDNA 3",        64, 2, 1, 80, 128, 320, 2, 2, 4, "GDDR6",  "DP 2.1 / HDMI 2.1a",         "4K 480Hz · 8K 165Hz" },
+    { "7900 GRE",  80,  6, "RDNA 3",        64, 2, 1, 64, 128, 256, 2, 2, 4, "GDDR6",  "DP 2.1 / HDMI 2.1a",         "4K 480Hz · 8K 165Hz" },
+    { "7800 XT",   60,  3, "RDNA 3",        64, 2, 1, 64, 128, 256, 2, 2, 4, "GDDR6",  "DP 2.1 / HDMI 2.1a",         "4K 480Hz · 8K 165Hz" },
+    { "7700 XT",   54,  3, "RDNA 3",        64, 2, 1, 48, 128, 192, 2, 2, 4, "GDDR6",  "DP 2.1 / HDMI 2.1a",         "4K 480Hz · 8K 165Hz" },
+    { "7600",      32,  2, "RDNA 3",        64, 2, 1, 32, 128, 128, 1, 1, 4, "GDDR6",  "DP 2.1 / HDMI 2.1a",         "4K 480Hz · 8K 165Hz" },
+    { "8060S",     40,  2, "RDNA 3",        64, 2, 1, 32, 128, 256, 1, 1, 4, "Unified LPDDR5X", "DP 2.1 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
+    { "890M",      16,  2, "RDNA 3",        64, 2, 1,  4, 128, 128, 1, 1, 4, "Unified LPDDR5X", "DP 2.1 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
+    { "880M",      12,  1, "RDNA 3",        64, 2, 1,  4, 128, 128, 1, 1, 4, "Unified LPDDR5X", "DP 2.1 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
+    { "780M",      12,  1, "RDNA 3",        64, 2, 1,  4, 128, 128, 1, 1, 4, "Unified LPDDR5X", "DP 2.1 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
+    { "760M",       8,  1, "RDNA 3",        64, 2, 1,  2, 128, 128, 1, 1, 4, "Unified LPDDR5X", "DP 2.1 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
     // RDNA 2 (RX 6000)
-    { "6950",      80,  4, "RDNA 2",        64, 0, 1,128, "GDDR6" },
-    { "6900",      80,  4, "RDNA 2",        64, 0, 1,128, "GDDR6" },
-    { "6800 XT",   72,  4, "RDNA 2",        64, 0, 1,128, "GDDR6" },
-    { "6800",      60,  4, "RDNA 2",        64, 0, 1,128, "GDDR6" },
-    { "6750",      40,  2, "RDNA 2",        64, 0, 1, 96, "GDDR6" },
-    { "6700",      40,  2, "RDNA 2",        64, 0, 1, 96, "GDDR6" },
-    { "6650",      32,  2, "RDNA 2",        64, 0, 1, 32, "GDDR6" },
-    { "6600 XT",   32,  2, "RDNA 2",        64, 0, 1, 32, "GDDR6" },
-    { "6600",      28,  2, "RDNA 2",        64, 0, 1, 32, "GDDR6" },
-    { "6500",      16,  1, "RDNA 2",        64, 0, 1, 16, "GDDR6" },
-    { "680M",      12,  1, "RDNA 2",        64, 0, 1,  2, "Unified LPDDR5X" },
+    { "6950",      80,  4, "RDNA 2",        64, 0, 1,128, 128, 256, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.1",         "4K 240Hz · 8K 60Hz DSC" },
+    { "6900",      80,  4, "RDNA 2",        64, 0, 1,128, 128, 256, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.1",         "4K 240Hz · 8K 60Hz DSC" },
+    { "6800 XT",   72,  4, "RDNA 2",        64, 0, 1,128, 128, 256, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.1",         "4K 240Hz · 8K 60Hz DSC" },
+    { "6800",      60,  4, "RDNA 2",        64, 0, 1,128, 128, 256, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.1",         "4K 240Hz · 8K 60Hz DSC" },
+    { "6750",      40,  2, "RDNA 2",        64, 0, 1, 96, 128, 192, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.1",         "4K 240Hz · 8K 60Hz DSC" },
+    { "6700",      40,  2, "RDNA 2",        64, 0, 1, 96, 128, 192, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.1",         "4K 240Hz · 8K 60Hz DSC" },
+    { "6650",      32,  2, "RDNA 2",        64, 0, 1, 32, 128, 128, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.1",         "4K 240Hz · 8K 60Hz DSC" },
+    { "6600 XT",   32,  2, "RDNA 2",        64, 0, 1, 32, 128, 128, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.1",         "4K 240Hz · 8K 60Hz DSC" },
+    { "6600",      28,  2, "RDNA 2",        64, 0, 1, 32, 128, 128, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.1",         "4K 240Hz · 8K 60Hz DSC" },
+    { "6500",      16,  1, "RDNA 2",        64, 0, 1, 16, 128,  64, 0, 0, 2, "GDDR6",  "DP 1.4a / HDMI 2.1",         "4K 120Hz · 8K 60Hz DSC" },
+    { "680M",      12,  1, "RDNA 2",        64, 0, 1,  2, 128, 128, 1, 1, 4, "Unified LPDDR5X", "DP 1.4a / HDMI 2.1", "4K 120Hz · 8K 60Hz" },
     // RDNA 1 (RX 5000)
-    { "5700 XT",   40,  2, "RDNA 1",        64, 0, 0,  4, "GDDR6" },
-    { "5700",      36,  2, "RDNA 1",        64, 0, 0,  4, "GDDR6" },
-    { "5600",      36,  2, "RDNA 1",        64, 0, 0,  3, "GDDR6" },
-    { "5500",      22,  2, "RDNA 1",        64, 0, 0,  2, "GDDR6" },
+    { "5700 XT",   40,  2, "RDNA 1",        64, 0, 0,  4, 128, 256, 1, 1, 4, "GDDR6",  "DP 1.4 / HDMI 2.0b",         "4K 144Hz · 8K 30Hz" },
+    { "5700",      36,  2, "RDNA 1",        64, 0, 0,  4, 128, 256, 1, 1, 4, "GDDR6",  "DP 1.4 / HDMI 2.0b",         "4K 144Hz · 8K 30Hz" },
+    { "5600",      36,  2, "RDNA 1",        64, 0, 0,  3, 128, 192, 1, 1, 4, "GDDR6",  "DP 1.4 / HDMI 2.0b",         "4K 144Hz · 8K 30Hz" },
+    { "5500",      22,  2, "RDNA 1",        64, 0, 0,  2, 128, 128, 1, 1, 4, "GDDR6",  "DP 1.4 / HDMI 2.0b",         "4K 144Hz · 8K 30Hz" },
     // GCN (Vega / Polaris)
-    { "Radeon VII",60,  4, "GCN",           64, 0, 0,  4, "HBM2" },
-    { "Vega 64",   64,  4, "GCN",           64, 0, 0,  4, "HBM2" },
-    { "Vega 56",   56,  4, "GCN",           64, 0, 0,  4, "HBM2" },
-    { "590",       36,  4, "GCN",           64, 0, 0,  2, "GDDR5" },
-    { "580",       36,  4, "GCN",           64, 0, 0,  2, "GDDR5" },
-    { "570",       32,  4, "GCN",           64, 0, 0,  2, "GDDR5" },
-    { "480",       36,  4, "GCN",           64, 0, 0,  2, "GDDR5" },
-    { "Vega",      10,  1, "GCN",           64, 0, 0,  1, "System DDR" },
+    { "Radeon VII",60,  4, "GCN",           64, 0, 0,  4,  64,4096, 1, 1, 4, "HBM2",   "DP 1.4 / HDMI 2.0b",         "4K 120Hz" },
+    { "Vega 64",   64,  4, "GCN",           64, 0, 0,  4,  64,2048, 1, 1, 4, "HBM2",   "DP 1.4 / HDMI 2.0b",         "4K 120Hz" },
+    { "Vega 56",   56,  4, "GCN",           64, 0, 0,  4,  64,2048, 1, 1, 4, "HBM2",   "DP 1.4 / HDMI 2.0b",         "4K 120Hz" },
+    { "590",       36,  4, "GCN",           64, 0, 0,  2,  64, 256, 1, 1, 4, "GDDR5",  "DP 1.4 / HDMI 2.0b",         "4K 120Hz" },
+    { "580",       36,  4, "GCN",           64, 0, 0,  2,  64, 256, 1, 1, 4, "GDDR5",  "DP 1.4 / HDMI 2.0b",         "4K 120Hz" },
+    { "570",       32,  4, "GCN",           64, 0, 0,  2,  64, 256, 1, 1, 4, "GDDR5",  "DP 1.4 / HDMI 2.0b",         "4K 120Hz" },
+    { "480",       36,  4, "GCN",           64, 0, 0,  2,  64, 256, 1, 1, 4, "GDDR5",  "DP 1.4 / HDMI 2.0b",         "4K 120Hz" },
+    { "Vega",      10,  1, "GCN",           64, 0, 0,  1,  64, 128, 1, 1, 4, "System DDR", "DP 1.4 / HDMI 2.0b",     "4K 60Hz" },
 };
 const UnitRow kIntel[] = {    // Xe-cores, groups = Render Slices
     // Xe2 Battlemage (Arc B-series & Lunar Lake)
-    { "B580",      20,  5, "Xe2 Battlemage",128, 8, 1, 18, "GDDR6" },
-    { "B570",      18,  5, "Xe2 Battlemage",128, 8, 1, 18, "GDDR6" },
-    { "Arc 140",    8,  2, "Xe2 Battlemage",128, 8, 1,  8, "Unified LPDDR5X" },
-    { "Arc 130",    7,  2, "Xe2 Battlemage",128, 8, 1,  8, "Unified LPDDR5X" },
+    { "B580",      20,  5, "Xe2 Battlemage",128, 8, 1, 18, 256, 192, 2, 2, 4, "GDDR6",           "DP 2.1 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
+    { "B570",      18,  5, "Xe2 Battlemage",128, 8, 1, 18, 256, 160, 2, 2, 4, "GDDR6",           "DP 2.1 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
+    { "Arc 140",    8,  2, "Xe2 Battlemage",128, 8, 1,  8, 256, 128, 2, 2, 4, "Unified LPDDR5X", "DP 2.1 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
+    { "Arc 130",    7,  2, "Xe2 Battlemage",128, 8, 1,  8, 256, 128, 2, 2, 4, "Unified LPDDR5X", "DP 2.1 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
     // Xe-HPG Alchemist (Arc A-series)
-    { "A770",      32,  8, "Xe-HPG Alchemist",128,16,1,16, "GDDR6" },
-    { "A750",      28,  7, "Xe-HPG Alchemist",128,16,1,16, "GDDR6" },
-    { "A580",      24,  6, "Xe-HPG Alchemist",128,16,1, 8, "GDDR6" },
-    { "A380",       8,  2, "Xe-HPG Alchemist",128,16,1, 4, "GDDR6" },
-    { "A310",       6,  2, "Xe-HPG Alchemist",128,16,1, 4, "GDDR6" },
+    { "A770",      32,  8, "Xe-HPG Alchemist",128,16,1,16, 192, 256, 2, 2, 4, "GDDR6",           "DP 2.0 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
+    { "A750",      28,  7, "Xe-HPG Alchemist",128,16,1,16, 192, 256, 2, 2, 4, "GDDR6",           "DP 2.0 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
+    { "A580",      24,  6, "Xe-HPG Alchemist",128,16,1, 8, 192, 256, 2, 2, 4, "GDDR6",           "DP 2.0 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
+    { "A380",       8,  2, "Xe-HPG Alchemist",128,16,1, 4, 192,  96, 2, 2, 4, "GDDR6",           "DP 2.0 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
+    { "A310",       6,  2, "Xe-HPG Alchemist",128,16,1, 4, 192,  64, 2, 2, 4, "GDDR6",           "DP 2.0 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
     // Xe-LP / UHD
-    { "Iris",      12,  1, "Xe-LP",          64, 0, 0,  4, "Unified LPDDR5X" },
-    { "Arc",        8,  2, "Xe-HPG Alchemist",128,16,1, 4, "Unified LPDDR5X" },
-    { "UHD",        4,  1, "Xe-LP",          64, 0, 0,  2, "System DDR" },
+    { "Iris",      12,  1, "Xe-LP",          64, 0, 0,  4,  64, 128, 2, 2, 4, "Unified LPDDR5X", "DP 1.4 / HDMI 2.0b","4K 120Hz · 8K 60Hz" },
+    { "Arc",        8,  2, "Xe-HPG Alchemist",128,16,1, 4, 192, 128, 2, 2, 4, "Unified LPDDR5X", "DP 2.1 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
+    { "UHD",        4,  1, "Xe-LP",          64, 0, 0,  2,  64, 128, 2, 2, 4, "System DDR",      "DP 1.4 / HDMI 2.0b","4K 60Hz" },
 };
 const UnitRow kQualcomm[] = { // SPs, groups = Shader Clusters
-    { "X1-85",     12,  3, "Adreno",        128, 0, 0,  3, "Unified LPDDR5X" },
-    { "X Elite",   12,  3, "Adreno",        128, 0, 0,  3, "Unified LPDDR5X" },
-    { "X1-45",      8,  2, "Adreno",        128, 0, 0,  2, "Unified LPDDR5X" },
-    { "X Plus",     8,  2, "Adreno",        128, 0, 0,  2, "Unified LPDDR5X" },
-    { "Adreno",     8,  2, "Adreno",        128, 0, 0,  2, "Unified LPDDR5X" },
+    { "X1-85",     12,  3, "Adreno",        128, 0, 0,  3, 128, 128, 1, 1, 3, "Unified LPDDR5X", "DP 1.4",            "4K 120Hz" },
+    { "X Elite",   12,  3, "Adreno",        128, 0, 0,  3, 128, 128, 1, 1, 3, "Unified LPDDR5X", "DP 1.4",            "4K 120Hz" },
+    { "X1-45",      8,  2, "Adreno",        128, 0, 0,  2, 128, 128, 1, 1, 3, "Unified LPDDR5X", "DP 1.4",            "4K 120Hz" },
+    { "X Plus",     8,  2, "Adreno",        128, 0, 0,  2, 128, 128, 1, 1, 3, "Unified LPDDR5X", "DP 1.4",            "4K 120Hz" },
+    { "Adreno",     8,  2, "Adreno",        128, 0, 0,  2, 128, 128, 1, 1, 3, "Unified LPDDR5X", "DP 1.4",            "4K 120Hz" },
 };
 
 const UnitRow* Lookup(const UnitRow* t, size_t n, const std::string& name)
@@ -337,7 +340,14 @@ void ApplyRow(GpuUnits& u, const UnitRow& r)
     u.tensorPerUnit = r.tensorPerUnit;
     u.rtPerUnit = r.rtPerUnit;
     u.l2CacheMB = r.l2CacheMB;
+    u.l1PerUnitKB = r.l1PerUnitKB;
+    u.memBusBits = r.memBusBits;
+    u.encodeEngines = r.encodeEngines;
+    u.decodeEngines = r.decodeEngines;
+    u.displayEngines = r.displayEngines;
     u.memType = r.memType;
+    u.displayOutputs = r.displayOutputs;
+    u.maxDisplaySpec = r.maxDisplaySpec;
 }
 } // namespace
 
@@ -351,6 +361,12 @@ GpuUnits QueryGpuUnits(const std::string& vendor, const std::string& model, uint
         u.mediaEngine = "NVENC / NVDEC";
         u.archName = "NVIDIA";
         u.coresPerUnit = 128;
+        u.l1PerUnitKB = 128;
+        u.encodeEngines = 1;
+        u.decodeEngines = 1;
+        u.displayEngines = 4;
+        u.displayOutputs = "DP 1.4a / HDMI 2.1";
+        u.maxDisplaySpec = "4K 240Hz · 8K 60Hz DSC";
         u.memType = "GDDR6";
         if (const UnitRow* r = Lookup(kNvidia, std::size(kNvidia), name)) {
             ApplyRow(u, *r);
@@ -362,6 +378,12 @@ GpuUnits QueryGpuUnits(const std::string& vendor, const std::string& model, uint
         u.mediaEngine = "VCN";
         u.archName = "RDNA";
         u.coresPerUnit = 64;
+        u.l1PerUnitKB = 128;
+        u.encodeEngines = 1;
+        u.decodeEngines = 1;
+        u.displayEngines = 4;
+        u.displayOutputs = "DP 2.1 / HDMI 2.1a";
+        u.maxDisplaySpec = "4K 240Hz · 8K 60Hz DSC";
         u.memType = vramMB <= 2048 ? "Unified LPDDR5X" : "GDDR6";
         if (const UnitRow* r = Lookup(kAmd, std::size(kAmd), name)) {
             ApplyRow(u, *r);
@@ -370,9 +392,15 @@ GpuUnits QueryGpuUnits(const std::string& vendor, const std::string& model, uint
     } else if (vendor == "Intel" || Has(name, "Intel") || Has(name, "Arc") || Has(name, "Iris") || Has(name, "UHD")) {
         u.unitName = "Xe-cores";
         u.groupName = "Render Slices";
-        u.mediaEngine = "QuickSync";
+        u.mediaEngine = "QuickSync AV1";
         u.archName = "Xe";
         u.coresPerUnit = 128;
+        u.l1PerUnitKB = 192;
+        u.encodeEngines = 2;
+        u.decodeEngines = 2;
+        u.displayEngines = 4;
+        u.displayOutputs = "DP 2.1 / HDMI 2.1";
+        u.maxDisplaySpec = "4K 240Hz · 8K 60Hz";
         u.memType = "Unified LPDDR5X";
         if (const UnitRow* r = Lookup(kIntel, std::size(kIntel), name)) {
             ApplyRow(u, *r);
@@ -384,6 +412,13 @@ GpuUnits QueryGpuUnits(const std::string& vendor, const std::string& model, uint
         u.mediaEngine = "Adreno VPU";
         u.archName = "Adreno";
         u.coresPerUnit = 128;
+        u.l1PerUnitKB = 128;
+        u.memBusBits = 128;
+        u.encodeEngines = 1;
+        u.decodeEngines = 1;
+        u.displayEngines = 3;
+        u.displayOutputs = "DP 1.4";
+        u.maxDisplaySpec = "4K 120Hz";
         u.memType = "Unified LPDDR5X";
         if (const UnitRow* r = Lookup(kQualcomm, std::size(kQualcomm), name)) {
             ApplyRow(u, *r);
@@ -393,11 +428,15 @@ GpuUnits QueryGpuUnits(const std::string& vendor, const std::string& model, uint
         u.groupName = "Clusters";
         u.mediaEngine = "Media Engine";
         u.archName = "GPU";
+        u.encodeEngines = 1;
+        u.decodeEngines = 1;
+        u.displayEngines = 4;
         u.memType = vramMB > 0 ? "GDDR6" : "Shared";
     }
     // Unknown part: scale with video memory so a big card still looks big.
     u.units = std::clamp((int)std::lround(vramMB / 1024.0 * 5.0), 8, 96);
     u.groups = std::max(1, u.units / 12);
     u.l2CacheMB = std::max(2, u.units / 4);
+    u.memBusBits = vramMB >= 12288 ? 256 : (vramMB >= 6144 ? 192 : 128);
     return u;
 }
