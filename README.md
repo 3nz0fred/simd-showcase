@@ -18,7 +18,7 @@
   <a href="CONTRIBUTING.md">Contributing</a>
 </p>
 
-**SIMD Showcase is a free, open-source Windows app that shows what your CPU and GPU can do.** It draws live fractals on every x86 SIMD generation from MMX (1997) to AVX-512 and AVX10.2 (plus Windows on ARM64 NEON), and on nine GPU APIs including Direct3D 12, Vulkan, OpenGL, OpenCL and CUDA, so you can compare them side by side. It also has 17 interactive demos (including DXR 1.1 ReSTIR GI and Direct3D 12.2 SM 6.8 Work Graphs), 26 audio-reactive music visualizers (6 original, 10 classic, 10 modern), an interactive **Silicon Architecture Explorer** (CPU dies, caches, SMBIOS RAM, PCIe fabric & GPU dies), a CPU and GPU benchmark, and labs for unusual instructions and 4-bit tensor-core maths.
+**SIMD Showcase is a free, open-source Windows app that shows what your CPU and GPU can do.** It draws live fractals on every x86 SIMD generation from MMX (1997) to AVX-512 and AVX10.2 (plus Windows on ARM64 NEON), and on nine GPU APIs including Direct3D 12, Vulkan, OpenGL, OpenCL and CUDA, so you can compare them side by side. It also has 17 interactive demos (including DXR 1.1 ReSTIR GI and Direct3D 12.2 SM 6.8 Work Graphs), 26 audio-reactive music visualizers (6 original, 10 classic, 10 modern), an interactive **Silicon Architecture Explorer** (CPU dies, caches, SMBIOS RAM, PCIe fabric, NVMe/SATA/HDD storage & multi-GPU dGPU/iGPU dies), a CPU and GPU benchmark, and labs for unusual instructions and 4-bit tensor-core maths.
 
 <p align="center"><img src="docs/images/fractal.jpg" width="100%" alt="SIMD Showcase drawing Seahorse Valley in the Mandelbrot set, with the mode panel on the left and live throughput at the bottom right"></p>
 

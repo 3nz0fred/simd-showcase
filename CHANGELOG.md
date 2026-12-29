@@ -10,6 +10,8 @@ self-tests the exe, and publishes the release with this section as its notes.
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-29
+
 ### Added
 - **Integrated GPU (iGPU) & Multi-GPU Integration (`src/sys_hw_info.*`, `src/hw_stats.cpp`, `src/silicon_view.cpp`, `src/app_ui.cpp`):**
   - Added DXGI multi-adapter enumeration (`GetSystemGpuAdapters()`) with `D3D12_FEATURE_ARCHITECTURE1` UMA verification, WDDM virtual-clone deduplication against physical PCIe display controllers, and hardware iGPU classification.
