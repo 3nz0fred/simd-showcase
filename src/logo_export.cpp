@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <wincodec.h>
+#include <wrl/client.h>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -15,30 +16,29 @@
 
 namespace {
 
+using Microsoft::WRL::ComPtr;
+
 bool WritePng(const std::wstring& path, int w, int h, const std::vector<uint8_t>& bgra)
 {
-    IWICImagingFactory* f = nullptr;
-    bool ok = false;
-    if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f)))) {
-        IWICStream* s = nullptr; IWICBitmapEncoder* enc = nullptr; IWICBitmapFrameEncode* fr = nullptr;
-        f->CreateStream(&s);
-        if (s && SUCCEEDED(s->InitializeFromFilename(path.c_str(), GENERIC_WRITE)) &&
-            SUCCEEDED(f->CreateEncoder(GUID_ContainerFormatPng, nullptr, &enc)) &&
-            SUCCEEDED(enc->Initialize(s, WICBitmapEncoderNoCache)) &&
-            SUCCEEDED(enc->CreateNewFrame(&fr, nullptr)) && SUCCEEDED(fr->Initialize(nullptr))) {
-            WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGRA;   // straight (non-premultiplied) alpha
-            ok = SUCCEEDED(fr->SetSize((UINT)w, (UINT)h)) &&
-                 SUCCEEDED(fr->SetPixelFormat(&fmt)) &&
-                 IsEqualGUID(fmt, GUID_WICPixelFormat32bppBGRA) &&
-                 SUCCEEDED(fr->WritePixels((UINT)h, (UINT)w * 4, (UINT)bgra.size(), const_cast<BYTE*>(bgra.data()))) &&
-                 SUCCEEDED(fr->Commit()) && SUCCEEDED(enc->Commit());
-        }
-        if (fr) fr->Release();
-        if (enc) enc->Release();
-        if (s) s->Release();
-        f->Release();
-    }
-    return ok;
+    ComPtr<IWICImagingFactory> f;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f))) || !f)
+        return false;
+    ComPtr<IWICStream> s;
+    ComPtr<IWICBitmapEncoder> enc;
+    ComPtr<IWICBitmapFrameEncode> fr;
+    if (FAILED(f->CreateStream(&s)) || !s ||
+        FAILED(s->InitializeFromFilename(path.c_str(), GENERIC_WRITE)) ||
+        FAILED(f->CreateEncoder(GUID_ContainerFormatPng, nullptr, &enc)) || !enc ||
+        FAILED(enc->Initialize(s.Get(), WICBitmapEncoderNoCache)) ||
+        FAILED(enc->CreateNewFrame(&fr, nullptr)) || !fr ||
+        FAILED(fr->Initialize(nullptr)))
+        return false;
+    WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGRA;   // straight (non-premultiplied) alpha
+    return SUCCEEDED(fr->SetSize((UINT)w, (UINT)h)) &&
+           SUCCEEDED(fr->SetPixelFormat(&fmt)) &&
+           IsEqualGUID(fmt, GUID_WICPixelFormat32bppBGRA) &&
+           SUCCEEDED(fr->WritePixels((UINT)h, (UINT)w * 4, (UINT)bgra.size(), const_cast<BYTE*>(bgra.data()))) &&
+           SUCCEEDED(fr->Commit()) && SUCCEEDED(enc->Commit());
 }
 
 std::vector<uint8_t> ReadFile(const std::wstring& path)
@@ -77,17 +77,18 @@ int RenderLogoIcons(const wchar_t* dirArg)
         ~CoInitGuard() { if (SUCCEEDED(hr)) CoUninitialize(); }
     } coGuard{ hrCo };
 
-    ID3D11Device* dev = nullptr; ID3D11DeviceContext* ctx = nullptr;
+    ComPtr<ID3D11Device> dev;
+    ComPtr<ID3D11DeviceContext> ctx;
     const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_0 };
     HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, levels, 1, D3D11_SDK_VERSION, &dev, nullptr, &ctx);
     if (FAILED(hr)) hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, levels, 1, D3D11_SDK_VERSION, &dev, nullptr, &ctx);
-    if (FAILED(hr)) return 1;
+    if (FAILED(hr) || !dev || !ctx) return 1;
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
-    ImGui_ImplDX11_Init(dev, ctx);
+    ImGui_ImplDX11_Init(dev.Get(), ctx.Get());
 
     const int sizes[] = { 16, 20, 24, 32, 40, 48, 64, 128, 256, 1024 };
     struct Img { int n; std::wstring file; };
@@ -102,17 +103,12 @@ int RenderLogoIcons(const wchar_t* dirArg)
         td.Width = td.Height = (UINT)R; td.MipLevels = td.ArraySize = 1;
         td.Format = DXGI_FORMAT_R8G8B8A8_UNORM; td.SampleDesc.Count = 1;
         td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_RENDER_TARGET;
-        ID3D11Texture2D *rt = nullptr, *st = nullptr; ID3D11RenderTargetView* rtv = nullptr;
-        struct TargetGuard {
-            ID3D11RenderTargetView*& rtv;
-            ID3D11Texture2D*& rt;
-            ID3D11Texture2D*& st;
-            ~TargetGuard() { if (rtv) rtv->Release(); if (rt) rt->Release(); if (st) st->Release(); }
-        } tg{ rtv, rt, st };
+        ComPtr<ID3D11Texture2D> rt, st;
+        ComPtr<ID3D11RenderTargetView> rtv;
         dev->CreateTexture2D(&td, nullptr, &rt);
         td.Usage = D3D11_USAGE_STAGING; td.BindFlags = 0; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
         dev->CreateTexture2D(&td, nullptr, &st);
-        if (!rt || !st || FAILED(dev->CreateRenderTargetView(rt, nullptr, &rtv))) { rc = 2; break; }
+        if (!rt || !st || FAILED(dev->CreateRenderTargetView(rt.Get(), nullptr, &rtv))) { rc = 2; break; }
 
         io.DisplaySize = ImVec2((float)R, (float)R);
         io.DeltaTime = 1.0f / 60.0f;
@@ -122,13 +118,14 @@ int RenderLogoIcons(const wchar_t* dirArg)
         ImGui::Render();
 
         const float clear[4] = { 0, 0, 0, 0 };
-        ctx->OMSetRenderTargets(1, &rtv, nullptr);
-        ctx->ClearRenderTargetView(rtv, clear);
+        ID3D11RenderTargetView* rtvs[] = { rtv.Get() };
+        ctx->OMSetRenderTargets(1, rtvs, nullptr);
+        ctx->ClearRenderTargetView(rtv.Get(), clear);
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-        ctx->CopyResource(st, rt);
+        ctx->CopyResource(st.Get(), rt.Get());
 
         D3D11_MAPPED_SUBRESOURCE m;
-        if (FAILED(ctx->Map(st, 0, D3D11_MAP_READ, 0, &m))) { rc = 3; break; }
+        if (FAILED(ctx->Map(st.Get(), 0, D3D11_MAP_READ, 0, &m))) { rc = 3; break; }
         // ImGui blends into a cleared (0,0,0,0) target, so colour is premultiplied by alpha: box-filter down, then un-premultiply.
         std::vector<uint8_t> out((size_t)N * N * 4);
         for (int y = 0; y < N; ++y)
@@ -148,7 +145,7 @@ int RenderLogoIcons(const wchar_t* dirArg)
                 }
                 o[3] = (uint8_t)a;
             }
-        ctx->Unmap(st, 0);
+        ctx->Unmap(st.Get(), 0);
 
         const std::wstring file = dir + L"\\logo-" + std::to_wstring(N) + L".png";
         if (!WritePng(file, N, N, out)) { rc = 4; break; }
@@ -157,7 +154,8 @@ int RenderLogoIcons(const wchar_t* dirArg)
 
     ImGui_ImplDX11_Shutdown();
     ImGui::DestroyContext();
-    ctx->Release(); dev->Release();
+    ctx.Reset();
+    dev.Reset();
     if (rc) return rc;
 
     // Pack the PNGs into app.ico.

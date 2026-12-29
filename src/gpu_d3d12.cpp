@@ -9,13 +9,22 @@
 #include <d3d12.h>
 #include <d3dcompiler.h>
 #include <dxgi1_6.h>
+#include <wrl/client.h>
 #include <cstdio>
 #include <cstring>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
+
+using Microsoft::WRL::ComPtr;
+
+struct D3D12UltimateCaps {
+    int meshShaderTier = 0;   // D3D12_MESH_SHADER_TIER (10 = Tier 1)
+    int workGraphsTier = 0;   // D3D12_WORK_GRAPHS_TIER (10 = Tier 1.0)
+};
 
 const char* kShader12 = R"(
 cbuffer P : register(b0) {
@@ -67,18 +76,16 @@ struct RootConsts {
 constexpr UINT kNumConsts = sizeof(RootConsts) / 4;
 constexpr UINT kRootConsts = sizeof(FractalShaderParams) / 4;   // room for the variants' larger block
 
-template <class T> void Rel(T*& p) { if (p) { p->Release(); p = nullptr; } }
-
 class D3D12Backend final : public ComputeBackend {
 public:
     D3D12Backend() { ok_ = Init(); }
     ~D3D12Backend() override
     {
         if (busy_) WaitIdle();
-        Rel(out_); Rel(readback_); Rel(tsReadback_); Rel(queryHeap_);
-        for (auto& [key, vk] : variants_) Rel(vk.pso);
-        Rel(psoF_); Rel(psoD_); Rel(rootSig_); Rel(lib_); Rel(device1_);
-        Rel(list_); Rel(alloc_); Rel(fence_); Rel(queue_); Rel(device_);
+        out_.Reset(); readback_.Reset(); tsReadback_.Reset(); queryHeap_.Reset();
+        variants_.clear();
+        psoF_.Reset(); psoD_.Reset(); rootSig_.Reset(); lib_.Reset(); device1_.Reset();
+        list_.Reset(); alloc_.Reset(); fence_.Reset(); queue_.Reset(); device_.Reset();
         if (event_) CloseHandle(event_);
     }
 
@@ -98,7 +105,7 @@ public:
         rc.width = w; rc.height = h; rc.maxIter = maxIter;
         rc.cxF = (float)cx; rc.cyF = (float)cy; rc.scF = (float)scale;
 
-        return Submit(fp64 ? psoD_ : psoF_, &rc, kNumConsts, w, h);
+        return Submit(fp64 ? psoD_.Get() : psoF_.Get(), &rc, kNumConsts, w, h);
     }
 
     bool SupportsVariant(const FractalVariant& v, GpuPrecision p) const override
@@ -118,50 +125,49 @@ public:
         if (vk.failed) return false;
         if (!vk.pso) {
             const std::string src = FractalHlsl(v.formula, v.smooth != 0, fp64);
-            ID3DBlob* cs = nullptr; ID3DBlob* err = nullptr;
+            ComPtr<ID3DBlob> cs, err;
             const HRESULT hr = ShaderCache::CompileHlsl(src.c_str(), src.size(), "fractal12.hlsl", "CSMain", "cs_5_0",
                 fp64 ? (D3DCOMPILE_IEEE_STRICTNESS | D3DCOMPILE_SKIP_OPTIMIZATION) : D3DCOMPILE_OPTIMIZATION_LEVEL3, &cs, &err);
-            if (err) { OutputDebugStringA((const char*)err->GetBufferPointer()); err->Release(); }
-            if (FAILED(hr)) { vk.failed = true; return Fail("Fractal variant shader compile failed"); }
+            if (err) OutputDebugStringA((const char*)err->GetBufferPointer());
+            if (FAILED(hr) || !cs) { vk.failed = true; return Fail("Fractal variant shader compile failed"); }
             D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {};
-            pd.pRootSignature = rootSig_;
+            pd.pRootSignature = rootSig_.Get();
             pd.CS = { cs->GetBufferPointer(), cs->GetBufferSize() };
             device_->CreateComputePipelineState(&pd, IID_PPV_ARGS(&vk.pso));
-            cs->Release();
             if (!vk.pso) { vk.failed = true; return Fail("Fractal variant pipeline failed"); }
         }
         const FractalShaderParams fp = MakeFractalShaderParams(v, cx, cy, scale, w, h, maxIter);
-        return Submit(vk.pso, &fp, kRootConsts, w, h);
+        return Submit(vk.pso.Get(), &fp, kRootConsts, w, h);
     }
 
     bool Submit(ID3D12PipelineState* pso, const void* consts, UINT numConsts, int w, int h)
     {
         if (FAILED(alloc_->Reset())) { error_ = "CommandAllocator Reset failed"; return false; }
-        if (FAILED(list_->Reset(alloc_, pso))) { error_ = "CommandList Reset failed"; return false; }
-        list_->SetComputeRootSignature(rootSig_);
+        if (FAILED(list_->Reset(alloc_.Get(), pso))) { error_ = "CommandList Reset failed"; return false; }
+        list_->SetComputeRootSignature(rootSig_.Get());
         list_->SetComputeRoot32BitConstants(0, numConsts, consts, 0);
         list_->SetComputeRootUnorderedAccessView(1, out_->GetGPUVirtualAddress());
-        list_->EndQuery(queryHeap_, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+        list_->EndQuery(queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
         list_->Dispatch((w + 15) / 16, (h + 15) / 16, 1);
-        list_->EndQuery(queryHeap_, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+        list_->EndQuery(queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
 
         D3D12_RESOURCE_BARRIER b = {};
         b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        b.Transition.pResource = out_;
+        b.Transition.pResource = out_.Get();
         b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
         b.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
         list_->ResourceBarrier(1, &b);
-        list_->CopyBufferRegion(readback_, 0, out_, 0, (UINT64)w * h * 4);
+        list_->CopyBufferRegion(readback_.Get(), 0, out_.Get(), 0, (UINT64)w * h * 4);
         std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
         list_->ResourceBarrier(1, &b);
-        list_->ResolveQueryData(queryHeap_, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, tsReadback_, 0);
+        list_->ResolveQueryData(queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, tsReadback_.Get(), 0);
         if (FAILED(list_->Close())) { error_ = "Close failed"; return false; }
 
-        ID3D12CommandList* lists[] = { list_ };
+        ID3D12CommandList* lists[] = { list_.Get() };
         queue_->ExecuteCommandLists(1, lists);
         const UINT64 nextFence = fenceValue_ + 1;
-        if (FAILED(queue_->Signal(fence_, nextFence))) { error_ = "Signal failed"; return false; }
+        if (FAILED(queue_->Signal(fence_.Get(), nextFence))) { error_ = "Signal failed"; return false; }
         fenceValue_ = nextFence;
         busy_ = true;
         pixels_ = (size_t)w * h;
@@ -205,7 +211,7 @@ private:
 
     bool Init()
     {
-        IDXGIFactory6* factory = nullptr;
+        ComPtr<IDXGIFactory6> factory;
         if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)))) return Fail("No DXGI 1.6 factory");
         const GpuAdapterTarget target = GpuAdapter::Get();
         auto tryAdapter = [&](IDXGIAdapter1* adapter) -> bool {
@@ -228,25 +234,22 @@ private:
             return true;
         };
 
-        IDXGIAdapter1* adapter = nullptr;
         if (target.valid) {
             LUID luid = {};
             std::memcpy(&luid, target.luid, sizeof(luid));
-            if (SUCCEEDED(factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adapter)))) {
-                tryAdapter(adapter);
-                adapter->Release();
-                adapter = nullptr;
-            }
+            ComPtr<IDXGIAdapter1> adapter;
+            if (SUCCEEDED(factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(&adapter))))
+                tryAdapter(adapter.Get());
         }
         if (!device_) {
-            for (UINT i = 0; factory->EnumAdapterByGpuPreference(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter)) != DXGI_ERROR_NOT_FOUND; ++i) {
-                const bool ok = tryAdapter(adapter);
-                adapter->Release();
-                adapter = nullptr;
-                if (ok) break;
+            for (UINT i = 0; ; ++i) {
+                ComPtr<IDXGIAdapter1> adapter;
+                if (factory->EnumAdapterByGpuPreference(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter)) == DXGI_ERROR_NOT_FOUND)
+                    break;
+                if (tryAdapter(adapter.Get())) break;
             }
         }
-        factory->Release();
+        factory.Reset();
         if (!device_) return Fail("No D3D12 hardware device");
 
         D3D12_COMMAND_QUEUE_DESC qd = {};
@@ -255,7 +258,7 @@ private:
         queue_->GetTimestampFrequency(&tsFreq_);
         if (FAILED(device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE, IID_PPV_ARGS(&alloc_))) || !alloc_)
             return Fail("CreateCommandAllocator");
-        if (FAILED(device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, alloc_, nullptr, IID_PPV_ARGS(&list_))) || !list_)
+        if (FAILED(device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, alloc_.Get(), nullptr, IID_PPV_ARGS(&list_))) || !list_)
             return Fail("CreateCommandList");
         if (FAILED(list_->Close())) return Fail("CommandList Close");
         if (FAILED(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_))) || !fence_) return Fail("CreateFence");
@@ -272,30 +275,41 @@ private:
         D3D12_ROOT_SIGNATURE_DESC rsd = {};
         rsd.NumParameters = 2;
         rsd.pParameters = params;
-        ID3DBlob* sig = nullptr; ID3DBlob* err = nullptr;
+        ComPtr<ID3DBlob> sig, err;
         const HRESULT hrs = D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err);
-        if (err) { err->Release(); err = nullptr; }
-        if (FAILED(hrs) || !sig) { Rel(sig); return Fail("Root signature"); }
+        err.Reset();
+        if (FAILED(hrs) || !sig) return Fail("Root signature");
         const HRESULT hrr = device_->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&rootSig_));
         rootSigHash_ = ShaderCache::Hash64(sig->GetBufferPointer(), sig->GetBufferSize());
-        sig->Release();
+        sig.Reset();
         if (FAILED(hrr) || !rootSig_) return Fail("CreateRootSignature");
 
         D3D12_FEATURE_DATA_D3D12_OPTIONS opts = {};
         device_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &opts, sizeof(opts));
-        ID3DBlob* csF = CompileEntry("CSMainF");
-        ID3DBlob* csD = opts.DoublePrecisionFloatShaderOps ? CompileEntry("CSMainD") : nullptr;
+        D3D12_FEATURE_DATA_D3D12_OPTIONS7 opts7 = {};
+        if (SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &opts7, sizeof(opts7))))
+            caps_.meshShaderTier = static_cast<int>(opts7.MeshShaderTier);
+#if defined(D3D12_FEATURE_D3D12_OPTIONS21) || defined(D3D12_WORK_GRAPHS_BACKING_MEMORY_ALIGNMENT_IN_BYTES)
+        D3D12_FEATURE_DATA_D3D12_OPTIONS21 opts21 = {};
+        if (SUCCEEDED(device_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS21, &opts21, sizeof(opts21))))
+            caps_.workGraphsTier = static_cast<int>(opts21.WorkGraphsTier);
+#endif
+        capsSummary_ = std::string("Mesh ") + (caps_.meshShaderTier >= 10 ? "Tier 1" : "no") +
+                       ", WorkGraphs " + (caps_.workGraphsTier >= 10 ? "1.0" : "no");
+        name_ += " (" + capsSummary_ + ")";
+
+        ComPtr<ID3DBlob> csF = CompileEntry("CSMainF");
+        ComPtr<ID3DBlob> csD = opts.DoublePrecisionFloatShaderOps ? CompileEntry("CSMainD") : nullptr;
         if (csF) {
-            OpenLibrary(csF, csD);
-            psoF_ = MakePso(csF, L"CSMainF");
-            if (csD) psoD_ = MakePso(csD, L"CSMainD");
+            OpenLibrary(csF.Get(), csD.Get());
+            psoF_ = MakePso(csF.Get(), L"CSMainF");
+            if (csD) psoD_ = MakePso(csD.Get(), L"CSMainD");
             SaveLibrary();
-            Rel(lib_);
-            Rel(device1_);
+            lib_.Reset();
+            device1_.Reset();
             libBlob_.clear();
             libBlob_.shrink_to_fit();
         }
-        Rel(csF); Rel(csD);
         if (!psoF_) return Fail("Shader compile");
 
         D3D12_QUERY_HEAP_DESC qh = {};
@@ -307,16 +321,16 @@ private:
         return true;
     }
 
-    ID3DBlob* CompileEntry(const char* entry)
+    ComPtr<ID3DBlob> CompileEntry(const char* entry)
     {
-        ID3DBlob* cs = nullptr; ID3DBlob* err = nullptr;
+        ComPtr<ID3DBlob> cs, err;
         const HRESULT hr = ShaderCache::CompileHlsl(kShader12, std::strlen(kShader12), "mandel12.hlsl", entry, "cs_5_0",
                               // FXC's optimiser miscompiles the FP64 loop (verified by --selftest:
                               // ~55% of pixels wrong), so the double entry point is built unoptimised.
                               std::strcmp(entry, "CSMainD") == 0 ? (D3DCOMPILE_IEEE_STRICTNESS | D3DCOMPILE_SKIP_OPTIMIZATION)
                                                                  : D3DCOMPILE_OPTIMIZATION_LEVEL3, &cs, &err);
-        if (err) { OutputDebugStringA((const char*)err->GetBufferPointer()); err->Release(); }
-        if (FAILED(hr)) { Rel(cs); return nullptr; }
+        if (err) OutputDebugStringA((const char*)err->GetBufferPointer());
+        if (FAILED(hr)) return nullptr;
         return cs;
     }
 
@@ -324,7 +338,7 @@ private:
     // Every failure path degrades to plain CreateComputePipelineState.
     void OpenLibrary(ID3DBlob* csF, ID3DBlob* csD)
     {
-        if (!ShaderCache::Enabled() || FAILED(device_->QueryInterface(IID_PPV_ARGS(&device1_)))) return;
+        if (!ShaderCache::Enabled() || FAILED(device_.As(&device1_))) return;
         uint64_t h = ShaderCache::Hash64(csF->GetBufferPointer(), csF->GetBufferSize());
         if (csD) h = ShaderCache::Hash64(csD->GetBufferPointer(), csD->GetBufferSize(), h);
         char hs[40];
@@ -333,13 +347,13 @@ private:
         if (ShaderCache::Load("d3d12lib", libKey_, libBlob_) && !libBlob_.empty()) {
             const HRESULT hr = device1_->CreatePipelineLibrary(libBlob_.data(), libBlob_.size(), IID_PPV_ARGS(&lib_));
             if (FAILED(hr)) {   // E_INVALIDARG, DRIVER_VERSION_MISMATCH, ADAPTER_NOT_FOUND ...: discard and rebuild
-                Rel(lib_);
+                lib_.Reset();
                 DiscardLibrary();
             }
         }
         if (!lib_) {
             libBlob_.clear();
-            if (FAILED(device1_->CreatePipelineLibrary(nullptr, 0, IID_PPV_ARGS(&lib_)))) Rel(lib_);
+            if (FAILED(device1_->CreatePipelineLibrary(nullptr, 0, IID_PPV_ARGS(&lib_)))) lib_.Reset();
         }
     }
 
@@ -358,29 +372,29 @@ private:
         if (SUCCEEDED(lib_->Serialize(buf.data(), n))) ShaderCache::Store("d3d12lib", libKey_, buf.data(), n);
     }
 
-    ID3D12PipelineState* MakePso(ID3DBlob* cs, const wchar_t* name)
+    ComPtr<ID3D12PipelineState> MakePso(ID3DBlob* cs, const wchar_t* name)
     {
         D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {};
-        pd.pRootSignature = rootSig_;
+        pd.pRootSignature = rootSig_.Get();
         pd.CS = { cs->GetBufferPointer(), cs->GetBufferSize() };
-        ID3D12PipelineState* pso = nullptr;
+        ComPtr<ID3D12PipelineState> pso;
         if (lib_) {
             const HRESULT hr = lib_->LoadComputePipeline(name, &pd, IID_PPV_ARGS(&pso));
             if (SUCCEEDED(hr) && pso) return pso;
-            pso = nullptr;
+            pso.Reset();
             if (hr != E_INVALIDARG) {   // not "name not found": the library itself is unusable (driver/adapter mismatch)
-                Rel(lib_);
+                lib_.Reset();
                 DiscardLibrary();
-                if (FAILED(device1_->CreatePipelineLibrary(nullptr, 0, IID_PPV_ARGS(&lib_)))) Rel(lib_);
+                if (FAILED(device1_->CreatePipelineLibrary(nullptr, 0, IID_PPV_ARGS(&lib_)))) lib_.Reset();
                 libDirty_ = true;
             }
         }
         device_->CreateComputePipelineState(&pd, IID_PPV_ARGS(&pso));
-        if (pso && lib_ && SUCCEEDED(lib_->StorePipeline(name, pso))) libDirty_ = true;
+        if (pso && lib_ && SUCCEEDED(lib_->StorePipeline(name, pso.Get()))) libDirty_ = true;
         return pso;
     }
 
-    ID3D12Resource* MakeBuffer(UINT64 size, D3D12_HEAP_TYPE heap, D3D12_RESOURCE_STATES state, D3D12_RESOURCE_FLAGS flags)
+    ComPtr<ID3D12Resource> MakeBuffer(UINT64 size, D3D12_HEAP_TYPE heap, D3D12_RESOURCE_STATES state, D3D12_RESOURCE_FLAGS flags)
     {
         D3D12_HEAP_PROPERTIES hp = {};
         hp.Type = heap;
@@ -390,7 +404,7 @@ private:
         rd.SampleDesc.Count = 1;
         rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         rd.Flags = flags;
-        ID3D12Resource* r = nullptr;
+        ComPtr<ID3D12Resource> r;
         device_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, state, nullptr, IID_PPV_ARGS(&r));
         return r;
     }
@@ -399,12 +413,12 @@ private:
     {
         const UINT64 bytes = (UINT64)w * h * 4;
         if (bytes <= capacity_ && out_ && readback_) return true;
-        Rel(out_); Rel(readback_);
+        out_.Reset(); readback_.Reset();
         capacity_ = 0;
         out_ = MakeBuffer(bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         readback_ = MakeBuffer(bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_NONE);
         if (!out_ || !readback_) {
-            Rel(out_); Rel(readback_);
+            out_.Reset(); readback_.Reset();
             return Fail("D3D12 buffer allocation failed");
         }
         capacity_ = bytes;
@@ -422,29 +436,30 @@ private:
     }
 
     bool ok_ = false, busy_ = false;
-    std::string name_, error_;
-    ID3D12Device* device_ = nullptr;
-    ID3D12CommandQueue* queue_ = nullptr;
-    ID3D12CommandAllocator* alloc_ = nullptr;
-    ID3D12GraphicsCommandList* list_ = nullptr;
-    ID3D12Fence* fence_ = nullptr;
+    std::string name_, error_, capsSummary_;
+    D3D12UltimateCaps caps_;
+    ComPtr<ID3D12Device> device_;
+    ComPtr<ID3D12CommandQueue> queue_;
+    ComPtr<ID3D12CommandAllocator> alloc_;
+    ComPtr<ID3D12GraphicsCommandList> list_;
+    ComPtr<ID3D12Fence> fence_;
     HANDLE event_ = nullptr;
     UINT64 fenceValue_ = 0, tsFreq_ = 0;
-    ID3D12RootSignature* rootSig_ = nullptr;
-    ID3D12Device1* device1_ = nullptr;
-    ID3D12PipelineLibrary* lib_ = nullptr;
+    ComPtr<ID3D12RootSignature> rootSig_;
+    ComPtr<ID3D12Device1> device1_;
+    ComPtr<ID3D12PipelineLibrary> lib_;
     std::vector<uint8_t> libBlob_;   // must outlive lib_
     std::string adapterId_, libKey_;
     uint64_t rootSigHash_ = 0;
     bool libDirty_ = false;
-    ID3D12PipelineState* psoF_ = nullptr;
-    ID3D12PipelineState* psoD_ = nullptr;
-    struct Variant { ID3D12PipelineState* pso = nullptr; bool failed = false; };
+    ComPtr<ID3D12PipelineState> psoF_;
+    ComPtr<ID3D12PipelineState> psoD_;
+    struct Variant { ComPtr<ID3D12PipelineState> pso; bool failed = false; };
     std::map<int, Variant> variants_;   // compiled on first use
-    ID3D12QueryHeap* queryHeap_ = nullptr;
-    ID3D12Resource* tsReadback_ = nullptr;
-    ID3D12Resource* out_ = nullptr;
-    ID3D12Resource* readback_ = nullptr;
+    ComPtr<ID3D12QueryHeap> queryHeap_;
+    ComPtr<ID3D12Resource> tsReadback_;
+    ComPtr<ID3D12Resource> out_;
+    ComPtr<ID3D12Resource> readback_;
     UINT64 capacity_ = 0;
     size_t pixels_ = 0;
     std::vector<uint32_t> host_;

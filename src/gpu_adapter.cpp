@@ -2,12 +2,15 @@
 
 #include <d3d11.h>
 #include <dxgi.h>
+#include <wrl/client.h>
 #include <cctype>
 #include <cstring>
 #include <mutex>
 #include <utility>
 
 namespace {
+
+using Microsoft::WRL::ComPtr;
 
 std::mutex g_mutex;
 GpuAdapterTarget g_target;
@@ -58,22 +61,18 @@ void SetFromD3D11(ID3D11Device* dev)
         return;
     }
 
-    IDXGIDevice* dxgiDev = nullptr;
-    if (FAILED(dev->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgiDev))) || !dxgiDev) {
+    ComPtr<IDXGIDevice> dxgiDev;
+    if (FAILED(dev->QueryInterface(IID_PPV_ARGS(&dxgiDev))) || !dxgiDev) {
         return;
     }
 
-    IDXGIAdapter* adapter = nullptr;
-    const HRESULT hrAdapter = dxgiDev->GetAdapter(&adapter);
-    dxgiDev->Release();
-    if (FAILED(hrAdapter) || !adapter) {
+    ComPtr<IDXGIAdapter> adapter;
+    if (FAILED(dxgiDev->GetAdapter(&adapter)) || !adapter) {
         return;
     }
 
     DXGI_ADAPTER_DESC desc = {};
-    const HRESULT hrDesc = adapter->GetDesc(&desc);
-    adapter->Release();
-    if (FAILED(hrDesc)) {
+    if (FAILED(adapter->GetDesc(&desc))) {
         return;
     }
 
