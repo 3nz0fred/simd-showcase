@@ -126,6 +126,83 @@ std::string FormatSizeKB(uint32_t kb)
     return buf;
 }
 
+std::string FormatCompactCacheKB(uint32_t kb)
+{
+    char buf[24];
+    if (kb >= 1024u) {
+        const double mb = kb / 1024.0;
+        if (std::fabs(mb - std::round(mb)) < 0.05) std::snprintf(buf, sizeof(buf), "%.0fM", mb);
+        else std::snprintf(buf, sizeof(buf), "%.1fM", mb);
+    } else {
+        std::snprintf(buf, sizeof(buf), "%uK", kb);
+    }
+    return buf;
+}
+
+struct CacheRoleInfo {
+    const char* shortRole;
+    const char* latency;
+    const char* detail;
+};
+
+CacheRoleInfo DescribeCacheRole(int level, int type, bool has3DV, bool hasBllc, uint32_t sizeKB)
+{
+    if (level == 1 && type == 1) {
+        return {
+            "I-Fetch",
+            "~4 cycles (~1 ns)",
+            "Supplies decoded instructions / macro-ops to the fetch & decode pipeline."
+        };
+    }
+    if (level == 1 && type == 2) {
+        return {
+            "Load/Store",
+            "~4-5 cycles (~1 ns)",
+            "Lowest-latency data working set feeding integer ALUs, AGUs, and SIMD execution ports."
+        };
+    }
+    if (level == 2) {
+        return {
+            "Unified L2",
+            "~12-16 cycles (~3-5 ns)",
+            "High-bandwidth unified instruction + data cache absorbing L1 misses before the LLC."
+        };
+    }
+    if (level == 3) {
+        if (has3DV && sizeKB >= 98304u) {
+            return {
+                "3D V-Cache",
+                "~44-58 cycles (~12-18 ns)",
+                "Hybrid-bonded Cu-Cu 3D SRAM die stacked over base L3 via TSVs; boosts gaming & simulation hit rates."
+            };
+        }
+        if (hasBllc) {
+            return {
+                "bLLC LLC",
+                "~40-55 cycles (~11-16 ns)",
+                "Enlarged Big Last-Level Cache (bLLC) keeping hot working sets on-die to minimize DRAM stalls."
+            };
+        }
+        return {
+            "Shared LLC",
+            "~40-55 cycles (~11-18 ns)",
+            "Coherent Last-Level Cache shared across cores in the CCX/ring domain to filter DRAM traffic."
+        };
+    }
+    if (level >= 4) {
+        return {
+            "eDRAM/HBM",
+            "~65-90 ns",
+            "High-bandwidth on-package L4+ cache acting as a giant victim/memory-side buffer above DRAM."
+        };
+    }
+    return {
+        "Unified Cache",
+        "-",
+        "Hardware cache tier in the CPU memory hierarchy."
+    };
+}
+
 std::string FormatRamSizeMB(uint64_t mb)
 {
     char buf[32];
@@ -346,19 +423,25 @@ void DrawPcieRootTile(ImDrawList* dl, const char* id, ImVec2 a, ImVec2 b,
 // ---------------------------------------------------------------------------
 // CPU Model & Topology Analysis
 // ---------------------------------------------------------------------------
-enum class CoreRole { Performance, Efficiency, LpEfficiency };
+using CoreTier = CpuFeatures::CoreTier;
 
 struct CpuCoreModel {
     int id = 0;
     int l3Group = 0;
     int procGroup = 0;
     int effClass = 0;
-    CoreRole role = CoreRole::Performance;
+    CoreTier tier = CoreTier::Medium;
     std::vector<int> threads;
     uint32_t l1iKB = 0, l1dKB = 0, l2KB = 0;
+    uint16_t l1iWays = 0, l1dWays = 0, l2Ways = 0;
+    uint16_t l1iLine = 64, l1dLine = 64, l2Line = 64;
+    int l1iShared = 1, l1dShared = 1;
     uint32_t l2ClusterKB = 0;
     int l2SharedCores = 1;
     uint32_t l3DomainKB = 0;
+    uint16_t l3Ways = 0;
+    uint16_t l3Line = 64;
+    int l3Shared = 1;
     int l3ClusterCores = 1;
 };
 
@@ -366,23 +449,36 @@ struct CpuClusterModel {
     int id = 0;
     int l3Group = 0;
     int procGroup = 0;
-    CoreRole role = CoreRole::Performance;
+    CoreTier tier = CoreTier::Medium;
     std::string label;
     std::vector<int> coreIndices;
+    uint32_t l1iKB = 0, l1dKB = 0, l2KB = 0, l2SharedKB = 0;
+    uint16_t l2Ways = 0, l2Line = 64;
+    int l2SharedCores = 1;
     uint32_t l3KB = 0;
     uint16_t l3Ways = 0;
     uint16_t l3Line = 64;
     int l3Shared = 1;
+    bool hasSharedL2Bar = false;
 };
 
 struct CpuExplorerModel {
     std::vector<CpuCoreModel> cores;
     std::vector<CpuClusterModel> clusters;
+    std::vector<int> socCoreIndices;
     std::string vendorShort;
     std::string fabricName;
     bool isZenChiplet = false;
     bool isMesh = false;
+    bool hasBigTier = false;
+    bool hasMediumTier = false;
+    bool hasSmallTier = false;
+    bool hasSocTier = false;
+    uint32_t totalL1IKB = 0, totalL1DKB = 0;
     uint32_t totalL1KB = 0, totalL2KB = 0, totalL3KB = 0, totalL4KB = 0;
+    const CpuFeatures::CacheDesc* l1iSample = nullptr;
+    const CpuFeatures::CacheDesc* l1dSample = nullptr;
+    const CpuFeatures::CacheDesc* l2Sample = nullptr;
     const CpuFeatures::CacheDesc* l3Sample = nullptr;
     const CpuFeatures::CacheDesc* l4Sample = nullptr;
 };
@@ -405,41 +501,53 @@ CpuExplorerModel BuildCpuModel(const CpuFeatures& cpu)
     m.cores.resize(static_cast<size_t>(nCores));
     for (int i = 0; i < nCores; ++i) m.cores[static_cast<size_t>(i)].id = i;
 
+    bool anyExplicitTier = false;
     for (const auto& l : cpu.logical) {
+        if (l.tier != CoreTier::Medium) anyExplicitTier = true;
         if (l.core < 0 || l.core >= nCores) continue;
         auto& c = m.cores[static_cast<size_t>(l.core)];
         c.l3Group = l.l3Group;
         c.procGroup = l.group;
         c.effClass = l.efficiencyClass;
+        c.tier = l.tier;
         c.threads.push_back(l.index);
     }
 
-    // Distinct efficiency classes -> Performance / Efficiency / LP-Efficiency roles
-    std::vector<int> classes;
-    for (const auto& c : m.cores) {
-        if (std::find(classes.begin(), classes.end(), c.effClass) == classes.end())
-            classes.push_back(c.effClass);
-    }
-    std::sort(classes.begin(), classes.end());
-    for (auto& c : m.cores) {
-        if (classes.size() <= 1) {
-            c.role = CoreRole::Performance;
-        } else if (classes.size() == 2) {
-            c.role = (c.effClass == classes[1]) ? CoreRole::Performance : CoreRole::Efficiency;
-        } else {
-            const int pClass = classes.back();
-            const int eClass = classes[classes.size() - 2];
-            if (c.effClass == pClass) c.role = CoreRole::Performance;
-            else if (c.effClass == eClass) c.role = CoreRole::Efficiency;
-            else c.role = CoreRole::LpEfficiency;
+    // Fall back to efficiencyClass tiering only if cpu.hybrid is true and logical.tier was left at default Medium.
+    if (!anyExplicitTier && cpu.hybrid) {
+        std::vector<int> classes;
+        for (const auto& c : m.cores) {
+            if (std::find(classes.begin(), classes.end(), c.effClass) == classes.end())
+                classes.push_back(c.effClass);
+        }
+        std::sort(classes.begin(), classes.end());
+        for (auto& c : m.cores) {
+            if (classes.size() == 2) {
+                c.tier = (c.effClass == classes[1]) ? CoreTier::Big : CoreTier::Small;
+            } else if (classes.size() >= 3) {
+                const int pClass = classes.back();
+                const int eClass = classes[classes.size() - 2];
+                if (c.effClass == pClass) c.tier = CoreTier::Big;
+                else if (c.effClass == eClass) c.tier = CoreTier::Small;
+                else c.tier = CoreTier::Soc;
+            }
         }
     }
 
-    // Cache summaries & accurate per-core allocations (handling P/E hybrid & shared L2 clusters)
-    uint32_t pL1I = 0, pL1D = 0, pL2 = 0, pL2Cluster = 0;
-    int pL2SharedCores = 1;
-    uint32_t eL1I = 0, eL1D = 0, eL2 = 0, eL2Cluster = 0;
-    int eL2SharedCores = 1;
+    for (const auto& c : m.cores) {
+        if (c.tier == CoreTier::Big) m.hasBigTier = true;
+        else if (c.tier == CoreTier::Medium) m.hasMediumTier = true;
+        else if (c.tier == CoreTier::Small) m.hasSmallTier = true;
+        else if (c.tier == CoreTier::Soc) m.hasSocTier = true;
+    }
+
+    // Cache summaries & accurate per-core allocations (handling P/E/Soc hybrid & shared L2 clusters)
+    const CpuFeatures::CacheDesc* pL1I = nullptr;
+    const CpuFeatures::CacheDesc* pL1D = nullptr;
+    const CpuFeatures::CacheDesc* pL2 = nullptr;
+    const CpuFeatures::CacheDesc* eL1I = nullptr;
+    const CpuFeatures::CacheDesc* eL1D = nullptr;
+    const CpuFeatures::CacheDesc* eL2 = nullptr;
 
     const int maxThreadsPerCore = [&] {
         int mt = 1;
@@ -454,50 +562,43 @@ CpuExplorerModel BuildCpuModel(const CpuFeatures& cpu)
             const bool matchP = cpu.hybrid && cpu.pCoreCount > 0 && cd.instanceCount == cpu.pCoreCount;
             const bool matchE = cpu.hybrid && cpu.eCoreCount > 0 && cd.instanceCount == cpu.eCoreCount;
             if (cd.type == 1) {
-                if (matchP) pL1I = cd.sizeKB;
-                else if (matchE) eL1I = cd.sizeKB;
+                m.totalL1IKB += tot;
+                if (!m.l1iSample || cd.sizeKB > m.l1iSample->sizeKB) m.l1iSample = &cd;
+                if (matchP) pL1I = &cd;
+                else if (matchE) eL1I = &cd;
                 else {
-                    if (!pL1I || cd.sharedByLogical >= maxThreadsPerCore) pL1I = cd.sizeKB;
-                    if (!eL1I || cd.sharedByLogical == 1) eL1I = cd.sizeKB;
+                    if (!pL1I || cd.sharedByLogical >= maxThreadsPerCore) pL1I = &cd;
+                    if (!eL1I || cd.sharedByLogical == 1) eL1I = &cd;
                 }
             } else if (cd.type == 2) {
-                if (matchP) pL1D = cd.sizeKB;
-                else if (matchE) eL1D = cd.sizeKB;
+                m.totalL1DKB += tot;
+                if (!m.l1dSample || cd.sizeKB > m.l1dSample->sizeKB) m.l1dSample = &cd;
+                if (matchP) pL1D = &cd;
+                else if (matchE) eL1D = &cd;
                 else {
-                    if (!pL1D || cd.sizeKB >= pL1D) pL1D = cd.sizeKB;
-                    if (!eL1D || cd.sizeKB <= eL1D) eL1D = cd.sizeKB;
+                    if (!pL1D || cd.sizeKB >= pL1D->sizeKB) pL1D = &cd;
+                    if (!eL1D || cd.sizeKB <= eL1D->sizeKB) eL1D = &cd;
                 }
             }
         } else if (cd.level == 2) {
             m.totalL2KB += tot;
+            if (!m.l2Sample || cd.sizeKB > m.l2Sample->sizeKB) m.l2Sample = &cd;
             if (cd.sharedByLogical <= maxThreadsPerCore) {
-                if (!pL2 || cd.sizeKB > pL2) {
-                    pL2 = cd.sizeKB;
-                    pL2Cluster = cd.sizeKB;
-                    pL2SharedCores = 1;
-                }
+                if (!pL2 || cd.sizeKB > pL2->sizeKB) pL2 = &cd;
             } else {
                 // Shared L2 (e.g. Intel E-core 4-core L2 module)
-                const int coresSharing = std::max(1, cd.sharedByLogical);
-                eL2Cluster = cd.sizeKB;
-                eL2SharedCores = coresSharing;
-                eL2 = cd.sizeKB / static_cast<uint32_t>(coresSharing);
+                if (!eL2 || cd.sizeKB >= eL2->sizeKB) eL2 = &cd;
             }
         } else if (cd.level == 3) {
             m.totalL3KB += tot;
             if (!m.l3Sample || cd.sizeKB > m.l3Sample->sizeKB) m.l3Sample = &cd;
-        } else if (cd.level == 4) {
+        } else if (cd.level >= 4) {
             m.totalL4KB += tot;
-            if (!m.l4Sample) m.l4Sample = &cd;
+            if (!m.l4Sample || cd.level > m.l4Sample->level) m.l4Sample = &cd;
         }
     }
 
-    // Fallback when non-hybrid CPU shares L2 across >maxThreadsPerCore or hybrid has identical L1/L2
-    if (!pL2 && eL2) {
-        pL2 = eL2;
-        pL2Cluster = eL2Cluster;
-        pL2SharedCores = eL2SharedCores;
-    }
+    if (!pL2 && eL2) pL2 = eL2;
 
     // Count cores in each L3 domain for exact per-core shared L3 allocation
     const int maxL3Idx = [&] {
@@ -512,24 +613,39 @@ CpuExplorerModel BuildCpuModel(const CpuFeatures& cpu)
     }
 
     for (auto& c : m.cores) {
-        const bool isP = (c.role == CoreRole::Performance);
-        c.l1iKB = isP ? (pL1I ? pL1I : eL1I) : (eL1I ? eL1I : pL1I);
-        c.l1dKB = isP ? (pL1D ? pL1D : eL1D) : (eL1D ? eL1D : pL1D);
-        if (isP) {
-            c.l2KB = pL2;
-            c.l2ClusterKB = pL2Cluster;
-            c.l2SharedCores = pL2SharedCores;
-        } else {
-            c.l2KB = eL2 ? eL2 : pL2;
-            c.l2ClusterKB = eL2 ? eL2Cluster : pL2Cluster;
-            c.l2SharedCores = eL2 ? eL2SharedCores : pL2SharedCores;
+        const bool isBigOrMed = (c.tier == CoreTier::Big || c.tier == CoreTier::Medium);
+        const CpuFeatures::CacheDesc* d1i = isBigOrMed ? (pL1I ? pL1I : eL1I) : (eL1I ? eL1I : pL1I);
+        const CpuFeatures::CacheDesc* d1d = isBigOrMed ? (pL1D ? pL1D : eL1D) : (eL1D ? eL1D : pL1D);
+        const CpuFeatures::CacheDesc* d2  = isBigOrMed ? (pL2  ? pL2  : eL2)  : (eL2  ? eL2  : pL2);
+
+        if (d1i) {
+            c.l1iKB = d1i->sizeKB;
+            c.l1iWays = d1i->ways;
+            c.l1iLine = d1i->lineBytes ? d1i->lineBytes : 64;
+            c.l1iShared = d1i->sharedByLogical;
+        }
+        if (d1d) {
+            c.l1dKB = d1d->sizeKB;
+            c.l1dWays = d1d->ways;
+            c.l1dLine = d1d->lineBytes ? d1d->lineBytes : 64;
+            c.l1dShared = d1d->sharedByLogical;
+        }
+        if (d2) {
+            const int coresSharing = (d2->sharedByLogical > maxThreadsPerCore) ? std::max(1, d2->sharedByLogical) : 1;
+            c.l2ClusterKB = d2->sizeKB;
+            c.l2SharedCores = coresSharing;
+            c.l2KB = d2->sizeKB / static_cast<uint32_t>(coresSharing);
+            c.l2Ways = d2->ways;
+            c.l2Line = d2->lineBytes ? d2->lineBytes : 64;
         }
         if (m.l3Sample) {
-            // LP-E cores on separate L3 domain without L3 on ring get 0 if separated
-            const bool lpNoL3 = (c.role == CoreRole::LpEfficiency && cpu.l3Groups > 1 &&
+            const bool lpNoL3 = (c.tier == CoreTier::Soc && cpu.l3Groups > 1 &&
                                  m.l3Sample->sharedByLogical < static_cast<int>(cpu.logical.size()));
             if (!lpNoL3) {
                 c.l3DomainKB = m.l3Sample->sizeKB;
+                c.l3Ways = m.l3Sample->ways;
+                c.l3Line = m.l3Sample->lineBytes ? m.l3Sample->lineBytes : 64;
+                c.l3Shared = m.l3Sample->sharedByLogical;
                 c.l3ClusterCores = (c.l3Group >= 0 && c.l3Group <= maxL3Idx)
                                  ? std::max(1, coresInL3[static_cast<size_t>(c.l3Group)])
                                  : std::max(1, nCores);
@@ -550,21 +666,55 @@ CpuExplorerModel BuildCpuModel(const CpuFeatures& cpu)
     else if (m.isMesh) m.fabricName = "2D Mesh Interconnect";
     else m.fabricName = "Bi-Directional Ring Bus";
 
-    // Build visual clusters
+    // Separate SoC-island LP-E cores when non-Soc compute cores exist so they render inside the I/O / SoC Die.
+    bool anyNonSoc = false;
+    for (const auto& c : m.cores) {
+        if (c.tier != CoreTier::Soc) { anyNonSoc = true; break; }
+    }
+    if (anyNonSoc) {
+        for (int i = 0; i < nCores; ++i) {
+            if (m.cores[static_cast<size_t>(i)].tier == CoreTier::Soc)
+                m.socCoreIndices.push_back(i);
+        }
+    }
+
+    auto populateClusterCaches = [&](CpuClusterModel& cl, bool sharedL2Bar) {
+        if (cl.coreIndices.empty()) return;
+        const auto& c0 = m.cores[static_cast<size_t>(cl.coreIndices[0])];
+        cl.l1iKB = c0.l1iKB;
+        cl.l1dKB = c0.l1dKB;
+        cl.l2KB = c0.l2KB;
+        cl.l2SharedKB = c0.l2ClusterKB;
+        cl.l2Ways = c0.l2Ways;
+        cl.l2Line = c0.l2Line;
+        cl.l2SharedCores = c0.l2SharedCores;
+        cl.hasSharedL2Bar = sharedL2Bar && (c0.l2ClusterKB > 0);
+        if (m.l3Sample && cl.tier != CoreTier::Soc) {
+            cl.l3KB = m.l3Sample->sizeKB;
+            cl.l3Ways = m.l3Sample->ways;
+            cl.l3Line = m.l3Sample->lineBytes ? m.l3Sample->lineBytes : 64;
+            cl.l3Shared = m.l3Sample->sharedByLogical;
+        }
+    };
+
+    // Build visual compute clusters
     if (cpu.hybrid) {
-        for (int rIdx = 0; rIdx < 3; ++rIdx) {
-            const CoreRole wantRole = rIdx == 0 ? CoreRole::Performance : (rIdx == 1 ? CoreRole::Efficiency : CoreRole::LpEfficiency);
+        const CoreTier order[] = { CoreTier::Big, CoreTier::Medium, CoreTier::Small, CoreTier::Soc };
+        for (CoreTier wantTier : order) {
+            if (wantTier == CoreTier::Soc && anyNonSoc) continue; // rendered in SoC Island
             std::vector<int> ids;
             for (int i = 0; i < nCores; ++i) {
-                if (m.cores[static_cast<size_t>(i)].role == wantRole) ids.push_back(i);
+                if (m.cores[static_cast<size_t>(i)].tier == wantTier) ids.push_back(i);
             }
             if (ids.empty()) continue;
-            if (wantRole == CoreRole::Efficiency && ids.size() > 4) {
+
+            if (wantTier == CoreTier::Small && !cpu.isZenCompactHybrid) {
+                // Intel E-cores: group tightly in 4-core clusters sharing one L2 bar underneath
                 const int modCount = static_cast<int>((ids.size() + 3) / 4);
                 for (int k = 0; k < modCount; ++k) {
                     CpuClusterModel cl;
                     cl.id = static_cast<int>(m.clusters.size());
-                    cl.role = wantRole;
+                    cl.tier = wantTier;
                     cl.procGroup = m.cores[static_cast<size_t>(ids[static_cast<size_t>(k * 4)])].procGroup;
                     cl.l3Group = m.cores[static_cast<size_t>(ids[static_cast<size_t>(k * 4)])].l3Group;
                     char lb[32];
@@ -572,29 +722,47 @@ CpuExplorerModel BuildCpuModel(const CpuFeatures& cpu)
                     cl.label = lb;
                     for (size_t j = static_cast<size_t>(k * 4); j < std::min(ids.size(), static_cast<size_t>((k + 1) * 4)); ++j)
                         cl.coreIndices.push_back(ids[j]);
-                    if (m.l3Sample) {
-                        cl.l3KB = m.l3Sample->sizeKB;
-                        cl.l3Ways = m.l3Sample->ways;
-                        cl.l3Line = m.l3Sample->lineBytes;
-                        cl.l3Shared = m.l3Sample->sharedByLogical;
+                    populateClusterCaches(cl, true);
+                    m.clusters.push_back(std::move(cl));
+                }
+            } else if (m.isZenChiplet) {
+                // Split by L3 CCX domain so Zen Classic and Zen-c compact CCXs stay distinct
+                const int maxL3 = std::max(1, maxL3Idx + 1);
+                for (int g = 0; g < maxL3; ++g) {
+                    std::vector<int> sub;
+                    for (int cid : ids) {
+                        if (m.cores[static_cast<size_t>(cid)].l3Group == g) sub.push_back(cid);
                     }
+                    if (sub.empty()) continue;
+                    CpuClusterModel cl;
+                    cl.id = static_cast<int>(m.clusters.size());
+                    cl.tier = wantTier;
+                    cl.l3Group = g;
+                    cl.procGroup = m.cores[static_cast<size_t>(sub[0])].procGroup;
+                    char lb[40];
+                    if (wantTier == CoreTier::Small && cpu.isZenCompactHybrid)
+                        std::snprintf(lb, sizeof(lb), "Zen-c Compact CCX %d", g);
+                    else if (cpu.isZenCompactHybrid)
+                        std::snprintf(lb, sizeof(lb), "Zen Classic CCX %d", g);
+                    else
+                        std::snprintf(lb, sizeof(lb), "CCX %d", g);
+                    cl.label = lb;
+                    cl.coreIndices = std::move(sub);
+                    populateClusterCaches(cl, false);
                     m.clusters.push_back(std::move(cl));
                 }
             } else {
                 CpuClusterModel cl;
                 cl.id = static_cast<int>(m.clusters.size());
-                cl.role = wantRole;
+                cl.tier = wantTier;
                 cl.procGroup = m.cores[static_cast<size_t>(ids[0])].procGroup;
                 cl.l3Group = m.cores[static_cast<size_t>(ids[0])].l3Group;
-                cl.label = wantRole == CoreRole::Performance ? "P-Core Cluster"
-                         : (wantRole == CoreRole::Efficiency ? "E-Core Cluster" : "LP-E SoC Island");
+                if (wantTier == CoreTier::Big) cl.label = "P-Core Cluster";
+                else if (wantTier == CoreTier::Medium) cl.label = "Standard Cluster";
+                else if (wantTier == CoreTier::Small) cl.label = cpu.isZenCompactHybrid ? "Zen-c Compact Cluster" : "E-Core Cluster";
+                else cl.label = "LP-E SoC Island";
                 cl.coreIndices = std::move(ids);
-                if (m.l3Sample && wantRole != CoreRole::LpEfficiency) {
-                    cl.l3KB = m.l3Sample->sizeKB;
-                    cl.l3Ways = m.l3Sample->ways;
-                    cl.l3Line = m.l3Sample->lineBytes;
-                    cl.l3Shared = m.l3Sample->sharedByLogical;
-                }
+                populateClusterCaches(cl, false);
                 m.clusters.push_back(std::move(cl));
             }
         }
@@ -604,7 +772,7 @@ CpuExplorerModel BuildCpuModel(const CpuFeatures& cpu)
             CpuClusterModel cl;
             cl.id = g;
             cl.l3Group = g;
-            cl.role = CoreRole::Performance;
+            cl.tier = m.cores[0].tier;
             for (int i = 0; i < nCores; ++i) {
                 if (m.cores[static_cast<size_t>(i)].l3Group == g) {
                     cl.procGroup = m.cores[static_cast<size_t>(i)].procGroup;
@@ -617,18 +785,15 @@ CpuExplorerModel BuildCpuModel(const CpuFeatures& cpu)
             else if (maxL3 > 1) std::snprintf(lb, sizeof(lb), "L3 Domain %d", g);
             else std::snprintf(lb, sizeof(lb), "Compute Die");
             cl.label = lb;
-            if (m.l3Sample) {
-                cl.l3KB = m.l3Sample->sizeKB;
-                cl.l3Ways = m.l3Sample->ways;
-                cl.l3Line = m.l3Sample->lineBytes;
-                cl.l3Shared = m.l3Sample->sharedByLogical;
-            }
+            populateClusterCaches(cl, false);
             m.clusters.push_back(std::move(cl));
         }
         if (m.clusters.empty()) {
             CpuClusterModel cl;
             cl.label = "Compute Die";
+            cl.tier = m.cores[0].tier;
             for (int i = 0; i < nCores; ++i) cl.coreIndices.push_back(i);
+            populateClusterCaches(cl, false);
             m.clusters.push_back(std::move(cl));
         }
     }
@@ -636,20 +801,30 @@ CpuExplorerModel BuildCpuModel(const CpuFeatures& cpu)
     return m;
 }
 
-ImU32 CoreRoleColor(CoreRole role, bool isAmdZen, int l3Group, ImU32 vendorAcc)
+ImU32 CoreTierColor(CoreTier tier, bool isAmdZen, int l3Group, ImU32 vendorAcc)
 {
-    if (role == CoreRole::Efficiency) return Glass::kOrange;
-    if (role == CoreRole::LpEfficiency) return Mix32(Glass::kTeal, Glass::kGreen, 0.4f);
+    if (tier == CoreTier::Big) return Col(28, 152, 255); // Electric blue/cyan
+    if (tier == CoreTier::Small) return Glass::kOrange;   // Warm amber/gold
+    if (tier == CoreTier::Soc) return Mix32(Glass::kTeal, Glass::kGreen, 0.45f);
     if (isAmdZen) return Mix32(vendorAcc, Hsv(0.03f + 0.03f * (l3Group % 4), 0.78f, 1.0f), 0.35f);
     return Glass::kBlue;
 }
 
-const char* CoreRolePrefix(CoreRole role, bool hybrid)
+const char* CoreTierPrefix(CoreTier tier, bool hybrid, bool isZenCompact)
 {
     if (!hybrid) return "C";
-    if (role == CoreRole::Performance) return "P";
-    if (role == CoreRole::Efficiency) return "E";
-    return "LP";
+    if (tier == CoreTier::Big) return "P";
+    if (tier == CoreTier::Small) return isZenCompact ? "c" : "E";
+    if (tier == CoreTier::Soc) return "LP";
+    return "C";
+}
+
+const char* CoreTierBadge(CoreTier tier, bool isZenCompact)
+{
+    if (tier == CoreTier::Big) return "P";
+    if (tier == CoreTier::Small) return isZenCompact ? "c" : "E";
+    if (tier == CoreTier::Soc) return "LP-E";
+    return "";
 }
 
 void DrawCoreTile(ImDrawList* dl, const CpuExplorerModel& model, const CpuCoreModel& core,
@@ -658,9 +833,11 @@ void DrawCoreTile(ImDrawList* dl, const CpuExplorerModel& model, const CpuCoreMo
 {
     const float w = b.x - a.x, h = b.y - a.y;
     const float em = Glass::Em();
-    const ImU32 roleCol = CoreRoleColor(core.role, model.isZenChiplet, core.l3Group, vendorAcc);
+    const bool isBig = (core.tier == CoreTier::Big);
+    const bool isSmall = (core.tier == CoreTier::Small);
+    const bool isSoc = (core.tier == CoreTier::Soc);
+    const ImU32 tierCol = CoreTierColor(core.tier, model.isZenChiplet, core.l3Group, vendorAcc);
 
-    // Peak core load across its hardware threads (indexed safely via 2*core + smt)
     float avgLoad = 0.0f;
     const int nThreads = std::max(1, static_cast<int>(core.threads.size()));
     for (int t = 0; t < nThreads; ++t) {
@@ -668,25 +845,70 @@ void DrawCoreTile(ImDrawList* dl, const CpuExplorerModel& model, const CpuCoreMo
         avgLoad = std::max(avgLoad, ReadThreadLoad(cpu, cpuLoad, core.id, t, tidx));
     }
 
-    // Tile background
-    const ImU32 bgTop = Mix32(Col(26, 30, 42), roleCol, 0.08f + 0.14f * avgLoad);
-    const ImU32 bgBot = Mix32(Col(14, 16, 24), roleCol, 0.04f + 0.08f * avgLoad);
-    GradRect(dl, a, b, 4.0f, bgTop, bgBot, 0.96f);
+    // Tile background per tier
+    const float rounding = isBig ? 5.5f : (isSmall ? 3.0f : (isSoc ? std::min(w, h) * 0.42f : 4.0f));
+    const ImU32 bgTop = isBig
+        ? Mix32(Col(24, 34, 52), tierCol, 0.14f + 0.18f * avgLoad)
+        : (isSmall ? Mix32(Col(28, 25, 22), tierCol, 0.10f + 0.16f * avgLoad)
+                   : Mix32(Col(26, 30, 42), tierCol, 0.08f + 0.14f * avgLoad));
+    const ImU32 bgBot = Mix32(Col(12, 15, 24), tierCol, 0.04f + 0.08f * avgLoad);
+    GradRect(dl, a, b, rounding, bgTop, bgBot, 0.96f);
 
-    // Header label (e.g. C0 / P0 / E8)
-    const bool showHeader = (h >= 24.0f && w >= 22.0f);
-    const float headH = showHeader ? std::clamp(h * 0.25f, 10.0f, em * 0.95f) : 0.0f;
-    if (showHeader) {
-        char cid[16];
-        std::snprintf(cid, sizeof(cid), "%s%d", CoreRolePrefix(core.role, cpu.hybrid), core.id);
-        DrawTextFit(dl, Glass::GetFonts().semibold, std::clamp(headH * 0.78f, 8.5f, em * 0.76f),
-                    ImVec2(a.x + 4.0f, a.y + 2.0f), w - 8.0f, Col(225, 232, 245, 0.85f), cid);
+    // Big-core metallic sheen & corner armor bevels
+    if (isBig && w >= 24.0f && h >= 24.0f) {
+        dl->PushClipRect(a, b, true);
+        const ImVec2 s0(a.x + w * 0.06f, a.y), s1(a.x + w * 0.46f, a.y);
+        const ImVec2 s2(a.x + w * 0.18f, b.y), s3(a.x - w * 0.10f, b.y);
+        dl->AddQuadFilled(s0, s1, s2, s3, Col(190, 235, 255, 0.065f));
+        dl->PopClipRect();
+
+        const float bl = std::clamp(std::min(w, h) * 0.18f, 4.0f, 9.0f);
+        const ImU32 armor = WithAlpha(Col(110, 220, 255), 0.72f);
+        dl->AddLine(ImVec2(a.x + 1.5f, a.y + bl), ImVec2(a.x + 1.5f, a.y + 1.5f), armor, 1.8f);
+        dl->AddLine(ImVec2(a.x + 1.5f, a.y + 1.5f), ImVec2(a.x + bl, a.y + 1.5f), armor, 1.8f);
+        dl->AddLine(ImVec2(b.x - bl, a.y + 1.5f), ImVec2(b.x - 1.5f, a.y + 1.5f), armor, 1.8f);
+        dl->AddLine(ImVec2(b.x - 1.5f, a.y + 1.5f), ImVec2(b.x - 1.5f, a.y + bl), armor, 1.8f);
+        dl->AddLine(ImVec2(a.x + 1.5f, b.y - bl), ImVec2(a.x + 1.5f, b.y - 1.5f), armor, 1.8f);
+        dl->AddLine(ImVec2(a.x + 1.5f, b.y - 1.5f), ImVec2(a.x + bl, b.y - 1.5f), armor, 1.8f);
+        dl->AddLine(ImVec2(b.x - bl, b.y - 1.5f), ImVec2(b.x - 1.5f, b.y - 1.5f), armor, 1.8f);
+        dl->AddLine(ImVec2(b.x - 1.5f, b.y - 1.5f), ImVec2(b.x - 1.5f, b.y - bl), armor, 1.8f);
+    } else if (isSmall && w >= 18.0f && h >= 18.0f) {
+        // Tight chamfered die-density inner trim for E-cores / Zen-c
+        dl->AddRect(ImVec2(a.x + 2.0f, a.y + 2.0f), ImVec2(b.x - 2.0f, b.y - 2.0f),
+                    WithAlpha(tierCol, 0.22f), 2.0f, 0, 1.0f);
     }
 
-    // Private L1I + L1D + L2 sub-strips at the bottom
+    // Header label (e.g. C0 / P0 / E8 / c4) + tier badge when hybrid
+    const bool showHeader = (h >= 22.0f && w >= 20.0f);
+    const float headH = showHeader ? std::clamp(h * 0.23f, 10.0f, em * 1.05f) : 0.0f;
+    if (showHeader) {
+        char cid[16];
+        std::snprintf(cid, sizeof(cid), "%s%d", CoreTierPrefix(core.tier, cpu.hybrid, cpu.isZenCompactHybrid), core.id);
+        const char* badge = cpu.hybrid ? CoreTierBadge(core.tier, cpu.isZenCompactHybrid) : "";
+        const bool showBadge = (*badge != '\0') && (w >= em * 2.5f);
+        const float badgeW = showBadge ? (isBig ? em * 1.5f : em * 1.25f) : 0.0f;
+        DrawTextFit(dl, Glass::GetFonts().semibold, std::clamp(headH * 0.78f, 8.0f, em * 0.78f),
+                    ImVec2(a.x + 4.5f, a.y + 2.5f), w - 9.0f - badgeW, Col(228, 236, 248, 0.90f), cid);
+        if (showBadge) {
+            const ImVec2 ba(b.x - 4.0f - badgeW, a.y + 2.5f), bb(b.x - 4.0f, a.y + headH);
+            dl->AddRectFilled(ba, bb, WithAlpha(tierCol, 0.26f), 2.5f);
+            dl->AddRect(ba, bb, WithAlpha(tierCol, 0.65f), 2.5f);
+            DrawCenteredText(dl, Glass::GetFonts().bold, std::clamp(headH * 0.65f, 7.5f, em * 0.64f),
+                             ba, bb, Col(242, 248, 255, 0.96f), isBig ? "BIG" : badge);
+        }
+    }
+
+    // Private L1I + L1D + L2 sub-strips at the bottom (individually hoverable when large enough)
     const bool showCacheStrips = (h >= 20.0f && w >= 18.0f);
-    const float stripH = showCacheStrips ? std::clamp(h * 0.14f, 3.5f, 7.0f) : 0.0f;
-    const float pad = std::clamp(w * 0.08f, 2.0f, 4.5f);
+    const float pad = std::clamp(w * 0.07f, 2.0f, 4.5f);
+    const bool labeledStrips = (h >= 42.0f && w >= 42.0f);
+    const float zenCScale = (isSmall && cpu.isZenCompactHybrid) ? 0.72f : 1.0f;
+    const float stripH = showCacheStrips
+        ? (labeledStrips ? std::clamp(h * 0.21f * zenCScale, 9.5f, em * 1.05f)
+                         : std::clamp(h * 0.14f * zenCScale, 3.2f, 6.5f))
+        : 0.0f;
+
+    ImVec2 l1iA{}, l1iB{}, l1dA{}, l1dB{}, l2A{}, l2B{};
     if (showCacheStrips) {
         const float sy0 = b.y - pad - stripH;
         const float sy1 = b.y - pad;
@@ -696,17 +918,46 @@ void DrawCoreTile(ImDrawList* dl, const CpuExplorerModel& model, const CpuCoreMo
         const ImU32 cL1I = Glass::kPurple;
         const ImU32 cL1D = Glass::kTeal;
         const ImU32 cL2  = Glass::kGreen;
-        dl->AddRectFilled(ImVec2(a.x + pad, sy0), ImVec2(a.x + pad + sW, sy1), WithAlpha(cL1I, 0.75f), 1.0f);
-        dl->AddRectFilled(ImVec2(a.x + pad + sW + gap, sy0), ImVec2(a.x + pad + sW * 2.0f + gap, sy1), WithAlpha(cL1D, 0.75f), 1.0f);
-        dl->AddRectFilled(ImVec2(a.x + pad + (sW + gap) * 2.0f, sy0), ImVec2(a.x + pad + swTotal, sy1), WithAlpha(cL2, 0.80f), 1.0f);
+
+        l1iA = ImVec2(a.x + pad, sy0);                         l1iB = ImVec2(a.x + pad + sW, sy1);
+        l1dA = ImVec2(a.x + pad + sW + gap, sy0);              l1dB = ImVec2(a.x + pad + sW * 2.0f + gap, sy1);
+        l2A  = ImVec2(a.x + pad + (sW + gap) * 2.0f, sy0);     l2B  = ImVec2(a.x + pad + swTotal, sy1);
+
+        const float fillAlpha = isSmall ? 0.65f : 0.78f;
+        dl->AddRectFilled(l1iA, l1iB, WithAlpha(cL1I, fillAlpha * 0.42f), 2.0f);
+        dl->AddRect(l1iA, l1iB, WithAlpha(cL1I, fillAlpha), 2.0f);
+        dl->AddRectFilled(l1dA, l1dB, WithAlpha(cL1D, fillAlpha * 0.42f), 2.0f);
+        dl->AddRect(l1dA, l1dB, WithAlpha(cL1D, fillAlpha), 2.0f);
+        dl->AddRectFilled(l2A,  l2B,  WithAlpha(cL2,  fillAlpha * 0.44f), 2.0f);
+        dl->AddRect(l2A,  l2B,  WithAlpha(cL2,  fillAlpha), 2.0f);
+
+        if (labeledStrips) {
+            const float cfs = std::clamp(stripH * 0.68f, 7.5f, em * 0.60f);
+            char t1i[24], t1d[24], t2[24];
+            if (w >= em * 5.2f) {
+                if (core.l1iKB) std::snprintf(t1i, sizeof(t1i), "L1I %s", FormatCompactCacheKB(core.l1iKB).c_str());
+                else std::snprintf(t1i, sizeof(t1i), "L1I");
+                if (core.l1dKB) std::snprintf(t1d, sizeof(t1d), "L1D %s", FormatCompactCacheKB(core.l1dKB).c_str());
+                else std::snprintf(t1d, sizeof(t1d), "L1D");
+                if (core.l2KB)  std::snprintf(t2,  sizeof(t2),  "L2 %s",  FormatCompactCacheKB(core.l2KB).c_str());
+                else std::snprintf(t2,  sizeof(t2),  "L2");
+            } else {
+                std::snprintf(t1i, sizeof(t1i), "L1I");
+                std::snprintf(t1d, sizeof(t1d), "L1D");
+                std::snprintf(t2,  sizeof(t2),  "L2");
+            }
+            DrawCenteredText(dl, Glass::GetFonts().semibold, cfs, l1iA, l1iB, Col(242, 228, 255, 0.94f), t1i);
+            DrawCenteredText(dl, Glass::GetFonts().semibold, cfs, l1dA, l1dB, Col(220, 248, 255, 0.94f), t1d);
+            DrawCenteredText(dl, Glass::GetFonts().semibold, cfs, l2A,  l2B,  Col(220, 252, 232, 0.94f), t2);
+        }
     }
 
     // Live per-thread SMT activity bars
-    const float barTop = a.y + headH + 2.0f;
+    const float barTop = a.y + headH + 2.5f;
     const float barBot = b.y - pad - (showCacheStrips ? (stripH + 3.0f) : 0.0f);
     if (barBot > barTop + 3.0f) {
         const float bwTotal = w - pad * 2.0f;
-        const float bgap = (nThreads > 1) ? std::clamp(bwTotal * 0.08f, 1.5f, 3.5f) : 0.0f;
+        const float bgap = (nThreads > 1) ? std::clamp(bwTotal * 0.08f, 1.5f, 4.0f) : 0.0f;
         const float tw = (bwTotal - bgap * (nThreads - 1)) / nThreads;
         for (int t = 0; t < nThreads; ++t) {
             const int tidx = (t < static_cast<int>(core.threads.size())) ? core.threads[static_cast<size_t>(t)] : -1;
@@ -714,31 +965,90 @@ void DrawCoreTile(ImDrawList* dl, const CpuExplorerModel& model, const CpuCoreMo
             const ImVec2 ta(a.x + pad + t * (tw + bgap), barTop);
             const ImVec2 tb(ta.x + tw, barBot);
             const bool idle = load < 0.02f;
-            const ImU32 fill = idle ? Col(42, 46, 58, 0.90f) : Mix32(Col(54, 60, 74), roleCol, 0.25f + 0.75f * load);
+            const ImU32 fill = idle ? Col(42, 46, 58, 0.90f) : Mix32(Col(54, 60, 74), tierCol, 0.25f + 0.75f * load);
             dl->AddRectFilled(ta, tb, fill, 2.0f);
             if (!idle) {
                 const float fillH = (tb.y - ta.y) * std::max(0.15f, load);
                 const ImVec2 fa(ta.x, tb.y - fillH);
-                dl->AddRectFilled(fa, tb, WithAlpha(roleCol, 0.75f + 0.25f * load), 2.0f);
-                if (load > 0.35f) dl->AddRect(ta, tb, WithAlpha(roleCol, 0.55f * load), 2.0f);
+                dl->AddRectFilled(fa, tb, WithAlpha(tierCol, 0.78f + 0.22f * load), 2.0f);
+                if (load > 0.35f || isBig) dl->AddRect(ta, tb, WithAlpha(tierCol, 0.35f + 0.45f * load), 2.0f);
             } else {
-                DrawHatchedRect(dl, ta, tb, Col(140, 150, 175, 0.30f), 4.0f);
+                DrawHatchedRect(dl, ta, tb, Col(140, 150, 175, 0.28f), 4.0f);
             }
         }
     }
 
-    // Hover interaction + Glass tooltip with audited per-core cache allocations
+    // Hover interaction: allow individual L1I/L1D/L2 strips to take hover priority over core body
     char hid[32];
     std::snprintf(hid, sizeof(hid), "##core_%d", core.id);
-    const bool hov = HitZone(hid, a, b);
-    const ImU32 border = hov ? IM_COL32_WHITE : WithAlpha(roleCol, 0.35f + 0.45f * avgLoad);
-    dl->AddRect(a, b, border, 4.0f, 0, hov ? 1.8f : 1.0f);
+    if (showCacheStrips && w >= 24.0f) ImGui::SetNextItemAllowOverlap();
+    const bool coreHov = HitZone(hid, a, b);
 
-    if (hov && Glass::TipBegin()) {
-        const char* roleName = !cpu.hybrid ? (model.isZenChiplet ? "Zen Core" : "Physical Core")
-                             : (core.role == CoreRole::Performance ? "Performance Core (P-Core)"
-                             : (core.role == CoreRole::Efficiency ? "Efficiency Core (E-Core)" : "Low-Power E-Core (LP-E)"));
-        ImGui::Text("Core %d  |  %s", core.id, roleName);
+    bool l1iHov = false, l1dHov = false, l2Hov = false;
+    if (showCacheStrips && w >= 24.0f) {
+        char s1i[36], s1d[36], s2[36];
+        std::snprintf(s1i, sizeof(s1i), "##core_%d_l1i", core.id);
+        std::snprintf(s1d, sizeof(s1d), "##core_%d_l1d", core.id);
+        std::snprintf(s2,  sizeof(s2),  "##core_%d_l2",  core.id);
+        l1iHov = HitZone(s1i, l1iA, l1iB);
+        l1dHov = HitZone(s1d, l1dA, l1dB);
+        l2Hov  = HitZone(s2,  l2A,  l2B);
+        if (l1iHov) dl->AddRect(l1iA, l1iB, IM_COL32_WHITE, 2.0f, 0, 1.4f);
+        if (l1dHov) dl->AddRect(l1dA, l1dB, IM_COL32_WHITE, 2.0f, 0, 1.4f);
+        if (l2Hov)  dl->AddRect(l2A,  l2B,  IM_COL32_WHITE, 2.0f, 0, 1.4f);
+    }
+
+    const bool anyHov = coreHov || l1iHov || l1dHov || l2Hov;
+    const ImU32 border = anyHov ? IM_COL32_WHITE : WithAlpha(tierCol, (isBig ? 0.55f : 0.35f) + 0.40f * avgLoad);
+    dl->AddRect(a, b, border, rounding, 0, anyHov ? 1.8f : (isBig ? 1.35f : 1.0f));
+
+    if ((l1iHov || l1dHov || l2Hov) && Glass::TipBegin()) {
+        if (l1iHov) {
+            const auto info = DescribeCacheRole(1, 1, cpu.has3DVCache, cpu.hasBllc, core.l1iKB);
+            ImGui::Text("L1 Instruction Cache (L1I)  |  Core %d", core.id);
+            ImGui::Text("Per-Core: %s  \xC2\xB7  Chip Total: %s",
+                        core.l1iKB ? FormatSizeKB(core.l1iKB).c_str() : "-",
+                        model.totalL1IKB ? FormatSizeKB(model.totalL1IKB).c_str() : "-");
+            ImGui::Text("Assoc: %s  \xC2\xB7  Line: %u B  \xC2\xB7  Latency: %s",
+                        FormatWays(core.l1iWays).c_str(), static_cast<unsigned>(core.l1iLine), info.latency);
+            Glass::Secondary("Scope: Private per core (%d thread%s). %s",
+                             core.l1iShared, core.l1iShared == 1 ? "" : "s", info.detail);
+        } else if (l1dHov) {
+            const auto info = DescribeCacheRole(1, 2, cpu.has3DVCache, cpu.hasBllc, core.l1dKB);
+            ImGui::Text("L1 Data Cache (L1D)  |  Core %d", core.id);
+            ImGui::Text("Per-Core: %s  \xC2\xB7  Chip Total: %s",
+                        core.l1dKB ? FormatSizeKB(core.l1dKB).c_str() : "-",
+                        model.totalL1DKB ? FormatSizeKB(model.totalL1DKB).c_str() : "-");
+            ImGui::Text("Assoc: %s  \xC2\xB7  Line: %u B  \xC2\xB7  Latency: %s",
+                        FormatWays(core.l1dWays).c_str(), static_cast<unsigned>(core.l1dLine), info.latency);
+            Glass::Secondary("Scope: Private per core (%d thread%s). %s",
+                             core.l1dShared, core.l1dShared == 1 ? "" : "s", info.detail);
+        } else {
+            const auto info = DescribeCacheRole(2, 0, cpu.has3DVCache, cpu.hasBllc, core.l2KB);
+            ImGui::Text("L2 Unified Cache  |  Core %d", core.id);
+            if (core.l2SharedCores > 1 && core.l2ClusterKB > 0) {
+                ImGui::Text("Per-Core Share: %s (%s cluster / %d cores)  \xC2\xB7  Chip Total: %s",
+                            FormatSizeKB(core.l2KB).c_str(), FormatSizeKB(core.l2ClusterKB).c_str(),
+                            core.l2SharedCores, model.totalL2KB ? FormatSizeKB(model.totalL2KB).c_str() : "-");
+            } else {
+                ImGui::Text("Per-Core: %s  \xC2\xB7  Chip Total: %s",
+                            core.l2KB ? FormatSizeKB(core.l2KB).c_str() : "-",
+                            model.totalL2KB ? FormatSizeKB(model.totalL2KB).c_str() : "-");
+            }
+            ImGui::Text("Assoc: %s  \xC2\xB7  Line: %u B  \xC2\xB7  Latency: %s",
+                        FormatWays(core.l2Ways).c_str(), static_cast<unsigned>(core.l2Line), info.latency);
+            Glass::Secondary("Scope: %s. %s",
+                             core.l2SharedCores > 1 ? "Shared across compact E-core module" : "Private to core",
+                             info.detail);
+        }
+        Glass::TipEnd();
+    } else if (coreHov && Glass::TipBegin()) {
+        const char* tierName = !cpu.hybrid ? (model.isZenChiplet ? "Standard Zen Core" : "Standard Physical Core")
+                             : (core.tier == CoreTier::Big ? "Performance / Prime Core (Big)"
+                             : (core.tier == CoreTier::Medium ? "Standard Core (Medium)"
+                             : (core.tier == CoreTier::Small ? (cpu.isZenCompactHybrid ? "Zen-c Compact Core (Small)" : "Efficiency Core (E-Core / Small)")
+                                                             : "Low-Power SoC Island Core (LP-E)")));
+        ImGui::Text("Core %d  |  %s", core.id, tierName);
         if (cpu.groupCount > 1)
             Glass::Secondary("L3 Domain %d  \xC2\xB7  Processor Group %d", core.l3Group, core.procGroup);
         else
@@ -750,63 +1060,203 @@ void DrawCoreTile(ImDrawList* dl, const CpuExplorerModel& model, const CpuCoreMo
         }
         if (core.l1iKB || core.l1dKB || core.l2KB) {
             if (core.l2SharedCores > 1 && core.l2ClusterKB > 0) {
-                Glass::Secondary("Private L1I: %s  \xC2\xB7  L1D: %s  \xC2\xB7  L2: %s/core (%s / %dC)",
-                                 core.l1iKB ? FormatSizeKB(core.l1iKB).c_str() : "-",
-                                 core.l1dKB ? FormatSizeKB(core.l1dKB).c_str() : "-",
-                                 FormatSizeKB(core.l2KB).c_str(),
-                                 FormatSizeKB(core.l2ClusterKB).c_str(), core.l2SharedCores);
+                Glass::Secondary("L1I %s (%s)  \xC2\xB7  L1D %s (%s)  \xC2\xB7  L2 %s/core (%s / %dC, %s)",
+                                 core.l1iKB ? FormatSizeKB(core.l1iKB).c_str() : "-", FormatWays(core.l1iWays).c_str(),
+                                 core.l1dKB ? FormatSizeKB(core.l1dKB).c_str() : "-", FormatWays(core.l1dWays).c_str(),
+                                 FormatSizeKB(core.l2KB).c_str(), FormatSizeKB(core.l2ClusterKB).c_str(),
+                                 core.l2SharedCores, FormatWays(core.l2Ways).c_str());
             } else {
-                Glass::Secondary("Private: L1I %s  \xC2\xB7  L1D %s  \xC2\xB7  L2 %s",
-                                 core.l1iKB ? FormatSizeKB(core.l1iKB).c_str() : "-",
-                                 core.l1dKB ? FormatSizeKB(core.l1dKB).c_str() : "-",
-                                 core.l2KB  ? FormatSizeKB(core.l2KB).c_str()  : "-");
+                Glass::Secondary("L1I %s (%s)  \xC2\xB7  L1D %s (%s)  \xC2\xB7  L2 %s (%s)",
+                                 core.l1iKB ? FormatSizeKB(core.l1iKB).c_str() : "-", FormatWays(core.l1iWays).c_str(),
+                                 core.l1dKB ? FormatSizeKB(core.l1dKB).c_str() : "-", FormatWays(core.l1dWays).c_str(),
+                                 core.l2KB  ? FormatSizeKB(core.l2KB).c_str()  : "-", FormatWays(core.l2Ways).c_str());
             }
         }
         if (core.l3DomainKB > 0) {
             const uint32_t l3PerCoreKB = core.l3DomainKB / static_cast<uint32_t>(std::max(1, core.l3ClusterCores));
-            Glass::Secondary("Shared L3: %s / core  (%s cluster / %d core%s)",
-                             FormatSizeKB(l3PerCoreKB).c_str(),
-                             FormatSizeKB(core.l3DomainKB).c_str(),
-                             core.l3ClusterCores, core.l3ClusterCores == 1 ? "" : "s");
+            Glass::Secondary("Shared L3: %s / core  (%s cluster / %d core%s, %s, %uB)",
+                             FormatSizeKB(l3PerCoreKB).c_str(), FormatSizeKB(core.l3DomainKB).c_str(),
+                             core.l3ClusterCores, core.l3ClusterCores == 1 ? "" : "s",
+                             FormatWays(core.l3Ways).c_str(), static_cast<unsigned>(core.l3Line));
+        }
+        if (isSmall && cpu.isZenCompactHybrid) {
+            Glass::Secondary("Zen-c Compact Architecture: ~35%% smaller core die area & reduced L3 per core vs classic Zen.");
         }
         (void)time; (void)reducedMotion;
         Glass::TipEnd();
     }
 }
 
-void DrawL3Bar(ImDrawList* dl, const char* id, ImVec2 a, ImVec2 b, uint32_t sizeKB, uint16_t ways, uint16_t lineBytes,
-               int sharedBy, bool has3DV, ImU32 accent, float time, bool reducedMotion)
+void DrawSocCoreCapsule(ImDrawList* dl, const CpuCoreModel& core, const CpuFeatures& cpu,
+                        const std::vector<float>& cpuLoad, ImVec2 a, ImVec2 b)
 {
+    const float w = b.x - a.x, h = b.y - a.y;
     const float em = Glass::Em();
-    const bool stacked = has3DV && sizeKB >= 98304u;
-    const ImU32 barAccent = stacked ? Glass::kYellow : accent;
-    GradRect(dl, a, b, 4.0f, Mix32(Col(28, 34, 48), barAccent, stacked ? 0.30f : 0.18f),
-             Mix32(Col(14, 18, 28), barAccent, 0.10f), 0.96f);
+    const ImU32 socCol = Mix32(Glass::kTeal, Glass::kGreen, 0.45f);
+    const float r = std::min(w, h) * 0.45f;
 
-    if (stacked) {
-        const float pulse = reducedMotion ? 0.6f : (0.5f + 0.5f * std::sin(time * 2.4f));
-        dl->AddRect(ImVec2(a.x - 1, a.y - 1), ImVec2(b.x + 1, b.y + 1), WithAlpha(Glass::kYellow, 0.35f + 0.35f * pulse), 4.5f, 0, 1.5f);
+    float load = 0.0f;
+    const int nThreads = std::max(1, static_cast<int>(core.threads.size()));
+    for (int t = 0; t < nThreads; ++t) {
+        const int tidx = (t < static_cast<int>(core.threads.size())) ? core.threads[static_cast<size_t>(t)] : -1;
+        load = std::max(load, ReadThreadLoad(cpu, cpuLoad, core.id, t, tidx));
     }
 
-    char label[96];
+    GradRect(dl, a, b, r, Mix32(Col(18, 42, 46), socCol, 0.16f + 0.30f * load), Col(10, 24, 28), 0.96f);
+    if (load > 0.02f) {
+        const float fw = std::max(r * 1.2f, w * load);
+        dl->PushClipRect(a, ImVec2(a.x + fw, b.y), true);
+        dl->AddRectFilled(a, b, WithAlpha(socCol, 0.28f + 0.35f * load), r);
+        dl->PopClipRect();
+    }
+
+    char lbl[24];
+    std::snprintf(lbl, sizeof(lbl), w >= em * 4.0f ? "LP-E %d" : "LP%d", core.id);
+    DrawCenteredText(dl, Glass::GetFonts().semibold, std::clamp(h * 0.56f, 8.0f, em * 0.68f),
+                     a, b, Col(220, 252, 245, 0.95f), lbl);
+
+    char hid[32];
+    std::snprintf(hid, sizeof(hid), "##soc_core_%d", core.id);
+    const bool hov = HitZone(hid, a, b);
+    dl->AddRect(a, b, hov ? IM_COL32_WHITE : WithAlpha(socCol, 0.65f + 0.30f * load), r, 0, hov ? 1.6f : 1.1f);
+    if (hov && Glass::TipBegin()) {
+        ImGui::Text("LP-E Micro-Core %d  |  Low-Power SoC Island", core.id);
+        for (size_t t = 0; t < core.threads.size(); ++t) {
+            const int tidx = core.threads[t];
+            const float tLoad = ReadThreadLoad(cpu, cpuLoad, core.id, static_cast<int>(t), tidx);
+            ImGui::Text("Thread %zu (CPU %d): %.1f%%", t, tidx, tLoad * 100.0f);
+        }
+        if (core.l1iKB || core.l1dKB || core.l2KB) {
+            Glass::Secondary("L1I %s  \xC2\xB7  L1D %s  \xC2\xB7  L2 %s (No L3 ring access)",
+                             core.l1iKB ? FormatSizeKB(core.l1iKB).c_str() : "-",
+                             core.l1dKB ? FormatSizeKB(core.l1dKB).c_str() : "-",
+                             core.l2KB  ? FormatSizeKB(core.l2KB).c_str()  : "-");
+        }
+        Glass::Secondary("Resides on the isolated SoC die so the main Compute Tile & L3 ring can fully power-gate during idle, audio, or video playback.");
+        Glass::TipEnd();
+    }
+}
+
+void Draw3DStackedCacheSlab(ImDrawList* dl, ImVec2 a, ImVec2 b, bool is3DV, bool isBllc,
+                            float time, bool reducedMotion, const char* badgeText)
+{
+    const float em = Glass::Em();
+    const float h = b.y - a.y;
+    const float slabDrop = std::clamp(h * 0.34f, 6.0f, 12.0f);
+    const float skewX = std::clamp(slabDrop * 0.85f, 5.0f, 11.0f);
+    const float pulse = reducedMotion ? 0.55f : (0.5f + 0.5f * std::sin(time * 2.5f));
+
+    const ImU32 glowCol   = is3DV ? Col(56, 232, 148) : Col(56, 212, 255);
+    const ImU32 rimCol    = is3DV ? Col(245, 206, 86) : Col(120, 230, 255);
+    const ImU32 topLeftC  = is3DV ? Col(36, 128, 92)  : Col(28, 92, 198);
+    const ImU32 topRightC = is3DV ? Col(185, 148, 42) : Col(48, 178, 240);
+    const ImU32 frontTop  = is3DV ? Col(22, 82, 64)   : Col(22, 68, 152);
+    const ImU32 frontBot  = is3DV ? Col(12, 42, 34)   : Col(12, 36, 86);
+
+    // Base L3 silicon die layer underneath
+    const ImVec2 baseA(a.x, a.y + slabDrop), baseB(b.x, b.y);
+    GradRect(dl, baseA, baseB, 4.0f, Col(24, 30, 44), Col(12, 16, 26), 0.96f);
+    dl->AddRect(baseA, baseB, WithAlpha(glowCol, 0.45f), 4.0f);
+
+    // Vertical Through-Silicon Via (TSV) micro-pillars bridging base L3 and stacked SRAM
+    const float viaSpan = (b.x - a.x) - skewX * 2.0f;
+    const int nVias = std::clamp(static_cast<int>(viaSpan / 10.0f), 8, 36);
+    for (int i = 0; i < nVias; ++i) {
+        const float vx = a.x + skewX + viaSpan * (static_cast<float>(i) + 0.5f) / nVias;
+        const float wave = reducedMotion ? 0.6f : (0.45f + 0.55f * std::sin(time * 3.5f + i * 0.55f));
+        dl->AddLine(ImVec2(vx, baseA.y + 3.0f), ImVec2(vx, a.y + slabDrop * 0.58f),
+                    WithAlpha(rimCol, 0.30f + 0.45f * wave), 1.4f);
+    }
+
+    // 3D isometric top bevel face + stacked SRAM front slab
+    const ImVec2 t0(a.x + skewX, a.y);
+    const ImVec2 t1(b.x - 2.0f, a.y);
+    const ImVec2 t2(b.x - skewX - 2.0f, a.y + slabDrop * 0.58f);
+    const ImVec2 t3(a.x + 2.0f, a.y + slabDrop * 0.58f);
+    const int v0 = dl->VtxBuffer.Size;
+    dl->AddQuadFilled(t0, t1, t2, t3, IM_COL32_WHITE);
+    ImGui::ShadeVertsLinearColorGradientKeepAlpha(dl, v0, dl->VtxBuffer.Size, t0, t1, topLeftC, topRightC);
+    dl->AddLine(t0, t1, WithAlpha(rimCol, 0.75f + 0.25f * pulse), 1.3f);
+    dl->AddLine(t3, t2, WithAlpha(glowCol, 0.85f), 1.2f);
+
+    const ImVec2 fA(a.x + 2.0f, a.y + slabDrop * 0.58f);
+    const ImVec2 fB(b.x - skewX - 2.0f, b.y - 3.0f);
+    GradRect(dl, fA, fB, 3.0f, frontTop, frontBot, 0.94f);
+    dl->AddRect(ImVec2(fA.x - 1.0f, fA.y - 1.0f), ImVec2(fB.x + 1.0f, fB.y + 1.0f),
+                WithAlpha(glowCol, 0.35f + 0.35f * pulse), 3.5f, 0, 1.3f);
+
+    // Holographic pill badge on right side of slab
+    if (badgeText && *badgeText && (fB.x - fA.x) > em * 8.0f) {
+        const float bw = is3DV ? em * 5.8f : em * 3.4f;
+        const float bh = std::clamp((fB.y - fA.y) * 0.72f, 11.0f, em * 1.1f);
+        const ImVec2 pa(fB.x - bw - 6.0f, (fA.y + fB.y - bh) * 0.5f);
+        const ImVec2 pb(fB.x - 6.0f, pa.y + bh);
+        dl->AddRectFilled(pa, pb, WithAlpha(rimCol, 0.22f + 0.10f * pulse), bh * 0.5f);
+        dl->AddRect(pa, pb, WithAlpha(rimCol, 0.85f), bh * 0.5f, 0, 1.1f);
+        DrawCenteredText(dl, Glass::GetFonts().bold, std::clamp(bh * 0.64f, 7.5f, em * 0.66f),
+                         pa, pb, Col(255, 250, 228, 0.98f), badgeText);
+    }
+    (void)isBllc;
+}
+
+void DrawL3Bar(ImDrawList* dl, const char* id, ImVec2 a, ImVec2 b, uint32_t sizeKB, uint16_t ways, uint16_t lineBytes,
+               int sharedBy, uint32_t totalChipL3KB, bool has3DV, bool hasBllc, ImU32 accent, float time, bool reducedMotion)
+{
+    const float em = Glass::Em();
+    const bool stacked3DV = has3DV && sizeKB >= 98304u;
+    const bool stackedBllc = hasBllc && !stacked3DV;
+    const bool hasStack = stacked3DV || stackedBllc;
+    const ImU32 barAccent = stacked3DV ? Col(56, 232, 148) : (stackedBllc ? Col(56, 212, 255) : accent);
+
+    if (hasStack) {
+        Draw3DStackedCacheSlab(dl, a, b, stacked3DV, stackedBllc, time, reducedMotion,
+                               stacked3DV ? "3D V-CACHE" : "bLLC");
+    } else {
+        GradRect(dl, a, b, 4.0f, Mix32(Col(28, 34, 48), barAccent, 0.18f),
+                 Mix32(Col(14, 18, 28), barAccent, 0.10f), 0.96f);
+    }
+
+    char label[112];
+    const float w = b.x - a.x;
     if (sizeKB > 0) {
-        std::snprintf(label, sizeof(label), "%s Shared L3%s", FormatSizeKB(sizeKB).c_str(), stacked ? "  [3D V-Cache]" : "");
+        if (w >= em * 20.0f && ways > 0) {
+            std::snprintf(label, sizeof(label), "%s Shared L3  \xC2\xB7  %s  \xC2\xB7  %uB",
+                          FormatSizeKB(sizeKB).c_str(), FormatWays(ways).c_str(),
+                          static_cast<unsigned>(lineBytes ? lineBytes : 64));
+        } else if (w >= em * 11.0f && ways > 0) {
+            std::snprintf(label, sizeof(label), "%s L3  \xC2\xB7  %s",
+                          FormatSizeKB(sizeKB).c_str(), FormatWays(ways).c_str());
+        } else {
+            std::snprintf(label, sizeof(label), "%s Shared L3", FormatSizeKB(sizeKB).c_str());
+        }
     } else {
         std::snprintf(label, sizeof(label), "Shared L3 Cache");
     }
-    DrawCenteredText(dl, Glass::GetFonts().semibold, std::clamp((b.y - a.y) * 0.62f, 9.0f, em * 0.78f),
-                     a, b, stacked ? Col(255, 240, 175, 0.96f) : Col(220, 230, 248, 0.92f), label);
+
+    const ImVec2 txtA(a.x + 8.0f, hasStack ? a.y + (b.y - a.y) * 0.22f : a.y);
+    const ImVec2 txtB(b.x - (hasStack ? (stacked3DV ? em * 6.5f : em * 4.2f) : 8.0f), b.y);
+    DrawCenteredText(dl, Glass::GetFonts().semibold, std::clamp((b.y - a.y) * 0.46f, 9.0f, em * 0.78f),
+                     txtA, txtB,
+                     stacked3DV ? Col(236, 255, 224, 0.98f)
+                                : (stackedBllc ? Col(220, 248, 255, 0.98f) : Col(220, 230, 248, 0.92f)),
+                     label);
 
     const bool hov = HitZone(id, a, b);
-    dl->AddRect(a, b, hov ? IM_COL32_WHITE : WithAlpha(barAccent, 0.55f), 4.0f, 0, hov ? 1.5f : 1.0f);
+    if (!hasStack || hov) {
+        dl->AddRect(a, b, hov ? IM_COL32_WHITE : WithAlpha(barAccent, 0.55f), 4.0f, 0, hov ? 1.5f : 1.0f);
+    }
     if (hov && Glass::TipBegin()) {
-        ImGui::Text("Shared L3 Cache%s", stacked ? " (3D V-Cache)" : "");
+        const auto info = DescribeCacheRole(3, 0, stacked3DV, stackedBllc, sizeKB);
+        ImGui::Text("Shared L3 Cache%s", stacked3DV ? "  [3D V-Cache]" : (stackedBllc ? "  [bLLC]" : ""));
         if (sizeKB > 0) {
-            ImGui::Text("Size: %s  |  Assoc: %s  |  Line: %u B",
-                        FormatSizeKB(sizeKB).c_str(), FormatWays(ways).c_str(), static_cast<unsigned>(lineBytes));
-            Glass::Secondary("Shared across %d logical thread%s in this domain.", sharedBy, sharedBy == 1 ? "" : "s");
+            ImGui::Text("Domain Size: %s  \xC2\xB7  Chip Total: %s",
+                        FormatSizeKB(sizeKB).c_str(),
+                        totalChipL3KB ? FormatSizeKB(totalChipL3KB).c_str() : FormatSizeKB(sizeKB).c_str());
+            ImGui::Text("Assoc: %s  \xC2\xB7  Line: %u B  \xC2\xB7  Latency: %s",
+                        FormatWays(ways).c_str(), static_cast<unsigned>(lineBytes ? lineBytes : 64), info.latency);
+            Glass::Secondary("Sharing Scope: %d logical thread%s in this L3 domain.", sharedBy, sharedBy == 1 ? "" : "s");
         }
-        if (stacked) Glass::Secondary("Stacked 3D V-Cache die (>= 96 MB per CCX/CCD) for low-latency working sets.");
+        Glass::Secondary("%s", info.detail);
         Glass::TipEnd();
     }
 }
@@ -816,51 +1266,83 @@ void DrawClusterBox(ImDrawList* dl, const CpuExplorerModel& model, const CpuClus
                     ImVec2 a, ImVec2 b, ImU32 vendorAcc, float time, bool reducedMotion)
 {
     const float em = Glass::Em();
-    const ImU32 roleAcc = CoreRoleColor(cl.role, model.isZenChiplet, cl.l3Group, vendorAcc);
+    const ImU32 tierAcc = CoreTierColor(cl.tier, model.isZenChiplet, cl.l3Group, vendorAcc);
     const ImU32 frameCol = (cpu.groupCount > 1)
                          ? WithAlpha(Hsv(0.08f + 0.31f * cl.procGroup, 0.68f, 1.0f), 0.75f)
-                         : WithAlpha(roleAcc, 0.45f);
+                         : WithAlpha(tierAcc, 0.48f);
     DrawSiliconDieSlab(dl, a, b, 6.0f, frameCol, time, static_cast<uint32_t>(cl.id + 11), reducedMotion);
 
-    const float pad = 7.0f;
-    const float headH = em * 1.1f;
-    char hdr[64];
+    const float pad = (cl.tier == CoreTier::Small) ? 5.5f : 7.0f;
+    const float cwBox = b.x - a.x;
+    const float headH = em * 1.15f;
+
+    char hdr[96];
+    std::string cacheTag;
+    if (cwBox >= em * 10.5f && (cl.l1dKB || cl.l2KB)) {
+        cacheTag = " \xC2\xB7 L1 " + FormatCompactCacheKB(cl.l1iKB + cl.l1dKB)
+                 + " \xC2\xB7 L2 " + FormatCompactCacheKB(cl.hasSharedL2Bar ? cl.l2SharedKB : cl.l2KB);
+        if (cl.l3KB > 0 && !model.isZenChiplet && cwBox >= em * 19.0f) {
+            cacheTag += " \xC2\xB7 L3 " + FormatCompactCacheKB(cl.l3KB);
+        }
+    }
     if (cpu.groupCount > 1)
-        std::snprintf(hdr, sizeof(hdr), "%s  (%zuC, Grp %d)", cl.label.c_str(), cl.coreIndices.size(), cl.procGroup);
+        std::snprintf(hdr, sizeof(hdr), "%s (%zuC, Grp %d)%s", cl.label.c_str(), cl.coreIndices.size(), cl.procGroup, cacheTag.c_str());
     else
-        std::snprintf(hdr, sizeof(hdr), "%s  (%zu core%s)", cl.label.c_str(), cl.coreIndices.size(), cl.coreIndices.size() == 1 ? "" : "s");
-    DrawTextFit(dl, Glass::GetFonts().semibold, em * 0.78f, ImVec2(a.x + pad, a.y + 4.0f), (b.x - a.x) - pad * 2.0f,
-                Col(235, 240, 250, 0.90f), hdr);
+        std::snprintf(hdr, sizeof(hdr), "%s (%zuC)%s", cl.label.c_str(), cl.coreIndices.size(), cacheTag.c_str());
+    DrawTextFit(dl, Glass::GetFonts().semibold, em * 0.76f, ImVec2(a.x + pad, a.y + 4.0f), cwBox - pad * 2.0f,
+                Col(235, 240, 250, 0.92f), hdr);
 
     const bool drawL3 = (cl.l3KB > 0) && model.isZenChiplet;
-    const float l3H = drawL3 ? std::clamp((b.y - a.y) * 0.16f, em * 1.1f, em * 1.45f) : 0.0f;
+    const bool drawSharedL2 = cl.hasSharedL2Bar && !drawL3;
+    const bool hasBottom3D = drawL3 && (cpu.has3DVCache && cl.l3KB >= 98304u || cpu.hasBllc);
+    const float bottomBarH = drawL3
+        ? std::clamp((b.y - a.y) * (hasBottom3D ? 0.22f : 0.16f), em * (hasBottom3D ? 1.45f : 1.1f), em * (hasBottom3D ? 2.05f : 1.45f))
+        : (drawSharedL2 ? std::clamp((b.y - a.y) * 0.16f, em * 1.0f, em * 1.35f) : 0.0f);
+
     const ImVec2 ga(a.x + pad, a.y + headH + 2.0f);
-    const ImVec2 gb(b.x - pad, b.y - pad - (drawL3 ? (l3H + 5.0f) : 0.0f));
+    const ImVec2 gb(b.x - pad, b.y - pad - (bottomBarH > 0.0f ? (bottomBarH + 5.0f) : 0.0f));
 
     const int n = std::max(1, static_cast<int>(cl.coreIndices.size()));
     const float gw = std::max(1.0f, gb.x - ga.x);
     const float gh = std::max(1.0f, gb.y - ga.y);
-    const int cols = std::max(1, static_cast<int>(std::ceil(std::sqrt(static_cast<double>(n) * gw / gh))));
+
+    // For Intel 4-core E-clusters, favor a tight 2x2 or 4x1 compact layout
+    int cols = std::max(1, static_cast<int>(std::ceil(std::sqrt(static_cast<double>(n) * gw / gh))));
+    if (drawSharedL2 && n <= 4) {
+        cols = (gw >= gh * 2.0f) ? n : std::min(2, n);
+    }
     const int rows = (n + cols - 1) / cols;
-    const float gap = std::clamp(gw * 0.025f, 3.0f, 6.0f);
-    const float cw = (gw - gap * (cols - 1)) / cols;
-    const float ch = (gh - gap * (rows - 1)) / rows;
+    const float gap = (cl.tier == CoreTier::Small) ? std::clamp(gw * 0.018f, 2.0f, 4.0f)
+                                                   : std::clamp(gw * 0.025f, 3.0f, 6.0f);
+    float cw = (gw - gap * (cols - 1)) / cols;
+    float ch = (gh - gap * (rows - 1)) / rows;
+    if (cpu.hybrid && cl.tier == CoreTier::Small) {
+        // Keep compact E-cores / Zen-c cores visibly smaller than Big/Medium tiles even in tall panels
+        const float maxCompactW = em * 5.2f;
+        const float maxCompactH = em * 4.2f;
+        cw = std::min(cw, maxCompactW);
+        ch = std::min(ch, maxCompactH);
+    }
+    const float usedW = cols * cw + (cols - 1) * gap;
+    const float usedH = rows * ch + (rows - 1) * gap;
+    const float ox = ga.x + std::max(0.0f, (gw - usedW) * 0.5f);
+    const float oy = ga.y + std::max(0.0f, (gh - usedH) * 0.5f);
 
     // Subtle 2D Mesh lines behind cores when in Mesh mode
     if (model.isMesh && cols > 1 && rows > 1) {
         for (int c = 0; c < cols; ++c) {
-            const float x = ga.x + c * (cw + gap) + cw * 0.5f;
-            dl->AddLine(ImVec2(x, ga.y), ImVec2(x, gb.y), WithAlpha(vendorAcc, 0.28f), 1.4f);
+            const float x = ox + c * (cw + gap) + cw * 0.5f;
+            dl->AddLine(ImVec2(x, oy), ImVec2(x, oy + usedH), WithAlpha(vendorAcc, 0.28f), 1.4f);
         }
         for (int r = 0; r < rows; ++r) {
-            const float y = ga.y + r * (ch + gap) + ch * 0.5f;
-            dl->AddLine(ImVec2(ga.x, y), ImVec2(gb.x, y), WithAlpha(vendorAcc, 0.28f), 1.4f);
+            const float y = oy + r * (ch + gap) + ch * 0.5f;
+            dl->AddLine(ImVec2(ox, y), ImVec2(ox + usedW, y), WithAlpha(vendorAcc, 0.28f), 1.4f);
         }
     }
 
     for (int k = 0; k < static_cast<int>(cl.coreIndices.size()); ++k) {
         const int gx = k % cols, gy = k / cols;
-        const ImVec2 ca(ga.x + gx * (cw + gap), ga.y + gy * (ch + gap));
+        const ImVec2 ca(ox + gx * (cw + gap), oy + gy * (ch + gap));
         const ImVec2 cb(ca.x + cw, ca.y + ch);
         DrawCoreTile(dl, model, model.cores[static_cast<size_t>(cl.coreIndices[static_cast<size_t>(k)])],
                      cpu, cpuLoad, ca, cb, vendorAcc, time, reducedMotion);
@@ -869,8 +1351,133 @@ void DrawClusterBox(ImDrawList* dl, const CpuExplorerModel& model, const CpuClus
     if (drawL3) {
         char l3id[32];
         std::snprintf(l3id, sizeof(l3id), "##ccx_l3_%d", cl.id);
-        DrawL3Bar(dl, l3id, ImVec2(a.x + pad, b.y - pad - l3H), ImVec2(b.x - pad, b.y - pad),
-                  cl.l3KB, cl.l3Ways, cl.l3Line, cl.l3Shared, cpu.has3DVCache, roleAcc, time, reducedMotion);
+        DrawL3Bar(dl, l3id, ImVec2(a.x + pad, b.y - pad - bottomBarH), ImVec2(b.x - pad, b.y - pad),
+                  cl.l3KB, cl.l3Ways, cl.l3Line, cl.l3Shared, model.totalL3KB,
+                  cpu.has3DVCache, cpu.hasBllc, tierAcc, time, reducedMotion);
+    } else if (drawSharedL2) {
+        const ImVec2 l2a(a.x + pad, b.y - pad - bottomBarH), l2b(b.x - pad, b.y - pad);
+        GradRect(dl, l2a, l2b, 3.5f, Mix32(Col(24, 34, 28), Glass::kGreen, 0.22f), Col(12, 20, 16), 0.95f);
+        char l2txt[64];
+        std::snprintf(l2txt, sizeof(l2txt), "Shared L2: %s (%s)",
+                      FormatSizeKB(cl.l2SharedKB).c_str(), FormatWays(cl.l2Ways).c_str());
+        DrawCenteredText(dl, Glass::GetFonts().semibold, std::clamp(bottomBarH * 0.56f, 8.0f, em * 0.72f),
+                         l2a, l2b, Col(215, 250, 228, 0.95f), l2txt);
+        char l2id[32];
+        std::snprintf(l2id, sizeof(l2id), "##eclust_l2_%d", cl.id);
+        const bool l2hov = HitZone(l2id, l2a, l2b);
+        dl->AddRect(l2a, l2b, l2hov ? IM_COL32_WHITE : WithAlpha(Glass::kGreen, 0.55f), 3.5f);
+        if (l2hov && Glass::TipBegin()) {
+            const auto info = DescribeCacheRole(2, 0, false, false, cl.l2SharedKB);
+            ImGui::Text("E-Core Cluster Shared L2 Cache");
+            ImGui::Text("Cluster L2: %s  (%s/core)  \xC2\xB7  Chip Total L2: %s",
+                        FormatSizeKB(cl.l2SharedKB).c_str(), FormatSizeKB(cl.l2KB).c_str(),
+                        model.totalL2KB ? FormatSizeKB(model.totalL2KB).c_str() : "-");
+            ImGui::Text("Assoc: %s  \xC2\xB7  Line: %u B  \xC2\xB7  Latency: %s",
+                        FormatWays(cl.l2Ways).c_str(), static_cast<unsigned>(cl.l2Line), info.latency);
+            Glass::Secondary("Shared across %zu compact E-cores in this module. %s",
+                             cl.coreIndices.size(), info.detail);
+            Glass::TipEnd();
+        }
+    }
+}
+
+void DrawNpuTile(ImDrawList* dl, const char* id, ImVec2 a, ImVec2 b, const CpuFeatures::CpuAiInfo& ai,
+                 float time, bool reducedMotion)
+{
+    const float em = Glass::Em();
+    const float pulse = reducedMotion ? 0.55f : (0.5f + 0.5f * std::sin(time * 2.8f));
+    const ImU32 npuCol = Mix32(Glass::kPurple, Glass::kTeal, 0.35f);
+    GradRect(dl, a, b, 4.5f, Mix32(Col(26, 20, 44), npuCol, 0.25f + 0.12f * pulse), Col(12, 12, 24), 0.96f);
+
+    const float h = b.y - a.y;
+    const char* archTag = !ai.npuArch.empty() ? ai.npuArch.c_str() : "NPU";
+    char topTxt[48], botTxt[48];
+    std::snprintf(topTxt, sizeof(topTxt), "NPU (%s)", archTag);
+    if (ai.npuTops > 0) std::snprintf(botTxt, sizeof(botTxt), "%d INT8 TOPS", ai.npuTops);
+    else std::snprintf(botTxt, sizeof(botTxt), "AI Engine");
+
+    if (h >= em * 1.9f) {
+        const float midY = a.y + h * 0.52f;
+        DrawCenteredText(dl, Glass::GetFonts().bold, em * 0.72f, a, ImVec2(b.x, midY),
+                         Col(242, 232, 255, 0.98f), topTxt);
+        DrawCenteredText(dl, Glass::GetFonts().semibold, em * 0.62f, ImVec2(a.x, midY - 1.5f), b,
+                         WithAlpha(Glass::kTeal, 0.95f), botTxt);
+    } else {
+        char oneLine[64];
+        if (ai.npuTops > 0) std::snprintf(oneLine, sizeof(oneLine), "NPU %s · %d TOPS", archTag, ai.npuTops);
+        else std::snprintf(oneLine, sizeof(oneLine), "NPU (%s)", archTag);
+        DrawCenteredText(dl, Glass::GetFonts().semibold, em * 0.68f, a, b, Col(240, 232, 255, 0.96f), oneLine);
+    }
+
+    const bool hov = HitZone(id, a, b);
+    dl->AddRect(a, b, hov ? IM_COL32_WHITE : WithAlpha(npuCol, 0.60f + 0.30f * pulse), 4.5f, 0, hov ? 1.8f : 1.2f);
+    if (hov && Glass::TipBegin()) {
+        ImGui::Text("%s", !ai.npuName.empty() ? ai.npuName.c_str() : "Dedicated On-Die NPU");
+        ImGui::Text("Architecture: %s  \xC2\xB7  Peak AI: %s",
+                    archTag, ai.npuTops > 0 ? (std::to_string(ai.npuTops) + " INT8 TOPS").c_str() : "Detected");
+        Glass::Secondary("Dedicated low-power Neural Processing Unit offloads sustained INT8/BF16 inference from CPU cores and GPU.");
+        Glass::TipEnd();
+    }
+}
+
+void DrawL4CacheTile(ImDrawList* dl, const CpuExplorerModel& model, ImVec2 a, ImVec2 b,
+                     ImVec2 srcAnchor, float time, bool reducedMotion)
+{
+    const float em = Glass::Em();
+    const float pulse = reducedMotion ? 0.55f : (0.5f + 0.5f * std::sin(time * 2.2f));
+    const ImU32 l4Col = Col(42, 210, 235);
+
+    // Animated high-bandwidth eDRAM/HBM bus traces from CPU die into L4+ tile
+    const float busX = std::clamp(srcAnchor.x, a.x + em * 3.0f, b.x - em * 3.0f);
+    for (int i = 0; i < 6; ++i) {
+        const float off = (static_cast<float>(i) - 2.5f) * em * 0.7f;
+        DrawAnimatedLink(dl, ImVec2(busX + off, srcAnchor.y), ImVec2(busX + off, a.y + 2.0f),
+                         l4Col, 0.75f, time, i, reducedMotion);
+    }
+
+    GradRect(dl, a, b, 7.0f, Mix32(Col(16, 30, 48), l4Col, 0.22f + 0.08f * pulse), Col(10, 18, 30), 0.96f);
+
+    // Subtle eDRAM/HBM bank blocks on left & right sides
+    const float bankW = std::clamp((b.x - a.x) * 0.14f, em * 3.2f, em * 6.5f);
+    const float bankPad = 6.0f;
+    for (int side = 0; side < 2; ++side) {
+        const float bx0 = (side == 0) ? (a.x + bankPad) : (b.x - bankPad - bankW);
+        const float bh = ((b.y - a.y) - bankPad * 2.0f - 4.0f) * 0.5f;
+        for (int r = 0; r < 2; ++r) {
+            const ImVec2 ba(bx0, a.y + bankPad + r * (bh + 4.0f)), bb(bx0 + bankW, ba.y + bh);
+            dl->AddRectFilled(ba, bb, WithAlpha(l4Col, 0.18f + 0.10f * pulse), 3.0f);
+            dl->AddRect(ba, bb, WithAlpha(l4Col, 0.52f), 3.0f);
+            DrawCenteredText(dl, nullptr, em * 0.60f, ba, bb, Col(195, 244, 255, 0.85f), "eDRAM/HBM");
+        }
+    }
+
+    const int lvl = model.l4Sample ? model.l4Sample->level : 4;
+    const uint16_t ways = model.l4Sample ? model.l4Sample->ways : 0;
+    const uint16_t line = model.l4Sample && model.l4Sample->lineBytes ? model.l4Sample->lineBytes : 64;
+    const int shared = model.l4Sample ? model.l4Sample->sharedByLogical : 0;
+
+    char title[96], spec[96];
+    std::snprintf(title, sizeof(title), "%s On-Package L%d+ Cache (eDRAM / HBM)", FormatSizeKB(model.totalL4KB).c_str(), lvl);
+    std::snprintf(spec, sizeof(spec), "Assoc: %s  \xC2\xB7  Line: %u B  \xC2\xB7  Scope: %d Logical Thread%s",
+                  FormatWays(ways).c_str(), static_cast<unsigned>(line), shared, shared == 1 ? "" : "s");
+
+    const ImVec2 midA(a.x + bankW + 14.0f, a.y), midB(b.x - bankW - 14.0f, b.y);
+    const float midY = (a.y + b.y) * 0.5f;
+    DrawCenteredText(dl, Glass::GetFonts().bold, em * 0.84f, midA, ImVec2(midB.x, midY + 2.0f),
+                     Col(215, 250, 255, 0.98f), title);
+    DrawCenteredText(dl, nullptr, em * 0.70f, ImVec2(midA.x, midY - 1.0f), midB,
+                     Col(175, 224, 242, 0.86f), spec);
+
+    const bool hov = HitZone("##pkg_l4_tile", a, b);
+    dl->AddRect(a, b, hov ? IM_COL32_WHITE : WithAlpha(l4Col, 0.55f + 0.30f * pulse), 7.0f, 0, hov ? 1.8f : 1.25f);
+    if (hov && Glass::TipBegin()) {
+        const auto info = DescribeCacheRole(lvl, 0, false, false, model.totalL4KB);
+        ImGui::Text("On-Package L%d+ Cache (eDRAM / HBM)", lvl);
+        ImGui::Text("Total Capacity: %s  \xC2\xB7  Assoc: %s  \xC2\xB7  Line: %u B",
+                    FormatSizeKB(model.totalL4KB).c_str(), FormatWays(ways).c_str(), static_cast<unsigned>(line));
+        ImGui::Text("Sharing Scope: %d logical threads  \xC2\xB7  Typical Latency: %s", shared, info.latency);
+        Glass::Secondary("%s", info.detail);
+        Glass::TipEnd();
     }
 }
 
@@ -888,20 +1495,34 @@ CpuDieResult DrawCpuDie(const SiliconViewContext& ctx, const CpuExplorerModel& m
     const bool rm = Glass::ReducedMotion();
     const ImU32 acc = VendorAccent(model.vendorShort);
     const bool emeraldPkg = (model.vendorShort == "AMD");
+    const bool hasL4 = cpu.hasL4OrHigher || (model.l4Sample != nullptr);
+    const bool hasSocIsland = !model.socCoreIndices.empty();
 
-    // Compute dynamic diagram height from core/cluster count
+    // Compute dynamic diagram height from core/cluster count and active tiers
     const int nClust = std::max(1, static_cast<int>(model.clusters.size()));
     float dieH = em * 21.0f;
     if (model.isZenChiplet) {
         const int perSide = (nClust == 1) ? 1 : (nClust + 1) / 2;
         const int flankRows = (perSide > 2) ? (perSide + 1) / 2 : perSide;
-        dieH = std::max(em * 19.5f, flankRows * em * 8.6f + em * 3.8f);
+        dieH = std::max(em * 20.0f, flankRows * em * 8.8f + em * 4.2f);
+        if (hasSocIsland || cpu.ai.hasNpu) dieH = std::max(dieH, em * 23.0f);
     } else if (cpu.hybrid) {
-        dieH = std::max(em * 21.5f, nClust * em * 6.5f + em * 8.2f);
+        int bigMedClust = 0, smallClust = 0;
+        for (const auto& cl : model.clusters) {
+            if (cl.tier == CoreTier::Small) ++smallClust;
+            else ++bigMedClust;
+        }
+        const int bigRows = bigMedClust > 0 ? 1 : 0;
+        const int smallCols = std::max(1, std::min(smallClust, std::max(1, static_cast<int>(width / (em * 13.5f)))));
+        const int smallRows = smallClust > 0 ? (smallClust + smallCols - 1) / smallCols : 0;
+        const float coreH = bigRows * em * 8.4f + smallRows * em * 7.2f;
+        const float extraSoc = hasSocIsland ? em * 2.2f : 0.0f;
+        dieH = std::max(em * 22.0f, coreH + em * 10.0f + extraSoc);
     } else {
         const int rows = std::max(1, static_cast<int>(std::ceil(std::sqrt(static_cast<double>(cpu.physicalCores) * 0.55))));
-        dieH = std::clamp(rows * em * 3.6f + em * 10.2f, em * 19.5f, em * 33.5f);
+        dieH = std::clamp(rows * em * 3.6f + em * 10.5f, em * 19.5f, em * 33.5f);
     }
+    if (cpu.hybrid) dieH += em * 1.65f; // Hybrid core tier legend strip at bottom of die
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const ImVec2 origin = ImGui::GetCursorScreenPos();
@@ -912,7 +1533,7 @@ CpuDieResult DrawCpuDie(const SiliconViewContext& ctx, const CpuExplorerModel& m
 
     // Top-inside package header strip
     const float pad = em * 1.15f;
-    char pkgHdr[128];
+    char pkgHdr[160];
     std::snprintf(pkgHdr, sizeof(pkgHdr), "%s  \xC2\xB7  %s  \xC2\xB7  %d Package%s  \xC2\xB7  %d NUMA  \xC2\xB7  %d Proc Group%s",
                   model.vendorShort.c_str(), model.fabricName.c_str(),
                   cpu.packages, cpu.packages == 1 ? "" : "s",
@@ -920,23 +1541,48 @@ CpuDieResult DrawCpuDie(const SiliconViewContext& ctx, const CpuExplorerModel& m
     DrawTextFit(dl, Glass::GetFonts().semibold, em * 0.80f, ImVec2(pkgA.x + pad, pkgA.y + em * 0.65f),
                 width - pad * 2.0f, Col(220, 232, 245, 0.85f), pkgHdr);
 
+    const float legendH = cpu.hybrid ? em * 1.55f : 0.0f;
     const ImVec2 innerA(pkgA.x + pad, pkgA.y + em * 2.0f);
-    const ImVec2 innerB(pkgB.x - pad, pkgB.y - em * 1.0f);
+    const ImVec2 innerB(pkgB.x - pad, pkgB.y - em * 1.0f - legendH);
     const float iw = innerB.x - innerA.x;
     const float ih = innerB.y - innerA.y;
+
+    auto drawSocIslandSubPanel = [&](ImVec2 sa, ImVec2 sb) {
+        const ImU32 socCol = Mix32(Glass::kTeal, Glass::kGreen, 0.45f);
+        const float pulse = rm ? 0.55f : (0.5f + 0.5f * std::sin(ctx.time * 2.0f));
+        GradRect(dl, sa, sb, 5.0f, Mix32(Col(14, 30, 34), socCol, 0.14f), Col(8, 18, 22), 0.95f);
+        dl->AddRect(sa, sb, WithAlpha(socCol, 0.55f + 0.25f * pulse), 5.0f, 0, 1.2f);
+        const float hdrH = em * 1.05f;
+        DrawTextFit(dl, Glass::GetFonts().bold, em * 0.64f, ImVec2(sa.x + 6.0f, sa.y + 2.5f),
+                    (sb.x - sa.x) - 12.0f, WithAlpha(socCol, 0.98f), "LOW-POWER SoC ISLAND");
+        const int nSoc = static_cast<int>(model.socCoreIndices.size());
+        const float capPad = 5.0f;
+        const float gap = 4.0f;
+        const int cols = std::max(1, std::min(nSoc, static_cast<int>((sb.x - sa.x) / (em * 3.4f))));
+        const int rows = (nSoc + cols - 1) / cols;
+        const float cw = ((sb.x - sa.x) - capPad * 2.0f - gap * (cols - 1)) / cols;
+        const float ch = std::min(em * 1.45f, ((sb.y - sa.y - hdrH) - capPad - gap * (rows - 1)) / rows);
+        for (int k = 0; k < nSoc; ++k) {
+            const int gx = k % cols, gy = k / cols;
+            const ImVec2 ca(sa.x + capPad + gx * (cw + gap), sa.y + hdrH + gy * (ch + gap));
+            const ImVec2 cb(ca.x + cw, ca.y + ch);
+            DrawSocCoreCapsule(dl, model.cores[static_cast<size_t>(model.socCoreIndices[static_cast<size_t>(k)])],
+                               cpu, ctx.cpuLoad, ca, cb);
+        }
+    };
 
     if (model.isZenChiplet) {
         // AMD Zen Chiplet Floorplan: CCD/CCX flanks + Infinity Fabric + Central I/O Die
         const bool singleCcd = (nClust == 1);
-        const float iodW = singleCcd ? iw * 0.25f : std::clamp(iw * 0.19f, em * 7.5f, em * 13.0f);
+        const float iodW = singleCcd ? iw * 0.27f : std::clamp(iw * 0.21f, em * 8.2f, em * 14.0f);
         const float linkGap = std::clamp(iw * 0.035f, em * 1.2f, em * 2.4f);
 
         const ImVec2 iodA = singleCcd
-            ? ImVec2(innerB.x - iodW, innerA.y + ih * 0.06f)
-            : ImVec2(innerA.x + (iw - iodW) * 0.5f, innerA.y + ih * 0.04f);
+            ? ImVec2(innerB.x - iodW, innerA.y + ih * 0.04f)
+            : ImVec2(innerA.x + (iw - iodW) * 0.5f, innerA.y + ih * 0.03f);
         const ImVec2 iodB = singleCcd
-            ? ImVec2(innerB.x, innerB.y - ih * 0.06f)
-            : ImVec2(iodA.x + iodW, innerB.y - ih * 0.04f);
+            ? ImVec2(innerB.x, innerB.y - ih * 0.04f)
+            : ImVec2(iodA.x + iodW, innerB.y - ih * 0.03f);
         res.memAnchor = ImVec2((iodA.x + iodB.x) * 0.5f, pkgB.y);
 
         auto clusterActivity = [&](const CpuClusterModel& cl) {
@@ -966,7 +1612,6 @@ CpuDieResult DrawCpuDie(const SiliconViewContext& ctx, const CpuExplorerModel& m
                 const ImVec2 ca(fa.x + gx * (cw + gap), fa.y + gy * (ch + gap));
                 const ImVec2 cb(ca.x + cw, ca.y + ch);
 
-                // Infinity Fabric links to I/O Die
                 const float cy = (ca.y + cb.y) * 0.5f;
                 const ImVec2 src(onLeft ? cb.x : ca.x, cy);
                 const ImVec2 dst(onLeft ? iodA.x : iodB.x, std::clamp(cy, iodA.y + 12.0f, iodB.y - 12.0f));
@@ -987,29 +1632,49 @@ CpuDieResult DrawCpuDie(const SiliconViewContext& ctx, const CpuExplorerModel& m
             layoutFlank(leftN, rightN, ImVec2(iodB.x + linkGap, innerA.y), innerB, false);
         }
 
-        // Draw Central I/O Die (submit background HitZone with AllowOverlap BEFORE clickable PCIe Root)
+        // Draw Central I/O Die (submit background HitZone with AllowOverlap BEFORE clickable PCIe Root / NPU / SoC Island)
         DrawSiliconDieSlab(dl, iodA, iodB, 7.0f, WithAlpha(acc, 0.70f), ctx.time, 77u, rm);
         ImGui::SetNextItemAllowOverlap();
         const bool iodHov = HitZone("##cpu_iod", iodA, iodB);
 
         const float ip = 6.0f;
         DrawCenteredText(dl, Glass::GetFonts().bold, em * 0.85f,
-                         ImVec2(iodA.x + ip, iodA.y + ip), ImVec2(iodB.x - ip, iodA.y + em * 2.0f),
+                         ImVec2(iodA.x + ip, iodA.y + ip), ImVec2(iodB.x - ip, iodA.y + em * 1.95f),
                          WithAlpha(acc, 0.98f), "I/O DIE");
-        const float bh = std::clamp((iodB.y - iodA.y - em * 3.1f) / 4.25f, em * 1.65f, em * 2.55f);
-        const char* iodBlocks[] = { "Infinity Fabric", "Memory Ctrl", "PCIe Root", "UMC / SMU" };
-        const ImU32 iodCols[] = { acc, Glass::kTeal, Glass::kPurple, Glass::kOrange };
-        for (int b = 0; b < 4; ++b) {
-            const ImVec2 ba(iodA.x + ip, iodA.y + em * 2.15f + b * (bh + 5.0f));
-            const ImVec2 bb(iodB.x - ip, ba.y + bh);
-            if (bb.y > iodB.y - ip) break;
-            if (b == 2) {
+
+        const int totalSlots = 4 + (cpu.ai.hasNpu ? 1 : 0) + (hasSocIsland ? 1 : 0);
+        const float availIodH = (iodB.y - iodA.y - em * 2.25f - ip);
+        const float gapB = 4.5f;
+        const float socExtra = hasSocIsland ? em * 0.7f : 0.0f;
+        const float bh = std::clamp((availIodH - socExtra - gapB * (totalSlots - 1)) / totalSlots, em * 1.45f, em * 2.45f);
+        float by = iodA.y + em * 2.05f;
+
+        struct IodEntry { int kind; const char* label; ImU32 col; };
+        std::vector<IodEntry> entries;
+        entries.push_back({ 0, "Infinity Fabric", acc });
+        entries.push_back({ 1, "Memory Ctrl", Glass::kTeal });
+        entries.push_back({ 2, "PCIe Root", Glass::kPurple });
+        if (cpu.ai.hasNpu) entries.push_back({ 4, "NPU", Glass::kPurple });
+        if (hasSocIsland) entries.push_back({ 5, "SoC Island", Glass::kGreen });
+        entries.push_back({ 3, "UMC / SMU", Glass::kOrange });
+
+        for (size_t i = 0; i < entries.size(); ++i) {
+            const float curH = (entries[i].kind == 5) ? (bh + socExtra) : bh;
+            const ImVec2 ba(iodA.x + ip, by);
+            const ImVec2 bb(iodB.x - ip, std::min(iodB.y - ip, by + curH));
+            if (bb.y <= ba.y + 4.0f) break;
+            if (entries[i].kind == 2) {
                 DrawPcieRootTile(dl, "##cpu_iod_pcie_root", ba, bb, pcie, ctx.time, rm, res.pcieClicked);
+            } else if (entries[i].kind == 4) {
+                DrawNpuTile(dl, "##cpu_iod_npu", ba, bb, cpu.ai, ctx.time, rm);
+            } else if (entries[i].kind == 5) {
+                drawSocIslandSubPanel(ba, bb);
             } else {
-                dl->AddRectFilled(ba, bb, WithAlpha(iodCols[b], 0.16f), 4.0f);
-                dl->AddRect(ba, bb, WithAlpha(iodCols[b], 0.50f), 4.0f);
-                DrawCenteredText(dl, Glass::GetFonts().semibold, em * 0.72f, ba, bb, Col(230, 238, 250, 0.92f), iodBlocks[b]);
+                dl->AddRectFilled(ba, bb, WithAlpha(entries[i].col, 0.16f), 4.0f);
+                dl->AddRect(ba, bb, WithAlpha(entries[i].col, 0.50f), 4.0f);
+                DrawCenteredText(dl, Glass::GetFonts().semibold, em * 0.70f, ba, bb, Col(230, 238, 250, 0.92f), entries[i].label);
             }
+            by = bb.y + gapB;
         }
         if (iodHov && Glass::TipBegin()) {
             ImGui::Text("Central I/O Die (cIOD / sIOD)");
@@ -1021,24 +1686,51 @@ CpuDieResult DrawCpuDie(const SiliconViewContext& ctx, const CpuExplorerModel& m
     } else {
         // Hybrid (P+E+LP-E) or Monolithic (Ring / 2D Mesh) with SoC / Uncore I/O strip
         const bool hasL3Bar = (model.l3Sample != nullptr);
-        const bool hasL4Bar = (model.l4Sample != nullptr);
-        const float cacheBandH = (hasL3Bar ? em * 1.55f : 0.0f) + (hasL4Bar ? em * 1.40f : 0.0f);
+        const bool hasStackedL3 = hasL3Bar && ((cpu.has3DVCache && model.l3Sample->sizeKB >= 98304u) || cpu.hasBllc);
+        const float cacheBandH = hasL3Bar ? (hasStackedL3 ? em * 2.15f : em * 1.55f) : 0.0f;
         const float busH = em * 1.0f;
-        const float socIoH = em * 2.25f;
+        const float socIoH = hasSocIsland ? em * 3.8f : (cpu.ai.hasNpu ? em * 2.65f : em * 2.25f);
         const ImVec2 coresAreaA = innerA;
         const ImVec2 coresAreaB(innerB.x, innerB.y - cacheBandH - busH - socIoH - 8.0f);
 
         if (cpu.hybrid) {
-            const int cols = (nClust == 1) ? 1 : (nClust == 2 ? 2 : std::min(3, nClust));
-            const int rows = (nClust + cols - 1) / cols;
-            const float gap = em * 0.65f;
-            const float cw = (coresAreaB.x - coresAreaA.x - gap * (cols - 1)) / cols;
-            const float ch = (coresAreaB.y - coresAreaA.y - gap * (rows - 1)) / rows;
+            // Tier-aware cluster layout: Big/Medium clusters get wider/taller allocation; Small E-clusters pack denser underneath
+            std::vector<int> bigMedIdx, smallIdx;
             for (int k = 0; k < nClust; ++k) {
-                const int gx = k % cols, gy = k / cols;
-                const ImVec2 ca(coresAreaA.x + gx * (cw + gap), coresAreaA.y + gy * (ch + gap));
-                const ImVec2 cb(ca.x + cw, ca.y + ch);
-                DrawClusterBox(dl, model, model.clusters[static_cast<size_t>(k)], cpu, ctx.cpuLoad, ca, cb, acc, ctx.time, rm);
+                if (model.clusters[static_cast<size_t>(k)].tier == CoreTier::Small) smallIdx.push_back(k);
+                else bigMedIdx.push_back(k);
+            }
+            const float gap = em * 0.65f;
+            const float totalH = coresAreaB.y - coresAreaA.y;
+            const float bigShare = (!bigMedIdx.empty() && !smallIdx.empty()) ? 0.56f : (!bigMedIdx.empty() ? 1.0f : 0.0f);
+            float curY = coresAreaA.y;
+
+            if (!bigMedIdx.empty()) {
+                const float rowH = (!smallIdx.empty()) ? (totalH * bigShare - gap * 0.5f) : totalH;
+                const int bCols = static_cast<int>(bigMedIdx.size());
+                const float cw = (iw - gap * (bCols - 1)) / bCols;
+                for (int i = 0; i < bCols; ++i) {
+                    const ImVec2 ca(coresAreaA.x + i * (cw + gap), curY);
+                    const ImVec2 cb(ca.x + cw, curY + rowH);
+                    DrawClusterBox(dl, model, model.clusters[static_cast<size_t>(bigMedIdx[static_cast<size_t>(i)])],
+                                   cpu, ctx.cpuLoad, ca, cb, acc, ctx.time, rm);
+                }
+                curY += rowH + gap;
+            }
+            if (!smallIdx.empty()) {
+                const float remH = coresAreaB.y - curY;
+                const int sN = static_cast<int>(smallIdx.size());
+                const int sCols = std::max(1, std::min(sN, static_cast<int>(iw / (em * 13.5f))));
+                const int sRows = (sN + sCols - 1) / sCols;
+                const float cw = (iw - gap * (sCols - 1)) / sCols;
+                const float ch = (remH - gap * (sRows - 1)) / sRows;
+                for (int i = 0; i < sN; ++i) {
+                    const int gx = i % sCols, gy = i / sCols;
+                    const ImVec2 ca(coresAreaA.x + gx * (cw + gap), curY + gy * (ch + gap));
+                    const ImVec2 cb(ca.x + cw, ca.y + ch);
+                    DrawClusterBox(dl, model, model.clusters[static_cast<size_t>(smallIdx[static_cast<size_t>(i)])],
+                                   cpu, ctx.cpuLoad, ca, cb, acc, ctx.time, rm);
+                }
             }
         } else {
             DrawClusterBox(dl, model, model.clusters[0], cpu, ctx.cpuLoad, coresAreaA, coresAreaB, acc, ctx.time, rm);
@@ -1051,56 +1743,58 @@ CpuDieResult DrawCpuDie(const SiliconViewContext& ctx, const CpuExplorerModel& m
                          ImVec2(innerA.x, coresAreaB.y), ImVec2(innerB.x, coresAreaB.y + busH),
                          Col(190, 215, 250, 0.85f), model.fabricName.c_str());
 
-        // Shared L3 & L4 bars
+        // Shared L3 bar (with conditional 3D V-Cache / bLLC)
         float cy = coresAreaB.y + busH + 3.0f;
         if (hasL3Bar) {
-            const float h3 = em * 1.40f;
+            const float h3 = hasStackedL3 ? em * 2.0f : em * 1.40f;
             DrawL3Bar(dl, "##mono_l3", ImVec2(innerA.x, cy), ImVec2(innerB.x, cy + h3),
-                      model.totalL3KB, model.l3Sample->ways, model.l3Sample->lineBytes,
-                      model.l3Sample->sharedByLogical, cpu.has3DVCache, acc, ctx.time, rm);
+                      model.l3Sample->sizeKB, model.l3Sample->ways, model.l3Sample->lineBytes,
+                      model.l3Sample->sharedByLogical, model.totalL3KB,
+                      cpu.has3DVCache, cpu.hasBllc, acc, ctx.time, rm);
             cy += h3 + 4.0f;
         }
-        if (hasL4Bar) {
-            const float h4 = em * 1.25f;
-            const ImVec2 a4(innerA.x, cy), b4(innerB.x, cy + h4);
-            GradRect(dl, a4, b4, 4.0f, Col(24, 38, 56), Col(14, 22, 34), 0.95f);
-            char l4txt[64];
-            std::snprintf(l4txt, sizeof(l4txt), "%s L4 / eDRAM Cache", FormatSizeKB(model.totalL4KB).c_str());
-            DrawCenteredText(dl, Glass::GetFonts().semibold, em * 0.74f, a4, b4, Col(175, 235, 255, 0.92f), l4txt);
-            const bool hov4 = HitZone("##mono_l4", a4, b4);
-            dl->AddRect(a4, b4, hov4 ? IM_COL32_WHITE : WithAlpha(Glass::kTeal, 0.55f), 4.0f);
-            if (hov4 && Glass::TipBegin()) {
-                ImGui::Text("L4 / eDRAM Cache: %s (%s, %u B line)", FormatSizeKB(model.totalL4KB).c_str(),
-                            FormatWays(model.l4Sample->ways).c_str(), static_cast<unsigned>(model.l4Sample->lineBytes));
-                Glass::TipEnd();
-            }
-            cy += h4 + 4.0f;
-        }
 
-        // SoC / Ring / Mesh Uncore I/O Strip: Memory Ctrl | Clickable PCIe Root | Display / DMI / Uncore
+        // SoC / Ring / Mesh Uncore I/O Strip: Memory Ctrl | PCIe Root | [NPU] | [LP-E SoC Island] | Uncore
         const ImVec2 ioA(innerA.x, cy + 2.0f), ioB(innerB.x, innerB.y);
-        const float ioGap = em * 0.55f;
-        const float ioW = ((ioB.x - ioA.x) - ioGap * 2.0f) / 3.0f;
+        const float ioGap = em * 0.50f;
+        const int blocks = 3 + (cpu.ai.hasNpu ? 1 : 0) + (hasSocIsland ? 1 : 0);
+        const float unitW = ((ioB.x - ioA.x) - ioGap * (blocks - 1)) / static_cast<float>(blocks + (hasSocIsland ? 0.45f : 0.0f));
+        float ix = ioA.x;
 
-        const ImVec2 mcA(ioA.x, ioA.y), mcB(ioA.x + ioW, ioB.y);
+        const ImVec2 mcA(ix, ioA.y), mcB(ix + unitW, ioB.y);
         res.memAnchor = ImVec2((mcA.x + mcB.x) * 0.5f, pkgB.y);
         dl->AddRectFilled(mcA, mcB, WithAlpha(Glass::kTeal, 0.16f), 4.0f);
         dl->AddRect(mcA, mcB, WithAlpha(Glass::kTeal, 0.50f), 4.0f);
-        DrawCenteredText(dl, Glass::GetFonts().semibold, em * 0.74f, mcA, mcB, Col(220, 242, 255, 0.94f), "Memory Ctrl");
+        DrawCenteredText(dl, Glass::GetFonts().semibold, em * 0.72f, mcA, mcB, Col(220, 242, 255, 0.94f), "Memory Ctrl");
         if (HitZone("##soc_mc", mcA, mcB) && Glass::TipBegin()) {
             ImGui::Text("Integrated Memory Controller (IMC)");
             Glass::Secondary("Connects CPU cores and shared LLC to system DRAM DIMM channels below.");
             Glass::TipEnd();
         }
+        ix = mcB.x + ioGap;
 
-        const ImVec2 pcA(mcB.x + ioGap, ioA.y), pcB(pcA.x + ioW, ioB.y);
+        const ImVec2 pcA(ix, ioA.y), pcB(ix + unitW, ioB.y);
         DrawPcieRootTile(dl, "##soc_pcie_root", pcA, pcB, pcie, ctx.time, rm, res.pcieClicked);
+        ix = pcB.x + ioGap;
 
-        const ImVec2 unA(pcB.x + ioGap, ioA.y), unB(ioB.x, ioB.y);
+        if (cpu.ai.hasNpu) {
+            const ImVec2 npuA(ix, ioA.y), npuB(ix + unitW, ioB.y);
+            DrawNpuTile(dl, "##soc_npu", npuA, npuB, cpu.ai, ctx.time, rm);
+            ix = npuB.x + ioGap;
+        }
+
+        if (hasSocIsland) {
+            const float socW = unitW * 1.45f;
+            const ImVec2 socA(ix, ioA.y), socB(ix + socW, ioB.y);
+            drawSocIslandSubPanel(socA, socB);
+            ix = socB.x + ioGap;
+        }
+
+        const ImVec2 unA(ix, ioA.y), unB(ioB.x, ioB.y);
         dl->AddRectFilled(unA, unB, WithAlpha(acc, 0.14f), 4.0f);
         dl->AddRect(unA, unB, WithAlpha(acc, 0.44f), 4.0f);
-        DrawCenteredText(dl, Glass::GetFonts().semibold, em * 0.74f, unA, unB, Col(225, 232, 248, 0.90f),
-                         ShortCpuVendor(cpu) == "Qualcomm" ? "SoC Fabric / NPU" : "Uncore / DMI");
+        DrawCenteredText(dl, Glass::GetFonts().semibold, em * 0.72f, unA, unB, Col(225, 232, 248, 0.90f),
+                         ShortCpuVendor(cpu) == "Qualcomm" ? "SoC Fabric" : "Uncore / DMI");
         if (HitZone("##soc_uncore", unA, unB) && Glass::TipBegin()) {
             ImGui::Text("Uncore / Chipset Link");
             Glass::Secondary("Bridges platform I/O, chipset DMI lanes, and integrated display/media engines.");
@@ -1108,7 +1802,39 @@ CpuDieResult DrawCpuDie(const SiliconViewContext& ctx, const CpuExplorerModel& m
         }
     }
 
-    ImGui::SetCursorScreenPos(ImVec2(origin.x, origin.y + dieH));
+    // Hybrid Core Tier Legend Strip (ONLY shown when cpu.hybrid is true)
+    if (cpu.hybrid) {
+        const float ly = pkgB.y - em * 1.65f;
+        float lx = innerA.x;
+        auto drawLegendItem = [&](const char* label, const char* tag, ImU32 col) {
+            const ImVec2 ba(lx, ly), bb(lx + em * 1.6f, ly + em * 1.05f);
+            dl->AddRectFilled(ba, bb, WithAlpha(col, 0.24f), 3.0f);
+            dl->AddRect(ba, bb, WithAlpha(col, 0.80f), 3.0f);
+            DrawCenteredText(dl, Glass::GetFonts().bold, em * 0.58f, ba, bb, Col(242, 248, 255, 0.96f), tag);
+            dl->AddText(Glass::GetFonts().semibold, em * 0.68f, ImVec2(bb.x + 5.0f, ly + 1.0f),
+                        Col(215, 226, 244, 0.88f), label);
+            lx += em * 1.6f + 12.0f + ImGui::CalcTextSize(label).x * 0.72f + em * 0.75f;
+        };
+        if (model.hasBigTier)    drawLegendItem("Performance (Big)", "P", CoreTierColor(CoreTier::Big, model.isZenChiplet, 0, acc));
+        if (model.hasMediumTier) drawLegendItem("Standard (Medium)", "C", CoreTierColor(CoreTier::Medium, model.isZenChiplet, 0, acc));
+        if (model.hasSmallTier)  drawLegendItem(cpu.isZenCompactHybrid ? "Zen-c Compact (Small)" : "Efficiency (Small)",
+                                                cpu.isZenCompactHybrid ? "c" : "E", CoreTierColor(CoreTier::Small, model.isZenChiplet, 0, acc));
+        if (model.hasSocTier)    drawLegendItem("SoC Island (LP-E)", "LP", CoreTierColor(CoreTier::Soc, model.isZenChiplet, 0, acc));
+    }
+
+    // Conditional On-Package L4+ eDRAM / HBM Cache Tile (ONLY shown when level >= 4 exists)
+    if (hasL4 && model.totalL4KB > 0) {
+        const float l4Gap = em * 0.85f;
+        const float l4H = em * 3.6f;
+        const ImVec2 l4A(origin.x, pkgB.y + l4Gap);
+        const ImVec2 l4B(origin.x + width, l4A.y + l4H);
+        DrawL4CacheTile(dl, model, l4A, l4B, res.memAnchor, ctx.time, rm);
+        res.memAnchor = ImVec2(res.memAnchor.x, l4B.y);
+        ImGui::SetCursorScreenPos(ImVec2(origin.x, l4B.y));
+    } else {
+        ImGui::SetCursorScreenPos(ImVec2(origin.x, pkgB.y));
+    }
+
     ImGui::Dummy(ImVec2(width, em * 0.05f));
     return res;
 }
@@ -1444,26 +2170,52 @@ void DrawCpuHardwareLayers(const SiliconViewContext& ctx, const CpuExplorerModel
         ImGui::BeginChild("##cache_tbl_wrap", ImVec2(cardW - em * 1.5f, cacheH - em * 2.7f), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
         if (cpu.caches.empty()) {
             Glass::Secondary("Cache descriptors unavailable on this OS/VM.");
-        } else if (ImGui::BeginTable("##caches_tbl", 6, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
-            ImGui::TableSetupColumn("Level", ImGuiTableColumnFlags_WidthFixed, em * 3.0f);
-            ImGui::TableSetupColumn("Size", ImGuiTableColumnFlags_WidthFixed, em * 4.4f);
-            ImGui::TableSetupColumn("Count", ImGuiTableColumnFlags_WidthFixed, em * 3.2f);
-            ImGui::TableSetupColumn("Total", ImGuiTableColumnFlags_WidthFixed, em * 4.6f);
-            ImGui::TableSetupColumn("Assoc / Line", ImGuiTableColumnFlags_WidthStretch);
-            ImGui::TableSetupColumn("Share", ImGuiTableColumnFlags_WidthFixed, em * 4.2f);
+        } else if (ImGui::BeginTable("##caches_tbl", 7, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
+            ImGui::TableSetupColumn("Level", ImGuiTableColumnFlags_WidthFixed, em * 2.5f);
+            ImGui::TableSetupColumn("Size", ImGuiTableColumnFlags_WidthFixed, em * 3.8f);
+            ImGui::TableSetupColumn("Cnt", ImGuiTableColumnFlags_WidthFixed, em * 2.3f);
+            ImGui::TableSetupColumn("Total", ImGuiTableColumnFlags_WidthFixed, em * 4.0f);
+            ImGui::TableSetupColumn("Assoc / Line", ImGuiTableColumnFlags_WidthFixed, em * 5.4f);
+            ImGui::TableSetupColumn("Share", ImGuiTableColumnFlags_WidthFixed, em * 2.6f);
+            ImGui::TableSetupColumn("Role / Notes", ImGuiTableColumnFlags_WidthStretch);
             ImGui::TableHeadersRow();
             for (size_t i = 0; i < cpu.caches.size(); ++i) {
                 const auto& cd = cpu.caches[i];
                 const uint32_t totalKB = cd.sizeKB * static_cast<uint32_t>(std::max(1, cd.instanceCount));
+                const bool row3DV = (cd.level == 3 && cpu.has3DVCache && cd.sizeKB >= 98304u);
+                const bool rowBllc = (cd.level == 3 && cpu.hasBllc && !row3DV);
+                const auto roleInfo = DescribeCacheRole(cd.level, cd.type, row3DV, rowBllc, cd.sizeKB);
+
+                bool rowHov = false;
                 ImGui::TableNextRow();
                 ImGui::TableNextColumn();
                 ImGui::TextColored(ImVec4(0.45f, 0.85f, 1.0f, 1.0f), "%s", CacheLabel(cd.level, cd.type));
+                rowHov |= ImGui::IsItemHovered();
                 ImGui::TableNextColumn();
-                ImGui::Text("%s%s", FormatSizeKB(cd.sizeKB).c_str(), (cd.level == 3 && cd.sizeKB >= 98304u) ? " 3D" : "");
+                ImGui::Text("%s%s", FormatSizeKB(cd.sizeKB).c_str(), row3DV ? " 3D" : (rowBllc ? " bLLC" : ""));
+                rowHov |= ImGui::IsItemHovered();
                 ImGui::TableNextColumn(); ImGui::Text("x%d", cd.instanceCount);
+                rowHov |= ImGui::IsItemHovered();
                 ImGui::TableNextColumn(); ImGui::TextUnformatted(FormatSizeKB(totalKB).c_str());
-                ImGui::TableNextColumn(); ImGui::Text("%s / %uB", FormatWays(cd.ways).c_str(), static_cast<unsigned>(cd.lineBytes));
+                rowHov |= ImGui::IsItemHovered();
+                ImGui::TableNextColumn(); ImGui::Text("%s / %uB", FormatWays(cd.ways).c_str(), static_cast<unsigned>(cd.lineBytes ? cd.lineBytes : 64));
+                rowHov |= ImGui::IsItemHovered();
                 ImGui::TableNextColumn(); ImGui::Text("%dT", cd.sharedByLogical);
+                rowHov |= ImGui::IsItemHovered();
+                ImGui::TableNextColumn(); ImGui::TextDisabled("%s", roleInfo.shortRole);
+                rowHov |= ImGui::IsItemHovered();
+
+                if (rowHov && Glass::TipBegin()) {
+                    ImGui::Text("%s Cache  |  %s", CacheLabel(cd.level, cd.type), roleInfo.shortRole);
+                    ImGui::Text("Instance: %s (x%d)  \xC2\xB7  Chip Total: %s",
+                                FormatSizeKB(cd.sizeKB).c_str(), cd.instanceCount, FormatSizeKB(totalKB).c_str());
+                    ImGui::Text("Assoc: %s  \xC2\xB7  Line: %u B  \xC2\xB7  Sharing: %d logical thread%s",
+                                FormatWays(cd.ways).c_str(), static_cast<unsigned>(cd.lineBytes ? cd.lineBytes : 64),
+                                cd.sharedByLogical, cd.sharedByLogical == 1 ? "" : "s");
+                    ImGui::Text("Typical Latency: %s", roleInfo.latency);
+                    Glass::Secondary("%s", roleInfo.detail);
+                    Glass::TipEnd();
+                }
             }
             ImGui::EndTable();
         }
@@ -1554,6 +2306,120 @@ void DrawCpuHardwareLayers(const SiliconViewContext& ctx, const CpuExplorerModel
 
         const float endY = twoCol ? (rowStart.y + h2 + gap) : (c4B.y + gap);
         ImGui::SetCursorScreenPos(ImVec2(rowStart.x, endY));
+    }
+
+    // 5. Onboard CPU AI Accelerators (Full-width dedicated card)
+    {
+        const ImVec2 aiStart = ImGui::GetCursorScreenPos();
+        const bool wideAi = width >= em * 50.0f;
+        const float aiH = wideAi ? em * 10.9f : em * 18.2f;
+        const ImVec2 aiA = aiStart, aiB(aiA.x + width, aiA.y + aiH);
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+
+        char aiBadge[48];
+        if (cpu.ai.hasNpu && cpu.ai.npuTops > 0) std::snprintf(aiBadge, sizeof(aiBadge), "%d TOPS NPU", cpu.ai.npuTops);
+        else if (cpu.ai.hasNpu) std::snprintf(aiBadge, sizeof(aiBadge), "On-Die NPU");
+        else if (cpu.amxTile || cpu.ai.hasMatrixUnit) std::snprintf(aiBadge, sizeof(aiBadge), "AMX Matrix");
+        else if (cpu.avx512vnni || cpu.avxVnni || cpu.armDotProd || cpu.ai.hasVectorAi) std::snprintf(aiBadge, sizeof(aiBadge), "Vector Neural");
+        else std::snprintf(aiBadge, sizeof(aiBadge), "Baseline SIMD");
+
+        const ImU32 aiAcc = Mix32(Glass::kPurple, Glass::kTeal, 0.35f);
+        DrawGlassCardFrame(dl, aiA, aiB, aiAcc, "ONBOARD CPU AI ACCELERATORS", aiBadge);
+
+        const float padX = em * 0.85f;
+        const float topY = aiA.y + em * 2.25f;
+        const float subGap = em * 0.75f;
+        const float subW = wideAi ? (width - padX * 2.0f - subGap * 2.0f) / 3.0f : (width - padX * 2.0f);
+        const float subH = wideAi ? (aiH - em * 2.85f) : em * 4.8f;
+
+        // Sub-block 1: Dedicated NPU Status
+        const ImVec2 npuA(aiA.x + padX, topY);
+        const ImVec2 npuB(npuA.x + subW, npuA.y + subH);
+        const ImU32 npuCol = cpu.ai.hasNpu ? aiAcc : Col(130, 145, 170);
+        dl->AddRectFilled(npuA, npuB, WithAlpha(npuCol, cpu.ai.hasNpu ? 0.14f : 0.04f), 5.0f);
+        dl->AddRect(npuA, npuB, WithAlpha(npuCol, cpu.ai.hasNpu ? 0.55f : 0.16f), 5.0f);
+        DrawTextFit(dl, Glass::GetFonts().semibold, em * 0.68f, ImVec2(npuA.x + em * 0.6f, npuA.y + em * 0.4f),
+                    subW - em * 1.2f, WithAlpha(npuCol, 0.92f), "DEDICATED NPU");
+        if (cpu.ai.hasNpu) {
+            const char* npuTitle = !cpu.ai.npuName.empty() ? cpu.ai.npuName.c_str() : "On-Die Neural Processing Unit";
+            char npuSpec[96];
+            if (cpu.ai.npuTops > 0 && !cpu.ai.npuArch.empty())
+                std::snprintf(npuSpec, sizeof(npuSpec), "%s  \xC2\xB7  %d INT8 TOPS", cpu.ai.npuArch.c_str(), cpu.ai.npuTops);
+            else if (cpu.ai.npuTops > 0)
+                std::snprintf(npuSpec, sizeof(npuSpec), "%d INT8 TOPS", cpu.ai.npuTops);
+            else if (!cpu.ai.npuArch.empty())
+                std::snprintf(npuSpec, sizeof(npuSpec), "Arch: %s", cpu.ai.npuArch.c_str());
+            else
+                std::snprintf(npuSpec, sizeof(npuSpec), "Active on SoC / I/O Die");
+            DrawTextFit(dl, Glass::GetFonts().bold, em * 0.86f, ImVec2(npuA.x + em * 0.6f, npuA.y + em * 1.45f),
+                        subW - em * 1.2f, Col(242, 246, 255, 0.96f), npuTitle);
+            DrawTextFit(dl, Glass::GetFonts().semibold, em * 0.72f, ImVec2(npuA.x + em * 0.6f, npuA.y + em * 2.75f),
+                        subW - em * 1.2f, WithAlpha(Glass::kTeal, 0.92f), npuSpec);
+        } else {
+            DrawTextFit(dl, Glass::GetFonts().semibold, em * 0.82f, ImVec2(npuA.x + em * 0.6f, npuA.y + em * 1.45f),
+                        subW - em * 1.2f, Col(185, 198, 218, 0.78f), "None (no on-die NPU)");
+            DrawTextFit(dl, nullptr, em * 0.68f, ImVec2(npuA.x + em * 0.6f, npuA.y + em * 2.75f),
+                        subW - em * 1.2f, Col(150, 165, 190, 0.64f), "AI workloads execute on CPU SIMD / Matrix or GPU.");
+        }
+        if (HitZone("##ai_card_npu", npuA, npuB) && Glass::TipBegin()) {
+            ImGui::Text("Dedicated On-Die NPU: %s", cpu.ai.hasNpu ? "Present" : "Absent");
+            if (cpu.ai.hasNpu) {
+                ImGui::Text("Unit: %s (%s)", !cpu.ai.npuName.empty() ? cpu.ai.npuName.c_str() : "NPU",
+                            !cpu.ai.npuArch.empty() ? cpu.ai.npuArch.c_str() : "-");
+                if (cpu.ai.npuTops > 0) ImGui::Text("Peak Throughput: %d INT8 TOPS", cpu.ai.npuTops);
+                Glass::Secondary("Low-power spatial/systolic NPU integrated on the CPU SoC/I/O die.");
+            } else {
+                Glass::Secondary("This processor has no dedicated NPU silicon (XDNA / AI Boost / Hexagon).");
+            }
+            Glass::TipEnd();
+        }
+
+        // Sub-block 2: In-Core Matrix Units (Intel AMX)
+        const ImVec2 matA = wideAi ? ImVec2(npuB.x + subGap, topY) : ImVec2(npuA.x, npuB.y + subGap * 0.7f);
+        const ImVec2 matB(matA.x + subW, matA.y + subH);
+        const bool anyAmx = cpu.amxTile || cpu.amxInt8 || cpu.amxBf16;
+        const ImU32 matCol = anyAmx ? Glass::kBlue : Col(130, 145, 170);
+        dl->AddRectFilled(matA, matB, WithAlpha(matCol, anyAmx ? 0.12f : 0.04f), 5.0f);
+        dl->AddRect(matA, matB, WithAlpha(matCol, anyAmx ? 0.48f : 0.16f), 5.0f);
+        DrawTextFit(dl, Glass::GetFonts().semibold, em * 0.68f, ImVec2(matA.x + em * 0.6f, matA.y + em * 0.4f),
+                    subW - em * 1.2f, WithAlpha(matCol, 0.92f), "IN-CORE MATRIX UNITS (AMX)");
+        const IsaChip amxChips[] = {
+            { "AMX-TILE", "1KB", cpu.amxTile, "2D tile registers (TMM0-TMM7) for systolic matrix multiply inside each core." },
+            { "AMX-INT8", "TMUL", cpu.amxInt8, "INT8 2D tile matrix multiply-accumulate (TDPBSSD/TDPBSUD)." },
+            { "AMX-BF16", "TMUL", cpu.amxBf16, "BFloat16 2D tile matrix multiply-accumulate (TDPBF16PS)." },
+        };
+        DrawIsaPillGrid(dl, ImVec2(matA.x + em * 0.6f, matA.y + em * 1.55f), subW - em * 1.2f,
+                        amxChips, static_cast<int>(std::size(amxChips)), Glass::kBlue, "ai_amx");
+        if (wideAi) {
+            char amxNote[64];
+            if (anyAmx) std::snprintf(amxNote, sizeof(amxNote), "OS XCR0 AMX State: %s", cpu.osAmx ? "Enabled" : "Disabled");
+            else std::snprintf(amxNote, sizeof(amxNote), "Intel AMX matrix engines not present on this CPU.");
+            DrawTextFit(dl, nullptr, em * 0.66f, ImVec2(matA.x + em * 0.6f, matB.y - em * 1.35f),
+                        subW - em * 1.2f, Col(165, 180, 204, 0.72f), amxNote);
+        }
+
+        // Sub-block 3: In-Core Vector Neural Units
+        const ImVec2 vecA = wideAi ? ImVec2(matB.x + subGap, topY) : ImVec2(npuA.x, matB.y + subGap * 0.7f);
+        const ImVec2 vecB(vecA.x + subW, vecA.y + subH);
+        const bool anyVecAi = cpu.avx512vnni || cpu.avx512bf16 || cpu.avx512fp16 || cpu.avxVnni || cpu.avxVnniInt8 || cpu.avxVnniInt16 || cpu.armDotProd;
+        const ImU32 vecCol = anyVecAi ? Glass::kGreen : Col(130, 145, 170);
+        dl->AddRectFilled(vecA, vecB, WithAlpha(vecCol, anyVecAi ? 0.10f : 0.04f), 5.0f);
+        dl->AddRect(vecA, vecB, WithAlpha(vecCol, anyVecAi ? 0.45f : 0.16f), 5.0f);
+        DrawTextFit(dl, Glass::GetFonts().semibold, em * 0.68f, ImVec2(vecA.x + em * 0.6f, vecA.y + em * 0.4f),
+                    subW - em * 1.2f, WithAlpha(vecCol, 0.92f), "IN-CORE VECTOR NEURAL UNITS");
+        const IsaChip vecNeuralChips[] = {
+            { "AVX512-VNNI",    "512b", cpu.avx512vnni,   "512-bit INT8/INT16 vector neural dot-product (VPDPBUSD)." },
+            { "AVX512-BF16",    "512b", cpu.avx512bf16,   "512-bit BFloat16 dot-product & FP32->BF16 conversion." },
+            { "AVX512-FP16",    "512b", cpu.avx512fp16,   "512-bit native IEEE FP16 vector FMA & transcendental ops." },
+            { "AVX-VNNI",       "256b", cpu.avxVnni,      "256-bit VEX-encoded INT8/INT16 neural dot-product (P/E cores)." },
+            { "AVX-VNNI-INT8",  "256b", cpu.avxVnniInt8,  "256-bit signed/unsigned INT8 4-element neural accumulation." },
+            { "AVX-VNNI-INT16", "256b", cpu.avxVnniInt16, "256-bit INT16 2-element neural multiply-accumulate." },
+            { "ARM64 DotProd",  "128b", cpu.armDotProd,   "ARMv8.2-A SDOT/UDOT 128-bit NEON INT8 dot-product pipeline." },
+        };
+        DrawIsaPillGrid(dl, ImVec2(vecA.x + em * 0.6f, vecA.y + em * 1.55f), subW - em * 1.2f,
+                        vecNeuralChips, static_cast<int>(std::size(vecNeuralChips)), Glass::kGreen, "ai_vec");
+
+        ImGui::SetCursorScreenPos(ImVec2(aiA.x, aiB.y));
         ImGui::Dummy(ImVec2(width, em * 0.5f));
     }
 }
@@ -2442,6 +3308,21 @@ void DrawIdentityHeader(const SiliconViewContext& ctx, int viewMode, const CpuEx
         if (cpu.has3DVCache) {
             ImGui::SameLine();
             Glass::Capsule("3D V-Cache", Glass::kYellow);
+        }
+        if (cpu.hasBllc) {
+            ImGui::SameLine();
+            Glass::Capsule("bLLC", Glass::kTeal);
+        }
+        if (cpu.hasL4OrHigher) {
+            ImGui::SameLine();
+            Glass::Capsule("L4+", Glass::kBlue);
+        }
+        if (cpu.ai.hasNpu) {
+            ImGui::SameLine();
+            char npuCap[32];
+            if (cpu.ai.npuTops > 0) std::snprintf(npuCap, sizeof(npuCap), "NPU %dT", cpu.ai.npuTops);
+            else std::snprintf(npuCap, sizeof(npuCap), "NPU");
+            Glass::Capsule(npuCap, Glass::kPurple);
         }
 
         char coreSpec[96];
