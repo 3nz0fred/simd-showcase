@@ -10,6 +10,8 @@ self-tests the exe, and publishes the release with this section as its notes.
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-29
+
 ### Added
 - **Silicon Architecture Explorer — Tiered Core Geometry, Rich L1/L2/L3/3D/bLLC/L4+ Caches & Onboard CPU AI Accelerators (`src/cpu_features.*`, `src/silicon_view.cpp`):**
   - **On-Die L1I / L1D / L2 / L3 Cache Labels & Role Info:** every core tile renders individually hoverable `L1I`, `L1D`, and `L2` strips with cluster summaries (`L1` / `L2` / `L3`), associativity, line size, sharing scope, typical latency, and a `Role / Notes` column in the Cache Hierarchy panel.
