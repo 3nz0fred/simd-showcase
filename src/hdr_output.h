@@ -20,7 +20,8 @@ struct DisplayState {
 };
 
 struct HdrDisplayInfo {
-    bool hdrSupported = false;      // Fresh DXGIOutput6 + DisplayConfig advanced color active
+    bool monitorHdrCapable = false; // Monitor hardware supports HDR (even if Windows HDR is currently off)
+    bool hdrSupported = false;      // Fresh DXGIOutput6 + DisplayConfig advanced color currently active
     bool hdrActive = false;         // Swapchain running DXGI_FORMAT_R16G16B16A16_FLOAT + DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
     float minNits = 0.0f;
     float maxNits = 250.0f;
@@ -53,6 +54,13 @@ void SetDisplayCliForced(DisplayMode mode);
 
 // Queries DXGI output capabilities and Windows DisplayConfig SDR white / advanced color state for hwnd.
 void QueryDisplay(HWND hwnd, IDXGISwapChain* swap);
+
+// Automatically toggles Windows OS HDR (DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE)
+// for hwnd's monitor when the monitor is HDR-capable. Remembers the original OS state on first change.
+bool SetOsHdrEnabled(HWND hwnd, bool enable);
+
+// Restores the monitor's original Windows OS HDR state on app exit if this session changed it.
+void RestoreOsHdrOnExit();
 
 // Registers the [HdrOutput][Settings] ImGui INI settings handler so HDR and display preferences persist cleanly.
 void RegisterSettings();

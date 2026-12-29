@@ -197,6 +197,8 @@ static float g_dpi = 1.0f;
 static float g_pendingDpi = 0.0f;
 static bool g_displayCheckPending = false;
 static ULONGLONG g_lastDisplayCheckTick = 0;
+static bool g_allowOsHdrToggle = false;
+static HWND g_mainHwnd = nullptr;
 static bool g_allowTearing = false;
 static UINT g_swapFlags = DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
 static WINDOWPLACEMENT g_savedPlacement = { sizeof(WINDOWPLACEMENT) };
@@ -226,6 +228,16 @@ static void UpdateSwapchainFormatAndSize()
     const UINT w = g_resizeW;
     const UINT h = g_resizeH;
     g_resizeW = g_resizeH = 0;
+
+    // Auto-enable Windows OS HDR when app HDR is turned ON on an HDR-capable monitor.
+    const bool cfgDirty = HdrOutput::Config().dirty;
+    if (cfgDirty && g_allowOsHdrToggle && g_mainHwnd &&
+        HdrOutput::Config().enabled && !HdrOutput::Info().hdrSupported && HdrOutput::Info().monitorHdrCapable) {
+        if (HdrOutput::SetOsHdrEnabled(g_mainHwnd, true)) {
+            Sleep(80);
+            HdrOutput::QueryDisplay(g_mainHwnd, g_swap.Get());
+        }
+    }
 
     const bool wantHdr = HdrOutput::Config().enabled && HdrOutput::Info().hdrSupported;
     const DXGI_FORMAT targetFmt = wantHdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -261,6 +273,16 @@ static void UpdateSwapchainFormatAndSize()
     HdrOutput::Info().hdrActive = hdrActive;
     HdrOutput::Config().dirty = false;
     if (SUCCEEDED(rhr)) CreateRenderTarget();
+
+    // Auto-disable Windows OS HDR when app HDR is turned OFF.
+    if (cfgDirty && g_allowOsHdrToggle && g_mainHwnd &&
+        !HdrOutput::Config().enabled && HdrOutput::Info().hdrSupported) {
+        if (HdrOutput::SetOsHdrEnabled(g_mainHwnd, false)) {
+            Sleep(50);
+            HdrOutput::QueryDisplay(g_mainHwnd, g_swap.Get());
+            HdrOutput::Config().dirty = false;
+        }
+    }
 }
 
 static ComPtr<IDXGIOutput> FindSwapchainOutputForMonitor(HMONITOR hmon)
@@ -562,6 +584,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
     const std::wstring title = L"SIMD Showcase v" + std::wstring(ver.begin(), ver.end()) + L" - MMX to AVX10 + GPU";
     HWND hwnd = CreateWindowW(wc.lpszClassName, title.c_str(), WS_OVERLAPPEDWINDOW,
                               80, 60, (int)(1600 * dpi), (int)(940 * dpi), nullptr, nullptr, inst, nullptr);
+    g_mainHwnd = hwnd;
     g_savedPlacement.length = sizeof(WINDOWPLACEMENT);
     g_hasSavedPlacement = (GetWindowPlacement(hwnd, &g_savedPlacement) != FALSE);
     if (!CreateDevice(hwnd)) {
@@ -625,6 +648,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
         }
 
         const std::wstring capturePath = ArgValue(cmdLine, L"--capture=");
+        g_allowOsHdrToggle = capturePath.empty();
         const std::wstring captureAt = ArgValue(cmdLine, L"--at=");
         const double captureSeconds = captureAt.empty() ? 3.0 : _wtof(captureAt.c_str());
         const ULONGLONG startTick = GetTickCount64();
@@ -761,6 +785,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
     ImGui_ImplWin32_Shutdown();
     ImGui::DestroyContext();
     CleanupDevice();
+    if (g_allowOsHdrToggle) HdrOutput::RestoreOsHdrOnExit();
     DestroyWindow(hwnd);
     UnregisterClassW(wc.lpszClassName, wc.hInstance);
     if (bigIcon) DestroyIcon(bigIcon);

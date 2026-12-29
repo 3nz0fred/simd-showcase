@@ -22,6 +22,11 @@ bool g_userModified = false;
 bool g_paperWhiteUserModified = false;
 bool g_cliForced = false;
 bool g_savedEnabled = true;
+bool g_osHdrSaved = false;
+bool g_initialOsHdrEnabled = false;
+bool g_osHdrChangedByApp = false;
+LUID g_osHdrAdapterId = {};
+UINT32 g_osHdrTargetId = 0;
 DisplayMode g_savedDisplayMode = DisplayMode::Windowed;
 DisplayMode g_cliDisplayMode = DisplayMode::Windowed;
 
@@ -368,6 +373,7 @@ void QueryDisplay(HWND hwnd, IDXGISwapChain* swap)
     DisplayConfigDetails dc = QueryDisplayConfigDetails(gdiDev);
     next.sdrWhiteNits = dc.sdrWhiteNits;
 
+    next.monitorHdrCapable = (dc.hasAdvColor && dc.advColorSupported && !dc.advColorForceDisabled) || dxgiHdr;
     if (dc.hasAdvColor2) {
         next.hdrSupported = dc.adv2HdrActive;
     } else if (dc.hasAdvColor) {
@@ -395,11 +401,97 @@ void QueryDisplay(HWND hwnd, IDXGISwapChain* swap)
         g_config.paperWhiteNits = std::clamp(next.sdrWhiteNits, 80.0f, 400.0f);
     }
 
-    if (g_config.enabled && next.hdrSupported && !next.hdrActive) {
+    if ((g_config.enabled && (next.hdrSupported || next.monitorHdrCapable) && !next.hdrActive) ||
+        (!g_config.enabled && (next.hdrActive || next.hdrSupported))) {
         g_config.dirty = true;
     }
 
     g_info = std::move(next);
+}
+
+bool SetOsHdrEnabled(HWND hwnd, bool enable)
+{
+    const HMONITOR hmon = hwnd
+        ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+        : MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFOEXW mi = {};
+    mi.cbSize = sizeof(mi);
+    if (!hmon || !GetMonitorInfoW(hmon, &mi) || !mi.szDevice[0]) return false;
+
+    UINT32 pathCount = 0, modeCount = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS || pathCount == 0) {
+        return false;
+    }
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(), &modeCount, modes.data(), nullptr) != ERROR_SUCCESS) {
+        return false;
+    }
+
+    for (UINT32 i = 0; i < pathCount; ++i) {
+        const auto& path = paths[i];
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME srcName = {};
+        srcName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        srcName.header.size = sizeof(srcName);
+        srcName.header.adapterId = path.sourceInfo.adapterId;
+        srcName.header.id = path.sourceInfo.id;
+        if (DisplayConfigGetDeviceInfo(&srcName.header) != ERROR_SUCCESS) continue;
+        if (std::wcscmp(srcName.viewGdiDeviceName, mi.szDevice) != 0) continue;
+
+        DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO adv = {};
+        adv.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
+        adv.header.size = sizeof(adv);
+        adv.header.adapterId = path.targetInfo.adapterId;
+        adv.header.id = path.targetInfo.id;
+        if (DisplayConfigGetDeviceInfo(&adv.header) != ERROR_SUCCESS) return false;
+        if (!adv.advancedColorSupported || adv.advancedColorForceDisabled) return false;
+
+        const bool currentlyOn = (adv.advancedColorEnabled != 0);
+        if (!g_osHdrSaved) {
+            g_osHdrSaved = true;
+            g_initialOsHdrEnabled = currentlyOn;
+            g_osHdrAdapterId = path.targetInfo.adapterId;
+            g_osHdrTargetId = path.targetInfo.id;
+        }
+        if (currentlyOn == enable) return true;
+
+        DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE setAdv = {};
+        setAdv.header.type = DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE;
+        setAdv.header.size = sizeof(setAdv);
+        setAdv.header.adapterId = path.targetInfo.adapterId;
+        setAdv.header.id = path.targetInfo.id;
+        setAdv.enableAdvancedColor = enable ? 1u : 0u;
+        if (DisplayConfigSetDeviceInfo(&setAdv.header) == ERROR_SUCCESS) {
+            g_osHdrChangedByApp = true;
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+void RestoreOsHdrOnExit()
+{
+    if (!g_osHdrSaved || !g_osHdrChangedByApp) return;
+
+    DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO adv = {};
+    adv.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
+    adv.header.size = sizeof(adv);
+    adv.header.adapterId = g_osHdrAdapterId;
+    adv.header.id = g_osHdrTargetId;
+    if (DisplayConfigGetDeviceInfo(&adv.header) != ERROR_SUCCESS) return;
+    if (!adv.advancedColorSupported || adv.advancedColorForceDisabled) return;
+
+    const bool currentlyOn = (adv.advancedColorEnabled != 0);
+    if (currentlyOn == g_initialOsHdrEnabled) return;
+
+    DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE setAdv = {};
+    setAdv.header.type = DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE;
+    setAdv.header.size = sizeof(setAdv);
+    setAdv.header.adapterId = g_osHdrAdapterId;
+    setAdv.header.id = g_osHdrTargetId;
+    setAdv.enableAdvancedColor = g_initialOsHdrEnabled ? 1u : 0u;
+    DisplayConfigSetDeviceInfo(&setAdv.header);
 }
 
 void RegisterSettings()
