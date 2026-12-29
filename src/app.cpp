@@ -18,6 +18,7 @@
 #include "app_paths.h"
 #include "bench_profile.h"
 #include "glass_ui.h"
+#include "settings_store.h"
 #include "shader_cache.h"
 #include "startup.h"
 #include "updater.h"
@@ -143,6 +144,7 @@ bool App::Init(ID3D11Device* dev, ID3D11DeviceContext* ctx, const BadgeFonts& fo
     caps_.fp64[(int)GpuApi::D3D11] = false;
     labResults_.resize(LabTests().size());
     InitHardwareCards();
+    LoadSettings();
     InitFractalOptions();
     vis_.Init(dev, ctx);
     { Demos::Context dc; dc.dev = dev; dc.ctx = ctx; dc.cpu = &cpu_; dc.pool = &pool_; demos_.Init(dc); demos_.RegisterIni(); }
@@ -151,6 +153,44 @@ bool App::Init(ID3D11Device* dev, ID3D11DeviceContext* ctx, const BadgeFonts& fo
     threads_ = (int)cpu_.logical.size();
     ApplyThreadSettings();
     return true;
+}
+
+bool App::LoadSettings(const std::wstring& path)
+{
+    SettingsData data;
+    const bool loaded = SettingsStore::LoadFromFile(path, data);
+    if (!dieArg_) gpuCard_.dieView = data.gpuDie;
+    vsync_ = data.vsync;
+    fpsCap_ = data.fpsCap;
+    priority_ = data.priority;
+    hiResTimer_ = data.hiResTimer;
+    checkUpdates_ = data.checkUpdates;
+    updateChannel_ = data.updateChannel;
+    showCacheHud_ = data.showCacheHud;
+    inspectorOpen_ = data.inspectorOpen;
+    pane_ = std::clamp(data.pane, (int)Glass::kMain, (int)Glass::kEngine);
+    statsOpen_ = data.statsOpen;
+    pinWall_ = data.pinWall;
+    return loaded;
+}
+
+bool App::SaveSettings(const std::wstring& path) const
+{
+    SettingsData data;
+    data.gpuDie = gpuCard_.dieView;
+    data.vsync = vsync_;
+    data.fpsCap = fpsCap_;
+    data.priority = priority_;
+    data.hiResTimer = hiResTimer_;
+    data.checkUpdates = checkUpdates_;
+    data.updateChannel = updateChannel_;
+    data.showCacheHud = showCacheHud_;
+    data.shaderCacheDisabledMask = ShaderCache::DisabledMask();
+    data.inspectorOpen = inspectorOpen_;
+    data.pane = std::clamp(pane_, (int)Glass::kMain, (int)Glass::kEngine);
+    data.statsOpen = statsOpen_;
+    data.pinWall = pinWall_;
+    return SettingsStore::SaveToFileAtomic(path, data, true);
 }
 
 // Adopts backends whose startup compile just finished: they become selectable immediately.

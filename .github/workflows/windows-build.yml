@@ -5,7 +5,15 @@ on:
     branches: [main]
     tags: ["v*"]
   pull_request:
+  schedule:
+    - cron: '0 4 * * *'
   workflow_dispatch:
+    inputs:
+      run_sde:
+        description: 'Run optional Intel SDE Granite Rapids (-gnr) --selftest job'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -144,7 +152,7 @@ jobs:
 
   publish:
     needs: build
-    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name != 'schedule' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: windows-latest
     permissions:
       contents: write
@@ -215,4 +223,104 @@ jobs:
             gh release edit $env:GITHUB_REF_NAME --notes-file release_notes.md
           } else {
             gh release create $env:GITHUB_REF_NAME $assets --verify-tag --latest --title "SIMD Showcase v$v" --notes-file release_notes.md
+          }
+
+  intel-sde-selftest:
+    needs: build
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.run_sde)
+    runs-on: windows-latest
+    steps:
+      - name: Download release artifact
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+        uses: actions/download-artifact@v4
+        with:
+          name: release-bundle
+          path: sde-input
+
+      - name: Download test artifact
+        if: github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/v')
+        uses: actions/download-artifact@v4
+        with:
+          name: simd-showcase-${{ needs.build.outputs.version }}-downloads
+          path: sde-input
+
+      - name: Extract simd_showcase.exe
+        run: |
+          $zipPath = Join-Path "sde-input" "${{ needs.build.outputs.zip }}"
+          if (-not (Test-Path $zipPath)) {
+            $zipPath = Join-Path "sde-input\out" "${{ needs.build.outputs.zip }}"
+          }
+          if (-not (Test-Path $zipPath)) {
+            throw "Expected build archive ${{ needs.build.outputs.zip }} not found under sde-input"
+          }
+          Expand-Archive -Path $zipPath -DestinationPath sde-app -Force
+          if (-not (Test-Path sde-app\simd_showcase.exe)) {
+            throw "simd_showcase.exe missing from archive"
+          }
+
+      - name: Fetch Intel SDE and run --selftest (-gnr)
+        env:
+          SDE_URL: ${{ vars.INTEL_SDE_URL }}
+        run: |
+          $urls = @()
+          if ($env:SDE_URL) { $urls += $env:SDE_URL }
+          # Official Intel SDE Windows archive URLs (may be gated or rotated by Intel; skip cleanly if unavailable).
+          $urls += @(
+            "https://downloadmirror.intel.com/838629/sde-external-9.48.0-2024-11-25-win.tar.xz",
+            "https://downloadmirror.intel.com/823688/sde-external-9.38.0-2024-04-18-win.tar.xz"
+          )
+
+          New-Item -ItemType Directory -Force sde-pkg | Out-Null
+          $archive = $null
+          foreach ($u in $urls) {
+            Write-Host "Probing Intel SDE download: $u"
+            $candidate = "sde-pkg\sde.tar.xz"
+            try {
+              Invoke-WebRequest -Uri $u -OutFile $candidate -UseBasicParsing -TimeoutSec 60 -MaximumRedirection 5
+              $item = Get-Item $candidate
+              # Verify it is not an HTML error/EULA page and has non-trivial size (> 1 MB).
+              if ($item.Length -gt 1048576) {
+                $hdr = [System.IO.File]::ReadAllBytes($candidate) | Select-Object -First 6
+                # XZ magic bytes: FD 37 7A 58 5A 00
+                if ($hdr.Count -ge 6 -and $hdr[0] -eq 0xFD -and $hdr[1] -eq 0x37 -and $hdr[2] -eq 0x7A -and $hdr[3] -eq 0x58) {
+                  $archive = $candidate
+                  break
+                }
+              }
+              Remove-Item $candidate -Force -ErrorAction SilentlyContinue
+            } catch {
+              Write-Host "Download unavailable from $u : $($_.Exception.Message)"
+            }
+          }
+
+          if (-not $archive) {
+            Write-Host "::notice title=Intel SDE skipped::Intel SDE archive could not be fetched (configure repository variable INTEL_SDE_URL if needed); skipping -gnr selftest cleanly."
+            exit 0
+          }
+
+          New-Item -ItemType Directory -Force sde-tool | Out-Null
+          tar -xf $archive -C sde-tool
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::notice title=Intel SDE skipped::Failed to extract Intel SDE archive; skipping -gnr selftest cleanly."
+            exit 0
+          }
+
+          $sdeExe = Get-ChildItem -Path sde-tool -Recurse -Filter "sde64.exe" | Select-Object -First 1
+          if (-not $sdeExe) {
+            $sdeExe = Get-ChildItem -Path sde-tool -Recurse -Filter "sde.exe" | Select-Object -First 1
+          }
+          if (-not $sdeExe) {
+            Write-Host "::notice title=Intel SDE skipped::sde64.exe/sde.exe not found in extracted archive; skipping cleanly."
+            exit 0
+          }
+
+          # Run under Granite Rapids (-gnr) to exercise AVX-512 FP16, AVX-VNNI-INT8/16, SHA-512, SM3, and SM4 codepaths.
+          Write-Host "Running simd_showcase.exe --selftest under $($sdeExe.FullName) -gnr (Granite Rapids)"
+          $appExe = (Resolve-Path "sde-app\simd_showcase.exe").Path
+          $proc = Start-Process -FilePath $sdeExe.FullName -ArgumentList @('-gnr', '--', $appExe, '--selftest') -WorkingDirectory (Resolve-Path "sde-app").Path -Wait -PassThru -NoNewWindow
+          if (Test-Path "sde-app\selftest.txt") {
+            Get-Content "sde-app\selftest.txt"
+          }
+          if ($proc.ExitCode -ne 0) {
+            throw "Intel SDE (-gnr) --selftest failed with exit code $($proc.ExitCode)"
           }

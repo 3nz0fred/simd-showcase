@@ -42,6 +42,9 @@ public:
     void Frame();   // between ImGui::NewFrame() and ImGui::Render()
     // Demo/capture switches from the command line: --tier=AVX2 --tiles --gallery --bench --nowall
     void ApplyArgs(const wchar_t* cmdLine);
+    // Settings persistence (delegated to SettingsStore).
+    bool LoadSettings(const std::wstring& path = {});
+    bool SaveSettings(const std::wstring& path = {}) const;
     // Display settings the main loop reads (Settings > Performance).
     bool VSync() const { return vsync_; }
     int FpsCap() const { return fpsCap_; }

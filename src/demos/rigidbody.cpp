@@ -42,6 +42,194 @@ const char* kEngineLong[RigidK::kEngineCount] = {
     "NVIDIA PhysX 5 (PhysXGpu_64.dll)"
 };
 
+struct PhysXModuleInfo {
+    const char* name = nullptr;
+    const wchar_t* wideName = nullptr;
+    HMODULE mod = nullptr;
+    bool found = false;
+    bool fromExeDir = false;
+    std::string resolvedPath;
+    std::string version;
+};
+
+struct PhysXProbeState {
+    PhysXModuleInfo modules[4];
+    bool hasPxCreateFoundation = false;
+    bool hasPxCreateCudaContextManager = false;
+    int foundCount = 0;
+    std::string shortStatus;
+    std::string status;
+};
+
+std::string WideToUtf8(const wchar_t* w, int len = -1)
+{
+    if (!w || !*w) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w, len, nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string out((size_t)n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w, len, out.data(), n, nullptr, nullptr);
+    if (!out.empty() && out.back() == '\0') out.pop_back();
+    return out;
+}
+
+std::wstring ExeDirectoryWide()
+{
+    std::wstring buf(MAX_PATH * 2, L'\0');
+    const DWORD n = GetModuleFileNameW(nullptr, buf.data(), (DWORD)buf.size());
+    if (n == 0 || n >= buf.size()) return {};
+    buf.resize(n);
+    const size_t slash = buf.find_last_of(L"\\/");
+    return slash == std::wstring::npos ? std::wstring{} : buf.substr(0, slash);
+}
+
+std::string QueryFileVersionUtf8(const wchar_t* path)
+{
+    if (!path || !*path) return "no version info";
+    HMODULE verMod = LoadLibraryW(L"version.dll");
+    if (!verMod) return "no version info";
+    using GetSizeFn = DWORD(WINAPI*)(LPCWSTR, LPDWORD);
+    using GetInfoFn = BOOL(WINAPI*)(LPCWSTR, DWORD, DWORD, LPVOID);
+    using VerQueryFn = BOOL(WINAPI*)(LPCVOID, LPCWSTR, LPVOID*, PUINT);
+    const auto pGetSize = reinterpret_cast<GetSizeFn>(GetProcAddress(verMod, "GetFileVersionInfoSizeW"));
+    const auto pGetInfo = reinterpret_cast<GetInfoFn>(GetProcAddress(verMod, "GetFileVersionInfoW"));
+    const auto pQuery   = reinterpret_cast<VerQueryFn>(GetProcAddress(verMod, "VerQueryValueW"));
+    std::string result = "no version info";
+    if (pGetSize && pGetInfo && pQuery) {
+        DWORD dummy = 0;
+        const DWORD sz = pGetSize(path, &dummy);
+        if (sz > 0) {
+            std::vector<uint8_t> buf(sz);
+            if (pGetInfo(path, 0, sz, buf.data())) {
+                VS_FIXEDFILEINFO* ffi = nullptr;
+                UINT ffiLen = 0;
+                if (pQuery(buf.data(), L"\\", reinterpret_cast<LPVOID*>(&ffi), &ffiLen) &&
+                    ffi && ffiLen >= sizeof(VS_FIXEDFILEINFO)) {
+                    char ver[64];
+                    std::snprintf(ver, sizeof(ver), "%u.%u.%u.%u",
+                                  (unsigned)HIWORD(ffi->dwFileVersionMS),
+                                  (unsigned)LOWORD(ffi->dwFileVersionMS),
+                                  (unsigned)HIWORD(ffi->dwFileVersionLS),
+                                  (unsigned)LOWORD(ffi->dwFileVersionLS));
+                    result = ver;
+                }
+            }
+        }
+    }
+    FreeLibrary(verMod);
+    return result;
+}
+
+void ReleasePhysXRuntime(PhysXProbeState& state)
+{
+    for (int i = 3; i >= 0; --i) {
+        if (state.modules[i].mod) {
+            FreeLibrary(state.modules[i].mod);
+            state.modules[i].mod = nullptr;
+        }
+    }
+}
+
+void ProbePhysXRuntime(PhysXProbeState& out)
+{
+    out = PhysXProbeState{};
+    // Load order follows PhysX dependency hierarchy: Foundation -> Common -> Core -> GPU.
+    out.modules[0].name = "PhysXFoundation_64.dll"; out.modules[0].wideName = L"PhysXFoundation_64.dll";
+    out.modules[1].name = "PhysXCommon_64.dll";     out.modules[1].wideName = L"PhysXCommon_64.dll";
+    out.modules[2].name = "PhysX_64.dll";           out.modules[2].wideName = L"PhysX_64.dll";
+    out.modules[3].name = "PhysXGpu_64.dll";        out.modules[3].wideName = L"PhysXGpu_64.dll";
+
+    const std::wstring exeDir = ExeDirectoryWide();
+    DWORD oldErrMode = 0;
+    const BOOL changedMode = SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &oldErrMode);
+
+    for (auto& m : out.modules) {
+        if (!exeDir.empty()) {
+            const std::wstring candidate = exeDir + L"\\" + m.wideName;
+            const DWORD attrs = GetFileAttributesW(candidate.c_str());
+            if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                m.mod = LoadLibraryExW(candidate.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+                m.fromExeDir = (m.mod != nullptr);
+            }
+        }
+        if (!m.mod) {
+            m.mod = LoadLibraryExW(m.wideName, nullptr, 0);
+        }
+        if (m.mod) {
+            m.found = true;
+            ++out.foundCount;
+            std::wstring modPath(MAX_PATH * 2, L'\0');
+            const DWORD len = GetModuleFileNameW(m.mod, modPath.data(), (DWORD)modPath.size());
+            if (len > 0 && len < modPath.size()) {
+                modPath.resize(len);
+                m.resolvedPath = WideToUtf8(modPath.c_str(), (int)modPath.size());
+            } else {
+                m.resolvedPath = m.name;
+            }
+        }
+    }
+
+    if (changedMode) SetThreadErrorMode(oldErrMode, nullptr);
+
+    if (out.foundCount == 0) {
+        out.shortStatus = "PhysX 5: not installed (built-in GPU/SIMD solver active)";
+        out.status =
+            "Optional PhysX 5 DLLs not found (probed exe directory and standard DLL search for "
+            "PhysX_64.dll, PhysXCommon_64.dll, PhysXFoundation_64.dll, PhysXGpu_64.dll) — "
+            "built-in zero-dependency GPU/SIMD solver active.";
+        return;
+    }
+
+    for (auto& m : out.modules) {
+        if (!m.found) continue;
+        std::wstring modPath(MAX_PATH * 2, L'\0');
+        const DWORD len = GetModuleFileNameW(m.mod, modPath.data(), (DWORD)modPath.size());
+        if (len > 0 && len < modPath.size()) {
+            modPath.resize(len);
+            m.version = QueryFileVersionUtf8(modPath.c_str());
+        } else {
+            m.version = "no version info";
+        }
+    }
+
+    out.hasPxCreateFoundation =
+        (out.modules[0].mod && GetProcAddress(out.modules[0].mod, "PxCreateFoundation") != nullptr) ||
+        (out.modules[2].mod && GetProcAddress(out.modules[2].mod, "PxCreateFoundation") != nullptr);
+    out.hasPxCreateCudaContextManager =
+        (out.modules[3].mod && GetProcAddress(out.modules[3].mod, "PxCreateCudaContextManager") != nullptr) ||
+        (out.modules[2].mod && GetProcAddress(out.modules[2].mod, "PxCreateCudaContextManager") != nullptr);
+
+    const std::string& primaryVer = out.modules[3].found ? out.modules[3].version
+                                  : (out.modules[2].found ? out.modules[2].version : out.modules[0].version);
+    const bool allLoaded = (out.foundCount == 4);
+    const bool symbolsOk = out.hasPxCreateFoundation && out.hasPxCreateCudaContextManager;
+
+    if (allLoaded && symbolsOk) {
+        out.shortStatus = "PhysX 5: detected v" + primaryVer + " (no C-ABI adapter wired)";
+        out.status = "PhysX 5 GPU runtime detected (v" + primaryVer + "), symbols verified, "
+                     "but no external C-ABI simulation adapter is wired — built-in zero-dependency GPU/SIMD solver active.\n";
+    } else {
+        out.shortStatus = "PhysX 5: incomplete (" + std::to_string(out.foundCount) + "/4 DLLs, " +
+                          (symbolsOk ? "symbols OK" : "missing exports") + ")";
+        out.status = "Partial PhysX 5 runtime detected — built-in zero-dependency GPU/SIMD solver active.\n";
+    }
+
+    // Present modules in user-facing order: PhysX_64, PhysXCommon_64, PhysXFoundation_64, PhysXGpu_64.
+    for (int idx : { 2, 1, 0, 3 }) {
+        const auto& m = out.modules[idx];
+        out.status += "  ";
+        out.status += m.name;
+        if (m.found) {
+            out.status += ": v" + m.version + " [" + (m.fromExeDir ? "exe dir" : "DLL search") + "] " + m.resolvedPath + "\n";
+        } else {
+            out.status += ": missing\n";
+        }
+    }
+    out.status += "  Exports: PxCreateFoundation=";
+    out.status += (out.hasPxCreateFoundation ? "OK" : "missing");
+    out.status += ", PxCreateCudaContextManager=";
+    out.status += (out.hasPxCreateCudaContextManager ? "OK" : "missing");
+}
+
 enum ToolId { kToolCannon = 0, kToolBomb = 1, kToolSpawn = 2, kToolGrab = 3 };
 const char* kToolGlyphs[4] = { "Cann", "Bomb", "Spwn", "Grab" };
 const char* kToolTips[4] = {
@@ -1199,8 +1387,8 @@ public:
         avail_[RigidK::kEngineAvx2]   = c.cpu && c.cpu->osAvx && c.cpu->avx2 && c.cpu->fma;
         avail_[RigidK::kEngineScalar] = true;
 
-        // Cleanly probe optional PhysX 5 GPU DLL once without bundling any PhysX SDK.
-        physxDll_ = LoadLibraryA("PhysXGpu_64.dll");
+        // Cleanly probe optional PhysX 5 GPU DLLs once without bundling any PhysX SDK.
+        ProbePhysXRuntime(physxProbe_);
         avail_[RigidK::kEnginePhysX] = false; // requires optional external PhysX 5 C-ABI adapter
 
         if (!cb_.Create(c.dev) || !timer_.Create(c.dev)) {
@@ -1249,10 +1437,7 @@ public:
         cb_.Release();
         timer_.Release();
 
-        if (physxDll_) {
-            FreeLibrary(physxDll_);
-            physxDll_ = nullptr;
-        }
+        ReleasePhysXRuntime(physxProbe_);
     }
 
     bool Ready() const override { return !gpuFailed_ && shaders_.Ready(); }
@@ -1610,7 +1795,9 @@ private:
         const char* FullName() const override { return kEngineLong[RigidK::kEnginePhysX]; }
         bool Available() const override { return o_->avail_[RigidK::kEnginePhysX]; }
         const char* UnavailableReason() const override {
-            return "Optional PhysXGpu_64.dll not found — built-in zero-dependency GPU/SIMD solver active";
+            return o_->physxProbe_.status.empty()
+                ? "Optional PhysX 5 DLLs not found — built-in zero-dependency GPU/SIMD solver active"
+                : o_->physxProbe_.status.c_str();
         }
         bool Step(const RigidK::Params&, RigidK::StateSoA&, int, RigidK::StepStats&) override { return false; }
     private:
@@ -2783,7 +2970,12 @@ private:
         ImGui::EndDisabled();
         Glass::Tip(backends_[RigidK::kEnginePhysX]
                    ? backends_[RigidK::kEnginePhysX]->UnavailableReason()
-                   : "Optional PhysXGpu_64.dll not found — built-in zero-dependency GPU/SIMD solver active");
+                   : physxProbe_.status.c_str());
+        if (!physxProbe_.shortStatus.empty()) {
+            ImGui::PushTextWrapPos(0);
+            Glass::Secondary("%s", physxProbe_.shortStatus.c_str());
+            ImGui::PopTextWrapPos();
+        }
         ImGui::PopID();
     }
 
@@ -2802,7 +2994,7 @@ private:
     Demos::GpuTimer timer_;
 
     std::unique_ptr<RigidK::RigidBackend> backends_[RigidK::kEngineCount];
-    HMODULE physxDll_ = nullptr;
+    PhysXProbeState physxProbe_;
 
     // CPU SoA State
     std::vector<float> x_, y_, theta_, prevX_, prevY_, prevTheta_, vx_, vy_, omega_, cosA_, sinA_;
