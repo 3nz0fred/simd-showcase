@@ -98,6 +98,8 @@ add_executable(simd_showcase WIN32
   src/gpu_hip.cpp
   src/audio_capture.cpp
   src/visualizer.cpp
+  src/vis_classic.cpp
+  src/vis_modern.cpp
   src/tensor_lab.cpp
   src/updater.cpp
   src/settings_store.cpp
