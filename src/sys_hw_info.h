@@ -1,0 +1,71 @@
+#pragma once
+#include <cstdint>
+#include <string>
+#include <vector>
+
+struct DimmSlotInfo {
+    bool populated = false;
+    uint32_t sizeMB = 0;
+    uint32_t speedMTs = 0;
+    uint32_t configuredSpeedMTs = 0;
+    uint16_t dataWidthBits = 64;
+    uint16_t totalWidthBits = 64;
+    uint8_t  rank = 0;
+    std::string typeName;        // "DDR4", "DDR5", "LPDDR5X", etc.
+    std::string deviceLocator;   // e.g. "DIMM_A1"
+    std::string bankLocator;     // e.g. "BANK 0" / "P0 CHANNEL A"
+    std::string manufacturer;
+    std::string partNumber;
+};
+
+struct SystemMemoryInfo {
+    bool queried = false;
+    bool smbiosOk = false;
+    uint64_t totalMB = 0;
+    int populatedSlots = 0;
+    int totalSlots = 0;
+    int channels = 0;
+    uint32_t speedMTs = 0;           // active configured MT/s
+    std::string typeName;            // "DDR4", "DDR5", etc.
+    bool ecc = false;
+    std::string interleaving;        // e.g. "4-Way Quad-Channel Interleave"
+    double theoreticalGBs = 0.0;     // channels * 8 * MT/s / 1000
+    // Live measured probe (optional, run once asynchronously or on demand)
+    bool measured = false;
+    bool measuring = false;
+    double measuredLatencyNs = 0.0;  // DRAM pointer-chase latency (ns)
+    double measuredReadGBs = 0.0;    // multi-threaded sequential read (GB/s)
+    std::vector<DimmSlotInfo> slots;
+};
+
+struct PcieDeviceInfo {
+    std::string name;
+    std::string deviceClass;         // "Display", "SCSIAdapter", "Net", "USB", "System", etc.
+    std::string manufacturer;
+    uint32_t bus = 0;
+    uint32_t device = 0;
+    uint32_t function = 0;
+    int currentGen = 0;              // 1..6 (0 = unknown)
+    int currentWidth = 0;            // 1, 2, 4, 8, 16 (0 = unknown)
+    int maxGen = 0;
+    int maxWidth = 0;
+    double currentBwGBs = 0.0;       // unidirectional GB/s
+    double maxBwGBs = 0.0;           // unidirectional GB/s
+    bool isRootOrBridge = false;
+    bool downgraded = false;         // currentGen < maxGen || currentWidth < maxWidth
+};
+
+struct PcieTopologyInfo {
+    bool queried = false;
+    int totalDevices = 0;
+    int activeLanes = 0;             // sum of endpoint currentWidth
+    int highestGen = 0;              // highest active PCIe gen on the system
+    double totalEndpointBwGBs = 0.0;
+    std::vector<PcieDeviceInfo> devices;
+};
+
+// Cached live system memory (SMBIOS Type 17 + GlobalMemoryStatusEx) and PCIe topology (SetupDi).
+const SystemMemoryInfo& GetSystemMemoryInfo();
+void StartMemoryBenchmarkProbe(uint32_t l3TotalKB); // async one-shot DRAM latency + read bandwidth probe
+const PcieTopologyInfo& GetPcieTopologyInfo();
+double PcieBandwidthGBs(int gen, int width);        // exact unidirectional GB/s accounting for encoding

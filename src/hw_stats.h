@@ -45,7 +45,14 @@ struct GpuUnits {
     int tensorPerUnit = 0;            // Tensor Cores / AI Accelerators / XMX per unit
     int rtPerUnit = 0;                // RT Cores / Ray Accelerators / RTUs per unit
     int l2CacheMB = 0;                // L2 / Infinity Cache MB estimate from known architecture table
+    int l1PerUnitKB = 128;            // L1 / Shared memory KB per SM/CU/Xe-Core
+    int memBusBits = 0;               // memory bus width in bits (e.g. 512, 384, 256, 128)
+    int encodeEngines = 0;            // hardware video encode engines (NVENC / VCN / MFX)
+    int decodeEngines = 0;            // hardware video decode engines (NVDEC / VCN / MFX)
+    int displayEngines = 0;           // concurrent display heads / pipes (e.g. 4)
     const char* mediaEngine = "";     // e.g. "NVENC / NVDEC", "VCN", "QuickSync", "Adreno VPU"
+    const char* displayOutputs = "";  // e.g. "DP 2.1b UHBR20 / HDMI 2.1b"
+    const char* maxDisplaySpec = "";  // e.g. "4K 480Hz · 8K 165Hz DSC · Dual-4K 240Hz"
     const char* memType = "";         // e.g. "GDDR7", "GDDR6X", "GDDR6", "HBM3", "Unified LPDDR5X"
 };
 GpuUnits QueryGpuUnits(const std::string& vendor, const std::string& model, uint64_t vramMB);

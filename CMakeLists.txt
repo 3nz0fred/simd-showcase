@@ -111,6 +111,7 @@ add_executable(simd_showcase WIN32
   src/ext_lab.cpp
   src/badges.cpp
   src/hw_stats.cpp
+  src/sys_hw_info.cpp
   src/silicon_view.cpp
   src/glass_ui.cpp
   src/hdr_output.cpp
