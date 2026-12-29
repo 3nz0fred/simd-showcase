@@ -1,6 +1,8 @@
 #include "cpu_features.h"
 
 #include <windows.h>
+#include <setupapi.h>
+#include <devpropdef.h>
 #if defined(_M_AMD64) || defined(_M_IX86)
 #include <intrin.h>
 #include <immintrin.h>
@@ -12,6 +14,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+
+#pragma comment(lib, "setupapi.lib")
 
 #if defined(_M_AMD64) || defined(_M_IX86)
 namespace {
@@ -29,7 +33,7 @@ bool FakeTopology(CpuFeatures& f)
     char buf[128];
     if (!GetEnvironmentVariableA("SIMD_FAKE_TOPOLOGY", buf, sizeof(buf)) || !buf[0]) return false;
     int cores = 0, smt = 1, groups = 0, ecores = 0;
-    if (std::sscanf(buf, "%dx%d", &cores, &smt) < 1 || cores < 1) return false;
+    if (sscanf_s(buf, "%dx%d", &cores, &smt) < 1 || cores < 1) return false;
     cores = std::min(cores, 512); smt = std::clamp(smt, 1, 2);
     if (const char* g = std::strstr(buf, "groups=")) groups = std::atoi(g + 7);
     if (const char* e = std::strstr(buf, "ecores=")) ecores = std::clamp(std::atoi(e + 7), 0, 512);
@@ -128,7 +132,7 @@ void RealTopology(CpuFeatures& f)
     std::vector<int> groupBase(f.groupCount + 1, 0);
     for (int g = 0; g < f.groupCount; ++g) groupBase[g + 1] = groupBase[g] + f.groupSize[g];
     const int total = groupBase[f.groupCount];
-    std::vector<int> coreOf(total, -1), effOf(total, 0), l3Of(total, 0), smtOf(total, 0);
+    std::vector<int> coreOf(total, -1), effOf(total, 0), l3Of(total, -1), smtOf(total, 0);
     int numa = 0, pkg = 0;
     if (len && GetLogicalProcessorInformationEx(RelationAll, base, &len)) {
         int core = 0, l3 = 0;
@@ -187,6 +191,204 @@ bool HasCI(const std::string& hay, const char* needle)
         return r;
     };
     return low(hay).find(low(needle)) != std::string::npos;
+}
+
+bool HasWordCI(const std::string& hay, const char* needle)
+{
+    if (!needle || !*needle) return false;
+    std::string h = hay, n = needle;
+    for (char& ch : h) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    for (char& ch : n) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    size_t pos = 0;
+    while ((pos = h.find(n, pos)) != std::string::npos) {
+        const bool leftOk = (pos == 0) || !std::isalpha(static_cast<unsigned char>(h[pos - 1]));
+        const size_t end = pos + n.size();
+        const bool rightOk = (end >= h.size()) || !std::isalpha(static_cast<unsigned char>(h[end]));
+        if (leftOk && rightOk) return true;
+        pos += 1;
+    }
+    return false;
+}
+
+constexpr DEVPROPKEY kPropDeviceDesc = {
+    { 0xa45c254e, 0xdf1c, 0x4efd, { 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0 } }, 2
+};
+constexpr DEVPROPKEY kPropDeviceClass = {
+    { 0xa45c254e, 0xdf1c, 0x4efd, { 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0 } }, 9
+};
+constexpr DEVPROPKEY kPropFriendlyName = {
+    { 0xa45c254e, 0xdf1c, 0x4efd, { 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0 } }, 14
+};
+
+std::string WideToUtf8Trimmed(const wchar_t* ws)
+{
+    if (!ws || !*ws) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, ws, -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) return {};
+    std::string out(static_cast<size_t>(n - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, ws, -1, out.data(), n, nullptr, nullptr);
+    const size_t first = out.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return {};
+    const size_t last = out.find_last_not_of(" \t\r\n");
+    return out.substr(first, last - first + 1);
+}
+
+bool QueryDevPropString(HDEVINFO set, SP_DEVINFO_DATA* dev, const DEVPROPKEY& key, std::string& out)
+{
+    out.clear();
+    DEVPROPTYPE propType = 0;
+    DWORD reqBytes = 0;
+    SetupDiGetDevicePropertyW(set, dev, &key, &propType, nullptr, 0, &reqBytes, 0);
+    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || reqBytes < 2) return false;
+    std::vector<wchar_t> buf(reqBytes / sizeof(wchar_t) + 1, L'\0');
+    if (!SetupDiGetDevicePropertyW(set, dev, &key, &propType, reinterpret_cast<PBYTE>(buf.data()), reqBytes, nullptr, 0)) {
+        return false;
+    }
+    if (propType != DEVPROP_TYPE_STRING && propType != DEVPROP_TYPE_STRING_LIST) return false;
+    out = WideToUtf8Trimmed(buf.data());
+    return !out.empty();
+}
+
+void DetectOnboardAi(CpuFeatures& f)
+{
+    HDEVINFO hDev = SetupDiGetClassDevsW(nullptr, nullptr, nullptr, DIGCF_PRESENT | DIGCF_ALLCLASSES);
+    if (hDev != INVALID_HANDLE_VALUE) {
+        SP_DEVINFO_DATA devData{};
+        devData.cbSize = sizeof(devData);
+
+        std::string bestName;
+        int bestScore = 0;
+
+        for (DWORD idx = 0; SetupDiEnumDeviceInfo(hDev, idx, &devData); ++idx) {
+            std::string devClass, friendly, desc;
+            QueryDevPropString(hDev, &devData, kPropDeviceClass, devClass);
+            QueryDevPropString(hDev, &devData, kPropFriendlyName, friendly);
+            QueryDevPropString(hDev, &devData, kPropDeviceDesc, desc);
+
+            const std::string& name = !friendly.empty() ? friendly : desc;
+            if (HasCI(devClass, "Display") || HasCI(devClass, "HIDClass")) continue;
+            if (HasCI(name, "RTX") || HasCI(name, "GTX") || HasCI(name, "GeForce") ||
+                HasCI(name, "Radeon") || HasCI(name, "Quadro") ||
+                HasCI(name, "Intel(R) Arc") || HasCI(name, "Graphics")) {
+                continue;
+            }
+
+            const bool isComputeAccel = HasCI(devClass, "ComputeAccelerator");
+            const bool isKnownNpuName =
+                HasWordCI(name, "NPU") ||
+                HasCI(name, "Neural Processing") ||
+                HasCI(name, "Intel(R) AI Boost") ||
+                HasCI(name, "Intel AI Boost") ||
+                HasCI(name, "AMD IPU") ||
+                HasCI(name, "AMD NPU") ||
+                HasCI(name, "Ryzen AI") ||
+                HasCI(name, "Hexagon") ||
+                (HasCI(name, "Snapdragon") && HasWordCI(name, "NPU"));
+
+            if (!isComputeAccel && !isKnownNpuName) continue;
+
+            int score = (isComputeAccel ? 2 : 0) + (isKnownNpuName ? 2 : 0);
+            if (HasCI(name, "AI Boost") || HasCI(name, "AMD IPU") || HasCI(name, "AMD NPU") ||
+                HasCI(name, "Ryzen AI") || HasCI(name, "Hexagon") || HasWordCI(name, "NPU")) {
+                score += 1;
+            }
+            if (score > bestScore) {
+                bestScore = score;
+                bestName = name.empty() ? "On-Die NPU" : name;
+            }
+        }
+        SetupDiDestroyDeviceInfoList(hDev);
+
+        if (bestScore > 0) {
+            f.ai.hasNpu = true;
+            f.ai.npuName = bestName;
+
+            if (f.vendor == "AuthenticAMD" || HasCI(bestName, "AMD") ||
+                HasCI(bestName, "Ryzen AI") || HasCI(bestName, "XDNA")) {
+                if (HasCI(bestName, "XDNA 2") || HasCI(bestName, "XDNA2") ||
+                    f.microarch == "Zen 5" || HasCI(f.brand, "Ryzen AI 3") ||
+                    HasCI(f.brand, "Ryzen AI Max")) {
+                    f.ai.npuArch = "AMD XDNA 2";
+                    f.ai.npuTops = 50;
+                } else {
+                    f.ai.npuArch = "AMD XDNA";
+                    f.ai.npuTops = 16;
+                }
+            } else if (f.vendor == "GenuineIntel" || HasCI(bestName, "Intel") ||
+                       HasCI(bestName, "AI Boost")) {
+                f.ai.npuArch = "Intel AI Boost";
+                if (f.microarch == "Lunar Lake" || HasCI(f.brand, "200V") || HasCI(bestName, "NPU 4")) {
+                    f.ai.npuTops = 48;
+                } else if (f.microarch == "Meteor Lake" || f.microarch == "Arrow Lake") {
+                    f.ai.npuTops = 13;
+                }
+            } else if (HasCI(f.vendor, "Qualcomm") || HasCI(f.brand, "Snapdragon") ||
+                       HasCI(f.brand, "Oryon") || HasCI(bestName, "Hexagon") ||
+                       HasCI(bestName, "Qualcomm")) {
+                f.ai.npuArch = "Qualcomm Hexagon NPU";
+                if (f.microarch == "Qualcomm Oryon" || HasCI(f.brand, "Snapdragon X") ||
+                    HasCI(f.brand, "X1E") || HasCI(f.brand, "X1P")) {
+                    f.ai.npuTops = 45;
+                }
+            } else {
+                f.ai.npuArch = "On-Die NPU";
+            }
+        }
+    }
+
+    f.ai.hasMatrixUnit = (f.amxTile || f.amxInt8 || f.amxBf16);
+    f.ai.hasVectorAi = (f.avxVnni || f.avxVnniInt8 || f.avxVnniInt16 ||
+                        f.avx512vnni || f.avx512bf16 || f.avx512fp16 || f.armDotProd);
+
+    std::vector<std::string> parts;
+    if (f.ai.hasNpu) {
+        std::string npuPart;
+        if (f.ai.npuArch == "AMD XDNA 2") npuPart = "XDNA 2 NPU";
+        else if (f.ai.npuArch == "AMD XDNA") npuPart = "XDNA NPU";
+        else if (f.ai.npuArch == "Intel AI Boost") npuPart = "Intel AI Boost NPU";
+        else if (f.ai.npuArch == "Qualcomm Hexagon NPU") npuPart = "Hexagon NPU";
+        else npuPart = "On-Die NPU";
+        if (f.ai.npuTops > 0) npuPart += " (" + std::to_string(f.ai.npuTops) + " TOPS)";
+        parts.push_back(std::move(npuPart));
+    }
+    if (f.ai.hasMatrixUnit) {
+        parts.push_back("AMX Matrix Tiles");
+    }
+    if (f.ai.hasVectorAi) {
+        if (f.avx512vnni || f.avx512bf16 || f.avx512fp16) {
+            std::string v = "AVX-512 ";
+            bool first = true;
+            auto addTok = [&](const char* tok) {
+                if (!first) v += '/';
+                v += tok;
+                first = false;
+            };
+            if (f.avx512vnni) addTok("VNNI");
+            if (f.avx512bf16) addTok("BF16");
+            if (f.avx512fp16) addTok("FP16");
+            parts.push_back(std::move(v));
+        } else if (f.avxVnni || f.avxVnniInt8 || f.avxVnniInt16) {
+            std::string v = "AVX-VNNI";
+            if (f.avxVnniInt8) v += "/INT8";
+            if (f.avxVnniInt16) v += "/INT16";
+            parts.push_back(std::move(v));
+        } else if (f.armDotProd) {
+            parts.push_back("ARM DotProd");
+        }
+    }
+
+    if (parts.empty()) {
+        if (f.avx2 && f.fma) f.ai.summary = "AVX2 Vector FMA (no dedicated NPU/AMX)";
+        else if (f.avx2) f.ai.summary = "AVX2 Vector (no dedicated NPU/AMX)";
+        else if (f.avx) f.ai.summary = "AVX Vector (no dedicated NPU/AMX)";
+        else if (f.hasNeon) f.ai.summary = "ARM NEON Vector (no dedicated NPU)";
+        else f.ai.summary = "Scalar / SSE Baseline (no dedicated NPU/AMX)";
+    } else {
+        for (size_t i = 0; i < parts.size(); ++i) {
+            if (i > 0) f.ai.summary += " \xC2\xB7 ";
+            f.ai.summary += parts[i];
+        }
+    }
 }
 
 #if defined(_M_AMD64) || defined(_M_IX86)
@@ -492,56 +694,136 @@ CpuFeatures DetectCpu()
 
     // ---- Topology (all processor groups) -----------------------------------
     if (!FakeTopology(f)) RealTopology(f);
-    int minEff = 255, maxEff = 0;
-    for (auto& l : f.logical) { minEff = std::min(minEff, l.efficiencyClass); maxEff = std::max(maxEff, l.efficiencyClass); }
-    f.hybrid = !f.logical.empty() && maxEff != minEff;
 
-    // Classify physical cores into P / E / LP-E tiers from distinct efficiency classes.
+    // Classify physical cores into Big / Medium / Small / Soc tiers from efficiency class & L3 membership.
+    f.pCoreCount = 0;
+    f.eCoreCount = 0;
+    f.lpECoreCount = 0;
+    f.hybrid = false;
+    f.isZenCompactHybrid = false;
+
     if (f.physicalCores > 0 && !f.logical.empty()) {
         std::vector<int> coreEff(f.physicalCores, -1);
+        std::vector<bool> coreHasL3(f.physicalCores, false);
         for (const auto& l : f.logical) {
-            if (l.core >= 0 && l.core < f.physicalCores && coreEff[l.core] < 0)
-                coreEff[l.core] = l.efficiencyClass;
+            if (l.core >= 0 && l.core < f.physicalCores) {
+                if (coreEff[l.core] < 0) coreEff[l.core] = l.efficiencyClass;
+                if (l.l3Group >= 0) coreHasL3[l.core] = true;
+            }
         }
         std::vector<int> classes;
-        for (int e : coreEff) {
-            if (e >= 0 && std::find(classes.begin(), classes.end(), e) == classes.end())
-                classes.push_back(e);
+        bool anyHasL3 = false, anyNoL3 = false;
+        for (int c = 0; c < f.physicalCores; ++c) {
+            const int e = coreEff[c];
+            if (e >= 0) {
+                if (std::find(classes.begin(), classes.end(), e) == classes.end()) classes.push_back(e);
+                if (coreHasL3[c]) anyHasL3 = true;
+                else anyNoL3 = true;
+            }
         }
         std::sort(classes.begin(), classes.end());
-        if (classes.size() <= 1) {
+
+        std::vector<CpuFeatures::CoreTier> coreTier(f.physicalCores, CpuFeatures::CoreTier::Medium);
+        const bool sameL3Membership = !(anyHasL3 && anyNoL3);
+
+        if (classes.size() <= 1 && sameL3Membership) {
+            // Case 1: Homogeneous CPU
             f.pCoreCount = f.physicalCores;
-        } else if (classes.size() == 2) {
-            for (int e : coreEff) {
-                if (e == classes[1]) ++f.pCoreCount;
-                else if (e == classes[0]) ++f.eCoreCount;
+        } else if (classes.size() <= 1) {
+            // 1 efficiency class, mixed L3 membership (e.g. L3-attached vs SoC L3-less)
+            f.hybrid = true;
+            for (int c = 0; c < f.physicalCores; ++c) {
+                if (coreEff[c] < 0) continue;
+                if (coreHasL3[c]) { coreTier[c] = CpuFeatures::CoreTier::Big; ++f.pCoreCount; }
+                else              { coreTier[c] = CpuFeatures::CoreTier::Soc; ++f.lpECoreCount; }
+            }
+        } else if (classes.size() >= 3) {
+            // Case 2a: 3+ distinct efficiency classes (P / E / LP-E or Prime / Big / Little)
+            f.hybrid = true;
+            const int bigClass = classes.back();
+            const int smallClass = classes[classes.size() - 2];
+            for (int c = 0; c < f.physicalCores; ++c) {
+                const int e = coreEff[c];
+                if (e < 0) continue;
+                if (e == bigClass)        { coreTier[c] = CpuFeatures::CoreTier::Big;   ++f.pCoreCount; }
+                else if (e == smallClass) { coreTier[c] = CpuFeatures::CoreTier::Small; ++f.eCoreCount; }
+                else                      { coreTier[c] = CpuFeatures::CoreTier::Soc;   ++f.lpECoreCount; }
             }
         } else {
-            const int pClass = classes.back();
-            const int eClass = classes[classes.size() - 2];
-            for (int e : coreEff) {
-                if (e == pClass) ++f.pCoreCount;
-                else if (e == eClass) ++f.eCoreCount;
-                else if (e >= 0) ++f.lpECoreCount;
+            // 2 distinct efficiency classes
+            f.hybrid = true;
+            const int highClass = classes[1];
+            const int lowClass = classes[0];
+            bool lowClassHasNoL3 = false;
+            if (anyHasL3) {
+                for (int c = 0; c < f.physicalCores; ++c) {
+                    if (coreEff[c] == lowClass && !coreHasL3[c]) {
+                        lowClassHasNoL3 = true;
+                        break;
+                    }
+                }
+            }
+            if (lowClassHasNoL3) {
+                // Case 2b: Meteor Lake / Lunar Lake with 2 efficiency classes and L3-less SoC LP-E cores
+                for (int c = 0; c < f.physicalCores; ++c) {
+                    const int e = coreEff[c];
+                    if (e < 0) continue;
+                    if (e == highClass)      { coreTier[c] = CpuFeatures::CoreTier::Big;   ++f.pCoreCount; }
+                    else if (coreHasL3[c])   { coreTier[c] = CpuFeatures::CoreTier::Small; ++f.eCoreCount; }
+                    else                     { coreTier[c] = CpuFeatures::CoreTier::Soc;   ++f.lpECoreCount; }
+                }
+            } else {
+                // Case 3: 2 distinct tiers (P+E, Zen+ZenC, ARM big.LITTLE)
+                for (int c = 0; c < f.physicalCores; ++c) {
+                    const int e = coreEff[c];
+                    if (e < 0) continue;
+                    if (e == highClass) { coreTier[c] = CpuFeatures::CoreTier::Big;   ++f.pCoreCount; }
+                    else                { coreTier[c] = CpuFeatures::CoreTier::Small; ++f.eCoreCount; }
+                }
+            }
+        }
+
+        if (f.vendor == "AuthenticAMD" && f.hybrid) {
+            f.isZenCompactHybrid = true;
+        }
+
+        for (auto& l : f.logical) {
+            if (l.core >= 0 && l.core < f.physicalCores) {
+                l.tier = coreTier[l.core];
             }
         }
     }
 
-    // AMD Zen 3/4/5 3D V-Cache detection (>= 96 MB L3 per CCX/CCD).
+    // 3D V-Cache, bLLC, and L4+ detection
+    uint32_t maxL3PerInstanceKB = 0;
+    for (const auto& c : f.caches) {
+        if (c.level == 3 && c.sizeKB > maxL3PerInstanceKB) {
+            maxL3PerInstanceKB = c.sizeKB;
+        }
+        if (c.level >= 4 && c.sizeKB > 0) {
+            f.hasL4OrHigher = true;
+        }
+    }
     if (f.vendor == "AuthenticAMD" &&
-        (f.microarch == "Zen 3" || f.microarch == "Zen 3+" || f.microarch == "Zen 4" || f.microarch == "Zen 5")) {
-        for (const auto& c : f.caches) {
-            if (c.level == 3 && c.sizeKB >= 98304u) {
-                f.has3DVCache = true;
-                break;
-            }
-        }
+        (maxL3PerInstanceKB >= 98304u || HasCI(f.brand, "X3D") || HasCI(f.brand, "3D"))) {
+        f.has3DVCache = true;
+    }
+    if (f.vendor == "GenuineIntel" &&
+        (maxL3PerInstanceKB >= 147456u || HasCI(f.brand, "bLLC") ||
+         (f.microarch == "Nova Lake" && maxL3PerInstanceKB >= 65536u))) {
+        f.hasBllc = true;
     }
 
-    // Spread order: first logical of each core (high efficiency class = P-core
+    // Onboard CPU AI accelerators (NPU, AMX matrix units, VNNI/BF16/FP16 vector AI)
+    DetectOnboardAi(f);
+
+    // Spread order: first logical of each core (fastest tier / highest efficiency class
     // first), then remaining SMT siblings. Indices are global (group 0 first).
     std::vector<CpuFeatures::Logical> sorted = f.logical;
-    std::stable_sort(sorted.begin(), sorted.end(), [](auto& a, auto& b) { return a.efficiencyClass > b.efficiencyClass; });
+    std::stable_sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) {
+        if (a.efficiencyClass != b.efficiencyClass) return a.efficiencyClass > b.efficiencyClass;
+        return static_cast<int>(a.tier) < static_cast<int>(b.tier);
+    });
     int maxIdx = 0;
     for (auto& l : f.logical) maxIdx = std::max(maxIdx, std::max(l.index, l.core));
     std::vector<bool> coreSeen(maxIdx + 1, false), used(maxIdx + 1, false);
