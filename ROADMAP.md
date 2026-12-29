@@ -4,30 +4,20 @@ A floating list of ideas for upcoming versions. Nothing here is committed to a
 release until it moves into [CHANGELOG.md](CHANGELOG.md). Add ideas freely; tick
 them off or move them to "Done" when they ship.
 
-## Next version (0.12.0)
+## Next version (0.13.0)
 
-### Remaining validation & follow-on work
-- [x] Automate cancellation and scene-resume checks during sweeps, delayed-fence/zero-timestamp guard verification, and JSON v2 corruption checks in `--selftest`.
-- [ ] Validate on AMD, Intel and NVIDIA hardware matrix (D3D11 fallback, Vulkan FP16 availability, zero-timestamp handling, D3D12 debug layer, hybrid Intel P/E-core styling, AMD HIP shader cache).
-- [x] Re-measure Neural Paint D3D12 per-step submission overhead (Fourier MLP 1.27× faster, Hash Grid 1.24× faster on D3D12.2 SM 6.6).
+### Hardware validation & follow-on work
+- [ ] Validate on AMD, Intel and NVIDIA hardware matrix (D3D11 fallback, Vulkan FP16 availability, zero-timestamp handling, D3D12 debug layer, hybrid Intel P/E-core styling, AMD HIP shader cache, ARM64 NEON hardware).
 
 ### Next: newest graphics APIs
-- [ ] Direct3D 12 for the six visualizer scenes. Expected performance gains are small.
+- [ ] Direct3D 12 for the six original visualizer scenes (and/or Classic/Modern visualizer packs). Expected performance gains are small.
 - [ ] Test the Direct3D 12 demos on AMD and Intel GPUs, and with the D3D12 debug layer.
 
 ### Next: new demos & cutting-edge GPU APIs
-- [x] **20 New Audio Visualizers (10 Classic + 10 Modern) & DSP Upgrade** (`waveL/R`, `flux`, `centroid`, `peakHold`, 26 categorized scenes in `src/vis_classic.cpp` & `src/vis_modern.cpp`, `All | Original | Classic | Modern` picker).
 - [ ] **Optional dynamic PhysX 5 GPU adapter:** plug into `RigidBodyDemo`'s `RigidBackend` when `PhysXGpu_64.dll` is present next to the exe (DLL/version/symbol runtime probe done; full simulation bridge remains open, keeping zero bundled dependencies).
-- [x] **Hardware Ray Tracing (`DXR` / SM 6.5 `RayQuery`) & ReSTIR GI** (`--demo=dxr`, BLAS/TLAS RT-Core path tracer vs identical D3D11 software SAH BVH, ~20–24× RT-Core speedup on RTX 5090, plus temporal + spatial ReSTIR GI with visibility validation, split-screen compare, and animated area light).
-- [x] **D3D12 Work Graphs (SM 6.8)** adaptive GPU-driven fracture & cascade lab (`--demo=workgraph`, `lib_6_8` 3-node amplification `NodeEmit` → `NodeFracture` → `NodeSpark` + D3D11 compute fallback, `0.26 ms` / ~850 FPS on RTX 5090).
-
-### Next: architecture support
-- [x] Windows on ARM (ARM64, NEON) build & kernel support (`src/kernels/k_neon.cpp`, ARM64 CPUID & CMake guards; awaiting ARM64 hardware test).
 
 ### Maintenance
-- [ ] Decompose `App` into focused subsystems (`SettingsStore` extracted; `FractalEngine`, `BenchmarkSuite`, `HardwareMonitor`, `CliOptions`, and stateless UI views remain).
-- [x] Adopt `Microsoft::WRL::ComPtr` across all core D3D9/10/11/12, DXGI, WIC and WASAPI files (`0` remaining raw `->Release()` calls in `src/*.cpp`) and extract shared `CudaDriver` (`src/cuda_driver.*`).
-- [x] Add an optional Intel SDE CI matrix job for AVX-512 / AVX10.1 / AVX10.2 / AMX (`intel-sde-selftest` opt-in/nightly job in `.github/workflows/windows-build.yml`).
+- [ ] Finish decomposing `App` into focused subsystems (`SettingsStore` extracted; `FractalEngine`, `BenchmarkSuite`, `HardwareMonitor`, `CliOptions`, and stateless UI views remain).
 - [ ] Test P/E-core styling and SMT-off hatching on a hybrid Intel CPU, and test the HIP shader cache on an AMD GPU.
 
 ## 1.0.0 ideas
@@ -40,6 +30,7 @@ them off or move them to "Done" when they ship.
 ## Done
 _Moved here when shipped (see the changelog for details)._
 
+- [x] **v0.12.0 (2026-12-29):** DXR 1.1 inline `RayQuery` Lab (`--demo=dxr`, BLAS/TLAS RT Cores ~20–24× faster than D3D11 SAH BVH) + temporal/spatial **ReSTIR GI** with split-screen compare & animated area light; Direct3D 12.2 **Work Graphs (SM 6.8)** Lab (`--demo=workgraph`, `lib_6_8` 3-node GPU amplification + D3D11 compute fallback); **20 new audio visualizers** (10 Classic + 10 Modern, 26 total) with stereo `waveL/R`, `flux`, `centroid`, `peakHold` DSP upgrade and categorized picker; **Windows on ARM64 (NEON)** kernels & CMake/CPUID support; complete `ComPtr` modernization (0 remaining raw `->Release()` across `src/*.cpp`), shared `CudaDriver`, `SettingsStore` extraction, hardened PhysX 5 dynamic runtime probe, automated robustness `--selftest` checks, D3D12.2 Mesh Shaders / Work Graphs tier reporting, and opt-in/nightly Intel SDE CI job.
 - [x] **v0.11.0 (2026-12-29):** Compact Glass interface, `Ctrl+K` Command Palette, High-Contrast Glass & Reduced Motion, 6 fractal formulas + 11 palettes + 11 presets + interactive 1×1 supersampling guard + background D3D11 variant prewarm & double-buffering, `Perturb 256` interactive deep zoom past `1e-15` (down to `1e-65`), `AVX-512 FP16` (32× FP16) & `Vulkan FP16` fractal modes, Extensions Lab (`AVX-VNNI-INT8/16`, `SHA-512`, `SM3`, `SM4`), zero-SDK Vulkan Cooperative Matrix (`VK_KHR_cooperative_matrix` FP16/BF16/INT8), Direct3D 12.2 Ultimate reporting & SM 6.6 ports of all 7 original demos (`Ocean`, `Neural Paint`, `Galaxy Collider`, `Bit-packed Life`, `Living Patterns`, `Path Tracer`, `Wind Tunnel`) with automatic D3D11 fallback, 8 new demos (`Black Hole`, `Material Lab MLS-MPM`, `3D Airflow LBM`, `Rigid-Body Lab`, `Cloth & Soft Body`, `EM Wave Lab FDTD`, `Neural Physics Surrogate`, `Vulkan Compute Lab`), JSON v2 benchmark profiles & Thread/ILP scaling charts, shader cache master/per-backend toggles & HUD telemetry, unified DXGI LUID adapter selection, Dear ImGui static lib + Release PDBs, and all 7 review findings (R1–R7) closed.
 
 - [x] **v0.10.0:** Demos mode with seven demos, an installer and a portable exe, and per-user data folders (`%APPDATA%`, `%LOCALAPPDATA%`, `Documents\SimdShowcase`).

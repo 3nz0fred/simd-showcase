@@ -10,6 +10,8 @@ self-tests the exe, and publishes the release with this section as its notes.
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-29
+
 ### Added
 - **20 New Audio Visualizers (10 Classic + 10 Modern, 26 total) & DSP Upgrade (`src/vis_classic.cpp`, `src/vis_modern.cpp`, `src/vis_pack.h`):**
   - **DSP pipeline upgrade (`src/audio_capture.*`):** added stereo time-domain waveforms (`waveL[256]`, `waveR[256]`), positive spectral flux (`flux`), log-frequency spectral centroid (`centroid`), and gravity-decaying `peakHold[64]` markers (plus a musical 120 BPM stereo synthetic groove when no audio is playing).
