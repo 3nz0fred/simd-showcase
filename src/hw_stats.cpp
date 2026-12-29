@@ -1,4 +1,5 @@
 #include "hw_stats.h"
+#include "cuda_driver.h"
 
 #include <windows.h>
 #include <pdh.h>
@@ -194,8 +195,37 @@ struct UnitRow {
     const char* maxDisplaySpec;
 };
 
-// Marketed unit counts by adapter name; the first matching row wins, so list specific names first.
-const UnitRow kNvidia[] = {   // groups = GPCs
+// Marketed unit counts by adapter name; the first matching row wins, so list specific & mobile/laptop names first.
+const UnitRow kNvidiaMobile[] = { // Laptop / Mobile / Max-Q SKUs (checked before desktop table when mobile keyword present)
+    // Blackwell Laptop (RTX 50xx Mobile)
+    { "5090",      82,  6, "Blackwell",    128, 4, 1, 64, 128, 256, 3, 2, 4, "GDDR7",  "DP 2.1b / HDMI 2.1b",        "4K 240Hz · 8K 60Hz DSC" },
+    { "5080",      60,  5, "Blackwell",    128, 4, 1, 64, 128, 256, 2, 2, 4, "GDDR7",  "DP 2.1b / HDMI 2.1b",        "4K 240Hz · 8K 60Hz DSC" },
+    { "5070 Ti",   46,  4, "Blackwell",    128, 4, 1, 48, 128, 192, 2, 1, 4, "GDDR7",  "DP 2.1b / HDMI 2.1b",        "4K 240Hz · 8K 60Hz DSC" },
+    { "5070",      36,  3, "Blackwell",    128, 4, 1, 32, 128, 128, 1, 1, 4, "GDDR7",  "DP 2.1b / HDMI 2.1b",        "4K 240Hz · 8K 60Hz DSC" },
+    { "5060",      26,  3, "Blackwell",    128, 4, 1, 32, 128, 128, 1, 1, 4, "GDDR7",  "DP 2.1b / HDMI 2.1b",        "4K 240Hz · 8K 60Hz DSC" },
+    // Ada Lovelace Laptop (RTX 40xx Mobile)
+    { "4090",      76,  7, "Ada Lovelace", 128, 4, 1, 64, 128, 256, 2, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.1a",        "4K 240Hz · 8K 60Hz DSC" },
+    { "4080",      58,  5, "Ada Lovelace", 128, 4, 1, 48, 128, 192, 2, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.1a",        "4K 240Hz · 8K 60Hz DSC" },
+    { "4070",      36,  3, "Ada Lovelace", 128, 4, 1, 32, 128, 128, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.1a",        "4K 240Hz · 8K 60Hz DSC" },
+    { "4060",      24,  2, "Ada Lovelace", 128, 4, 1, 32, 128, 128, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.1a",        "4K 240Hz · 8K 60Hz DSC" },
+    { "4050",      20,  2, "Ada Lovelace", 128, 4, 1, 24, 128,  96, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.1a",        "4K 240Hz · 8K 60Hz DSC" },
+    // Ampere Laptop (RTX 30xx Mobile)
+    { "3080 Ti",   58,  6, "Ampere",       128, 4, 1,  4, 128, 256, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.1",         "4K 240Hz · 8K 60Hz DSC" },
+    { "3080",      48,  6, "Ampere",       128, 4, 1,  4, 128, 256, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.1",         "4K 240Hz · 8K 60Hz DSC" },
+    { "3070 Ti",   46,  6, "Ampere",       128, 4, 1,  4, 128, 256, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.1",         "4K 240Hz · 8K 60Hz DSC" },
+    { "3070",      40,  5, "Ampere",       128, 4, 1,  4, 128, 256, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.1",         "4K 240Hz · 8K 60Hz DSC" },
+    { "3060",      30,  3, "Ampere",       128, 4, 1,  3, 128, 192, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.1",         "4K 240Hz · 8K 60Hz DSC" },
+    { "3050 Ti",   20,  2, "Ampere",       128, 4, 1,  2, 128, 128, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.1",         "4K 240Hz · 8K 60Hz DSC" },
+    { "3050",      16,  2, "Ampere",       128, 4, 1,  2, 128, 128, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.1",         "4K 240Hz · 8K 60Hz DSC" },
+    // Turing Mobile (RTX 20xx Mobile / Max-Q)
+    { "2080 Super",48,  6, "Turing",        64, 8, 1,  4,  96, 256, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.0b",        "4K 144Hz · 8K 30Hz" },
+    { "2080",      46,  6, "Turing",        64, 8, 1,  4,  96, 256, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.0b",        "4K 144Hz · 8K 30Hz" },
+    { "2070 Super",40,  5, "Turing",        64, 8, 1,  4,  96, 256, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.0b",        "4K 144Hz · 8K 30Hz" },
+    { "2070",      36,  4, "Turing",        64, 8, 1,  4,  96, 256, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.0b",        "4K 144Hz · 8K 30Hz" },
+    { "2060",      30,  3, "Turing",        64, 8, 1,  3,  96, 192, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.0b",        "4K 144Hz · 8K 30Hz" },
+};
+
+const UnitRow kNvidia[] = {   // groups = GPCs (Desktop & Workstation)
     // Blackwell (RTX 50xx)
     { "5090",     170, 11, "Blackwell",    128, 4, 1, 96, 128, 512, 3, 2, 4, "GDDR7",  "DP 2.1b UHBR20 / HDMI 2.1b", "4K 480Hz · 8K 165Hz DSC · Dual-4K 240Hz" },
     { "5080",      84,  7, "Blackwell",    128, 4, 1, 64, 128, 256, 2, 2, 4, "GDDR7",  "DP 2.1b UHBR20 / HDMI 2.1b", "4K 480Hz · 8K 165Hz DSC · Dual-4K 240Hz" },
@@ -210,10 +240,10 @@ const UnitRow kNvidia[] = {   // groups = GPCs
     { "4070 Ti Super",66,6,"Ada Lovelace", 128, 4, 1, 48, 128, 256, 2, 1, 4, "GDDR6X", "DP 1.4a / HDMI 2.1a",        "4K 240Hz · 8K 60Hz DSC" },
     { "4070 Ti",   60,  5, "Ada Lovelace", 128, 4, 1, 48, 128, 192, 2, 1, 4, "GDDR6X", "DP 1.4a / HDMI 2.1a",        "4K 240Hz · 8K 60Hz DSC" },
     { "4070 Super",56,  5, "Ada Lovelace", 128, 4, 1, 48, 128, 192, 1, 1, 4, "GDDR6X", "DP 1.4a / HDMI 2.1a",        "4K 240Hz · 8K 60Hz DSC" },
-    { "4070",      46,  5, "Ada Lovelace", 128, 4, 1, 36, 128, 192, 1, 1, 4, "GDDR6X", "DP 1.4a / HDMI 2.1a",        "4K 240Hz · 8K 60Hz DSC" },
+    { "4070",      46,  4, "Ada Lovelace", 128, 4, 1, 36, 128, 192, 1, 1, 4, "GDDR6X", "DP 1.4a / HDMI 2.1a",        "4K 240Hz · 8K 60Hz DSC" },
     { "4060 Ti",   34,  3, "Ada Lovelace", 128, 4, 1, 32, 128, 128, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.1a",        "4K 240Hz · 8K 60Hz DSC" },
     { "4060",      24,  3, "Ada Lovelace", 128, 4, 1, 24, 128, 128, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.1a",        "4K 240Hz · 8K 60Hz DSC" },
-    { "4050",      20,  2, "Ada Lovelace", 128, 4, 1, 12, 128,  96, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.1a",        "4K 240Hz · 8K 60Hz DSC" },
+    { "4050",      20,  2, "Ada Lovelace", 128, 4, 1, 24, 128,  96, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.1a",        "4K 240Hz · 8K 60Hz DSC" },
     // Ampere (RTX 30xx)
     { "3090 Ti",   84,  7, "Ampere",       128, 4, 1,  6, 128, 384, 1, 1, 4, "GDDR6X", "DP 1.4a / HDMI 2.1",         "4K 240Hz · 8K 60Hz DSC" },
     { "3090",      82,  7, "Ampere",       128, 4, 1,  6, 128, 384, 1, 1, 4, "GDDR6X", "DP 1.4a / HDMI 2.1",         "4K 240Hz · 8K 60Hz DSC" },
@@ -229,7 +259,7 @@ const UnitRow kNvidia[] = {   // groups = GPCs
     { "2080 Super",48,  6, "Turing",        64, 8, 1,  4,  96, 256, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.0b",        "4K 144Hz · 8K 30Hz" },
     { "2080",      46,  6, "Turing",        64, 8, 1,  4,  96, 256, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.0b",        "4K 144Hz · 8K 30Hz" },
     { "2070 Super",40,  5, "Turing",        64, 8, 1,  4,  96, 256, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.0b",        "4K 144Hz · 8K 30Hz" },
-    { "2070",      36,  3, "Turing",        64, 8, 1,  4,  96, 256, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.0b",        "4K 144Hz · 8K 30Hz" },
+    { "2070",      36,  4, "Turing",        64, 8, 1,  4,  96, 256, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.0b",        "4K 144Hz · 8K 30Hz" },
     { "2060 Super",34,  3, "Turing",        64, 8, 1,  4,  96, 256, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.0b",        "4K 144Hz · 8K 30Hz" },
     { "2060",      30,  3, "Turing",        64, 8, 1,  3,  96, 192, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.0b",        "4K 144Hz · 8K 30Hz" },
     { "1660 Ti",   24,  3, "Turing",        64, 0, 0,  2,  96, 192, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.0b",        "4K 144Hz · 8K 30Hz" },
@@ -261,11 +291,17 @@ const UnitRow kAmd[] = {      // CUs, groups = Shader Engines
     { "9070",      56,  4, "RDNA 4",        64, 2, 1, 64, 128, 256, 2, 2, 4, "GDDR6",  "DP 2.1a / HDMI 2.1b",        "4K 480Hz · 8K 165Hz DSC" },
     { "9060 XT",   32,  2, "RDNA 4",        64, 2, 1, 32, 128, 128, 1, 1, 4, "GDDR6",  "DP 2.1a / HDMI 2.1b",        "4K 240Hz · 8K 60Hz DSC" },
     { "9060",      32,  2, "RDNA 4",        64, 2, 1, 32, 128, 128, 1, 1, 4, "GDDR6",  "DP 2.1a / HDMI 2.1b",        "4K 240Hz · 8K 60Hz DSC" },
+    // RDNA 3 / 3.5 Mobile (RX 7000M/S) — listed before desktop RX 7000
+    { "7900M",     72,  4, "RDNA 3",        64, 2, 1, 64, 128, 256, 2, 2, 4, "GDDR6",  "DP 2.1 / HDMI 2.1a",         "4K 240Hz · 8K 60Hz" },
+    { "7700S",     32,  2, "RDNA 3",        64, 2, 1, 32, 128, 128, 1, 1, 4, "GDDR6",  "DP 2.1 / HDMI 2.1a",         "4K 240Hz · 8K 60Hz" },
+    { "7600M XT",  32,  2, "RDNA 3",        64, 2, 1, 32, 128, 128, 1, 1, 4, "GDDR6",  "DP 2.1 / HDMI 2.1a",         "4K 240Hz · 8K 60Hz" },
+    { "7600S",     28,  2, "RDNA 3",        64, 2, 1, 32, 128, 128, 1, 1, 4, "GDDR6",  "DP 2.1 / HDMI 2.1a",         "4K 240Hz · 8K 60Hz" },
+    { "7600M",     28,  2, "RDNA 3",        64, 2, 1, 32, 128, 128, 1, 1, 4, "GDDR6",  "DP 2.1 / HDMI 2.1a",         "4K 240Hz · 8K 60Hz" },
     // RDNA 3 / 3.5 (RX 7000 & Radeon 700M/800M/8060S)
     { "7900 XTX",  96,  6, "RDNA 3",        64, 2, 1, 96, 128, 384, 2, 2, 4, "GDDR6",  "DP 2.1 / HDMI 2.1a",         "4K 480Hz · 8K 165Hz" },
     { "7900 XT",   84,  6, "RDNA 3",        64, 2, 1, 80, 128, 320, 2, 2, 4, "GDDR6",  "DP 2.1 / HDMI 2.1a",         "4K 480Hz · 8K 165Hz" },
     { "7900 GRE",  80,  6, "RDNA 3",        64, 2, 1, 64, 128, 256, 2, 2, 4, "GDDR6",  "DP 2.1 / HDMI 2.1a",         "4K 480Hz · 8K 165Hz" },
-    { "7800 XT",   60,  3, "RDNA 3",        64, 2, 1, 64, 128, 256, 2, 2, 4, "GDDR6",  "DP 2.1 / HDMI 2.1a",         "4K 480Hz · 8K 165Hz" },
+    { "7800 XT",   60,  4, "RDNA 3",        64, 2, 1, 64, 128, 256, 2, 2, 4, "GDDR6",  "DP 2.1 / HDMI 2.1a",         "4K 480Hz · 8K 165Hz" },
     { "7700 XT",   54,  3, "RDNA 3",        64, 2, 1, 48, 128, 192, 2, 2, 4, "GDDR6",  "DP 2.1 / HDMI 2.1a",         "4K 480Hz · 8K 165Hz" },
     { "7600",      32,  2, "RDNA 3",        64, 2, 1, 32, 128, 128, 1, 1, 4, "GDDR6",  "DP 2.1 / HDMI 2.1a",         "4K 480Hz · 8K 165Hz" },
     { "8060S",     40,  2, "RDNA 3",        64, 2, 1, 32, 128, 256, 1, 1, 4, "Unified LPDDR5X", "DP 2.1 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
@@ -273,6 +309,11 @@ const UnitRow kAmd[] = {      // CUs, groups = Shader Engines
     { "880M",      12,  1, "RDNA 3",        64, 2, 1,  4, 128, 128, 1, 1, 4, "Unified LPDDR5X", "DP 2.1 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
     { "780M",      12,  1, "RDNA 3",        64, 2, 1,  4, 128, 128, 1, 1, 4, "Unified LPDDR5X", "DP 2.1 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
     { "760M",       8,  1, "RDNA 3",        64, 2, 1,  2, 128, 128, 1, 1, 4, "Unified LPDDR5X", "DP 2.1 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
+    // RDNA 2 Mobile (RX 6000M) — listed before desktop RX 6000
+    { "6850M XT",  40,  2, "RDNA 2",        64, 0, 1, 96, 128, 192, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.1",         "4K 240Hz · 8K 60Hz DSC" },
+    { "6800M",     40,  2, "RDNA 2",        64, 0, 1, 96, 128, 192, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.1",         "4K 240Hz · 8K 60Hz DSC" },
+    { "6700M",     36,  2, "RDNA 2",        64, 0, 1, 80, 128, 160, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.1",         "4K 240Hz · 8K 60Hz DSC" },
+    { "6600M",     28,  2, "RDNA 2",        64, 0, 1, 32, 128, 128, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.1",         "4K 240Hz · 8K 60Hz DSC" },
     // RDNA 2 (RX 6000)
     { "6950",      80,  4, "RDNA 2",        64, 0, 1,128, 128, 256, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.1",         "4K 240Hz · 8K 60Hz DSC" },
     { "6900",      80,  4, "RDNA 2",        64, 0, 1,128, 128, 256, 1, 1, 4, "GDDR6",  "DP 1.4a / HDMI 2.1",         "4K 240Hz · 8K 60Hz DSC" },
@@ -306,6 +347,12 @@ const UnitRow kIntel[] = {    // Xe-cores, groups = Render Slices
     { "B570",      18,  5, "Xe2 Battlemage",128, 8, 1, 18, 256, 160, 2, 2, 4, "GDDR6",           "DP 2.1 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
     { "Arc 140",    8,  2, "Xe2 Battlemage",128, 8, 1,  8, 256, 128, 2, 2, 4, "Unified LPDDR5X", "DP 2.1 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
     { "Arc 130",    7,  2, "Xe2 Battlemage",128, 8, 1,  8, 256, 128, 2, 2, 4, "Unified LPDDR5X", "DP 2.1 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
+    // Xe-HPG Alchemist Mobile (Arc A-series Mobile) — listed before desktop Arc A-series
+    { "A770M",     32,  8, "Xe-HPG Alchemist",128,16,1,16, 192, 256, 2, 2, 4, "GDDR6",           "DP 2.0 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
+    { "A730M",     24,  6, "Xe-HPG Alchemist",128,16,1,12, 192, 192, 2, 2, 4, "GDDR6",           "DP 2.0 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
+    { "A550M",     16,  4, "Xe-HPG Alchemist",128,16,1, 8, 192, 128, 2, 2, 4, "GDDR6",           "DP 2.0 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
+    { "A370M",      8,  2, "Xe-HPG Alchemist",128,16,1, 4, 192,  64, 2, 2, 4, "GDDR6",           "DP 2.0 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
+    { "A350M",      6,  2, "Xe-HPG Alchemist",128,16,1, 4, 192,  64, 2, 2, 4, "GDDR6",           "DP 2.0 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
     // Xe-HPG Alchemist (Arc A-series)
     { "A770",      32,  8, "Xe-HPG Alchemist",128,16,1,16, 192, 256, 2, 2, 4, "GDDR6",           "DP 2.0 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
     { "A750",      28,  7, "Xe-HPG Alchemist",128,16,1,16, 192, 256, 2, 2, 4, "GDDR6",           "DP 2.0 / HDMI 2.1", "4K 240Hz · 8K 60Hz" },
@@ -349,6 +396,58 @@ void ApplyRow(GpuUnits& u, const UnitRow& r)
     u.displayOutputs = r.displayOutputs;
     u.maxDisplaySpec = r.maxDisplaySpec;
 }
+void TryApplyLiveCudaSpecs(GpuUnits& u, const std::string& model)
+{
+    const auto& cu = CudaDriver::Instance();
+    if (!cu.Ok()) return;
+    const auto& api = cu.Api();
+    if (!api.cuDeviceGetCount || !api.cuDeviceGet || !api.cuDeviceGetName || !api.cuDeviceGetAttribute) return;
+
+    int count = 0;
+    if (api.cuDeviceGetCount(&count) != CUDA_SUCCESS || count <= 0) return;
+
+    auto norm = [](const std::string& s) {
+        std::string r;
+        r.reserve(s.size());
+        for (unsigned char c : s) {
+            if (std::isalnum(c)) r.push_back(static_cast<char>(std::tolower(c)));
+        }
+        return r;
+    };
+    const std::string want = norm(model);
+    if (want.empty()) return;
+
+    for (int i = 0; i < count; ++i) {
+        CUdevice dev = 0;
+        if (api.cuDeviceGet(&dev, i) != CUDA_SUCCESS) continue;
+        char devName[256] = {};
+        if (api.cuDeviceGetName(devName, static_cast<int>(sizeof(devName)), dev) != CUDA_SUCCESS) continue;
+        const std::string got = norm(devName);
+        if (got.empty()) continue;
+
+        // Require exact normalized match (or same laptop/desktop class containment) so synthetic queries don't cross-match
+        const bool sameClass = (Has(model, "laptop") == Has(devName, "laptop")) &&
+                               (Has(model, "mobile") == Has(devName, "mobile"));
+        if (!sameClass) continue;
+        if (got != want && got.find(want) == std::string::npos && want.find(got) == std::string::npos) continue;
+
+        int sms = 0, l2Bytes = 0, busBits = 0;
+        constexpr int kCuAttrMultiprocessorCount = 16;
+        constexpr int kCuAttrGlobalMemBusWidth   = 37;
+        constexpr int kCuAttrL2CacheSize         = 38;
+        if (api.cuDeviceGetAttribute(&sms, kCuAttrMultiprocessorCount, dev) == CUDA_SUCCESS && sms > 0) {
+            u.units = sms;
+            u.exact = true;
+        }
+        if (api.cuDeviceGetAttribute(&l2Bytes, kCuAttrL2CacheSize, dev) == CUDA_SUCCESS && l2Bytes > 0) {
+            u.l2CacheMB = std::max(1, static_cast<int>(std::lround(static_cast<double>(l2Bytes) / (1024.0 * 1024.0))));
+        }
+        if (api.cuDeviceGetAttribute(&busBits, kCuAttrGlobalMemBusWidth, dev) == CUDA_SUCCESS && busBits > 0) {
+            u.memBusBits = busBits;
+        }
+        return;
+    }
+}
 } // namespace
 
 GpuUnits QueryGpuUnits(const std::string& vendor, const std::string& model, uint64_t vramMB)
@@ -368,8 +467,23 @@ GpuUnits QueryGpuUnits(const std::string& vendor, const std::string& model, uint
         u.displayOutputs = "DP 1.4a / HDMI 2.1";
         u.maxDisplaySpec = "4K 240Hz · 8K 60Hz DSC";
         u.memType = "GDDR6";
-        if (const UnitRow* r = Lookup(kNvidia, std::size(kNvidia), name)) {
+        const bool isMobile = Has(name, "Laptop") || Has(name, "Mobile") || Has(name, "Max-Q");
+        const UnitRow* r = isMobile ? Lookup(kNvidiaMobile, std::size(kNvidiaMobile), name) : nullptr;
+        if (!r) r = Lookup(kNvidia, std::size(kNvidia), name);
+        if (r) {
             ApplyRow(u, *r);
+            // RTX 3080 12GB desktop variant has 70 SMs & 384-bit bus vs 10GB (68 SMs / 320-bit)
+            if (!isMobile && std::strcmp(r->key, "3080") == 0 && (Has(name, "12GB") || vramMB > 11000)) {
+                u.units = 70;
+                u.memBusBits = 384;
+                u.l2CacheMB = 6;
+            }
+            TryApplyLiveCudaSpecs(u, model);
+            return u;
+        }
+        TryApplyLiveCudaSpecs(u, model);
+        if (u.exact) {
+            u.groups = std::max(1, u.units / 12);
             return u;
         }
     } else if (vendor == "AMD" || Has(name, "AMD") || Has(name, "Radeon")) {

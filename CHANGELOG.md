@@ -10,6 +10,16 @@ self-tests the exe, and publishes the release with this section as its notes.
 
 ## [Unreleased]
 
+### Added
+- **Silicon Architecture Explorer — Physical Storage / NVMe / SATA / HDD Tab & PCIe Cross-Linking (`src/sys_hw_info.*`, `src/silicon_view.cpp`):**
+  - Enumerates all physical drives (NVMe SSDs, SATA SSDs, rotational HDDs, USB/SCSI/SAS/RAID) with zero Admin rights via `SetupDiGetClassDevsW(GUID_DEVINTERFACE_DISK)` + `IOCTL_STORAGE_QUERY_PROPERTY` (`StorageDeviceProperty`, `StorageDeviceSeekPenaltyProperty`, `StorageDeviceTrimProperty`) + `IOCTL_DISK_GET_LENGTH_INFO` + `CM_Get_Parent` (`cfgmgr32.lib`) up to parent PCIe controller BDFs.
+  - Added a 4th Silicon Explorer tab (**`Storage / Drives`**) with top KPI cards (Total Storage, NVMe SSDs, SATA SSDs, HDDs, Aggregate NVMe Link BW), custom vector drive bay cards (M.2 NVMe sticks with gold M-key pins and clickable PCIe BDF pills, 2.5" SATA SSD casings, spinning-platter rotational HDDs, and compact USB modules), and a detailed drives table.
+  - Cross-links real attached NVMe SSD models & capacities (`PcieDeviceInfo::attachedDriveName`) into **PCIe Fabric & Devices** so `"Standard NVM Express Controller"` entries display the actual installed SSD models (clickable to jump straight to `Storage / Drives`), while keeping on-die SATA AHCI controllers cleanly separated from discrete PCIe link speeds.
+- **Live NVIDIA CUDA Driver Hardware Truth & Full Laptop/Mobile GPU Specs Audit (`src/hw_stats.cpp`):**
+  - Added dedicated Mobile/Laptop GPU tables matched before desktop rows across NVIDIA RTX 50/40/30/20 Laptop/Mobile (fixing e.g. `RTX 4080 Laptop GPU` -> `58 SMs, 5 GPCs, 48 MB L2, 192-bit GDDR6, 2× NVENC, 1× NVDEC`), AMD RX 7000M/S & 6000M, and Intel Arc A-series Mobile.
+  - Audited and corrected desktop specs (`RTX 4050` 24 MB L2, `RTX 4070` 4 GPCs, `RTX 2070` 4 GPCs, `RX 7800 XT` 4 Shader Engines, `RTX 3080 12GB` 70 SMs / 384-bit vs `10GB` 68 SMs / 320-bit).
+  - Queries live NVIDIA hardware attributes via `CudaDriver::Instance()` (`cuDeviceGetAttribute`: `MULTIPROCESSOR_COUNT`, `L2_CACHE_SIZE`, `GLOBAL_MEMORY_BUS_WIDTH`) for verified driver-exact specs (`exact = true`).
+
 ## [0.15.0] - 2026-12-29
 
 ### Added

@@ -2451,7 +2451,7 @@ const char* PcieClassTag(const PcieDeviceInfo& d)
     return "PCIe";
 }
 
-void DrawPcieExplorer(const SiliconViewContext& ctx, const CpuExplorerModel& cpuModel, float width)
+void DrawPcieExplorer(const SiliconViewContext& ctx, const CpuExplorerModel& cpuModel, float width, int& tabRef)
 {
     const PcieTopologyInfo& pcie = GetPcieTopologyInfo();
     const float em = Glass::Em();
@@ -2635,11 +2635,14 @@ void DrawPcieExplorer(const SiliconViewContext& ctx, const CpuExplorerModel& cpu
                 char nid[32];
                 std::snprintf(nid, sizeof(nid), "##pcie_node_%zu", i);
                 const bool hov = HitZone(nid, na, nb);
+                if (hov && !dev.attachedDriveName.empty() && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                    tabRef = 2;
+                }
                 dl->AddRect(na, nb, hov ? IM_COL32_WHITE : WithAlpha(linkCol, dev.downgraded ? 0.85f : 0.58f),
                             5.0f, 0, (hov || dev.downgraded) ? 1.6f : 1.0f);
 
                 // Class tag pill
-                const char* tag = PcieClassTag(dev);
+                const char* tag = !dev.attachedDriveName.empty() ? "NVMe" : PcieClassTag(dev);
                 const ImVec2 tagA(na.x + 6.0f, na.y + 5.0f), tagB(tagA.x + em * 2.9f, tagA.y + em * 1.05f);
                 dl->AddRectFilled(tagA, tagB, WithAlpha(linkCol, 0.22f), 3.0f);
                 DrawCenteredText(dl, Glass::GetFonts().semibold, em * 0.64f, tagA, tagB,
@@ -2654,9 +2657,11 @@ void DrawPcieExplorer(const SiliconViewContext& ctx, const CpuExplorerModel& cpu
                 DrawTextFit(dl, Glass::GetFonts().semibold, em * 0.68f, ImVec2(tagB.x + 6.0f, na.y + 6.0f),
                             nb.x - tagB.x - 10.0f, WithAlpha(linkCol, 0.98f), lnk);
 
+                const char* primaryLabel = !dev.attachedDriveName.empty()
+                                         ? dev.attachedDriveName.c_str()
+                                         : (dev.name.empty() ? "PCIe Endpoint" : dev.name.c_str());
                 DrawTextFit(dl, Glass::GetFonts().semibold, em * 0.74f, ImVec2(na.x + 6.0f, na.y + em * 1.78f),
-                            nodeW - 12.0f, Col(235, 242, 252, 0.94f),
-                            dev.name.empty() ? "PCIe Endpoint" : dev.name.c_str());
+                            nodeW - 12.0f, Col(235, 242, 252, 0.94f), primaryLabel);
 
                 const double uniBw = dev.currentBwGBs > 0.0 ? dev.currentBwGBs : PcieBandwidthGBs(dev.currentGen, dev.currentWidth);
                 char bwStr[48];
@@ -2668,7 +2673,10 @@ void DrawPcieExplorer(const SiliconViewContext& ctx, const CpuExplorerModel& cpu
                             nodeW - 12.0f, dev.downgraded ? Col(255, 195, 120, 0.94f) : Col(175, 192, 214, 0.78f), bwStr);
 
                 if (hov && Glass::TipBegin()) {
-                    ImGui::Text("%s", dev.name.empty() ? "PCIe Device" : dev.name.c_str());
+                    ImGui::Text("%s", primaryLabel);
+                    if (!dev.attachedDriveName.empty()) {
+                        Glass::Secondary("Controller: %s  (Click to open Storage / Drives)", dev.name.c_str());
+                    }
                     Glass::Secondary("Class: %s  \xC2\xB7  BDF: %02X:%02X.%X  \xC2\xB7  %s",
                                      dev.deviceClass.c_str(), dev.bus, dev.device, dev.function,
                                      dev.manufacturer.empty() ? "-" : dev.manufacturer.c_str());
@@ -2744,9 +2752,19 @@ void DrawPcieExplorer(const SiliconViewContext& ctx, const CpuExplorerModel& cpu
 
                 ImGui::TableNextRow();
                 ImGui::TableNextColumn();
-                ImGui::TextUnformatted(d.name.empty() ? "PCIe Device" : d.name.c_str());
+                const char* rowLabel = !d.attachedDriveName.empty()
+                                     ? d.attachedDriveName.c_str()
+                                     : (d.name.empty() ? "PCIe Device" : d.name.c_str());
+                if (!d.attachedDriveName.empty()) {
+                    ImGui::TextColored(ImVec4(0.45f, 0.90f, 0.98f, 1.0f), "%s", rowLabel);
+                } else {
+                    ImGui::TextUnformatted(rowLabel);
+                }
                 if (ImGui::IsItemHovered() && Glass::TipBegin()) {
-                    ImGui::TextUnformatted(d.name.c_str());
+                    ImGui::TextUnformatted(rowLabel);
+                    if (!d.attachedDriveName.empty()) {
+                        Glass::Secondary("Controller: %s", d.name.c_str());
+                    }
                     if (!d.manufacturer.empty()) Glass::Secondary("Manufacturer: %s", d.manufacturer.c_str());
                     Glass::Secondary("PCI Class: 0x%02X / 0x%02X  ·  BDF %02X:%02X.%X", d.baseClass, d.subClass, d.bus, d.device, d.function);
                     if (d.linkKind == PcieLinkKind::InternalFabric)
@@ -2797,6 +2815,382 @@ void DrawPcieExplorer(const SiliconViewContext& ctx, const CpuExplorerModel& cpu
                 } else {
                     ImGui::TextDisabled("Unknown");
                 }
+            }
+            ImGui::EndTable();
+        }
+        ImGui::EndChild();
+
+        ImGui::SetCursorScreenPos(ImVec2(tblA.x, tblB.y));
+        ImGui::Dummy(ImVec2(width, em * 0.5f));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Storage / Drives Explorer (Tab 2: NVMe SSD, SATA SSD, Rotational HDD, USB)
+// ---------------------------------------------------------------------------
+std::string FormatStorageCapacity(uint64_t bytes)
+{
+    if (bytes == 0) return "Unknown";
+    char buf[32];
+    const double tb = static_cast<double>(bytes) / 1e12;
+    const double gb = static_cast<double>(bytes) / 1e9;
+    if (tb >= 0.95) std::snprintf(buf, sizeof(buf), "%.2f TB", tb);
+    else if (gb >= 1.0) std::snprintf(buf, sizeof(buf), "%.0f GB", gb);
+    else std::snprintf(buf, sizeof(buf), "%.0f MB", static_cast<double>(bytes) / 1e6);
+    return buf;
+}
+
+const char* StorageMediaBadge(const StorageDriveInfo& d)
+{
+    if (d.isNvme) return "NVMe SSD";
+    if (!d.isSsd) return "HDD";
+    if (d.busType == "SATA") return "SATA SSD";
+    return "SSD / Flash";
+}
+
+ImU32 StorageDriveAccent(const StorageDriveInfo& d)
+{
+    if (d.isNvme) return Glass::kTeal;
+    if (!d.isSsd) return Glass::kOrange;
+    if (d.busType == "SATA") return Glass::kGreen;
+    return Glass::kPurple;
+}
+
+void DrawStorageExplorer(const SiliconViewContext& ctx, float width, int& tabRef)
+{
+    const StorageTopologyInfo& stor = GetStorageTopologyInfo();
+    const float em = Glass::Em();
+    const bool rm = Glass::ReducedMotion();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+
+    // 1. Top KPI Strip
+    {
+        const ImVec2 rowA = ImGui::GetCursorScreenPos();
+        const float kpiGap = em * 0.55f;
+        const int cols = (width >= em * 44.0f) ? 5 : 2;
+        const float cardW = (width - kpiGap * (cols - 1)) / cols;
+        const float cardH = em * 3.8f;
+
+        struct KpiItem { const char* title; std::string val; std::string sub; ImU32 col; };
+        char totSub[48], nvmeVal[24], nvmeSub[48], sataVal[24], hddVal[24], bwVal[32], bwSub[48];
+        std::snprintf(totSub, sizeof(totSub), "%d physical drive%s", stor.totalDrives, stor.totalDrives == 1 ? "" : "s");
+        std::snprintf(nvmeVal, sizeof(nvmeVal), "%d", stor.nvmeCount);
+        if (stor.highestNvmeGen > 0) std::snprintf(nvmeSub, sizeof(nvmeSub), "Up to PCIe Gen %d", stor.highestNvmeGen);
+        else std::snprintf(nvmeSub, sizeof(nvmeSub), "M.2 / PCIe Flash");
+        std::snprintf(sataVal, sizeof(sataVal), "%d", stor.sataCount);
+        std::snprintf(hddVal, sizeof(hddVal), "%d", stor.hddCount);
+        std::snprintf(bwVal, sizeof(bwVal), "%.1f GB/s", stor.totalNvmeBwGBs);
+        std::snprintf(bwSub, sizeof(bwSub), "Sum of NVMe PCIe links");
+
+        const KpiItem kpis[5] = {
+            { "TOTAL STORAGE",       FormatStorageCapacity(stor.totalBytes), totSub,  Glass::kBlue },
+            { "NVMe SSDs",           nvmeVal,  nvmeSub,                               Glass::kTeal },
+            { "SATA SSDs",           sataVal,  "2.5\" / M.2 SATA",                    Glass::kGreen },
+            { "HDDs (ROTATIONAL)",   hddVal,   "Spinning magnetic platters",          Glass::kOrange },
+            { "AGGREGATE NVMe BW",   bwVal,    bwSub,                                 Glass::kPurple },
+        };
+
+        for (int i = 0; i < 5; ++i) {
+            const int r = i / cols, c = i % cols;
+            const ImVec2 a(rowA.x + c * (cardW + kpiGap), rowA.y + r * (cardH + kpiGap));
+            const ImVec2 b(a.x + cardW, a.y + cardH);
+            dl->AddRectFilled(a, b, Col(14, 17, 26, 0.80f), em * 0.55f);
+            dl->AddRect(a, b, WithAlpha(kpis[i].col, 0.42f), em * 0.55f, 0, 1.0f);
+            DrawTextFit(dl, Glass::GetFonts().semibold, em * 0.66f, ImVec2(a.x + em * 0.65f, a.y + em * 0.42f),
+                        cardW - em * 1.3f, Col(175, 190, 212, 0.86f), kpis[i].title);
+            DrawTextFit(dl, Glass::GetFonts().bold, em * 1.04f, ImVec2(a.x + em * 0.65f, a.y + em * 1.35f),
+                        cardW - em * 1.3f, Col(240, 246, 255, 0.98f), kpis[i].val.c_str());
+            DrawTextFit(dl, nullptr, em * 0.64f, ImVec2(a.x + em * 0.65f, a.y + em * 2.65f),
+                        cardW - em * 1.3f, Col(165, 180, 202, 0.74f), kpis[i].sub.c_str());
+        }
+        const int totalRows = (5 + cols - 1) / cols;
+        ImGui::SetCursorScreenPos(ImVec2(rowA.x, rowA.y + totalRows * cardH + (totalRows - 1) * kpiGap + em * 0.75f));
+    }
+
+    // 2. Visual Drive Bays & Hardware Silhouettes
+    {
+        const int nDrv = static_cast<int>(stor.drives.size());
+        const int cols = (width >= em * 56.0f && nDrv >= 3) ? 3 : ((width >= em * 34.0f && nDrv >= 2) ? 2 : 1);
+        const int rows = nDrv > 0 ? (nDrv + cols - 1) / cols : 1;
+        const float padX = em * 0.85f;
+        const float gapX = em * 0.75f;
+        const float gapY = em * 0.75f;
+        const float bayH = em * 8.6f;
+
+        const ImVec2 secA = ImGui::GetCursorScreenPos();
+        const float secH = nDrv == 0 ? em * 7.0f : (em * 2.55f + rows * bayH + (rows - 1) * gapY + em * 0.85f);
+        const ImVec2 secB(secA.x + width, secA.y + secH);
+        char bayBadge[48];
+        std::snprintf(bayBadge, sizeof(bayBadge), "%d Drive%s", nDrv, nDrv == 1 ? "" : "s");
+        DrawGlassCardFrame(dl, secA, secB, Glass::kTeal, "PHYSICAL STORAGE BAYS", bayBadge);
+
+        if (nDrv == 0) {
+            DrawCenteredText(dl, nullptr, em * 0.80f, ImVec2(secA.x, secA.y + em * 2.0f), secB,
+                             Col(175, 190, 212, 0.75f), "No physical storage drives detected.");
+        } else {
+            const float cardW = (width - padX * 2.0f - gapX * (cols - 1)) / cols;
+            const float startY = secA.y + em * 2.45f;
+
+            for (int i = 0; i < nDrv; ++i) {
+                const StorageDriveInfo& d = stor.drives[static_cast<size_t>(i)];
+                const int r = i / cols, c = i % cols;
+                const ImVec2 ca(secA.x + padX + c * (cardW + gapX), startY + r * (bayH + gapY));
+                const ImVec2 cb(ca.x + cardW, ca.y + bayH);
+                const ImU32 acc = StorageDriveAccent(d);
+
+                GradRect(dl, ca, cb, 6.0f, Mix32(Col(18, 23, 34), acc, 0.12f), Col(11, 14, 22), 0.96f);
+
+                // Left hardware silhouette graphic
+                const float gfxW = std::clamp(cardW * 0.28f, em * 4.6f, em * 6.8f);
+                const ImVec2 ga(ca.x + em * 0.65f, ca.y + em * 0.75f);
+                const ImVec2 gb(ga.x + gfxW, cb.y - em * 0.75f);
+
+                if (d.isNvme) {
+                    // M.2 2280 NVMe stick silhouette (horizontal dark PCB, gold M-key edge pins, controller + NAND ICs)
+                    const float stickH = std::min(gb.y - ga.y, em * 3.1f);
+                    const float sy = (ga.y + gb.y - stickH) * 0.5f;
+                    const ImVec2 sa(ga.x + 6.0f, sy), sb(gb.x, sy + stickH);
+                    // Gold M-key edge pins on left
+                    const int nPins = 7;
+                    const float pStep = (stickH - 6.0f) / nPins;
+                    for (int p = 0; p < nPins; ++p) {
+                        if (p == 2) continue; // M-key notch
+                        const float py = sa.y + 3.0f + p * pStep;
+                        dl->AddRectFilled(ImVec2(ga.x, py), ImVec2(sa.x + 1.0f, py + std::max(1.8f, pStep - 1.5f)),
+                                          Col(232, 192, 84, 0.92f), 0.5f);
+                    }
+                    // Dark PCB body
+                    dl->AddRectFilled(sa, sb, Col(14, 24, 34, 0.98f), 2.5f);
+                    dl->AddRect(sa, sb, WithAlpha(acc, 0.70f), 2.5f, 0, 1.1f);
+                    // Metallic controller chip + 2 NAND flash packages
+                    const float innerW = sb.x - sa.x - 10.0f;
+                    const float chipY0 = sa.y + 5.0f, chipY1 = sb.y - 5.0f;
+                    dl->AddRectFilled(ImVec2(sa.x + 4.0f, chipY0), ImVec2(sa.x + 4.0f + innerW * 0.28f, chipY1),
+                                      Col(140, 162, 188, 0.55f), 1.5f);
+                    dl->AddRectFilled(ImVec2(sa.x + 7.0f + innerW * 0.28f, chipY0), ImVec2(sa.x + 7.0f + innerW * 0.62f, chipY1),
+                                      Col(22, 28, 38, 0.95f), 1.5f);
+                    dl->AddRectFilled(ImVec2(sa.x + 10.0f + innerW * 0.62f, chipY0), ImVec2(sb.x - 4.0f, chipY1),
+                                      Col(22, 28, 38, 0.95f), 1.5f);
+                    // Mounting screw half-circle notch on right edge
+                    dl->AddCircleFilled(ImVec2(sb.x, (sa.y + sb.y) * 0.5f), 3.0f, Col(190, 200, 215, 0.65f));
+                } else if (!d.isSsd) {
+                    // Rotational HDD silhouette (metallic chassis + spinning platter + spindle + actuator arm)
+                    const float hw = std::min(gb.x - ga.x, em * 4.8f);
+                    const float hh = std::min(gb.y - ga.y, em * 5.8f);
+                    const ImVec2 ha(ga.x + (gb.x - ga.x - hw) * 0.5f, ga.y + (gb.y - ga.y - hh) * 0.5f);
+                    const ImVec2 hb(ha.x + hw, ha.y + hh);
+                    dl->AddRectFilled(ha, hb, Col(26, 28, 36, 0.96f), 4.0f);
+                    dl->AddRect(ha, hb, WithAlpha(acc, 0.68f), 4.0f, 0, 1.1f);
+                    const ImVec2 ctr((ha.x + hb.x) * 0.5f, ha.y + hh * 0.44f);
+                    const float rad = std::min(hw, hh) * 0.36f;
+                    dl->AddCircleFilled(ctr, rad, Col(68, 76, 92, 0.65f), 28);
+                    dl->AddCircle(ctr, rad, WithAlpha(acc, 0.72f), 28, 1.2f);
+                    dl->AddCircle(ctr, rad * 0.62f, Col(190, 205, 225, 0.28f), 24, 1.0f);
+                    dl->AddCircleFilled(ctr, rad * 0.24f, Col(215, 220, 232, 0.85f), 16);
+                    // Subtle spinning platter highlight arc
+                    const float ang = rm ? 0.6f : (ctx.time * 2.4f + static_cast<float>(i));
+                    dl->AddLine(ctr, ImVec2(ctr.x + std::cos(ang) * rad * 0.85f, ctr.y + std::sin(ang) * rad * 0.85f),
+                                WithAlpha(acc, 0.60f), 1.4f);
+                    // Actuator arm
+                    const ImVec2 pivot(ha.x + hw * 0.24f, hb.y - hh * 0.18f);
+                    dl->AddCircleFilled(pivot, 3.2f, WithAlpha(acc, 0.85f));
+                    dl->AddLine(pivot, ImVec2(ctr.x + rad * 0.35f, ctr.y + rad * 0.32f), Col(220, 228, 240, 0.85f), 2.0f);
+                } else if (d.busType == "SATA") {
+                    // 2.5" SATA SSD casing
+                    const float sw = std::min(gb.x - ga.x, em * 4.8f);
+                    const float sh = std::min(gb.y - ga.y, em * 5.6f);
+                    const ImVec2 sa(ga.x + (gb.x - ga.x - sw) * 0.5f, ga.y + (gb.y - ga.y - sh) * 0.5f);
+                    const ImVec2 sb(sa.x + sw, sa.y + sh);
+                    GradRect(dl, sa, sb, 4.0f, Col(30, 38, 46), Col(16, 22, 28), 0.96f);
+                    dl->AddRect(sa, sb, WithAlpha(acc, 0.70f), 4.0f, 0, 1.1f);
+                    // Accent stripe + 4 corner screw dots + SATA connector bar at bottom
+                    dl->AddRectFilled(ImVec2(sa.x + 5.0f, sa.y + sh * 0.36f), ImVec2(sb.x - 5.0f, sa.y + sh * 0.54f),
+                                      WithAlpha(acc, 0.28f), 2.0f);
+                    DrawCenteredText(dl, Glass::GetFonts().bold, em * 0.62f,
+                                     ImVec2(sa.x, sa.y + sh * 0.34f), ImVec2(sb.x, sa.y + sh * 0.56f),
+                                     Col(220, 255, 232, 0.95f), "SATA");
+                    dl->AddRectFilled(ImVec2(sa.x + 8.0f, sb.y - 5.0f), ImVec2(sb.x - 8.0f, sb.y - 1.5f),
+                                      Col(228, 188, 86, 0.82f), 1.0f);
+                } else {
+                    // Compact USB / External / SCSI module
+                    const float uw = std::min(gb.x - ga.x, em * 4.6f);
+                    const float uh = std::min(gb.y - ga.y, em * 3.4f);
+                    const ImVec2 ua(ga.x + (gb.x - ga.x - uw) * 0.5f, ga.y + (gb.y - ga.y - uh) * 0.5f);
+                    const ImVec2 ub(ua.x + uw, ua.y + uh);
+                    GradRect(dl, ua, ub, 5.0f, Col(32, 26, 48), Col(18, 16, 30), 0.96f);
+                    dl->AddRect(ua, ub, WithAlpha(acc, 0.70f), 5.0f, 0, 1.1f);
+                    DrawCenteredText(dl, Glass::GetFonts().bold, em * 0.68f, ua, ub,
+                                     Col(236, 224, 255, 0.94f), d.busType.c_str());
+                }
+
+                // Right text info area
+                const float tx = gb.x + em * 0.70f;
+                const float tw = cb.x - tx - em * 0.65f;
+
+                // Top badge row: Media type badge + Capacity pill
+                const char* badge = StorageMediaBadge(d);
+                const float bW = em * 4.5f;
+                const ImVec2 ba(tx, ca.y + em * 0.62f), bb(tx + bW, ca.y + em * 1.72f);
+                dl->AddRectFilled(ba, bb, WithAlpha(acc, 0.22f), 3.0f);
+                dl->AddRect(ba, bb, WithAlpha(acc, 0.62f), 3.0f);
+                DrawCenteredText(dl, Glass::GetFonts().semibold, em * 0.62f, ba, bb, Col(240, 248, 255, 0.96f), badge);
+
+                const std::string capStr = FormatStorageCapacity(d.sizeBytes);
+                DrawTextFit(dl, Glass::GetFonts().bold, em * 0.86f, ImVec2(bb.x + em * 0.48f, ca.y + em * 0.66f),
+                            tw - bW - em * 0.48f, Col(242, 248, 255, 0.98f), capStr.c_str());
+
+                // Model name
+                DrawTextFit(dl, Glass::GetFonts().semibold, em * 0.80f, ImVec2(tx, ca.y + em * 2.25f),
+                            tw, Col(236, 242, 252, 0.96f), d.model.c_str());
+
+                // Interface / Link line
+                char linkLine[96];
+                if (d.hasPcieLink && d.pcieCurGen > 0 && d.pcieCurWidth > 0) {
+                    std::snprintf(linkLine, sizeof(linkLine), "PCIe Gen %d x%d  \xC2\xB7  %.2f GB/s",
+                                  d.pcieCurGen, d.pcieCurWidth, d.pcieBwGBs);
+                } else {
+                    std::snprintf(linkLine, sizeof(linkLine), "%s Interface  \xC2\xB7  %s",
+                                  d.busType.c_str(), d.isSsd ? "Solid State" : "Rotational");
+                }
+                DrawTextFit(dl, nullptr, em * 0.70f, ImVec2(tx, ca.y + em * 3.55f),
+                            tw, WithAlpha(acc, 0.92f), linkLine);
+
+                // Firmware + TRIM line
+                char fwLine[96];
+                std::snprintf(fwLine, sizeof(fwLine), "FW %s  \xC2\xB7  TRIM %s",
+                              d.firmware.empty() ? "-" : d.firmware.c_str(),
+                              d.trimSupported ? "On" : "Off");
+                DrawTextFit(dl, nullptr, em * 0.66f, ImVec2(tx, ca.y + em * 4.75f),
+                            tw, Col(175, 190, 212, 0.80f), fwLine);
+
+                // Clickable PCIe BDF pill (jumps to PCIe tab)
+                bool bdfHov = false;
+                if (d.hasPcieLink) {
+                    char bdfTxt[32];
+                    std::snprintf(bdfTxt, sizeof(bdfTxt), "PCIe %02X:%02X.%X  \xE2\x86\x92", d.pcieBus, d.pcieDevice, d.pcieFunction);
+                    const ImVec2 pa(tx, cb.y - em * 2.05f), pb(std::min(cb.x - em * 0.65f, tx + em * 8.6f), cb.y - em * 0.72f);
+                    char bid[32];
+                    std::snprintf(bid, sizeof(bid), "##drv_pcie_%d", i);
+                    ImGui::SetNextItemAllowOverlap();
+                    bdfHov = HitZone(bid, pa, pb);
+                    if (bdfHov && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                        tabRef = 1;
+                    }
+                    dl->AddRectFilled(pa, pb, WithAlpha(Glass::kTeal, bdfHov ? 0.34f : 0.16f), 4.0f);
+                    dl->AddRect(pa, pb, bdfHov ? IM_COL32_WHITE : WithAlpha(Glass::kTeal, 0.62f), 4.0f);
+                    DrawCenteredText(dl, Glass::GetFonts().semibold, em * 0.64f, pa, pb,
+                                     Col(215, 248, 255, 0.96f), bdfTxt);
+                }
+
+                char cid[32];
+                std::snprintf(cid, sizeof(cid), "##drv_card_%d", i);
+                const bool cardHov = HitZone(cid, ca, cb);
+                dl->AddRect(ca, cb, (cardHov || bdfHov) ? IM_COL32_WHITE : WithAlpha(acc, 0.45f), 6.0f, 0,
+                            (cardHov || bdfHov) ? 1.5f : 1.0f);
+
+                if (bdfHov && Glass::TipBegin()) {
+                    ImGui::Text("Jump to PCIe Fabric & Devices (BDF %02X:%02X.%X)", d.pcieBus, d.pcieDevice, d.pcieFunction);
+                    if (d.pcieCurGen > 0 && d.pcieCurWidth > 0) {
+                        Glass::Secondary("Active Link: Gen %d x%d (Max Gen %d x%d)  \xC2\xB7  %.2f GB/s",
+                                         d.pcieCurGen, d.pcieCurWidth, d.pcieMaxGen, d.pcieMaxWidth, d.pcieBwGBs);
+                    } else {
+                        Glass::Secondary("On-Die %s Controller (Internal Fabric)", d.busType.c_str());
+                    }
+                    Glass::TipEnd();
+                } else if (cardHov && Glass::TipBegin()) {
+                    ImGui::Text("%s", d.model.c_str());
+                    if (d.driveIndex >= 0) Glass::Secondary("Device: PhysicalDrive%d  \xC2\xB7  Bus: %s", d.driveIndex, d.busType.c_str());
+                    if (!d.vendor.empty()) Glass::Secondary("Vendor: %s", d.vendor.c_str());
+                    ImGui::Text("Capacity: %s (%.2f TiB)", capStr.c_str(), static_cast<double>(d.sizeBytes) / (1024.0 * 1024.0 * 1024.0 * 1024.0));
+                    ImGui::Text("Media: %s  \xC2\xB7  TRIM: %s",
+                                d.isSsd ? "Solid State (No Seek Penalty)" : "Rotational HDD (Seek Penalty)",
+                                d.trimSupported ? "Enabled" : "Not Reported");
+                    if (!d.firmware.empty()) ImGui::Text("Firmware: %s", d.firmware.c_str());
+                    if (!d.serial.empty()) Glass::Secondary("Serial: %s", d.serial.c_str());
+                    if (d.hasPcieLink) {
+                        if (d.pcieCurGen > 0 && d.pcieCurWidth > 0) {
+                            ImGui::Text("PCIe Link: BDF %02X:%02X.%X  \xC2\xB7  Gen %d x%d (Max Gen %d x%d)  \xC2\xB7  %.2f GB/s",
+                                        d.pcieBus, d.pcieDevice, d.pcieFunction,
+                                        d.pcieCurGen, d.pcieCurWidth, d.pcieMaxGen, d.pcieMaxWidth, d.pcieBwGBs);
+                        } else {
+                            ImGui::Text("Controller: BDF %02X:%02X.%X (On-Die %s Fabric)",
+                                        d.pcieBus, d.pcieDevice, d.pcieFunction, d.busType.c_str());
+                        }
+                    }
+                    Glass::TipEnd();
+                }
+            }
+        }
+
+        ImGui::SetCursorScreenPos(ImVec2(secA.x, secB.y));
+        ImGui::Dummy(ImVec2(width, em * 0.75f));
+    }
+
+    // 3. Detailed Storage Drives Table
+    {
+        const ImVec2 tblA = ImGui::GetCursorScreenPos();
+        const float tblH = std::clamp((static_cast<float>(std::max(3, stor.totalDrives)) + 2.2f) * em * 1.55f + em * 2.4f,
+                                      em * 10.5f, em * 22.0f);
+        const ImVec2 tblB(tblA.x + width, tblA.y + tblH);
+        DrawGlassCardFrame(dl, tblA, tblB, Glass::kBlue, "DETAILED STORAGE DRIVES", "SetupDi + IOCTL");
+
+        ImGui::SetCursorScreenPos(ImVec2(tblA.x + em * 0.75f, tblA.y + em * 2.2f));
+        ImGui::BeginChild("##stor_tbl_wrap", ImVec2(width - em * 1.5f, tblH - em * 2.7f),
+                          ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
+        if (stor.drives.empty()) {
+            Glass::Secondary("No storage drives enumerated on this system.");
+        } else if (ImGui::BeginTable("##stor_drv_tbl", 9,
+                                     ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp)) {
+            ImGui::TableSetupScrollFreeze(0, 1);
+            ImGui::TableSetupColumn("#",          ImGuiTableColumnFlags_WidthFixed, em * 2.2f);
+            ImGui::TableSetupColumn("Drive Model",ImGuiTableColumnFlags_WidthStretch, 2.3f);
+            ImGui::TableSetupColumn("Media",      ImGuiTableColumnFlags_WidthFixed, em * 5.2f);
+            ImGui::TableSetupColumn("Interface",  ImGuiTableColumnFlags_WidthFixed, em * 4.5f);
+            ImGui::TableSetupColumn("Capacity",   ImGuiTableColumnFlags_WidthFixed, em * 5.2f);
+            ImGui::TableSetupColumn("Link / BW",  ImGuiTableColumnFlags_WidthFixed, em * 10.5f);
+            ImGui::TableSetupColumn("PCIe BDF",   ImGuiTableColumnFlags_WidthFixed, em * 4.8f);
+            ImGui::TableSetupColumn("Firmware",   ImGuiTableColumnFlags_WidthFixed, em * 5.6f);
+            ImGui::TableSetupColumn("TRIM",       ImGuiTableColumnFlags_WidthFixed, em * 3.4f);
+            ImGui::TableHeadersRow();
+
+            for (const auto& d : stor.drives) {
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                if (d.driveIndex >= 0) ImGui::Text("%d", d.driveIndex);
+                else ImGui::TextDisabled("-");
+
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(d.model.c_str());
+
+                ImGui::TableNextColumn();
+                if (d.isNvme) ImGui::TextColored(ImVec4(0.35f, 0.88f, 0.96f, 1.0f), "NVMe SSD");
+                else if (!d.isSsd) ImGui::TextColored(ImVec4(1.0f, 0.70f, 0.30f, 1.0f), "HDD");
+                else if (d.busType == "SATA") ImGui::TextColored(ImVec4(0.35f, 0.90f, 0.55f, 1.0f), "SATA SSD");
+                else ImGui::TextColored(ImVec4(0.75f, 0.62f, 1.0f, 1.0f), "%s", d.busType.c_str());
+
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(d.busType.c_str());
+
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(FormatStorageCapacity(d.sizeBytes).c_str());
+
+                ImGui::TableNextColumn();
+                if (d.hasPcieLink && d.pcieCurGen > 0 && d.pcieCurWidth > 0) {
+                    ImGui::Text("Gen %d x%d (%.1f GB/s)", d.pcieCurGen, d.pcieCurWidth, d.pcieBwGBs);
+                } else {
+                    ImGui::TextDisabled("-");
+                }
+
+                ImGui::TableNextColumn();
+                if (d.hasPcieLink) ImGui::Text("%02X:%02X.%X", d.pcieBus, d.pcieDevice, d.pcieFunction);
+                else ImGui::TextDisabled("-");
+
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(d.firmware.empty() ? "-" : d.firmware.c_str());
+
+                ImGui::TableNextColumn();
+                if (d.trimSupported) ImGui::TextColored(ImVec4(0.32f, 0.88f, 0.50f, 1.0f), "Yes");
+                else ImGui::TextDisabled("No");
             }
             ImGui::EndTable();
         }
@@ -3368,6 +3762,34 @@ void DrawIdentityHeader(const SiliconViewContext& ctx, int viewMode, const CpuEx
         }
         Glass::Secondary("%d PCIe Devices (%d Endpoints)  \xC2\xB7  %d Active Endpoint Lanes  \xC2\xB7  %.1f GB/s Aggregate Endpoint BW",
                          pcie.totalDevices, endpoints, pcie.activeLanes, pcie.totalEndpointBwGBs);
+    } else if (viewMode == 2) {
+        const StorageTopologyInfo& stor = GetStorageTopologyInfo();
+        ImGui::PushFont(Glass::GetFonts().bold);
+        ImGui::TextUnformatted("Physical Storage & NVMe Subsystem");
+        ImGui::PopFont();
+        ImGui::SameLine();
+        Glass::Capsule(FormatStorageCapacity(stor.totalBytes).c_str(), Glass::kTeal, true);
+        if (stor.nvmeCount > 0) {
+            ImGui::SameLine();
+            char nvCap[24];
+            std::snprintf(nvCap, sizeof(nvCap), "%d NVMe", stor.nvmeCount);
+            Glass::Capsule(nvCap, Glass::kBlue);
+        }
+        if (stor.sataCount > 0) {
+            ImGui::SameLine();
+            char saCap[24];
+            std::snprintf(saCap, sizeof(saCap), "%d SATA SSD", stor.sataCount);
+            Glass::Capsule(saCap, Glass::kGreen);
+        }
+        if (stor.hddCount > 0) {
+            ImGui::SameLine();
+            char hdCap[24];
+            std::snprintf(hdCap, sizeof(hdCap), "%d HDD", stor.hddCount);
+            Glass::Capsule(hdCap, Glass::kOrange);
+        }
+        Glass::Secondary("%d Physical Drive%s  \xC2\xB7  %d NVMe  \xC2\xB7  %d SATA SSD  \xC2\xB7  %d HDD  \xC2\xB7  %.1f GB/s Aggregate NVMe Link BW",
+                         stor.totalDrives, stor.totalDrives == 1 ? "" : "s",
+                         stor.nvmeCount, stor.sataCount, stor.hddCount, stor.totalNvmeBwGBs);
     } else {
         const GpuUnits& u = ctx.gpuUnits;
         const ImU32 acc = VendorAccent(ctx.gpuVendor);
@@ -3401,11 +3823,11 @@ void DrawIdentityHeader(const SiliconViewContext& ctx, int viewMode, const CpuEx
 
 void DrawSiliconExplorer(const SiliconViewContext& ctx)
 {
-    static int s_tab = 0;   // 0 = CPU Die & Topology, 1 = PCIe Fabric & Devices, 2 = GPU Die & Architecture
+    static int s_tab = 0;   // 0 = CPU Die & Topology, 1 = PCIe Fabric & Devices, 2 = Storage / Drives, 3 = GPU Die & Architecture
     const float em = Glass::Em();
-    const char* const kTabs[] = { "CPU Die & Topology", "PCIe Fabric & Devices", "GPU Die & Architecture" };
+    const char* const kTabs[] = { "CPU Die & Topology", "PCIe Fabric & Devices", "Storage / Drives", "GPU Die & Architecture" };
 
-    Glass::Segmented("##silicon_explorer_tab", &s_tab, kTabs, 3, std::min(ImGui::GetContentRegionAvail().x, em * 42.0f));
+    Glass::Segmented("##silicon_explorer_tab", &s_tab, kTabs, 4, std::min(ImGui::GetContentRegionAvail().x, em * 54.0f));
     ImGui::Dummy(ImVec2(0, em * 0.35f));
 
     const CpuExplorerModel cpuModel = BuildCpuModel(ctx.cpu);
@@ -3420,7 +3842,9 @@ void DrawSiliconExplorer(const SiliconViewContext& ctx)
         DrawSystemMemorySubsystem(ctx, cpuModel, availW, dieRes.memAnchor);
         DrawCpuHardwareLayers(ctx, cpuModel, availW);
     } else if (s_tab == 1) {
-        DrawPcieExplorer(ctx, cpuModel, availW);
+        DrawPcieExplorer(ctx, cpuModel, availW, s_tab);
+    } else if (s_tab == 2) {
+        DrawStorageExplorer(ctx, availW, s_tab);
     } else {
         DrawGpuDieAndLayers(ctx, availW);
     }

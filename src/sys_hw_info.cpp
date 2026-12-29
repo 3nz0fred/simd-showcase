@@ -2,20 +2,26 @@
 
 #include <windows.h>
 #include <setupapi.h>
+#include <cfgmgr32.h>
 #include <devpropdef.h>
+#include <winioctl.h>
+#include <ntddstor.h>
 #include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 #pragma comment(lib, "setupapi.lib")
+#pragma comment(lib, "cfgmgr32.lib")
 
 namespace {
 
@@ -737,6 +743,373 @@ void PopulatePcieTopologyInfo(PcieTopologyInfo& topo)
     });
 }
 
+// ---------------------------------------------------------------------------
+// Storage / NVMe / SATA / HDD enumeration + PCIe controller cross-linking
+// ---------------------------------------------------------------------------
+constexpr GUID kGuidDevInterfaceDisk = {
+    0x53f56307, 0xb6bf, 0x11d0, { 0x94, 0xf2, 0x00, 0xa0, 0xc9, 0x1e, 0xfb, 0x8b }
+};
+
+std::string CleanStorageString(const char* raw, size_t maxLen)
+{
+    if (!raw || maxLen == 0) return {};
+    size_t len = 0;
+    while (len < maxLen && raw[len] != '\0') ++len;
+    std::string s;
+    s.reserve(len);
+    for (size_t i = 0; i < len; ++i) {
+        const unsigned char c = static_cast<unsigned char>(raw[i]);
+        if (c >= 0x20 && c < 0x7F) s.push_back(static_cast<char>(c));
+    }
+    return TrimAscii(std::move(s));
+}
+
+const char* StorageBusTypeName(STORAGE_BUS_TYPE bt)
+{
+    switch (bt) {
+    case BusTypeNvme:              return "NVMe";
+    case BusTypeSata:              return "SATA";
+    case BusTypeAta:               return "SATA";
+    case BusTypeAtapi:             return "SATA";
+    case BusTypeUsb:               return "USB";
+    case BusTypeScsi:              return "SCSI";
+    case BusTypeSas:               return "SAS";
+    case BusTypeRAID:              return "RAID";
+    case BusTypeSCM:               return "SCM";
+    case BusTypeSd:                return "SD";
+    case BusTypeMmc:               return "MMC";
+    case BusTypeVirtual:           return "Virtual";
+    case BusTypeFileBackedVirtual: return "Virtual";
+    case BusTypeSpaces:            return "Storage Spaces";
+    default:                       return "Storage";
+    }
+}
+
+std::string FormatShortCapacity(uint64_t bytes)
+{
+    if (bytes == 0) return {};
+    char buf[32];
+    const double tb = static_cast<double>(bytes) / 1e12;
+    const double gb = static_cast<double>(bytes) / 1e9;
+    if (tb >= 0.95) std::snprintf(buf, sizeof(buf), "%.1f TB", tb);
+    else if (gb >= 1.0) std::snprintf(buf, sizeof(buf), "%.0f GB", gb);
+    else return {};
+    return buf;
+}
+
+bool QueryCmDevPropUInt(DEVINST devInst, const DEVPROPKEY& key, uint32_t& out)
+{
+    DEVPROPTYPE propType = 0;
+    uint8_t buf[8] = {};
+    ULONG reqBytes = sizeof(buf);
+    if (CM_Get_DevNode_PropertyW(devInst, &key, &propType, buf, &reqBytes, 0) != CR_SUCCESS) {
+        return false;
+    }
+    if (propType == DEVPROP_TYPE_UINT32 || propType == DEVPROP_TYPE_INT32) {
+        if (reqBytes < 4) return false;
+        std::memcpy(&out, buf, 4);
+        return true;
+    }
+    if (propType == DEVPROP_TYPE_UINT16 || propType == DEVPROP_TYPE_INT16) {
+        if (reqBytes < 2) return false;
+        uint16_t v = 0;
+        std::memcpy(&v, buf, 2);
+        out = v;
+        return true;
+    }
+    if (propType == DEVPROP_TYPE_BYTE || propType == DEVPROP_TYPE_SBYTE) {
+        if (reqBytes < 1) return false;
+        out = buf[0];
+        return true;
+    }
+    return false;
+}
+
+bool FindAncestorPcieBdf(DEVINST startInst, uint32_t& bus, uint32_t& dev, uint32_t& func)
+{
+    DEVINST cur = startInst;
+    for (int depth = 0; depth < 8; ++depth) {
+        DEVINST parent = 0;
+        if (CM_Get_Parent(&parent, cur, 0) != CR_SUCCESS || parent == 0) break;
+        cur = parent;
+        wchar_t idBuf[256] = {};
+        if (CM_Get_Device_IDW(cur, idBuf, static_cast<ULONG>(std::size(idBuf)), 0) == CR_SUCCESS) {
+            if (_wcsnicmp(idBuf, L"PCI\\", 4) == 0) {
+                uint32_t b = 0, addr = 0;
+                if (QueryCmDevPropUInt(cur, kPropBusNumber, b) && QueryCmDevPropUInt(cur, kPropAddress, addr)) {
+                    bus = b;
+                    dev = (addr >> 16) & 0xFFFFu;
+                    func = addr & 0xFFFFu;
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+uint64_t QueryDiskCapacityBytes(HANDLE hDev, const wchar_t* devPath)
+{
+    auto tryHandle = [](HANDLE h) -> uint64_t {
+        if (h == INVALID_HANDLE_VALUE) return 0;
+        GET_LENGTH_INFORMATION lenInfo{};
+        DWORD bytesRet = 0;
+        if (DeviceIoControl(h, IOCTL_DISK_GET_LENGTH_INFO, nullptr, 0,
+                            &lenInfo, sizeof(lenInfo), &bytesRet, nullptr) &&
+            lenInfo.Length.QuadPart > 0) {
+            return static_cast<uint64_t>(lenInfo.Length.QuadPart);
+        }
+        uint8_t geomBuf[256] = {};
+        if (DeviceIoControl(h, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, nullptr, 0,
+                            geomBuf, sizeof(geomBuf), &bytesRet, nullptr) &&
+            bytesRet >= sizeof(DISK_GEOMETRY_EX)) {
+            const auto* g = reinterpret_cast<const DISK_GEOMETRY_EX*>(geomBuf);
+            if (g->DiskSize.QuadPart > 0) return static_cast<uint64_t>(g->DiskSize.QuadPart);
+        }
+        return 0;
+    };
+
+    if (uint64_t sz = tryHandle(hDev); sz > 0) return sz;
+    if (devPath && *devPath) {
+        HANDLE hRead = CreateFileW(devPath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                   nullptr, OPEN_EXISTING, 0, nullptr);
+        if (hRead != INVALID_HANDLE_VALUE) {
+            const uint64_t sz = tryHandle(hRead);
+            CloseHandle(hRead);
+            if (sz > 0) return sz;
+        }
+    }
+    return 0;
+}
+
+int StorageSortBucket(const StorageDriveInfo& d)
+{
+    if (d.isNvme) return 0;
+    if (d.isSsd && d.busType == "SATA") return 1;
+    if (!d.isSsd) return 2;
+    return 3;
+}
+
+void PopulateStorageTopologyInfo(StorageTopologyInfo& stor, PcieTopologyInfo& pcie)
+{
+    stor = StorageTopologyInfo{};
+    stor.queried = true;
+
+    HDEVINFO hDev = SetupDiGetClassDevsW(&kGuidDevInterfaceDisk, nullptr, nullptr,
+                                         DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    if (hDev == INVALID_HANDLE_VALUE) return;
+
+    std::unordered_map<uint32_t, size_t> pcieByBdf;
+    auto bdfKey = [](uint32_t b, uint32_t d, uint32_t f) -> uint32_t {
+        return (b << 16) | ((d & 0xFFu) << 8) | (f & 0xFFu);
+    };
+    for (size_t i = 0; i < pcie.devices.size(); ++i) {
+        const auto& pd = pcie.devices[i];
+        pcieByBdf[bdfKey(pd.bus, pd.device, pd.function)] = i;
+    }
+
+    std::unordered_map<size_t, std::vector<std::string>> pcieAttachedNames;
+
+    SP_DEVICE_INTERFACE_DATA ifData{};
+    ifData.cbSize = sizeof(ifData);
+
+    for (DWORD idx = 0; SetupDiEnumDeviceInterfaces(hDev, nullptr, &kGuidDevInterfaceDisk, idx, &ifData); ++idx) {
+        DWORD reqBytes = 0;
+        SetupDiGetDeviceInterfaceDetailW(hDev, &ifData, nullptr, 0, &reqBytes, nullptr);
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || reqBytes < sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W)) {
+            continue;
+        }
+        std::vector<uint8_t> detailBuf(reqBytes, 0);
+        auto* detail = reinterpret_cast<SP_DEVICE_INTERFACE_DETAIL_DATA_W*>(detailBuf.data());
+        detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
+
+        SP_DEVINFO_DATA devInfo{};
+        devInfo.cbSize = sizeof(devInfo);
+        if (!SetupDiGetDeviceInterfaceDetailW(hDev, &ifData, detail, reqBytes, nullptr, &devInfo)) {
+            continue;
+        }
+
+        StorageDriveInfo drv{};
+        std::string friendlyName;
+        if (!QueryDevPropString(hDev, &devInfo, kPropFriendlyName, friendlyName)) {
+            QueryDevPropString(hDev, &devInfo, kPropDeviceDesc, friendlyName);
+        }
+
+        bool seekPenaltyKnown = false;
+        STORAGE_BUS_TYPE rawBus = BusTypeUnknown;
+
+        HANDLE hDisk = CreateFileW(detail->DevicePath, 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                   nullptr, OPEN_EXISTING, 0, nullptr);
+        if (hDisk != INVALID_HANDLE_VALUE) {
+            STORAGE_DEVICE_NUMBER sdn{};
+            DWORD bytesRet = 0;
+            if (DeviceIoControl(hDisk, IOCTL_STORAGE_GET_DEVICE_NUMBER, nullptr, 0,
+                                &sdn, sizeof(sdn), &bytesRet, nullptr)) {
+                drv.driveIndex = static_cast<int>(sdn.DeviceNumber);
+            }
+
+            {
+                STORAGE_PROPERTY_QUERY q{};
+                q.PropertyId = StorageDeviceProperty;
+                q.QueryType = PropertyStandardQuery;
+                uint8_t outBuf[1024] = {};
+                if (DeviceIoControl(hDisk, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof(q),
+                                    outBuf, sizeof(outBuf), &bytesRet, nullptr) &&
+                    bytesRet >= sizeof(STORAGE_DEVICE_DESCRIPTOR)) {
+                    const auto* desc = reinterpret_cast<const STORAGE_DEVICE_DESCRIPTOR*>(outBuf);
+                    rawBus = desc->BusType;
+                    drv.busType = StorageBusTypeName(rawBus);
+                    drv.isNvme = (rawBus == BusTypeNvme);
+
+                    auto readOff = [&](DWORD off) -> std::string {
+                        if (off == 0 || off >= bytesRet) return {};
+                        return CleanStorageString(reinterpret_cast<const char*>(outBuf + off), bytesRet - off);
+                    };
+                    drv.vendor   = readOff(desc->VendorIdOffset);
+                    const std::string prod = readOff(desc->ProductIdOffset);
+                    drv.firmware = readOff(desc->ProductRevisionOffset);
+                    drv.serial   = readOff(desc->SerialNumberOffset);
+
+                    if (!drv.vendor.empty() && !prod.empty()) {
+                        if (ContainsCI(prod, drv.vendor.c_str())) drv.model = prod;
+                        else drv.model = drv.vendor + " " + prod;
+                    } else if (!prod.empty()) {
+                        drv.model = prod;
+                    } else {
+                        drv.model = drv.vendor;
+                    }
+                }
+            }
+
+            {
+                STORAGE_PROPERTY_QUERY q{};
+                q.PropertyId = StorageDeviceSeekPenaltyProperty;
+                q.QueryType = PropertyStandardQuery;
+                DEVICE_SEEK_PENALTY_DESCRIPTOR spd{};
+                if (DeviceIoControl(hDisk, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof(q),
+                                    &spd, sizeof(spd), &bytesRet, nullptr) &&
+                    bytesRet >= sizeof(spd)) {
+                    drv.isSsd = (spd.IncursSeekPenalty == FALSE);
+                    seekPenaltyKnown = true;
+                }
+            }
+
+            {
+                STORAGE_PROPERTY_QUERY q{};
+                q.PropertyId = StorageDeviceTrimProperty;
+                q.QueryType = PropertyStandardQuery;
+                DEVICE_TRIM_DESCRIPTOR trim{};
+                if (DeviceIoControl(hDisk, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof(q),
+                                    &trim, sizeof(trim), &bytesRet, nullptr) &&
+                    bytesRet >= sizeof(trim)) {
+                    drv.trimSupported = (trim.TrimEnabled != FALSE);
+                }
+            }
+
+            drv.sizeBytes = QueryDiskCapacityBytes(hDisk, detail->DevicePath);
+            CloseHandle(hDisk);
+        }
+
+        if (drv.model.empty()) drv.model = friendlyName.empty() ? "Storage Drive" : friendlyName;
+        if (drv.busType.empty()) {
+            if (ContainsCI(drv.model, "NVMe")) { drv.busType = "NVMe"; drv.isNvme = true; }
+            else if (ContainsCI(drv.model, "USB")) drv.busType = "USB";
+            else drv.busType = "Storage";
+        }
+        if (drv.isNvme) {
+            drv.isSsd = true;
+        } else if (!seekPenaltyKnown) {
+            const bool looksHdd = ContainsCI(drv.model, "HDD") || ContainsCI(drv.model, "Barracuda") ||
+                                  ContainsCI(drv.model, "IronWolf") || ContainsCI(drv.model, "SkyHawk") ||
+                                  ContainsCI(drv.model, "Exos") || ContainsCI(drv.model, "WDC WD") ||
+                                  ContainsCI(drv.model, "ST1000") || ContainsCI(drv.model, "ST2000") ||
+                                  ContainsCI(drv.model, "ST4000") || ContainsCI(drv.model, "ST8000") ||
+                                  ContainsCI(drv.model, "Toshiba HD");
+            const bool looksSsd = ContainsCI(drv.model, "SSD") || ContainsCI(drv.model, "NVMe") ||
+                                  ContainsCI(drv.model, "Flash") || ContainsCI(drv.model, "Solid State");
+            drv.isSsd = looksSsd || !looksHdd;
+        }
+
+        uint32_t pBus = 0, pDev = 0, pFunc = 0;
+        if (FindAncestorPcieBdf(devInfo.DevInst, pBus, pDev, pFunc)) {
+            const auto it = pcieByBdf.find(bdfKey(pBus, pDev, pFunc));
+            if (it != pcieByBdf.end()) {
+                const PcieDeviceInfo& pd = pcie.devices[it->second];
+                drv.hasPcieLink = true;
+                drv.pcieBus = pd.bus;
+                drv.pcieDevice = pd.device;
+                drv.pcieFunction = pd.function;
+                if (pd.linkKind == PcieLinkKind::DiscretePcie) {
+                    drv.pcieCurGen = pd.currentGen;
+                    drv.pcieCurWidth = pd.currentWidth;
+                    drv.pcieMaxGen = pd.maxGen;
+                    drv.pcieMaxWidth = pd.maxWidth;
+                    drv.pcieBwGBs = pd.currentBwGBs > 0.0 ? pd.currentBwGBs : PcieBandwidthGBs(pd.currentGen, pd.currentWidth);
+                }
+
+                std::string label = drv.model;
+                const std::string cap = FormatShortCapacity(drv.sizeBytes);
+                if (!cap.empty() && !ContainsCI(label, "TB") && !ContainsCI(label, "GB")) {
+                    label += " (" + cap + ")";
+                }
+                pcieAttachedNames[it->second].push_back(std::move(label));
+            }
+        }
+
+        stor.totalBytes += drv.sizeBytes;
+        if (drv.isNvme) {
+            ++stor.nvmeCount;
+            if (drv.pcieCurGen > stor.highestNvmeGen) stor.highestNvmeGen = drv.pcieCurGen;
+            if (drv.pcieBwGBs > 0.0) stor.totalNvmeBwGBs += drv.pcieBwGBs;
+        } else if (!drv.isSsd) {
+            ++stor.hddCount;
+        } else if (drv.busType == "SATA") {
+            ++stor.sataCount;
+        } else {
+            ++stor.otherCount;
+        }
+
+        stor.drives.push_back(std::move(drv));
+    }
+
+    SetupDiDestroyDeviceInfoList(hDev);
+
+    for (const auto& [pcieIdx, names] : pcieAttachedNames) {
+        if (names.empty() || pcieIdx >= pcie.devices.size()) continue;
+        if (names.size() == 1) {
+            pcie.devices[pcieIdx].attachedDriveName = names[0];
+        } else {
+            pcie.devices[pcieIdx].attachedDriveName =
+                names[0] + " (+" + std::to_string(names.size() - 1) + " more)";
+        }
+    }
+
+    stor.totalDrives = static_cast<int>(stor.drives.size());
+    std::sort(stor.drives.begin(), stor.drives.end(), [](const StorageDriveInfo& a, const StorageDriveInfo& b) {
+        const int ba = StorageSortBucket(a);
+        const int bb = StorageSortBucket(b);
+        if (ba != bb) return ba < bb;
+        if (a.sizeBytes != b.sizeBytes) return a.sizeBytes > b.sizeBytes;
+        return a.driveIndex < b.driveIndex;
+    });
+}
+
+struct PcieAndStorageCache {
+    PcieTopologyInfo pcie;
+    StorageTopologyInfo storage;
+};
+
+const PcieAndStorageCache& GetPcieAndStorageCache()
+{
+    static std::once_flag s_once;
+    static PcieAndStorageCache s_cache;
+    std::call_once(s_once, []() {
+        PopulatePcieTopologyInfo(s_cache.pcie);
+        PopulateStorageTopologyInfo(s_cache.storage, s_cache.pcie);
+    });
+    return s_cache;
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -790,16 +1163,10 @@ void StartMemoryBenchmarkProbe(uint32_t l3TotalKB)
 
 const PcieTopologyInfo& GetPcieTopologyInfo()
 {
-    static std::once_flag s_once;
-    static PcieTopologyInfo s_topo;
-    std::call_once(s_once, []() {
-        PopulatePcieTopologyInfo(s_topo);
-    });
-    return s_topo;
+    return GetPcieAndStorageCache().pcie;
 }
 
 const StorageTopologyInfo& GetStorageTopologyInfo()
 {
-    static StorageTopologyInfo s;
-    return s;
+    return GetPcieAndStorageCache().storage;
 }
