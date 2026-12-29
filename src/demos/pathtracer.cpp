@@ -12,8 +12,9 @@
 
 #include "demo.h"
 #include "demo_gpu.h"
+#include "demo_gpu12.h"
+#include "demo_shaders.h"
 #include "demo_ui.h"
-#include "pathtracer_hlsl.h"
 #include "../glass_ui.h"
 
 namespace {
@@ -383,6 +384,18 @@ struct PostCB {
 constexpr int kMaxObjs = 40;
 constexpr float kViewShift = 0.2f;   // shifts the image right so the scene centre sits in the area not covered by the left panel
 
+struct XPingPong {
+    Demos::XTex t[2];
+    int cur = 0;
+    bool Create(Demos::XCompute& xc, int w, int h, DXGI_FORMAT fmt) { cur = 0; return xc.Create(t[0], w, h, fmt) && xc.Create(t[1], w, h, fmt); }
+    void Release(Demos::XCompute& xc) { xc.Release(t[0]); xc.Release(t[1]); }
+    Demos::XTex& Src() { return t[cur]; }
+    Demos::XTex& Dst() { return t[cur ^ 1]; }
+    void Swap() { cur ^= 1; }
+    int W() const { return t[0].w; }
+    int H() const { return t[0].h; }
+};
+
 class PathTracerDemo : public Demos::Demo {
 public:
     PathTracerDemo() { SelectScene(0, true); }
@@ -395,53 +408,47 @@ public:
         return i;
     }
 
+    bool WantsGpu12() const override { return true; }
+
     void Init(const Demos::Context& c) override
     {
         c_ = c;
-        ok_ = cbT_.Create(c.dev) && cbP_.Create(c.dev);
+        xc_.Init(c);
         timer_.Create(c.dev);
         // spectral normalisation so dispersion stays unbiased
         double m[3] = {}; int n = 0;
         for (float l = 380; l <= 700; l += 1.0f) { float r[3]; SpecRGB(l, r); for (int i = 0; i < 3; ++i) m[i] += r[i]; ++n; }
         for (int i = 0; i < 3; ++i) specNorm_[i] = (float)(n / std::max(m[i], 1e-6));
-        trace_.Start(c.dev, std::string(PathTracerHlsl::kCommon) + PathTracerHlsl::kTrace, "pathtracer_trace.hlsl", { { "CSTrace", &csTrace_ } });
-        post_.Start(c.dev, PathTracerHlsl::kPost, "pathtracer_post.hlsl",
-                    { { "CSPost", &csPost_ }, { "CSBloomDown", &csDown_ }, { "CSBlurH", &csBlurH_ }, { "CSBlurV", &csBlurV_ }, { "CSAtrous", &csAtrous_ } });
+        trace_.Start(c.dev, c.gpu12, "pathtracer_trace", { { "CSTrace", &kTrace_ } });
+        post_.Start(c.dev, c.gpu12, "pathtracer_post",
+                    { { "CSPost", &kPost_ }, { "CSBloomDown", &kDown_ }, { "CSBlurH", &kBlurH_ }, { "CSBlurV", &kBlurV_ }, { "CSAtrous", &kAtrous_ } });
         logEnabled_ = GetEnvironmentVariableA("SIMD_GPU_LOG", nullptr, 0) > 0;
         logMsPerSpp_.clear();
     }
     void Shutdown() override
     {
         trace_.Join(); post_.Join();
-        if (logEnabled_ && !logMsPerSpp_.empty()) {
-            char path[MAX_PATH] = {};
-            if (GetEnvironmentVariableA("SIMD_GPU_LOG", path, MAX_PATH)) {
-                std::sort(logMsPerSpp_.begin(), logMsPerSpp_.end());
-                const double med = logMsPerSpp_[logMsPerSpp_.size() / 2];
-                double sum = 0; for (double v : logMsPerSpp_) sum += v;
-                const double mean = sum / logMsPerSpp_.size();
-                const double px = (double)acc_.W() * acc_.H();
-                FILE* f = nullptr;
-                if (!fopen_s(&f, path, "a") && f) {
-                    std::fprintf(f, "pathtracer,D3D11,scene=%s,res=%dx%d,spp=%d,samples=%zu,median_ms_per_spp=%.3f,mean_ms_per_spp=%.3f,median_msps=%.1f\n",
-                                 kScenes[scene_].key, acc_.W(), acc_.H(), count_, logMsPerSpp_.size(), med, mean, med > 0 ? px / (med * 1e3) : 0.0);
-                    std::fclose(f);
-                }
-            }
-        }
-        for (ID3D11ComputeShader** s : { &csTrace_, &csPost_, &csDown_, &csBlurH_, &csBlurV_, &csAtrous_ }) Demos::SafeRelease(*s);
+        FlushLog();
+        for (Demos::XKernel* k : { &kTrace_, &kPost_, &kDown_, &kBlurH_, &kBlurV_, &kAtrous_ })
+            Demos::XShaders::Release(*k);
         ReleaseTargets();
-        objBuf_.Release(); cbT_.Release(); cbP_.Release(); timer_.Release();
+        xc_.Release(objBuf_);
+        xc_.Shutdown();
+        timer_.Release();
     }
-    bool Ready() const override { return trace_.Ready() && post_.Ready() && ok_; }
+    bool Ready() const override
+    {
+        if (!ok_) return false;
+        if (Want12()) {
+            if (!(trace_.Done12() && post_.Done12())) return false;
+            if (Ready12()) return true;
+        }
+        return trace_.Ready11() && post_.Ready11();
+    }
     const char* Status() const override
     {
         if (!ok_) return "GPU resource creation failed";
-        if (trace_.Failed() || post_.Failed()) {
-            status_ = "Shader compile failed: " + (trace_.Failed() ? trace_.Error() : post_.Error());
-            const size_t nl = status_.find('\n', 24); if (nl != std::string::npos) status_.resize(nl);
-            return status_.c_str();
-        }
+        if (trace_.Failed11() || post_.Failed11()) return "Shader compile failed";
         return "Compiling the path tracer (a few seconds the first time)...";
     }
 
@@ -449,36 +456,52 @@ public:
     ID3D11ShaderResourceView* Frame(const Demos::FrameArgs& a) override
     {
         if (!Ready()) return nullptr;
+        Demos::Gpu12* want = Want12() && Ready12() ? c_.gpu12 : nullptr;
+        if (want != xc_.G()) SwitchApi(want);
         const float rs = std::clamp(resScale_, 0.25f, 1.0f) * dynRes_;
         const int w = std::clamp((int)(a.width * rs), 64, 4096), h = std::clamp((int)(a.height * rs), 64, 4096);
-        if (acc_.W() != w || acc_.H() != h || !out_.srv) {
-            if (!CreateTargets(w, h)) { ok_ = false; return nullptr; }
-            count_ = 0; postDirty_ = true;
+        if (acc_.W() != w || acc_.H() != h || !out_.w || !objBuf_.count) {
+            if (!EnsureResources(w, h)) {
+                if (!xc_.D3D12()) { ok_ = false; return nullptr; }
+                api_ = 0; SwitchApi(nullptr);
+                if (!EnsureResources(w, h)) { ok_ = false; return nullptr; }
+            }
         }
         time_ += a.dt;
         HandleInput(a);
+        const bool atTarget = stopAtTarget_ && count_ >= targetSpp_;
+        const bool paused = a.paused && !a.refresh;
+        if (!targetsClear_ && !objDirty_ && !postDirty_ && (paused || atTarget)) return out_.Srv();
+
+        if (!xc_.Begin()) return out_.Srv();
+        struct Submit { Demos::XCompute& x; ~Submit() { x.End(); } } submit{ xc_ };
+        if (targetsClear_) {
+            xc_.Clear(acc_.Src()); xc_.Clear(acc_.Dst());
+            xc_.Clear(aovN_); xc_.Clear(aovA_); xc_.Clear(bloomT_[0]);
+            targetsClear_ = false;
+        }
         if (objDirty_) { UploadObjects(); count_ = 0; lastReset_ = time_; postDirty_ = true; objDirty_ = false; }
         // Paused: stop tracing, except for a short burst after a change so the new view is recognisable.
-        if (a.paused && !a.refresh) { if (postDirty_) RunPost(); return out_.srv; }
+        if (paused) { if (postDirty_) RunPost(w, h); return out_.Srv(); }
 
-        const bool atTarget = stopAtTarget_ && count_ >= targetSpp_;
         bool traced = false;
-        if (!atTarget && objBuf_.srv) {
-            if (logEnabled_ && frameSeed_ > 12 && timer_.Ms() > 0.0 && lastSppFrame_ > 0)
-                logMsPerSpp_.push_back(timer_.Ms() / (double)lastSppFrame_);
+        if (!atTarget && objBuf_.count) {
+            const double lastMs = xc_.TimerMs(0, timer_);
+            if (logEnabled_ && framesOnApi_ > 12 && lastMs > 0.0 && lastSppFrame_ > 0)
+                logMsPerSpp_.push_back(lastMs / (double)lastSppFrame_);
             int spp = AutoSpp(w, h);
             if (stopAtTarget_) spp = std::min(spp, std::max(1, targetSpp_ - count_));
             TraceCB cb = MakeTraceCB(w, h, spp);
-            cbT_.Update(c_.ctx, cb);
-            timer_.Begin(c_.ctx);
-            Demos::Dispatch(c_.ctx, csTrace_, { { objBuf_.srv, acc_.Src().srv }, { acc_.Dst().uav, aovN_.uav, aovA_.uav }, { cbT_.buf }, {} }, w, h);
-            timer_.End(c_.ctx);
+            const UINT gx = (UINT)(w + 7) / 8, gy = (UINT)(h + 7) / 8;
+            xc_.TimerBegin(0, timer_);
+            xc_.Run(kTrace_, { objBuf_, acc_.Src() }, { acc_.Dst(), aovN_, aovA_ }, &cb, sizeof cb, gx, gy, 1);
+            xc_.TimerEnd(0, timer_);
             acc_.Swap();
-            count_ += spp; frameSeed_++;
+            count_ += spp; frameSeed_++; framesOnApi_++;
             lastSppFrame_ = spp; traced = true;
         }
-        if (traced || postDirty_) RunPost();
-        return out_.srv;
+        if (traced || postDirty_) RunPost(w, h);
+        return out_.Srv();
     }
 
     // ------------------------------------------------------------------------------------- UI
@@ -608,6 +631,7 @@ public:
             }
         } else if (pane == Glass::kEngine) {
             if (Glass::Section("RENDER", true)) {
+                Demos::ApiSelector(c_.gpu12, xc_.G(), &api_);
                 ch |= Glass::SliderInt("Max bounces", &bounces_, 1, 32, "%d");
                 Glass::Tip("Maximum number of light bounces per path. Glass and mirror rooms need more; diffuse scenes converge by ~6.");
                 Glass::SliderFloat("Resolution", &resScale_, 0.25f, 1.0f, "%.2fx");
@@ -644,6 +668,7 @@ public:
     void Settings(Demos::SettingsIO& io) override
     {
         int scene = scene_;
+        io.Int("api", api_);
         io.Int("scene", scene); io.Int("centre", centreSeg_);
         io.Float("yaw", yaw_); io.Float("pitch", pitch_); io.Float("dist", dist_);
         io.Float("tx", target_[0]); io.Float("ty", target_[1]); io.Float("tz", target_[2]);
@@ -659,6 +684,7 @@ public:
         io.Float("bloomrad", bloomRad_); io.Float("vig", vig_); io.Bool("denoise", denoise_);
         io.Float("dnstr", denoiseStr_); io.Int("dniter", denoiseIter_);
         if (io.Loading()) {
+            api_ = std::clamp(api_, 0, 1);
             scene = std::clamp(scene, 0, kSceneCount - 1);
             centreSeg_ = std::clamp(centreSeg_, 0, 4);
             bounces_ = std::clamp(bounces_, 1, 32); sppSetting_ = std::clamp(sppSetting_, 1, 64);
@@ -672,7 +698,7 @@ public:
 
     void GetStats(Demos::Stats& s) const override
     {
-        const double ms = timer_.Ms();
+        const double ms = xc_.TimerMs(0, timer_);
         const double px = (double)acc_.W() * acc_.H();
         const double msps = ms > 0 ? px * lastSppFrame_ / (ms * 1e3) : 0.0;
         char b[48];
@@ -684,7 +710,7 @@ public:
         s.history = (float)(done ? 0.0 : msps);
         std::snprintf(b, sizeof b, "%d bounces  -  %d spp/frame", bounces_, lastSppFrame_);
         s.capsule = std::string(kScenes[scene_].name) + (done ? "  -  converged" : "  -  tracing") + "  -  " + b;
-        s.subtitle = std::string("Path Tracer  \xC2\xB7  D3D11 compute  \xC2\xB7  ") + kScenes[scene_].name;
+        s.subtitle = std::string("Path Tracer  \xC2\xB7  ") + (xc_.D3D12() ? Demos::ApiName(xc_.G()) : "D3D11 compute") + "  \xC2\xB7  " + kScenes[scene_].name;
     }
 
     void Reset() override { count_ = 0; lastReset_ = time_; postDirty_ = true; }
@@ -732,9 +758,55 @@ public:
         else if (k == "autospp") { autoSpp_ = std::atoi(v.c_str()) != 0; }
         else if (k == "sppf") { sppSetting_ = std::clamp(std::atoi(v.c_str()), 1, 64); autoSpp_ = false; }
         else if (k == "dynres") { dynOn_ = std::atoi(v.c_str()) != 0; if (!dynOn_) dynRes_ = 1.0f; }
+        else if (k == "api") { api_ = (lv == "12" || lv == "d3d12") ? 1 : 0; }
     }
 
 private:
+    bool Want12() const { return api_ == 1 && c_.gpu12 && !c_.gpu12->Lost(); }
+    bool Ready12() const { return trace_.Ready12() && post_.Ready12(); }
+
+    void FlushLog()
+    {
+        if (!logEnabled_ || logMsPerSpp_.empty()) return;
+        char path[MAX_PATH] = {};
+        if (GetEnvironmentVariableA("SIMD_GPU_LOG", path, MAX_PATH)) {
+            std::sort(logMsPerSpp_.begin(), logMsPerSpp_.end());
+            const double med = logMsPerSpp_[logMsPerSpp_.size() / 2];
+            double sum = 0; for (double v : logMsPerSpp_) sum += v;
+            const double mean = sum / logMsPerSpp_.size();
+            const double px = (double)acc_.W() * acc_.H();
+            FILE* f = nullptr;
+            if (!fopen_s(&f, path, "a") && f) {
+                std::fprintf(f, "pathtracer,%s,scene=%s,res=%dx%d,spp=%d,samples=%zu,median_ms_per_spp=%.3f,mean_ms_per_spp=%.3f,median_msps=%.1f\n",
+                             Demos::ApiName(xc_.G()), kScenes[scene_].key, acc_.W(), acc_.H(), count_, logMsPerSpp_.size(), med, mean, med > 0 ? px / (med * 1e3) : 0.0);
+                std::fclose(f);
+            }
+        }
+        logMsPerSpp_.clear();
+    }
+
+    void SwitchApi(Demos::Gpu12* g)
+    {
+        FlushLog();
+        ReleaseTargets();
+        xc_.Release(objBuf_);
+        xc_.Use(g);
+        objDirty_ = true; count_ = 0; postDirty_ = true; framesOnApi_ = 0;
+    }
+
+    bool EnsureResources(int w, int h)
+    {
+        if (acc_.W() != w || acc_.H() != h || !out_.w) {
+            if (!CreateTargets(w, h)) return false;
+            count_ = 0; postDirty_ = true; targetsClear_ = true;
+        }
+        if (!objBuf_.count) {
+            if (!xc_.Create(objBuf_, sizeof(GpuObj), kMaxObjs)) return false;
+            objDirty_ = true;
+        }
+        return true;
+    }
+
     void Dirty() { count_ = 0; lastReset_ = time_; postDirty_ = true; }
 
     void ResetCamera()
@@ -775,20 +847,17 @@ private:
     {
         ReleaseTargets();
         const int bw = std::max(16, w / 4), bh = std::max(16, h / 4);
-        const bool ok = acc_.Create(c_.dev, w, h, DXGI_FORMAT_R32G32B32A32_FLOAT) && aovN_.Create(c_.dev, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT) &&
-                        aovA_.Create(c_.dev, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT) && dn_[0].Create(c_.dev, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT) &&
-                        dn_[1].Create(c_.dev, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT) && bloomT_[0].Create(c_.dev, bw, bh, DXGI_FORMAT_R16G16B16A16_FLOAT) &&
-                        bloomT_[1].Create(c_.dev, bw, bh, DXGI_FORMAT_R16G16B16A16_FLOAT) && out_.Create(c_.dev, w, h, DXGI_FORMAT_R8G8B8A8_UNORM);
-        if (ok) {
-            acc_.Src().Clear(c_.ctx); acc_.Dst().Clear(c_.ctx);
-            aovN_.Clear(c_.ctx); aovA_.Clear(c_.ctx); bloomT_[0].Clear(c_.ctx); out_.Clear(c_.ctx);
-        }
-        return ok;
+        const bool ok = acc_.Create(xc_, w, h, DXGI_FORMAT_R32G32B32A32_FLOAT) && xc_.Create(aovN_, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT) &&
+                        xc_.Create(aovA_, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT) && xc_.Create(dn_[0], w, h, DXGI_FORMAT_R16G16B16A16_FLOAT) &&
+                        xc_.Create(dn_[1], w, h, DXGI_FORMAT_R16G16B16A16_FLOAT) && xc_.Create(bloomT_[0], bw, bh, DXGI_FORMAT_R16G16B16A16_FLOAT) &&
+                        xc_.Create(bloomT_[1], bw, bh, DXGI_FORMAT_R16G16B16A16_FLOAT) && xc_.Create(out_, w, h, DXGI_FORMAT_R8G8B8A8_UNORM);
+        if (!ok) { ReleaseTargets(); return false; }
+        return true;
     }
     void ReleaseTargets()
     {
-        acc_.Release(); aovN_.Release(); aovA_.Release(); dn_[0].Release(); dn_[1].Release();
-        bloomT_[0].Release(); bloomT_[1].Release(); out_.Release();
+        acc_.Release(xc_); xc_.Release(aovN_); xc_.Release(aovA_); xc_.Release(dn_[0]); xc_.Release(dn_[1]);
+        xc_.Release(bloomT_[0]); xc_.Release(bloomT_[1]); xc_.Release(out_);
     }
 
     // camera ---------------------------------------------------------------------------------
@@ -852,7 +921,7 @@ private:
     int AutoSpp(int w, int h)
     {
         if (!autoSpp_) { sppF_ = (float)sppSetting_; return sppSetting_; }
-        const double ms = timer_.Ms();
+        const double ms = xc_.TimerMs(0, timer_);
         const bool interacting = (time_ - lastReset_) < 0.35;
         const float budget = burst_ ? 45.0f : (interacting ? 5.5f : 11.0f);
         if (ms > 0.01) {
@@ -907,8 +976,7 @@ private:
         for (size_t k = 0; k < lights.size(); ++k) { lightIdx_[k] = lights[k].idx; g[lights[k].idx].m3[3] = lights[k].pw / sum; }
         lightCount_ = (int)lights.size();
         objCount_ = n;
-        if (!objBuf_.buf) objBuf_.Create(c_.dev, sizeof(GpuObj), kMaxObjs, g.data());
-        else c_.ctx->UpdateSubresource(objBuf_.buf, 0, nullptr, g.data(), 0, 0);
+        xc_.Upload(objBuf_, g.data());
     }
 
     TraceCB MakeTraceCB(int w, int h, int spp) const
@@ -940,60 +1008,59 @@ private:
         return cb;
     }
 
-    void RunPost()
+    void RunPost(int w, int h)
     {
-        const int w = acc_.W(), h = acc_.H();
         postDirty_ = false;
         ID3D11SamplerState* lin = Demos::LinearClamp(c_.dev);
-        ID3D11ShaderResourceView* src = acc_.Src().srv;
+        Demos::XTex* src = &acc_.Src();
+        const UINT gx = (UINT)(w + 7) / 8, gy = (UINT)(h + 7) / 8;
         PostCB p = {};
         p.res[0] = (float)w; p.res[1] = (float)h; p.expo = expo_; p.sat = sat_; p.bloom = bloom_; p.vig = vig_; p.tone = tone_;
         p.sel = sel_; p.cnt = count_; p.bloomRad = bloomRad_; p.thr = 0.9f;
         p.invSrc[0] = 1.0f / w; p.invSrc[1] = 1.0f / h;
 
         // denoise (fades out with the sample count)
-        if (denoise_ && count_ < 4096 && csAtrous_) {
+        if (denoise_ && count_ < 4096 && (kAtrous_.cs || kAtrous_.pso)) {
             const float fade = std::clamp(1.0f / std::sqrt(1.0f + count_ * 0.04f), 0.15f, 1.0f);
             for (int it = 0; it < denoiseIter_; ++it) {
                 p.step = (float)(1 << it);
                 p.phi = (0.35f + 2.2f * denoiseStr_) * std::pow(0.7f, (float)it) * fade * 2.0f;
-                cbP_.Update(c_.ctx, p);
-                Demos::Tex2D& dst = dn_[it & 1];
-                Demos::Dispatch(c_.ctx, csAtrous_, { { src, aovN_.srv, aovA_.srv }, { dst.uav }, { cbP_.buf }, { lin } }, w, h);
-                src = dst.srv;
+                Demos::XTex& dst = dn_[it & 1];
+                xc_.Run(kAtrous_, { *src, aovN_, aovA_ }, { dst }, &p, sizeof p, gx, gy, 1, { lin });
+                src = &dst;
             }
         }
         // bloom
         if (bloom_ > 0.001f) {
-            PostCB q = p; q.res[0] = (float)bloomT_[0].w; q.res[1] = (float)bloomT_[0].h;
-            cbP_.Update(c_.ctx, q);
-            Demos::Dispatch(c_.ctx, csDown_, { { acc_.Src().srv }, { bloomT_[0].uav }, { cbP_.buf }, { lin } }, bloomT_[0].w, bloomT_[0].h);
-            Demos::Dispatch(c_.ctx, csBlurH_, { { bloomT_[0].srv }, { bloomT_[1].uav }, { cbP_.buf }, { lin } }, bloomT_[0].w, bloomT_[0].h);
-            Demos::Dispatch(c_.ctx, csBlurV_, { { bloomT_[1].srv }, { bloomT_[0].uav }, { cbP_.buf }, { lin } }, bloomT_[0].w, bloomT_[0].h);
+            const int bw = bloomT_[0].w, bh = bloomT_[0].h;
+            const UINT bgx = (UINT)(bw + 7) / 8, bgy = (UINT)(bh + 7) / 8;
+            PostCB q = p; q.res[0] = (float)bw; q.res[1] = (float)bh;
+            xc_.Run(kDown_, { acc_.Src() }, { bloomT_[0] }, &q, sizeof q, bgx, bgy, 1, { lin });
+            xc_.Run(kBlurH_, { bloomT_[0] }, { bloomT_[1] }, &q, sizeof q, bgx, bgy, 1, { lin });
+            xc_.Run(kBlurV_, { bloomT_[1] }, { bloomT_[0] }, &q, sizeof q, bgx, bgy, 1, { lin });
         }
-        cbP_.Update(c_.ctx, p);
-        Demos::Dispatch(c_.ctx, csPost_, { { src, aovN_.srv, aovA_.srv, bloomT_[0].srv }, { out_.uav }, { cbP_.buf }, { lin } }, w, h);
+        xc_.Run(kPost_, { *src, aovN_, aovA_, bloomT_[0] }, { out_ }, &p, sizeof p, gx, gy, 1, { lin });
     }
 
     // ----------------------------------------------------------------------------------------
     Demos::Context c_;
-    Demos::AsyncShaders trace_, post_;
-    ID3D11ComputeShader *csTrace_ = nullptr, *csPost_ = nullptr, *csDown_ = nullptr, *csBlurH_ = nullptr, *csBlurV_ = nullptr, *csAtrous_ = nullptr;
-    Demos::PingPong acc_;
-    Demos::Tex2D aovN_, aovA_, dn_[2], bloomT_[2], out_;
-    Demos::Buffer objBuf_;
-    Demos::ConstBuf<TraceCB> cbT_;
-    Demos::ConstBuf<PostCB> cbP_;
+    Demos::XCompute xc_;
+    Demos::XShaders trace_, post_;
+    Demos::XKernel kTrace_, kPost_, kDown_, kBlurH_, kBlurV_, kAtrous_;
+    int api_ = 1;
+    XPingPong acc_;
+    Demos::XTex aovN_, aovA_, dn_[2], bloomT_[2];
+    Demos::XOut out_;
+    Demos::XBuf objBuf_;
     Demos::GpuTimer timer_;
-    mutable std::string status_;
-    bool ok_ = true;
+    bool ok_ = true, targetsClear_ = true;
 
     std::vector<Obj> objs_;
     int scene_ = 0, sel_ = -1, centreSeg_ = 0; float scrollY_ = -1;
     bool pendingClick_ = false; float clickU_ = 0, clickV_ = 0;
     int lightIdx_[8] = {}, lightCount_ = 0, objCount_ = 0;
     bool objDirty_ = true, postDirty_ = true, burst_ = false;
-    int count_ = 0, lastSppFrame_ = 1; unsigned frameSeed_ = 1;
+    int count_ = 0, lastSppFrame_ = 1, framesOnApi_ = 0; unsigned frameSeed_ = 1;
     float sppF_ = 1.0f, travel_ = 0; double time_ = 0, lastReset_ = 0;
     float specNorm_[3] = { 1, 1, 1 };
 
