@@ -1431,6 +1431,18 @@ void App::UiCommandPalette()
         items.push_back({ "Action", uiHidden_ ? "Show Interface" : "Hide Interface", "hide show ui clean", "H", [this] { uiHidden_ = !uiHidden_; } });
         items.push_back({ "Setting", Glass::HighContrast() ? "Disable High-Contrast Glass" : "Enable High-Contrast Glass", "accessibility wcag contrast", "", [] { Glass::SetHighContrast(!Glass::HighContrast()); } });
         items.push_back({ "Setting", Glass::ReducedMotion() ? "Disable Reduced Motion" : "Enable Reduced Motion", "accessibility animation motion", "", [] { Glass::SetReducedMotion(!Glass::ReducedMotion()); } });
+        items.push_back({ "Setting", "Display: Windowed", "display mode window resizable", "", [] {
+            HdrOutput::RequestDisplayMode(DisplayMode::Windowed);
+            ImGui::MarkIniSettingsDirty();
+        } });
+        items.push_back({ "Setting", "Display: Borderless Fullscreen (F11)", "display mode borderless fullscreen f11", "F11", [] {
+            HdrOutput::RequestDisplayMode(DisplayMode::Borderless);
+            ImGui::MarkIniSettingsDirty();
+        } });
+        items.push_back({ "Setting", "Display: Exclusive Fullscreen (Alt+Enter)", "display mode exclusive fullscreen alt enter", "Alt+Enter", [] {
+            HdrOutput::RequestDisplayMode(DisplayMode::Exclusive);
+            ImGui::MarkIniSettingsDirty();
+        } });
         items.push_back({ "Setting", "Toggle HDR output (scRGB FP16)", "hdr scrgb fp16 wide color display", "", [] {
             HdrConfig& cfg = HdrOutput::Config();
             cfg.enabled = !cfg.enabled;

@@ -243,6 +243,19 @@ void App::UiSettingsBody(int tab)
             int s = gpuCard_.dieView ? 1 : 0;
             if (Glass::Segmented("cardStyle", &s, styles, 2, em * 10)) { gpuCard_.dieView = s == 1; dirty = true; }
         }
+        Glass::Section("DISPLAY MODE");
+        {
+            static const char* modes[] = { "Windowed", "Borderless", "Exclusive" };
+            int m = static_cast<int>(HdrOutput::Display().requested);
+            if (Glass::Segmented("displayMode", &m, modes, 3, 0,
+                                 "Windowed: resizable desktop window.\n"
+                                 "Borderless: fullscreen borderless window with instant Alt-Tab and HDR.\n"
+                                 "Exclusive: DXGI fullscreen takeover for lowest display latency.")) {
+                HdrOutput::RequestDisplayMode(static_cast<DisplayMode>(std::clamp(m, 0, 2)));
+                dirty = true;
+            }
+            Glass::Secondary("F11: Borderless \xC2\xB7 Alt+Enter: Exclusive");
+        }
         Glass::Section("HDR DISPLAY (scRGB FP16)");
         {
             const HdrDisplayInfo& hdrInfo = HdrOutput::Info();
@@ -285,9 +298,10 @@ void App::UiSettingsBody(int tab)
             Glass::Tip("Maximum display peak luminance targeted by HDR highlight expansion (auto-seeded from monitor capabilities when available).");
 
             if (Glass::SliderFloat("UI paper white (nits)", &hdrCfg.paperWhiteNits, 80.0f, 400.0f, "%.0f nits", false, slidersEnabled)) {
+                HdrOutput::MarkPaperWhiteUserModified();
                 dirty = true;
             }
-            Glass::Tip("Calibrated white level in nits for UI panels and SDR midtones (Windows default is 200 nits).");
+            Glass::Tip("Calibrated white level in nits for UI panels and SDR midtones (auto-synced to Windows SDR brightness until adjusted).");
 
             if (Glass::SliderFloat("Highlight boost", &hdrCfg.highlightBoost, 1.0f, 2.5f, "%.2fx", false, slidersEnabled)) {
                 dirty = true;
@@ -331,7 +345,7 @@ void App::UiSettingsBody(int tab)
             { "Mouse wheel / drag", "Zoom / pan the fractal" }, { "T", "Tile heatmap" }, { "B", "Benchmark" },
             { "L", "Extensions Lab" }, { "Q", "Low-Precision Lab" }, { "V", "Visualizer" }, { "N", "Next visualizer scene" },
             { "P / Pause", "Pause the picture (panels keep working)" }, { "S", "Settings" }, { "Ctrl+K", "Command palette" },
-            { "H", "Hide / show the whole UI" }, { "Esc", "Close the open sheet" }, { "D", "Demos" },
+            { "H", "Hide / show the whole UI" }, { "F11 / Alt+Enter", "Borderless / Exclusive fullscreen" }, { "Esc", "Close the open sheet" }, { "D", "Demos" },
             { "N (demos)", "Next demo" }, { "R (demos)", "Restart the demo" }, { "Ctrl+Z / Ctrl+Y", "Wind tunnel undo / redo" } };
         if (ImGui::BeginTable("keys", 2, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg)) {
             ImGui::TableSetupColumn("k", ImGuiTableColumnFlags_WidthFixed, em * 9);

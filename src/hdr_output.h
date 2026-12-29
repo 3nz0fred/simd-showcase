@@ -6,8 +6,21 @@
 #include <wrl/client.h>
 #include <string>
 
+enum class DisplayMode : int {
+    Windowed = 0,
+    Borderless = 1,
+    Exclusive = 2
+};
+
+struct DisplayState {
+    DisplayMode current = DisplayMode::Windowed;
+    DisplayMode requested = DisplayMode::Windowed;
+    bool dirty = false;
+    bool cliForced = false;
+};
+
 struct HdrDisplayInfo {
-    bool hdrSupported = false;      // IDXGIOutput6::GetDesc1() -> DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+    bool hdrSupported = false;      // Fresh DXGIOutput6 + DisplayConfig advanced color active
     bool hdrActive = false;         // Swapchain running DXGI_FORMAT_R16G16B16A16_FLOAT + DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
     float minNits = 0.0f;
     float maxNits = 250.0f;
@@ -28,11 +41,20 @@ namespace HdrOutput {
 
 HdrDisplayInfo& Info();
 HdrConfig& Config();
+DisplayState& Display();
+DisplayMode& DisplayModeState();
+DisplayMode CurrentDisplayMode();
 
-// Queries DXGI output capabilities and Windows DisplayConfig SDR white level for the monitor intersecting hwnd.
+// Requests a display mode transition (Windowed / Borderless / Exclusive) to be applied in main.cpp.
+void RequestDisplayMode(DisplayMode mode, bool markUserModified = true);
+
+// Applies --borderless or --fullscreen CLI override without overwriting saved INI preference unless changed.
+void SetDisplayCliForced(DisplayMode mode);
+
+// Queries DXGI output capabilities and Windows DisplayConfig SDR white / advanced color state for hwnd.
 void QueryDisplay(HWND hwnd, IDXGISwapChain* swap);
 
-// Registers the [HdrOutput][Settings] ImGui INI settings handler so HDR preferences persist cleanly.
+// Registers the [HdrOutput][Settings] ImGui INI settings handler so HDR and display preferences persist cleanly.
 void RegisterSettings();
 
 // Applies --hdr CLI override for the current session without overwriting saved INI preference unless toggled.
@@ -41,7 +63,11 @@ void SetCliForced(bool on);
 // Marks peakNits/enabled as explicitly adjusted by the user so auto-seeding won't overwrite it.
 void MarkUserModified();
 
-// Resets HDR configuration to defaults (respecting current monitor maxNits if > 250).
+// Marks paperWhiteNits as manually adjusted by the user so Windows SDR brightness auto-sync stops overwriting it.
+void MarkPaperWhiteUserModified();
+bool IsPaperWhiteUserModified();
+
+// Resets HDR and display configuration to defaults (respecting current monitor maxNits / sdrWhiteNits).
 void ResetToDefaults();
 
 } // namespace HdrOutput

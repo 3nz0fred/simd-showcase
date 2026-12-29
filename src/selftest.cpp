@@ -25,6 +25,7 @@
 #include "ext_lab.h"
 #include "gpu_backend.h"
 #include "gpu_fractal.h"
+#include "hdr_output.h"
 #include "perturb.h"
 #include "shader_cache.h"
 #include "vulkan_timing.h"
@@ -545,6 +546,151 @@ static void TestBenchProfileJsonRobustness(int& failures)
         sizeof(badCases) / sizeof(badCases[0]), ok ? "OK" : "FAIL");
 }
 
+static float Fp16ToFloat(uint16_t h)
+{
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    const uint32_t exp = (h >> 10) & 0x1Fu;
+    const uint32_t mant = h & 0x03FFu;
+    uint32_t bits = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign;
+        } else {
+            uint32_t m = mant;
+            uint32_t e = 127 - 14;
+            while ((m & 0x0400u) == 0) { m <<= 1; --e; }
+            m &= 0x03FFu;
+            bits = sign | (e << 23) | (m << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+static void TestHdrCompositorScRgb(int& failures)
+{
+    Microsoft::WRL::ComPtr<ID3D11Device> dev;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctx;
+    const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+    D3D_FEATURE_LEVEL got{};
+    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, levels, 2, D3D11_SDK_VERSION, &dev, &got, &ctx);
+    if (FAILED(hr)) {
+        hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, levels, 2, D3D11_SDK_VERSION, &dev, &got, &ctx);
+    }
+    if (FAILED(hr) || !dev || !ctx) {
+        Out("HDR scRGB FP16 compositor (paper 200 / peak 1000 nits)   FAIL (no D3D11 device)\n");
+        ++failures;
+        return;
+    }
+
+    const HdrConfig savedCfg = HdrOutput::Config();
+    const HdrDisplayInfo savedInfo = HdrOutput::Info();
+    HdrOutput::Config().paperWhiteNits = 200.0f;
+    HdrOutput::Config().peakNits = 1000.0f;
+    HdrOutput::Config().highlightBoost = 1.5f;
+    HdrOutput::Info().maxNits = 1000.0f;
+
+    constexpr UINT kW = 64, kH = 64;
+    HdrCompositor compositor;
+    bool ok = compositor.EnsureSize(dev.Get(), kW, kH);
+
+    // Fill intermediate R8G8B8A8_UNORM texture with dark (0), mid-gray (128), bright highlight (235), and white (255).
+    if (ok) {
+        Microsoft::WRL::ComPtr<ID3D11Resource> interRes;
+        compositor.IntermediateRtv()->GetResource(&interRes);
+        std::vector<uint32_t> srcPixels(static_cast<size_t>(kW) * kH);
+        for (UINT y = 0; y < kH; ++y) {
+            for (UINT x = 0; x < kW; ++x) {
+                uint8_t c = 0;
+                if (x >= 48) c = 255;
+                else if (x >= 32) c = 235;
+                else if (x >= 16) c = 128;
+                srcPixels[static_cast<size_t>(y) * kW + x] =
+                    static_cast<uint32_t>(c) | (static_cast<uint32_t>(c) << 8) |
+                    (static_cast<uint32_t>(c) << 16) | (0xFFu << 24);
+            }
+        }
+        ctx->UpdateSubresource(interRes.Get(), 0, nullptr, srcPixels.data(), kW * 4, 0);
+    }
+
+    D3D11_TEXTURE2D_DESC td = {};
+    td.Width = kW;
+    td.Height = kH;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET;
+
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> scRgbTex, stagingTex;
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> scRgbRtv;
+    if (ok) {
+        ok = SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &scRgbTex)) && scRgbTex &&
+             SUCCEEDED(dev->CreateRenderTargetView(scRgbTex.Get(), nullptr, &scRgbRtv)) && scRgbRtv;
+        td.Usage = D3D11_USAGE_STAGING;
+        td.BindFlags = 0;
+        td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        ok = ok && SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &stagingTex)) && stagingTex;
+    }
+
+    float darkVal = -1.0f, grayVal = -1.0f, hiVal = -1.0f, peakVal = -1.0f;
+    size_t nonFiniteCount = 0;
+    if (ok) {
+        compositor.PresentToScRgb(ctx.Get(), scRgbRtv.Get());
+        ctx->CopyResource(stagingTex.Get(), scRgbTex.Get());
+        D3D11_MAPPED_SUBRESOURCE mapped = {};
+        if (SUCCEEDED(ctx->Map(stagingTex.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+            const float paperScale = 200.0f / 80.0f; // 2.5
+            const float maxScale = 1000.0f / 80.0f;  // 12.5
+            for (UINT y = 0; y < kH; ++y) {
+                const uint16_t* row = reinterpret_cast<const uint16_t*>(
+                    static_cast<const uint8_t*>(mapped.pData) + static_cast<size_t>(y) * mapped.RowPitch);
+                for (UINT x = 0; x < kW; ++x) {
+                    const float r = Fp16ToFloat(row[x * 4 + 0]);
+                    const float g = Fp16ToFloat(row[x * 4 + 1]);
+                    const float b = Fp16ToFloat(row[x * 4 + 2]);
+                    const float a = Fp16ToFloat(row[x * 4 + 3]);
+                    if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b) || !std::isfinite(a)) {
+                        ++nonFiniteCount;
+                        continue;
+                    }
+                    if (x < 16) {
+                        if (r > 0.002f || r < -0.0001f) ok = false;
+                        if (y == 32 && x == 8) darkVal = r;
+                    } else if (x < 32) {
+                        if (std::abs(r - 0.5396f) > 0.02f) ok = false;
+                        if (y == 32 && x == 24) grayVal = r;
+                    } else if (x < 48) {
+                        if (r <= paperScale || r >= maxScale) ok = false;
+                        if (y == 32 && x == 40) hiVal = r;
+                    } else {
+                        if (r <= paperScale || r > maxScale + 0.001f) ok = false;
+                        if (y == 32 && x == 56) peakVal = r;
+                    }
+                }
+            }
+            ctx->Unmap(stagingTex.Get(), 0);
+        } else {
+            ok = false;
+        }
+    }
+
+    compositor.Shutdown();
+    HdrOutput::Config() = savedCfg;
+    HdrOutput::Info() = savedInfo;
+
+    if (nonFiniteCount > 0) ok = false;
+    if (!ok) ++failures;
+    Out("HDR scRGB FP16 compositor (paper 200 / peak 1000 nits)   %s   [dark=%.3f gray=%.3f hi=%.2f peak=%.2f]\n",
+        ok ? "OK" : "FAIL", darkVal, grayVal, hiVal, peakVal);
+}
+
 int RunSelfTest()
 {
     wchar_t exe[MAX_PATH];
@@ -790,6 +936,7 @@ int RunSelfTest()
             Out("Benchmark profiles: legacy, workload isolation and run identity   %s\n", ok ? "OK" : "FAIL");
         }
         TestBenchProfileJsonRobustness(failures);
+        TestHdrCompositorScRgb(failures);
         TestScalingRunnerCancelResume(cpu, failures);
         // Timestamp counters may wrap during a dispatch, or be absent entirely.
         {

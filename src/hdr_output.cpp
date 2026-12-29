@@ -17,9 +17,25 @@ namespace {
 
 HdrDisplayInfo g_info;
 HdrConfig g_config;
+DisplayState g_display;
 bool g_userModified = false;
+bool g_paperWhiteUserModified = false;
 bool g_cliForced = false;
 bool g_savedEnabled = false;
+DisplayMode g_savedDisplayMode = DisplayMode::Windowed;
+DisplayMode g_cliDisplayMode = DisplayMode::Windowed;
+
+struct DisplayConfigDetails {
+    float sdrWhiteNits = 200.0f;
+    std::string friendlyName;
+    bool hasAdvColor = false;
+    bool advColorSupported = false;
+    bool advColorEnabled = false;
+    bool advColorForceDisabled = false;
+    bool wideColorEnforced = false;
+    bool hasAdvColor2 = false;
+    bool adv2HdrActive = false;
+};
 
 std::string WideToUtf8(const wchar_t* w)
 {
@@ -31,20 +47,21 @@ std::string WideToUtf8(const wchar_t* w)
     return out;
 }
 
-float QuerySdrWhiteNits(const wchar_t* gdiDeviceName, std::string& outFriendlyName)
+DisplayConfigDetails QueryDisplayConfigDetails(const wchar_t* gdiDeviceName)
 {
-    if (!gdiDeviceName || !*gdiDeviceName) return 200.0f;
+    DisplayConfigDetails details;
+    if (!gdiDeviceName || !*gdiDeviceName) return details;
 
     UINT32 pathCount = 0;
     UINT32 modeCount = 0;
     if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS || pathCount == 0) {
-        return 200.0f;
+        return details;
     }
 
     std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
     std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
     if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(), &modeCount, modes.data(), nullptr) != ERROR_SUCCESS) {
-        return 200.0f;
+        return details;
     }
 
     for (UINT32 i = 0; i < pathCount; ++i) {
@@ -63,7 +80,7 @@ float QuerySdrWhiteNits(const wchar_t* gdiDeviceName, std::string& outFriendlyNa
         tgtName.header.adapterId = path.targetInfo.adapterId;
         tgtName.header.id = path.targetInfo.id;
         if (DisplayConfigGetDeviceInfo(&tgtName.header) == ERROR_SUCCESS && tgtName.monitorFriendlyDeviceName[0]) {
-            outFriendlyName = WideToUtf8(tgtName.monitorFriendlyDeviceName);
+            details.friendlyName = WideToUtf8(tgtName.monitorFriendlyDeviceName);
         }
 
         DISPLAYCONFIG_SDR_WHITE_LEVEL sdrLevel = {};
@@ -73,15 +90,64 @@ float QuerySdrWhiteNits(const wchar_t* gdiDeviceName, std::string& outFriendlyNa
         sdrLevel.header.id = path.targetInfo.id;
         if (DisplayConfigGetDeviceInfo(&sdrLevel.header) == ERROR_SUCCESS && sdrLevel.SDRWhiteLevel > 0) {
             const float nits = static_cast<float>(sdrLevel.SDRWhiteLevel) * 80.0f / 1000.0f;
-            return std::clamp(nits, 80.0f, 400.0f);
+            details.sdrWhiteNits = std::clamp(nits, 80.0f, 400.0f);
         }
-        return 200.0f;
+
+        DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO adv = {};
+        adv.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
+        adv.header.size = sizeof(adv);
+        adv.header.adapterId = path.targetInfo.adapterId;
+        adv.header.id = path.targetInfo.id;
+        if (DisplayConfigGetDeviceInfo(&adv.header) == ERROR_SUCCESS) {
+            details.hasAdvColor = true;
+            details.advColorSupported = (adv.advancedColorSupported != 0);
+            details.advColorEnabled = (adv.advancedColorEnabled != 0);
+            details.advColorForceDisabled = (adv.advancedColorForceDisabled != 0);
+            details.wideColorEnforced = (adv.wideColorEnforced != 0);
+        }
+
+#ifdef DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2
+        DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2 adv2 = {};
+        adv2.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2;
+        adv2.header.size = sizeof(adv2);
+        adv2.header.adapterId = path.targetInfo.adapterId;
+        adv2.header.id = path.targetInfo.id;
+        if (DisplayConfigGetDeviceInfo(&adv2.header) == ERROR_SUCCESS) {
+            details.hasAdvColor2 = true;
+            details.adv2HdrActive = (adv2.activeColorMode == DISPLAYCONFIG_ADVANCED_COLOR_MODE_HDR);
+        }
+#endif
+        return details;
     }
-    return 200.0f;
+    return details;
 }
 
 ComPtr<IDXGIOutput6> FindOutputForMonitor(HMONITOR hmon, IDXGISwapChain* swap)
 {
+    // Always create a fresh IDXGIFactory6 first so live Win+Alt+B toggles are never masked by
+    // stale SDR state cached on the swapchain's creation-time factory.
+    ComPtr<IDXGIFactory6> factory6;
+    if (SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory6))) && factory6) {
+        ComPtr<IDXGIOutput6> fallback;
+        for (UINT ai = 0;; ++ai) {
+            ComPtr<IDXGIAdapter1> adapter;
+            if (factory6->EnumAdapters1(ai, &adapter) == DXGI_ERROR_NOT_FOUND) break;
+            if (!adapter) continue;
+            for (UINT oi = 0;; ++oi) {
+                ComPtr<IDXGIOutput> output;
+                if (adapter->EnumOutputs(oi, &output) == DXGI_ERROR_NOT_FOUND) break;
+                if (!output) continue;
+                ComPtr<IDXGIOutput6> out6;
+                if (FAILED(output.As(&out6)) || !out6) continue;
+                DXGI_OUTPUT_DESC1 d1 = {};
+                if (FAILED(out6->GetDesc1(&d1))) continue;
+                if (!fallback) fallback = out6;
+                if (hmon && d1.Monitor == hmon) return out6;
+            }
+        }
+        if (fallback) return fallback;
+    }
+
     if (swap) {
         ComPtr<IDXGIOutput> containing;
         if (SUCCEEDED(swap->GetContainingOutput(&containing)) && containing) {
@@ -94,30 +160,7 @@ ComPtr<IDXGIOutput6> FindOutputForMonitor(HMONITOR hmon, IDXGISwapChain* swap)
             }
         }
     }
-
-    ComPtr<IDXGIFactory1> factory;
-    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || !factory) {
-        return nullptr;
-    }
-
-    ComPtr<IDXGIOutput6> fallback;
-    for (UINT ai = 0;; ++ai) {
-        ComPtr<IDXGIAdapter1> adapter;
-        if (factory->EnumAdapters1(ai, &adapter) == DXGI_ERROR_NOT_FOUND) break;
-        if (!adapter) continue;
-        for (UINT oi = 0;; ++oi) {
-            ComPtr<IDXGIOutput> output;
-            if (adapter->EnumOutputs(oi, &output) == DXGI_ERROR_NOT_FOUND) break;
-            if (!output) continue;
-            ComPtr<IDXGIOutput6> out6;
-            if (FAILED(output.As(&out6)) || !out6) continue;
-            DXGI_OUTPUT_DESC1 d1 = {};
-            if (FAILED(out6->GetDesc1(&d1))) continue;
-            if (!fallback) fallback = out6;
-            if (hmon && d1.Monitor == hmon) return out6;
-        }
-    }
-    return fallback;
+    return nullptr;
 }
 
 void* HdrIniReadOpen(ImGuiContext*, ImGuiSettingsHandler*, const char* name)
@@ -129,8 +172,15 @@ void HdrIniReadLine(ImGuiContext*, ImGuiSettingsHandler*, void* entry, const cha
 {
     if (!entry || !line) return;
     int enabledInt = 0;
+    int displayModeInt = 0;
+    int pwUserModInt = 0;
     float f = 0.0f;
-    if (sscanf_s(line, "HdrEnabled=%d", &enabledInt) == 1) {
+    if (sscanf_s(line, "DisplayMode=%d", &displayModeInt) == 1) {
+        g_savedDisplayMode = static_cast<DisplayMode>(std::clamp(displayModeInt, 0, 2));
+        if (!g_display.cliForced) {
+            g_display.requested = g_savedDisplayMode;
+        }
+    } else if (sscanf_s(line, "HdrEnabled=%d", &enabledInt) == 1) {
         g_savedEnabled = (enabledInt != 0);
         if (!g_cliForced) {
             g_config.enabled = g_savedEnabled;
@@ -139,6 +189,8 @@ void HdrIniReadLine(ImGuiContext*, ImGuiSettingsHandler*, void* entry, const cha
     } else if (sscanf_s(line, "HdrPeakNits=%f", &f) == 1) {
         g_config.peakNits = std::clamp(f, 200.0f, 2000.0f);
         g_userModified = true;
+    } else if (sscanf_s(line, "HdrPaperWhiteUserModified=%d", &pwUserModInt) == 1) {
+        g_paperWhiteUserModified = (pwUserModInt != 0);
     } else if (sscanf_s(line, "HdrPaperWhiteNits=%f", &f) == 1) {
         g_config.paperWhiteNits = std::clamp(f, 80.0f, 400.0f);
     } else if (sscanf_s(line, "HdrHighlightBoost=%f", &f) == 1) {
@@ -151,18 +203,30 @@ void HdrIniApplyAll(ImGuiContext*, ImGuiSettingsHandler*)
     if (g_cliForced) {
         g_config.enabled = true;
     }
+    if (!g_paperWhiteUserModified) {
+        g_config.paperWhiteNits = std::clamp(g_info.sdrWhiteNits, 80.0f, 400.0f);
+    }
     const bool wantActive = g_config.enabled && g_info.hdrSupported;
     if (wantActive != g_info.hdrActive) {
         g_config.dirty = true;
+    }
+    if (g_display.cliForced) {
+        g_display.requested = g_cliDisplayMode;
+    }
+    if (g_display.requested != g_display.current) {
+        g_display.dirty = true;
     }
 }
 
 void HdrIniWriteAll(ImGuiContext*, ImGuiSettingsHandler* h, ImGuiTextBuffer* out)
 {
     const bool persistEnabled = g_cliForced ? g_savedEnabled : g_config.enabled;
+    const DisplayMode persistMode = g_display.cliForced ? g_savedDisplayMode : g_display.requested;
     out->appendf("[%s][Settings]\n", h->TypeName);
+    out->appendf("DisplayMode=%d\n", static_cast<int>(persistMode));
     out->appendf("HdrEnabled=%d\n", persistEnabled ? 1 : 0);
     out->appendf("HdrPeakNits=%.1f\n", std::clamp(g_config.peakNits, 200.0f, 2000.0f));
+    out->appendf("HdrPaperWhiteUserModified=%d\n", g_paperWhiteUserModified ? 1 : 0);
     out->appendf("HdrPaperWhiteNits=%.1f\n", std::clamp(g_config.paperWhiteNits, 80.0f, 400.0f));
     out->appendf("HdrHighlightBoost=%.2f\n\n", std::clamp(g_config.highlightBoost, 1.0f, 2.5f));
 }
@@ -199,20 +263,35 @@ float3 SrgbToLinear(float3 c) {
 
 float4 PSMain(VSOut i) : SV_Target {
     float4 srgb = srcTex.SampleLevel(sampLinear, i.uv, 0);
+    srgb.rgb = isfinite(srgb.rgb) ? saturate(srgb.rgb) : float3(0.0, 0.0, 0.0);
     float3 lin = SrgbToLinear(srgb.rgb);
 
-    // Windows scRGB defines 1.0 == 80 nits. Calibrate SDR/UI paper white accurately.
-    float paperScale = clamp(paperWhiteNits, 80.0, 400.0) / 80.0;
-    float maxAllowedNits = max(clamp(paperWhiteNits, 80.0, 400.0), min(peakNits, maxMonitorNits));
-    float peakScale = max(paperScale, (maxAllowedNits / 80.0) * clamp(highlightBoost, 1.0, 2.5));
+    // Windows scRGB defines 1.0 == 80 nits. Calibrate SDR/UI paper white accurately
+    // and ensure peakScale never exceeds maxAllowedNits / 80.0 (zero DWM clipping).
+    float paperNits = clamp(paperWhiteNits, 80.0, 400.0);
+    float paperScale = paperNits / 80.0;
+    float maxAllowedNits = max(paperNits, min(peakNits, maxMonitorNits));
+    float peakScale = maxAllowedNits / 80.0;
 
-    // Smooth soft-knee expansion for emissive/specular highlights above luma 0.78.
+    // highlightBoost (1.0..2.5) lowers the soft-knee threshold and increases highlight curve steepness.
+    float boostNorm = saturate((clamp(highlightBoost, 1.0, 2.5) - 1.0) / 1.5);
+    float kneeStart = lerp(0.82, 0.55, boostNorm);
     float luma = dot(lin, float3(0.2126, 0.7152, 0.0722));
-    float t = saturate((luma - 0.78) / (1.0 - 0.78));
-    float knee = t * t * (3.0 - 2.0 * t);
+    float t = saturate((luma - kneeStart) / max(1.0 - kneeStart, 1e-4));
+    float s = t * t * (3.0 - 2.0 * t);
+    float inv = 1.0 - s;
+    float knee = lerp(s, 1.0 - inv * inv * inv, boostNorm);
     float scale = lerp(paperScale, peakScale, knee);
 
-    return float4(lin * scale, 1.0);
+    float3 outRgb = lin * scale;
+    float outLuma = dot(outRgb, float3(0.2126, 0.7152, 0.0722));
+    float maxChan = max(outRgb.r, max(outRgb.g, outRgb.b));
+    float bound = max(outLuma, maxChan);
+    if (bound > peakScale && bound > 1e-6) {
+        outRgb *= peakScale / bound;
+    }
+    outRgb = clamp(outRgb, 0.0, peakScale);
+    return float4(outRgb, 1.0);
 }
 )";
 
@@ -229,6 +308,34 @@ namespace HdrOutput {
 
 HdrDisplayInfo& Info() { return g_info; }
 HdrConfig& Config() { return g_config; }
+DisplayState& Display() { return g_display; }
+DisplayMode& DisplayModeState() { return g_display.requested; }
+DisplayMode CurrentDisplayMode() { return g_display.current; }
+
+void RequestDisplayMode(DisplayMode mode, bool markUserModified)
+{
+    if (markUserModified) {
+        g_display.cliForced = false;
+        g_savedDisplayMode = mode;
+        if (ImGui::GetCurrentContext()) {
+            ImGui::MarkIniSettingsDirty();
+        }
+    }
+    g_display.requested = mode;
+    if (g_display.requested != g_display.current) {
+        g_display.dirty = true;
+    }
+}
+
+void SetDisplayCliForced(DisplayMode mode)
+{
+    g_display.cliForced = true;
+    g_cliDisplayMode = mode;
+    g_display.requested = mode;
+    if (g_display.requested != g_display.current) {
+        g_display.dirty = true;
+    }
+}
 
 void QueryDisplay(HWND hwnd, IDXGISwapChain* swap)
 {
@@ -243,10 +350,13 @@ void QueryDisplay(HWND hwnd, IDXGISwapChain* swap)
     HdrDisplayInfo next;
     next.hdrActive = g_info.hdrActive;
 
+    bool dxgiHdr = false;
+    bool hasOut6 = false;
     if (ComPtr<IDXGIOutput6> out6 = FindOutputForMonitor(hmon, swap)) {
         DXGI_OUTPUT_DESC1 d1 = {};
         if (SUCCEEDED(out6->GetDesc1(&d1))) {
-            next.hdrSupported = (d1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+            hasOut6 = true;
+            dxgiHdr = (d1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
             next.minNits = d1.MinLuminance;
             next.maxNits = (d1.MaxLuminance > 1.0f) ? d1.MaxLuminance : 250.0f;
             next.maxFullFrameNits = (d1.MaxFullFrameLuminance > 1.0f) ? d1.MaxFullFrameLuminance : next.maxNits;
@@ -254,22 +364,35 @@ void QueryDisplay(HWND hwnd, IDXGISwapChain* swap)
         }
     }
 
-    std::string friendlyName;
     const wchar_t* gdiDev = hasMonInfo ? mi.szDevice : nullptr;
-    next.sdrWhiteNits = QuerySdrWhiteNits(gdiDev, friendlyName);
-    if (friendlyName.empty() && gdiDev && *gdiDev) {
+    DisplayConfigDetails dc = QueryDisplayConfigDetails(gdiDev);
+    next.sdrWhiteNits = dc.sdrWhiteNits;
+
+    if (dc.hasAdvColor2) {
+        next.hdrSupported = dc.adv2HdrActive;
+    } else if (dc.hasAdvColor) {
+        const bool dcHdr = dc.advColorSupported && dc.advColorEnabled && !dc.advColorForceDisabled;
+        next.hdrSupported = dcHdr && (dxgiHdr || !hasOut6 || !dc.wideColorEnforced);
+    } else {
+        next.hdrSupported = dxgiHdr;
+    }
+
+    if (dc.friendlyName.empty() && gdiDev && *gdiDev) {
         DISPLAY_DEVICEW dd = {};
         dd.cb = sizeof(dd);
         if (EnumDisplayDevicesW(gdiDev, 0, &dd, 0) && dd.DeviceString[0]) {
-            friendlyName = WideToUtf8(dd.DeviceString);
+            dc.friendlyName = WideToUtf8(dd.DeviceString);
         }
     }
-    if (!friendlyName.empty()) {
-        next.monitorName = std::move(friendlyName);
+    if (!dc.friendlyName.empty()) {
+        next.monitorName = std::move(dc.friendlyName);
     }
 
     if (!g_userModified && next.maxNits > 250.0f) {
         g_config.peakNits = std::clamp(next.maxNits, 200.0f, 2000.0f);
+    }
+    if (!g_paperWhiteUserModified) {
+        g_config.paperWhiteNits = std::clamp(next.sdrWhiteNits, 80.0f, 400.0f);
     }
 
     g_info = std::move(next);
@@ -305,19 +428,32 @@ void MarkUserModified()
     g_savedEnabled = g_config.enabled;
 }
 
+void MarkPaperWhiteUserModified()
+{
+    g_paperWhiteUserModified = true;
+}
+
+bool IsPaperWhiteUserModified()
+{
+    return g_paperWhiteUserModified;
+}
+
 void ResetToDefaults()
 {
     const bool wasActive = g_info.hdrActive;
     g_cliForced = false;
     g_userModified = false;
+    g_paperWhiteUserModified = false;
     g_savedEnabled = false;
     g_config = HdrConfig{};
     if (g_info.maxNits > 250.0f) {
         g_config.peakNits = std::clamp(g_info.maxNits, 200.0f, 2000.0f);
     }
+    g_config.paperWhiteNits = std::clamp(g_info.sdrWhiteNits, 80.0f, 400.0f);
     if (wasActive) {
         g_config.dirty = true;
     }
+    RequestDisplayMode(DisplayMode::Windowed, true);
 }
 
 } // namespace HdrOutput

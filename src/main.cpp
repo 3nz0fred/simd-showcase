@@ -196,6 +196,11 @@ static float g_dpi = 1.0f;
 static float g_pendingDpi = 0.0f;
 static bool g_displayCheckPending = false;
 static ULONGLONG g_lastDisplayCheckTick = 0;
+static bool g_allowTearing = false;
+static UINT g_swapFlags = DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
+static WINDOWPLACEMENT g_savedPlacement = { sizeof(WINDOWPLACEMENT) };
+static bool g_hasSavedPlacement = false;
+static bool g_inDisplayTransition = false;
 
 static bool CreateRenderTarget()
 {
@@ -212,6 +217,7 @@ static void CleanupRenderTarget() { g_rtv.Reset(); }
 
 static void UpdateSwapchainFormatAndSize()
 {
+    if (!g_swap) return;
     if (g_ctx) g_ctx->OMSetRenderTargets(0, nullptr, nullptr);
     CleanupRenderTarget();
     g_hdrCompositor.ReleaseTargets();
@@ -222,7 +228,7 @@ static void UpdateSwapchainFormatAndSize()
 
     const bool wantHdr = HdrOutput::Config().enabled && HdrOutput::Info().hdrSupported;
     const DXGI_FORMAT targetFmt = wantHdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
-    HRESULT rhr = g_swap->ResizeBuffers(0, w, h, targetFmt, 0);
+    HRESULT rhr = g_swap->ResizeBuffers(0, w, h, targetFmt, g_swapFlags);
 
     bool hdrActive = false;
     if (SUCCEEDED(rhr) && wantHdr) {
@@ -234,9 +240,9 @@ static void UpdateSwapchainFormatAndSize()
             SUCCEEDED(swap3->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709))) {
             hdrActive = true;
         } else {
-            rhr = g_swap->ResizeBuffers(0, w, h, DXGI_FORMAT_R8G8B8A8_UNORM, 0);
+            // Transient display/fullscreen transition fallback: never wipe user's Config().enabled.
+            rhr = g_swap->ResizeBuffers(0, w, h, DXGI_FORMAT_R8G8B8A8_UNORM, g_swapFlags);
             if (swap3) swap3->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
-            HdrOutput::Config().enabled = false;
         }
     } else if (SUCCEEDED(rhr) && !wantHdr) {
         ComPtr<IDXGISwapChain3> swap3;
@@ -244,12 +250,11 @@ static void UpdateSwapchainFormatAndSize()
             swap3->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
         }
     } else if (FAILED(rhr) && wantHdr) {
-        rhr = g_swap->ResizeBuffers(0, w, h, DXGI_FORMAT_R8G8B8A8_UNORM, 0);
+        rhr = g_swap->ResizeBuffers(0, w, h, DXGI_FORMAT_R8G8B8A8_UNORM, g_swapFlags);
         ComPtr<IDXGISwapChain3> swap3;
         if (SUCCEEDED(g_swap.As(&swap3)) && swap3) {
             swap3->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
         }
-        HdrOutput::Config().enabled = false;
     }
 
     HdrOutput::Info().hdrActive = hdrActive;
@@ -257,8 +262,139 @@ static void UpdateSwapchainFormatAndSize()
     if (SUCCEEDED(rhr)) CreateRenderTarget();
 }
 
+static ComPtr<IDXGIOutput> FindSwapchainOutputForMonitor(HMONITOR hmon)
+{
+    if (g_device && hmon) {
+        ComPtr<IDXGIDevice> dxgiDev;
+        ComPtr<IDXGIAdapter> adapter;
+        if (SUCCEEDED(g_device.As(&dxgiDev)) && dxgiDev &&
+            SUCCEEDED(dxgiDev->GetAdapter(&adapter)) && adapter) {
+            for (UINT oi = 0;; ++oi) {
+                ComPtr<IDXGIOutput> out;
+                if (adapter->EnumOutputs(oi, &out) == DXGI_ERROR_NOT_FOUND) break;
+                if (!out) continue;
+                DXGI_OUTPUT_DESC od = {};
+                if (SUCCEEDED(out->GetDesc(&od)) && od.Monitor == hmon) {
+                    return out;
+                }
+            }
+        }
+    }
+    ComPtr<IDXGIOutput> containing;
+    if (g_swap && SUCCEEDED(g_swap->GetContainingOutput(&containing)) && containing) {
+        return containing;
+    }
+    return nullptr;
+}
+
+static void ApplyBorderlessWindowPos(HWND hwnd)
+{
+    const HMONITOR hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi = { sizeof(mi) };
+    GetMonitorInfoW(hmon, &mi);
+    const int w = std::max<int>(1, mi.rcMonitor.right - mi.rcMonitor.left);
+    const int h = std::max<int>(1, mi.rcMonitor.bottom - mi.rcMonitor.top);
+    SetWindowLongPtrW(hwnd, GWL_STYLE, WS_POPUP | WS_VISIBLE);
+    SetWindowPos(hwnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top, w, h,
+                 SWP_FRAMECHANGED | SWP_NOOWNERZORDER);
+}
+
+static void ApplyDisplayMode(HWND hwnd)
+{
+    if (g_inDisplayTransition || !g_swap || !hwnd) return;
+    g_inDisplayTransition = true;
+
+    DisplayMode target = HdrOutput::Display().requested;
+    HdrOutput::Display().dirty = false;
+
+    if (HdrOutput::CurrentDisplayMode() == DisplayMode::Windowed && target != DisplayMode::Windowed) {
+        g_savedPlacement.length = sizeof(WINDOWPLACEMENT);
+        if (GetWindowPlacement(hwnd, &g_savedPlacement)) {
+            g_hasSavedPlacement = true;
+        }
+    }
+
+    BOOL wasExclusive = FALSE;
+    g_swap->GetFullscreenState(&wasExclusive, nullptr);
+
+    if (target == DisplayMode::Windowed) {
+        if (wasExclusive) {
+            if (g_ctx) g_ctx->OMSetRenderTargets(0, nullptr, nullptr);
+            CleanupRenderTarget();
+            g_hdrCompositor.ReleaseTargets();
+            g_swap->SetFullscreenState(FALSE, nullptr);
+        }
+        SetWindowLongPtrW(hwnd, GWL_STYLE, WS_OVERLAPPEDWINDOW | WS_VISIBLE);
+        if (g_hasSavedPlacement) {
+            SetWindowPlacement(hwnd, &g_savedPlacement);
+            SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+        } else {
+            SetWindowPos(hwnd, HWND_NOTOPMOST, 80, 60, (int)(1600 * g_dpi), (int)(940 * g_dpi),
+                         SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+        }
+    } else if (target == DisplayMode::Borderless) {
+        if (wasExclusive) {
+            if (g_ctx) g_ctx->OMSetRenderTargets(0, nullptr, nullptr);
+            CleanupRenderTarget();
+            g_hdrCompositor.ReleaseTargets();
+            g_swap->SetFullscreenState(FALSE, nullptr);
+        }
+        ApplyBorderlessWindowPos(hwnd);
+    } else {
+        // Exclusive Fullscreen
+        if (g_ctx) g_ctx->OMSetRenderTargets(0, nullptr, nullptr);
+        CleanupRenderTarget();
+        g_hdrCompositor.ReleaseTargets();
+
+        const HMONITOR hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        ComPtr<IDXGIOutput> targetOutput = FindSwapchainOutputForMonitor(hmon);
+        HRESULT fsHr = g_swap->SetFullscreenState(TRUE, targetOutput.Get());
+        if (FAILED(fsHr) && targetOutput) {
+            fsHr = g_swap->SetFullscreenState(TRUE, nullptr);
+        }
+        if (FAILED(fsHr)) {
+            // Graceful fallback to Borderless Fullscreen on multi-monitor / DWM configurations that reject exclusive.
+            target = DisplayMode::Borderless;
+            ApplyBorderlessWindowPos(hwnd);
+        }
+    }
+
+    RECT rc = {};
+    if (GetClientRect(hwnd, &rc) && rc.right > rc.left && rc.bottom > rc.top) {
+        g_resizeW = static_cast<UINT>(rc.right - rc.left);
+        g_resizeH = static_cast<UINT>(rc.bottom - rc.top);
+    } else {
+        const HMONITOR hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi = { sizeof(mi) };
+        if (GetMonitorInfoW(hmon, &mi)) {
+            g_resizeW = static_cast<UINT>(std::max<LONG>(1, mi.rcMonitor.right - mi.rcMonitor.left));
+            g_resizeH = static_cast<UINT>(std::max<LONG>(1, mi.rcMonitor.bottom - mi.rcMonitor.top));
+        }
+    }
+
+    HdrOutput::Display().current = target;
+    HdrOutput::Display().requested = target;
+    HdrOutput::Display().dirty = false;
+    HdrOutput::QueryDisplay(hwnd, g_swap.Get());
+    UpdateSwapchainFormatAndSize();
+    g_inDisplayTransition = false;
+}
+
 static bool CreateDevice(HWND hwnd)
 {
+    ComPtr<IDXGIFactory6> factory;
+    if (SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory))) && factory) {
+        ComPtr<IDXGIFactory5> factory5;
+        if (SUCCEEDED(factory.As(&factory5)) && factory5) {
+            BOOL allowTearing = FALSE;
+            if (SUCCEEDED(factory5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &allowTearing, sizeof(allowTearing))) && allowTearing) {
+                g_allowTearing = true;
+            }
+        }
+    }
+    g_swapFlags = DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH | (g_allowTearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u);
+
     DXGI_SWAP_CHAIN_DESC sd = {};
     sd.BufferCount = 2;
     sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -267,12 +403,12 @@ static bool CreateDevice(HWND hwnd)
     sd.SampleDesc.Count = 1;
     sd.Windowed = TRUE;
     sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    sd.Flags = g_swapFlags;
     const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
     D3D_FEATURE_LEVEL got{};
     HRESULT hr = E_FAIL;
     // Prefer the high-performance adapter so D3D11 matches InitHardwareCards() on hybrid laptops.
-    ComPtr<IDXGIFactory6> factory;
-    if (SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory))) && factory) {
+    if (factory) {
         ComPtr<IDXGIAdapter1> adapter;
         if (SUCCEEDED(factory->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter))) && adapter) {
             DXGI_ADAPTER_DESC1 desc = {};
@@ -285,17 +421,42 @@ static bool CreateDevice(HWND hwnd)
     if (FAILED(hr))
         hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, levels, 2, D3D11_SDK_VERSION,
                                            &sd, &g_swap, &g_device, &got, &g_ctx);
+    if (FAILED(hr) && g_allowTearing) {
+        g_allowTearing = false;
+        g_swapFlags = DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
+        sd.Flags = g_swapFlags;
+        hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, levels, 2, D3D11_SDK_VERSION,
+                                           &sd, &g_swap, &g_device, &got, &g_ctx);
+    }
     if (FAILED(hr))
         hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, levels, 2, D3D11_SDK_VERSION,
                                            &sd, &g_swap, &g_device, &got, &g_ctx);
     if (FAILED(hr)) return false;
+
+    ComPtr<IDXGIDevice> dxgiDev;
+    ComPtr<IDXGIAdapter> dxgiAdapter;
+    ComPtr<IDXGIFactory2> swapFactory;
+    if (SUCCEEDED(g_device.As(&dxgiDev)) && dxgiDev &&
+        SUCCEEDED(dxgiDev->GetAdapter(&dxgiAdapter)) && dxgiAdapter &&
+        SUCCEEDED(dxgiAdapter->GetParent(IID_PPV_ARGS(&swapFactory))) && swapFactory) {
+        swapFactory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+    } else if (factory) {
+        factory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+    }
     return CreateRenderTarget();
 }
 
 static void CleanupDevice()
 {
+    if (g_ctx) g_ctx->OMSetRenderTargets(0, nullptr, nullptr);
     g_hdrCompositor.Shutdown();
     CleanupRenderTarget();
+    if (g_swap) {
+        BOOL fs = FALSE;
+        if (SUCCEEDED(g_swap->GetFullscreenState(&fs, nullptr)) && fs) {
+            g_swap->SetFullscreenState(FALSE, nullptr);
+        }
+    }
     g_swap.Reset();
     g_ctx.Reset();
     g_device.Reset();
@@ -309,9 +470,32 @@ static LRESULT WINAPI WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     switch (msg) {
     case WM_SIZE:
         if (wp == SIZE_MINIMIZED) return 0;
-        g_resizeW = LOWORD(lp); g_resizeH = HIWORD(lp);
+        if (!g_inDisplayTransition) {
+            g_resizeW = LOWORD(lp); g_resizeH = HIWORD(lp);
+        }
         return 0;
+    case WM_KEYDOWN:
+        if (wp == VK_F11 && (lp & (1LL << 30)) == 0) {
+            const DisplayMode cur = HdrOutput::CurrentDisplayMode();
+            HdrOutput::RequestDisplayMode(cur == DisplayMode::Borderless ? DisplayMode::Windowed : DisplayMode::Borderless);
+            return 0;
+        }
+        break;
+    case WM_SYSKEYDOWN:
+        if (wp == VK_RETURN && (lp & (1LL << 30)) == 0 && (lp & (1LL << 29)) != 0) {
+            const DisplayMode cur = HdrOutput::CurrentDisplayMode();
+            HdrOutput::RequestDisplayMode(cur == DisplayMode::Exclusive ? DisplayMode::Windowed : DisplayMode::Exclusive);
+            return 0;
+        }
+        break;
+    case WM_SYSCHAR:
+        if (wp == VK_RETURN) return 0;
+        break;
+    case WM_MENUCHAR:
+        if (LOWORD(wp) == VK_RETURN) return MAKELRESULT(0, MNC_CLOSE);
+        break;
     case WM_DISPLAYCHANGE:
+    case WM_SETTINGCHANGE:
         g_displayCheckPending = true;
         g_lastDisplayCheckTick = 0;
         return 0;
@@ -377,6 +561,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
     const std::wstring title = L"SIMD Showcase v" + std::wstring(ver.begin(), ver.end()) + L" - MMX to AVX10 + GPU";
     HWND hwnd = CreateWindowW(wc.lpszClassName, title.c_str(), WS_OVERLAPPEDWINDOW,
                               80, 60, (int)(1600 * dpi), (int)(940 * dpi), nullptr, nullptr, inst, nullptr);
+    g_savedPlacement.length = sizeof(WINDOWPLACEMENT);
+    g_hasSavedPlacement = (GetWindowPlacement(hwnd, &g_savedPlacement) != FALSE);
     if (!CreateDevice(hwnd)) {
         CleanupDevice();
         Startup::Shutdown();
@@ -420,6 +606,20 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
         if (HasCliFlag(cmdLine, L"--hdr")) {
             HdrOutput::SetCliForced(true);
         }
+        if (HasCliFlag(cmdLine, L"--borderless")) {
+            HdrOutput::SetDisplayCliForced(DisplayMode::Borderless);
+        } else if (HasCliFlag(cmdLine, L"--fullscreen")) {
+            HdrOutput::SetDisplayCliForced(DisplayMode::Exclusive);
+        }
+        if (io.IniFilename) {
+            ImGui::LoadIniSettingsFromDisk(io.IniFilename);
+        }
+        if (HdrOutput::Display().dirty) {
+            ApplyDisplayMode(hwnd);
+        }
+        if (HdrOutput::Config().dirty) {
+            UpdateSwapchainFormatAndSize();
+        }
 
         const std::wstring capturePath = ArgValue(cmdLine, L"--capture=");
         const std::wstring captureAt = ArgValue(cmdLine, L"--at=");
@@ -441,9 +641,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
             if (IsIconic(hwnd)) { Sleep(16); continue; }
             if (g_occluded && g_swap->Present(0, DXGI_PRESENT_TEST) == DXGI_STATUS_OCCLUDED) { Sleep(10); continue; }
             g_occluded = false;
-            if (g_displayCheckPending) {
+            {
                 const ULONGLONG nowTick = GetTickCount64();
-                if (g_lastDisplayCheckTick == 0 || nowTick - g_lastDisplayCheckTick >= 250) {
+                if (!g_displayCheckPending && GetForegroundWindow() == hwnd &&
+                    (nowTick - g_lastDisplayCheckTick >= 1500)) {
+                    g_displayCheckPending = true;
+                }
+                if (g_displayCheckPending && (g_lastDisplayCheckTick == 0 || nowTick - g_lastDisplayCheckTick >= 250)) {
                     g_displayCheckPending = false;
                     g_lastDisplayCheckTick = nowTick;
                     HdrOutput::QueryDisplay(hwnd, g_swap.Get());
@@ -452,6 +656,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
                         HdrOutput::Config().dirty = true;
                     }
                 }
+            }
+            if (HdrOutput::Display().dirty) {
+                ApplyDisplayMode(hwnd);
             }
             if ((g_resizeW && g_resizeH) || HdrOutput::Config().dirty) {
                 UpdateSwapchainFormatAndSize();
@@ -467,7 +674,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
             ImGui_ImplDX11_NewFrame();
             ImGui_ImplWin32_NewFrame();
             ImGui::NewFrame();
-            // On the first frame, ImGui::NewFrame() loads the INI ([HdrOutput][Settings]) and may mark Config().dirty.
+            if (HdrOutput::Display().dirty) {
+                ApplyDisplayMode(hwnd);
+            }
             if (HdrOutput::Config().dirty) {
                 UpdateSwapchainFormatAndSize();
             }
@@ -495,7 +704,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
                   std::wstring p(exe); p = p.substr(0, p.find_last_of(L'\\') + 1) + L"startup.txt"; Startup::WriteTimings(p.c_str()); }
                 done = true;
             }
-            g_occluded = g_swap->Present(app.VSync() ? 1 : 0, 0) == DXGI_STATUS_OCCLUDED;
+            {
+                BOOL isExclusive = FALSE;
+                if (g_swap) g_swap->GetFullscreenState(&isExclusive, nullptr);
+                const bool useTearing = !app.VSync() && g_allowTearing && !isExclusive;
+                const UINT syncInterval = app.VSync() ? 1u : 0u;
+                const UINT presentFlags = useTearing ? DXGI_PRESENT_ALLOW_TEARING : 0u;
+                g_occluded = g_swap->Present(syncInterval, presentFlags) == DXGI_STATUS_OCCLUDED;
+            }
             Startup::MarkFirstFrame();
 
             // Optional frame-rate cap (Settings > Performance): sleep the rest of the frame's budget,
