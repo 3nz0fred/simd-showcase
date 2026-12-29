@@ -120,6 +120,8 @@ std::string App::SystemInfoText() const
     s += "\nRelease signing: ECDSA P-256 v2 manifest, key ";
     s += kReleaseKeys[0].id;
     s += "\n";
+    s += DisplayHdrSummary();
+    s += "\n";
     return s;
 }
 
@@ -245,32 +247,37 @@ void App::UiSettingsBody(int tab)
         {
             const HdrDisplayInfo& hdrInfo = HdrOutput::Info();
             HdrConfig& hdrCfg = HdrOutput::Config();
-            if (hdrInfo.hdrSupported) {
-                char statusBuf[128];
+            char statusBuf[128];
+            if (hdrInfo.hdrActive) {
                 std::snprintf(statusBuf, sizeof(statusBuf),
-                              "HDR Ready \xC2\xB7 Max %.0f nits \xC2\xB7 SDR White %.0f nits",
-                              hdrInfo.maxNits, hdrInfo.sdrWhiteNits);
-                Glass::Capsule(statusBuf, hdrInfo.hdrActive ? Glass::kGreen : Glass::kTeal, hdrInfo.hdrActive);
+                              "HDR Active \xC2\xB7 scRGB FP16 \xC2\xB7 Max %.0f nits",
+                              hdrInfo.maxNits);
+                Glass::Capsule(statusBuf, Glass::kGreen, true);
+            } else if (hdrCfg.enabled && !hdrInfo.hdrSupported) {
+                Glass::Capsule("HDR Armed \xC2\xB7 Press Win+Alt+B to enable Windows HDR", Glass::kOrange);
+            } else if (hdrInfo.hdrSupported) {
+                std::snprintf(statusBuf, sizeof(statusBuf),
+                              "HDR Ready \xC2\xB7 Max %.0f nits",
+                              hdrInfo.maxNits);
+                Glass::Capsule(statusBuf, Glass::kTeal);
             } else {
-                Glass::Capsule("SDR Display \xE2\x80\x94 enable HDR in Windows Display Settings", Glass::kOrange);
+                Glass::Capsule("SDR Display \xC2\xB7 Press Win+Alt+B for Windows HDR", IM_COL32(150, 150, 160, 255));
             }
             if (!hdrInfo.monitorName.empty()) {
                 ImGui::SameLine();
                 Glass::Secondary("%s", hdrInfo.monitorName.c_str());
             }
 
-            bool hdrEnabledUi = hdrCfg.enabled && hdrInfo.hdrSupported;
-            if (Glass::ToggleRow("Enable HDR output (scRGB FP16)", &hdrEnabledUi, hdrInfo.hdrSupported,
+            if (Glass::ToggleRow("Enable HDR output (scRGB FP16)", &hdrCfg.enabled, true,
                                  hdrInfo.hdrSupported
                                      ? "Switches the swapchain to 16-bit floating-point scRGB with calibrated UI paper white and luminous specular highlights."
-                                     : "Disabled because Windows HDR is off on this display. Enable 'Use HDR' in Windows Settings > System > Display.")) {
-                hdrCfg.enabled = hdrEnabledUi;
+                                     : "Arms HDR output (scRGB FP16) and saves your preference so it activates automatically when Windows HDR (Win+Alt+B) is turned on.")) {
                 hdrCfg.dirty = true;
                 HdrOutput::MarkUserModified();
                 dirty = true;
             }
 
-            const bool slidersEnabled = hdrInfo.hdrSupported && hdrCfg.enabled;
+            const bool slidersEnabled = hdrCfg.enabled;
             if (Glass::SliderFloat("Peak brightness (nits)", &hdrCfg.peakNits, 200.0f, 2000.0f, "%.0f nits", false, slidersEnabled)) {
                 HdrOutput::MarkUserModified();
                 dirty = true;

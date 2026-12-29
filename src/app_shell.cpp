@@ -10,6 +10,7 @@
 #include <string>
 
 #include "glass_ui.h"
+#include "hdr_output.h"
 #include "shader_cache.h"
 #include "startup.h"
 #include "ui_common.h"
@@ -1430,6 +1431,13 @@ void App::UiCommandPalette()
         items.push_back({ "Action", uiHidden_ ? "Show Interface" : "Hide Interface", "hide show ui clean", "H", [this] { uiHidden_ = !uiHidden_; } });
         items.push_back({ "Setting", Glass::HighContrast() ? "Disable High-Contrast Glass" : "Enable High-Contrast Glass", "accessibility wcag contrast", "", [] { Glass::SetHighContrast(!Glass::HighContrast()); } });
         items.push_back({ "Setting", Glass::ReducedMotion() ? "Disable Reduced Motion" : "Enable Reduced Motion", "accessibility animation motion", "", [] { Glass::SetReducedMotion(!Glass::ReducedMotion()); } });
+        items.push_back({ "Setting", "Toggle HDR output (scRGB FP16)", "hdr scrgb fp16 wide color display", "", [] {
+            HdrConfig& cfg = HdrOutput::Config();
+            cfg.enabled = !cfg.enabled;
+            cfg.dirty = true;
+            HdrOutput::MarkUserModified();
+            ImGui::MarkIniSettingsDirty();
+        } });
         palette_.SetItems(std::move(items));
     }
     palette_.Draw();
