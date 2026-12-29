@@ -152,6 +152,37 @@ simd_shader(pathtracer_post FILES bind.hlsli pathtracer_post.hlsl ENTRIES CSPost
 simd_shader(windtunnel_sim FILES bind.hlsli windtunnel_common.hlsli windtunnel_sim.hlsl ENTRIES CSInitVel:cs CSInitDye:cs CSAdvVel:cs CSMcVel:cs CSCurl:cs CSForce:cs CSDiv:cs CSCoef:cs CSPressR:cs CSPressB:cs CSResidual:cs CSRestrict:cs CSCoarsen:cs CSProlong:cs CSProj:cs CSAdvDye:cs CSMcDye:cs)
 simd_shader(windtunnel_render FILES bind.hlsli windtunnel_common.hlsli windtunnel_render.hlsl ENTRIES CSRef:cs CSAvgCp:cs CSRowStats:cs CSSumStats:cs CSPartInit:cs CSClearAccum:cs CSPartStep:cs CSTrail:cs CSDisplay:cs)
 simd_shader(dxr FILES bind.hlsli dxr.hlsl ENTRIES CSTraceDXR:cs:dxr CSTraceD3D11:cs CSPost:cs)
+
+# Helper to compile Shader Model 6.8 Work Graph DXIL libraries (lib_6_8) into shadergen/ when dxc supports it.
+function(simd_shader_lib prog entry variant)
+  if(NOT dxc)
+    return()
+  endif()
+  set(probe_wg ${SHADER_GEN}/probe_wg.hlsl)
+  file(WRITE ${probe_wg} "struct R { float4 v; }; [Shader(\"node\")][NodeLaunch(\"thread\")] void N(ThreadNodeInputRecord<R> i) { }\n")
+  execute_process(COMMAND "${dxc}" -nologo -T lib_6_8 -HV 2018 -Fo ${SHADER_GEN}/probe_wg.cso ${probe_wg}
+                  RESULT_VARIABLE wg_rc OUTPUT_QUIET ERROR_QUIET)
+  if(NOT wg_rc EQUAL 0)
+    message(STATUS "dxc does not support lib_6_8 Work Graphs; building compute fallback only.")
+    return()
+  endif()
+  set(hlsl ${SHADER_GEN}/${prog}.hlsl)
+  set(sym dxil_${prog}_${entry}_${variant})
+  set(out ${SHADER_GEN}/${sym}.h)
+  add_custom_command(OUTPUT ${out}
+    COMMAND "${dxc}" -nologo -T lib_6_8 -O3 -HV 2018 -D WORK_GRAPH=1 -Vn ${sym} -Fh ${out} ${hlsl}
+    DEPENDS ${hlsl}
+    COMMENT "DXIL lib_6_8 ${prog} (${variant})" VERBATIM)
+  list(APPEND SHADER_HEADERS ${out})
+  string(APPEND SHADER_INCLUDES "#include \"${sym}.h\"\n")
+  string(APPEND SHADER_DXIL_CASES "    { \"${prog}\", \"${entry}\", \"${variant}\", ${sym}, sizeof(${sym}) },\n")
+  set(SHADER_HEADERS "${SHADER_HEADERS}" PARENT_SCOPE)
+  set(SHADER_INCLUDES "${SHADER_INCLUDES}" PARENT_SCOPE)
+  set(SHADER_DXIL_CASES "${SHADER_DXIL_CASES}" PARENT_SCOPE)
+endfunction()
+
+simd_shader(workgraph FILES bind.hlsli workgraph.hlsl ENTRIES CSInitCores:cs CSEmitFallback:cs CSFractureFallback:cs CSSparkFallback:cs CSResolve:cs)
+simd_shader_lib(workgraph lib wg)
 simd_shader_table(simd_showcase)
 
 target_include_directories(simd_showcase PRIVATE src ${CMAKE_BINARY_DIR}/generated)
