@@ -8,21 +8,62 @@
 #include <wrl/client.h>
 #include <atomic>
 #include <cstdint>
+#include "vis_pack.h"
 
-enum class VisScene : int { Julia, Mandelbulb, Nebulabrot, Flame, Tunnel, Coaster, Count };
+enum class VisScene : int {
+    // Original (0..5)
+    Julia = 0,
+    Mandelbulb,
+    Nebulabrot,
+    Flame,
+    Tunnel,
+    Coaster,
+    // Classic (6..15)
+    ClassicLissajous,
+    ClassicMilkDrop,
+    ClassicGeiss,
+    ClassicGForce,
+    ClassicAlchemy,
+    ClassicMagnetosphere,
+    ClassicRackEQ,
+    ClassicAmiga,
+    ClassicWaterfall,
+    ClassicMandala,
+    // Modern (16..25)
+    ModernFerrofluid,
+    ModernChladni,
+    ModernFluidInk,
+    ModernCurlSwarm,
+    ModernAurora,
+    ModernSynthwave,
+    ModernCoral,
+    ModernLiquidGlass,
+    ModernJellyfish,
+    ModernCathedral,
+    Count
+};
 constexpr int kVisSceneCount = (int)VisScene::Count;
+static_assert(kVisSceneCount == 26, "expected 26 visualizer scenes");
 
 struct VisSceneInfo {
     const char* name;
     const char* blurb;
     const char* metric;      // what the "work" counter measures
+    const char* glyph;       // 2-char badge glyph
+    uint32_t    color;       // ImU32 ABGR tint
+    VisCategory category;
 };
 const VisSceneInfo& GetVisScene(VisScene s);
 
 // Everything the scenes react to (filled from the audio analyser each frame).
 struct VisInputs {
     float bass = 0, mid = 0, treble = 0, level = 0, beat = 0;
+    float flux = 0;
+    float centroid = 0.5f;
     float spectrum[64] = {};
+    float peakHold[64] = {};
+    float waveL[256] = {};
+    float waveR[256] = {};
     bool synthetic = true;
 };
 
@@ -64,6 +105,8 @@ private:
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> csFlameResolve_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> csTunnel_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> csCoaster_;
+    ClassicVisPack classic_;
+    ModernVisPack modern_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> cb_;
     Microsoft::WRL::ComPtr<ID3D11SamplerState> samp_;
     Tex tex_[2];                     // ping-pong (feedback scenes read the previous frame)

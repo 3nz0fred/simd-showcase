@@ -25,8 +25,6 @@ namespace {
 
 constexpr ImGuiWindowFlags kFixed = ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings |
                                     ImGuiWindowFlags_NoFocusOnAppearing;
-const ImU32 kVisColor[kVisSceneCount] = { Glass::kTeal, Glass::kPurple, Glass::kPink, Glass::kOrange, Glass::kGreen, Glass::kYellow };
-const char* const kVisGlyph[kVisSceneCount] = { "J", "MB", "NB", "FF", "LT", "RC" };
 
 // Text cut with "..." to fit `width` at font size `size`.
 std::string Fit(const std::string& s, ImFont* font, float size, float width)
@@ -295,7 +293,7 @@ void App::UiSubjectHeader()
         glyph = inf.glyph; color = inf.accent; name = inf.name; sub = "Demo  \xC2\xB7  click to change"; tip = inf.blurb;
     } else if (visMode_) {
         const VisSceneInfo& si = GetVisScene(scene_);
-        glyph = kVisGlyph[(int)scene_]; color = kVisColor[(int)scene_]; name = si.name; sub = std::string("Scene  \xC2\xB7  ") + si.metric; tip = si.blurb;
+        glyph = si.glyph; color = si.color; name = si.name; sub = std::string("Scene  \xC2\xB7  ") + si.metric; tip = si.blurb;
     } else {
         const Tier t = ActiveTier();
         const TierInfo& ti = GetTier(t);
@@ -356,7 +354,7 @@ void App::UiInspector()
 {
     const float em = Glass::Em();
     const Layout l = ComputeLayout();
-    const ImU32 accent = demoMode_ ? demos_.InfoAt(demos_.Current()).accent : visMode_ ? kVisColor[(int)scene_] : TierAccent(ActiveTier());
+    const ImU32 accent = demoMode_ ? demos_.InfoAt(demos_.Current()).accent : visMode_ ? GetVisScene(scene_).color : TierAccent(ActiveTier());
     ImGui::SetNextWindowPos(ImVec2(l.inspX, l.m));
     ImGui::SetNextWindowSizeConstraints(ImVec2(l.inspW, 0), ImVec2(l.inspW, winH_ - l.m * 2));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(std::floor(em * 0.8f), std::floor(em * 0.7f)));
@@ -481,29 +479,71 @@ void App::UiTierPicker(const ImGuiTextFilter& filter)
 void App::UiScenePicker(const ImGuiTextFilter& filter)
 {
     const float em = Glass::Em();
-    const float rowH = em * 2.4f, icon = em * 1.75f;
-    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const Layout l = ComputeLayout();
+    static int catFilter = 0;
+    static const char* const kCatLabels[4] = { "All (26)", "Original (6)", "Classic (10)", "Modern (10)" };
+    Glass::Segmented("##viscat", &catFilter, kCatLabels, 4);
+    ImGui::Dummy(ImVec2(0, em * 0.15f));
+
+    static const char* const kCatNames[3] = { "Original", "Classic", "Modern" };
+    static const char* const kSecNames[3] = { "ORIGINAL (6)", "CLASSIC (10)", "MODERN (10)" };
+    auto matches = [&](const VisSceneInfo& si) {
+        if (catFilter > 0 && (int)si.category != catFilter - 1) return false;
+        const std::string hay = std::string(si.name) + " " + kCatNames[(int)si.category] + " " + si.metric + " " + si.blurb;
+        return filter.PassFilter(hay.c_str());
+    };
+    int count = 0;
+    bool hasCat[3] = {};
     for (int i = 0; i < kVisSceneCount; ++i) {
         const VisSceneInfo& si = GetVisScene((VisScene)i);
-        if (!filter.PassFilter(si.name)) continue;
-        ImGui::PushID(i);
-        const ImVec2 p = ImGui::GetCursorScreenPos();
-        const float w = ImGui::GetContentRegionAvail().x;
-        if (ImGui::InvisibleButton("scene", ImVec2(w, rowH))) { scene_ = (VisScene)i; sceneTitleT_ = 0; visCycleT_ = 0; ImGui::CloseCurrentPopup(); }
-        const bool hov = ImGui::IsItemHovered();
-        Glass::Tip(si.blurb);
-        const ImVec2 b(p.x + w, p.y + rowH);
-        if ((int)scene_ == i) {
-            dl->AddRectFilled(p, b, Glass::Alpha(kVisColor[i], 0.22f), em * 0.7f);
-            dl->AddRect(p, b, Glass::Alpha(kVisColor[i], 0.55f), em * 0.7f, 0, 1.2f);
-        } else if (hov) dl->AddRectFilled(p, b, IM_COL32(255, 255, 255, 14), em * 0.7f);
-        IconSquare(dl, ImVec2(p.x + em * 0.35f, p.y + (rowH - icon) * 0.5f), icon, kVisColor[i], kVisGlyph[i]);
-        const float tx = p.x + em * 0.35f + icon + em * 0.6f;
-        dl->AddText(Glass::GetFonts().semibold, em, ImVec2(tx, p.y + em * 0.25f), IM_COL32(255, 255, 255, 240), si.name);
-        char subText[64]; std::snprintf(subText, sizeof(subText), "GPU compute  \xC2\xB7  %s", si.metric);
-        dl->AddText(nullptr, em * 0.82f, ImVec2(tx, p.y + em * 1.33f), IM_COL32(255, 255, 255, 190), subText);
-        ImGui::PopID();
+        if (matches(si)) { ++count; hasCat[(int)si.category] = true; }
     }
+    int headers = 0;
+    if (catFilter == 0) for (bool h : hasCat) if (h) ++headers;
+
+    const float rowH = em * 2.4f, rowGap = em * 0.15f, icon = em * 1.75f;
+    const float maxListH = std::max(em * 8.0f, winH_ - (l.m + em * 4.2f) - l.m - em * 5.6f);
+    const float desiredH = count > 0 ? (count * (rowH + rowGap) + headers * (em * 1.65f) + em * 0.25f) : em * 3.0f;
+    const float listH = std::min(maxListH, desiredH);
+
+    ImGui::BeginChild("##vislist", ImVec2(0.0f, listH), ImGuiChildFlags_None);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    if (count == 0) {
+        Glass::Secondary("No matching visualizer scenes.");
+    } else {
+        int lastCat = -1;
+        for (int i = 0; i < kVisSceneCount; ++i) {
+            const VisSceneInfo& si = GetVisScene((VisScene)i);
+            if (!matches(si)) continue;
+            if (catFilter == 0 && (int)si.category != lastCat) {
+                lastCat = (int)si.category;
+                Glass::Section(kSecNames[lastCat]);
+            }
+            ImGui::PushID(i);
+            const ImVec2 p = ImGui::GetCursorScreenPos();
+            const float w = ImGui::GetContentRegionAvail().x;
+            if (ImGui::InvisibleButton("scene", ImVec2(w, rowH))) { scene_ = (VisScene)i; sceneTitleT_ = 0; visCycleT_ = 0; ImGui::CloseCurrentPopup(); }
+            const bool hov = ImGui::IsItemHovered();
+            Glass::Tip(si.blurb);
+            const ImVec2 b(p.x + w, p.y + rowH);
+            if ((int)scene_ == i) {
+                dl->AddRectFilled(p, b, Glass::Alpha(si.color, 0.22f), em * 0.7f);
+                dl->AddRect(p, b, Glass::Alpha(si.color, 0.55f), em * 0.7f, 0, 1.2f);
+            } else if (hov) dl->AddRectFilled(p, b, IM_COL32(255, 255, 255, 14), em * 0.7f);
+            IconSquare(dl, ImVec2(p.x + em * 0.35f, p.y + (rowH - icon) * 0.5f), icon, si.color, si.glyph);
+            const float tx = p.x + em * 0.35f + icon + em * 0.6f;
+            const float tw = std::max(em * 4.0f, b.x - tx - em * 0.4f);
+            dl->AddText(Glass::GetFonts().semibold, em, ImVec2(tx, p.y + em * 0.25f), IM_COL32(255, 255, 255, 240),
+                        Fit(si.name, Glass::GetFonts().semibold, em, tw).c_str());
+            char subText[80]; std::snprintf(subText, sizeof(subText), "%s  \xC2\xB7  %s", kCatNames[(int)si.category], si.metric);
+            dl->AddText(nullptr, em * 0.82f, ImVec2(tx, p.y + em * 1.33f), IM_COL32(255, 255, 255, 190),
+                        Fit(subText, ImGui::GetFont(), em * 0.82f, tw).c_str());
+            ImGui::SetCursorScreenPos(ImVec2(p.x, b.y + rowGap));
+            ImGui::Dummy(ImVec2(0, 0));
+            ImGui::PopID();
+        }
+    }
+    ImGui::EndChild();
 }
 
 void App::UiDemoPicker(const ImGuiTextFilter& filter)
@@ -907,8 +947,15 @@ void App::UiCommandPalette()
         // Visualizer scenes
         for (int i = 0; i < kVisSceneCount; ++i) {
             const VisScene sc = (VisScene)i;
-            items.push_back({ "Visualizer", GetVisScene(sc).name, "music audio fft visualizer", "V", [this, sc] {
-                visMode_ = true; demoMode_ = false; scene_ = sc; sceneTitleT_ = 0;
+            const VisSceneInfo& si = GetVisScene(sc);
+            const char* catTag = si.category == VisCategory::Classic ? "Visualizer \xC2\xB7 Classic"
+                               : si.category == VisCategory::Modern  ? "Visualizer \xC2\xB7 Modern"
+                                                                     : "Visualizer \xC2\xB7 Original";
+            const char* catWord = si.category == VisCategory::Classic ? "classic"
+                                : si.category == VisCategory::Modern  ? "modern"
+                                                                      : "original";
+            items.push_back({ catTag, si.name, std::string("music audio fft visualizer ") + catWord + " " + si.metric + " " + si.blurb, "V", [this, sc] {
+                visMode_ = true; demoMode_ = false; scene_ = sc; sceneTitleT_ = 0; visCycleT_ = 0;
             } });
         }
         // Sheets & Labs

@@ -76,12 +76,18 @@ void Fft(std::complex<float>* a, int n)
 struct Analysis {
     std::vector<float> ring = std::vector<float>(kFft * 2, 0.0f);
     size_t pos = 0;
+    float waveRingL[256] = {};
+    float waveRingR[256] = {};
+    size_t wavePos = 0;
     float window[kFft];
     std::complex<float> buf[kFft];
     float mag[kFft / 2] = {};
+    float prevSpecRaw[kBands] = {};
+    float peakVel[kBands] = {};
     int binLo[kBands], binHi[kBands];
     float sampleRate = 48000.0f;
     float peakBands = kPeakFloor, peakBass = kPeakFloor, peakMid = kPeakFloor, peakTreb = kPeakFloor, peakLevel = kPeakFloor;
+    float peakFlux = 1.5f;
     float bassAvg = 0.0f;
     double lastBeatT = -10.0;
     AudioBands cur;
@@ -92,6 +98,13 @@ struct Analysis {
         sampleRate = sr;
         std::fill(ring.begin(), ring.end(), 0.0f);
         pos = 0;
+        std::fill(std::begin(waveRingL), std::end(waveRingL), 0.0f);
+        std::fill(std::begin(waveRingR), std::end(waveRingR), 0.0f);
+        wavePos = 0;
+        std::fill(std::begin(prevSpecRaw), std::end(prevSpecRaw), 0.0f);
+        std::fill(std::begin(peakVel), std::end(peakVel), 0.0f);
+        peakFlux = 1.5f;
+        cur = AudioBands{};
         for (int i = 0; i < kFft; ++i) window[i] = 0.5f - 0.5f * std::cos(2.0f * (float)kPi * i / (kFft - 1));
         const float binHz = sr / kFft;
         const float topHz = std::min(16000.0f, sr * 0.45f);
@@ -106,9 +119,15 @@ struct Analysis {
         }
     }
 
-    void Push(const float* s, size_t n)
+    void Push(const float* s, const float* l, const float* r, size_t n)
     {
-        for (size_t i = 0; i < n; ++i) { ring[pos] = s[i]; pos = (pos + 1) % ring.size(); }
+        for (size_t i = 0; i < n; ++i) {
+            ring[pos] = s[i];
+            pos = (pos + 1) % ring.size();
+            waveRingL[wavePos] = l ? l[i] : 0.0f;
+            waveRingR[wavePos] = r ? r[i] : 0.0f;
+            wavePos = (wavePos + 1) & 255;
+        }
     }
 
     void Frame(double t, bool silent)
@@ -176,8 +195,78 @@ struct Analysis {
             if (!std::isfinite(c)) c = 0.0f;
         };
         smooth(cur.bass, tb); smooth(cur.mid, tm); smooth(cur.treble, tt); smooth(cur.level, tl);
-        for (int b = 0; b < kBands; ++b)
-            smooth(cur.spectrum[b], silent ? 0.0f : std::sqrt(std::min(bands[b] / peakBands, 1.0f)));
+        float rawFlux = 0.0f;
+        for (int b = 0; b < kBands; ++b) {
+            float targetSpec = silent ? 0.0f : std::sqrt(std::min(bands[b] / peakBands, 1.0f));
+            if (!std::isfinite(targetSpec) || targetSpec < 0.0f) targetSpec = 0.0f;
+            smooth(cur.spectrum[b], targetSpec);
+            const float diff = targetSpec - prevSpecRaw[b];
+            if (!silent && std::isfinite(diff) && diff > 0.0f) rawFlux += diff;
+            prevSpecRaw[b] = targetSpec;
+        }
+
+        // Positive half-wave spectral flux (snare / hi-hat transients), auto-gained 0..1.
+        constexpr float kFluxFloor = 1.5f;
+        if (!std::isfinite(rawFlux) || rawFlux < 0.0f) rawFlux = 0.0f;
+        if (!std::isfinite(peakFlux)) peakFlux = kFluxFloor;
+        peakFlux = std::max(peakFlux * decay, std::max(rawFlux, kFluxFloor));
+        const float tFlux = silent ? 0.0f : std::clamp(rawFlux / peakFlux, 0.0f, 1.0f);
+        if (!std::isfinite(cur.flux)) cur.flux = 0.0f;
+        const float fluxTau = silent ? 0.08f : (tFlux > cur.flux ? 0.008f : 0.09f);
+        cur.flux += (tFlux - cur.flux) * (1.0f - std::exp(-dt / fluxTau));
+        if (!std::isfinite(cur.flux)) cur.flux = 0.0f;
+        cur.flux = std::clamp(cur.flux, 0.0f, 1.0f);
+
+        // Log-frequency spectral centroid 0..1 (dark bass -> bright shimmer).
+        float cenNum = 0.0f, cenDen = 0.0f;
+        if (!silent) {
+            for (int b = 0; b < kBands; ++b) {
+                const float w = (std::isfinite(bands[b]) && bands[b] > 0.0f) ? bands[b] : 0.0f;
+                cenNum += w * ((float)b / (float)(kBands - 1));
+                cenDen += w;
+            }
+        }
+        const float tCentroid = (!silent && cenDen > 1e-7f && std::isfinite(cenNum / cenDen))
+                                    ? std::clamp(cenNum / cenDen, 0.0f, 1.0f)
+                                    : 0.5f;
+        if (!std::isfinite(cur.centroid)) cur.centroid = 0.5f;
+        const float cenTau = silent ? 0.25f : 0.08f;
+        cur.centroid += (tCentroid - cur.centroid) * (1.0f - std::exp(-dt / cenTau));
+        if (!std::isfinite(cur.centroid)) cur.centroid = 0.5f;
+        cur.centroid = std::clamp(cur.centroid, 0.0f, 1.0f);
+
+        // Gravity-decaying peak markers per FFT band.
+        constexpr float kPeakGravity = 2.0f;
+        for (int b = 0; b < kBands; ++b) {
+            if (!std::isfinite(cur.peakHold[b])) cur.peakHold[b] = 0.0f;
+            if (!std::isfinite(peakVel[b])) peakVel[b] = 0.0f;
+            const float s = std::isfinite(cur.spectrum[b]) ? std::clamp(cur.spectrum[b], 0.0f, 1.0f) : 0.0f;
+            if (s >= cur.peakHold[b]) {
+                cur.peakHold[b] = s;
+                peakVel[b] = 0.0f;
+            } else {
+                peakVel[b] += kPeakGravity * dt;
+                cur.peakHold[b] = std::max(s, cur.peakHold[b] - peakVel[b] * dt);
+            }
+            cur.peakHold[b] = std::clamp(cur.peakHold[b], 0.0f, 1.0f);
+        }
+
+        // Recent stereo time-domain waveform samples -1..+1.
+        const float waveDecay = std::exp(-dt / 0.04f);
+        for (int i = 0; i < 256; ++i) {
+            if (silent) {
+                cur.waveL[i] = std::isfinite(cur.waveL[i]) ? cur.waveL[i] * waveDecay : 0.0f;
+                cur.waveR[i] = std::isfinite(cur.waveR[i]) ? cur.waveR[i] * waveDecay : 0.0f;
+                if (std::fabs(cur.waveL[i]) < 0.001f) cur.waveL[i] = 0.0f;
+                if (std::fabs(cur.waveR[i]) < 0.001f) cur.waveR[i] = 0.0f;
+            } else {
+                const size_t idx = (wavePos + (size_t)i) & 255;
+                const float wl = waveRingL[idx];
+                const float wr = waveRingR[idx];
+                cur.waveL[i] = std::isfinite(wl) ? std::clamp(wl, -1.0f, 1.0f) : 0.0f;
+                cur.waveR[i] = std::isfinite(wr) ? std::clamp(wr, -1.0f, 1.0f) : 0.0f;
+            }
+        }
 
         // Beat: instantaneous bass energy vs ~1 s running average, 150 ms refractory.
         const float inst = std::isfinite(bassRaw) ? bassRaw * bassRaw : 0.0f;
@@ -193,8 +282,9 @@ struct Analysis {
         if (!std::isfinite(bassAvg)) bassAvg = 0.0f;
         if (silent) {
             auto z = [](float& v) { if (v < 0.002f) v = 0.0f; };
-            z(cur.bass); z(cur.mid); z(cur.treble); z(cur.level);
+            z(cur.bass); z(cur.mid); z(cur.treble); z(cur.level); z(cur.flux);
             for (float& v : cur.spectrum) z(v);
+            for (float& v : cur.peakHold) z(v);
         }
     }
 };
@@ -411,7 +501,12 @@ AudioBands AudioAnalyzer::Get() const
     if (age > 100) {
         const float f = std::exp(-(float)(age - 100) / 120.0f);
         b.bass *= f; b.mid *= f; b.treble *= f; b.level *= f; b.beat *= f;
+        b.flux *= f;
+        b.centroid = 0.5f + (b.centroid - 0.5f) * f;
         for (float& v : b.spectrum) v *= f;
+        for (float& v : b.peakHold) v *= f;
+        for (float& v : b.waveL) v *= f;
+        for (float& v : b.waveR) v *= f;
         if (f < 0.002f) b = AudioBands{};
     }
     b.live = Active();
@@ -528,7 +623,7 @@ void AudioAnalyzer::Run(AudioDevice devSel)
         if (!an) an = std::make_unique<Analysis>();
         an->Init((float)fmt->nSamplesPerSec);
         const double sr = fmt->nSamplesPerSec;
-        std::vector<float> mono;
+        std::vector<float> mono, left, right;
         std::vector<uint8_t> chanActive((size_t)channels, 0);
         double nextFrame = NowSec(), lastPush = NowSec();
         double chunkSq = 0; size_t chunkN = 0;   // energy since the last frame, for the silence gate
@@ -553,11 +648,14 @@ void AudioAnalyzer::Run(AudioDevice devSel)
                 if (hr == AUDCLNT_E_DEVICE_INVALIDATED) { needReconnect = true; break; }
                 if (FAILED(hr)) { runErr = "lost device " + Hr(hr); break; }
                 mono.assign(frames, 0.0f);
+                left.assign(frames, 0.0f);
+                right.assign(frames, 0.0f);
                 if (!(flags & AUDCLNT_BUFFERFLAGS_SILENT) && data && frames > 0) {
                     std::fill(chanActive.begin(), chanActive.end(), 0);
                     for (UINT32 i = 0; i < frames; ++i) {
                         const BYTE* fr = data + (size_t)i * blockAlign;
                         float s = 0;
+                        float l = 0.0f, r = 0.0f;
                         for (int c = 0; c < channels; ++c) {
                             float v = 0.0f;
                             if (isFloat) {
@@ -578,9 +676,14 @@ void AudioAnalyzer::Run(AudioDevice devSel)
                             if (!std::isfinite(v)) v = 0.0f;
                             v = std::clamp(v, -16.0f, 16.0f);
                             if (std::fabs(v) > 1e-6f) chanActive[(size_t)c] = 1;
+                            if (c == 0) l = v;
+                            else if (c == 1) r = v;
                             s += v;
                         }
                         mono[i] = s;
+                        if (channels == 1) r = l;
+                        left[i] = std::clamp(l, -1.0f, 1.0f);
+                        right[i] = std::clamp(r, -1.0f, 1.0f);
                     }
                     int activeCh = 0;
                     for (int c = 0; c < channels; ++c) if (chanActive[(size_t)c]) ++activeCh;
@@ -593,7 +696,7 @@ void AudioAnalyzer::Run(AudioDevice devSel)
                 }
                 chunkN += frames;
                 cap->ReleaseBuffer(frames);
-                an->Push(mono.data(), mono.size());
+                an->Push(mono.data(), left.data(), right.data(), mono.size());
                 gotData = true;
             }
             if (needReconnect || !runErr.empty()) break;
@@ -603,7 +706,7 @@ void AudioAnalyzer::Run(AudioDevice devSel)
                 // Loopback delivers nothing while idle: feed the elapsed time as silence.
                 const size_t n = (size_t)std::min(std::max(now - lastPush, 0.0) * sr, (double)kFft);
                 lastPush = now;
-                if (n) { mono.assign(n, 0.0f); an->Push(mono.data(), n); }
+                if (n) { mono.assign(n, 0.0f); an->Push(mono.data(), nullptr, nullptr, n); }
                 chunkN += n;
             }
             if (now >= nextFrame) {

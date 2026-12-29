@@ -10,7 +10,12 @@ struct AudioBands {
     float bass = 0, mid = 0, treble = 0;   // smoothed 0..1 (auto-gained)
     float level = 0;                        // overall loudness 0..1
     float beat = 0;                         // 1 on a bass onset, decaying to 0 over ~0.3 s
+    float flux = 0;                         // positive half-wave spectral flux normalized 0..1
+    float centroid = 0.5f;                  // log-frequency spectral centroid 0..1 (dark bass -> bright shimmer)
     float spectrum[64] = {};                // log-spaced bands 30 Hz..16 kHz, each 0..1
+    float peakHold[64] = {};                // gravity-decaying peak markers per FFT band, each 0..1
+    float waveL[256] = {};                  // recent left-channel time-domain waveform samples -1..+1
+    float waveR[256] = {};                  // recent right-channel time-domain waveform samples -1..+1
     bool live = false;                      // true while real, non-silent audio arrived within the last 2 s
 };
 

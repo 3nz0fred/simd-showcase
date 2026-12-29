@@ -312,6 +312,89 @@ void App::UpdateHardwareCards(float dt)
     gpuCard_.util += (gpuSampler_.Get() - gpuCard_.util) * std::min(1.0f, dt * 3.0f);
 }
 
+void SynthesizeAudioBands(AudioBands& b, float dt)
+{
+    static double synthT = 0.0;
+    static float synthPeak[64] = {};
+    static float synthPeakVel[64] = {};
+    if (dt > 0.0f) synthT += std::clamp((double)dt, 0.0, 0.1);
+    const double t = synthT;
+    constexpr double kTau = 6.283185307179586;
+
+    // 120 BPM musical groove (0.5 s per beat, 4-bar harmonic cycle)
+    const double beatPos = t * 2.0;
+    const int beatIdx = (int)std::floor(beatPos) & 3;
+    const float beatPhase = (float)(beatPos - std::floor(beatPos));
+    const double subPos = t * 8.0;
+    const int subIdx = (int)std::floor(subPos) & 3;
+    const float subPhase = (float)(subPos - std::floor(subPos));
+
+    const float kickEnv = std::exp(-beatPhase * 8.5f);
+    const float snareEnv = (beatIdx == 1 || beatIdx == 3) ? std::exp(-beatPhase * 11.0f) : 0.0f;
+    const float hatAccent = (subIdx == 2) ? 1.0f : (subIdx == 0 ? 0.55f : 0.35f);
+    const float hatEnv = std::exp(-subPhase * 16.0f) * hatAccent;
+
+    const float padSwirl = 0.5f + 0.5f * std::sin((float)(t * 0.55));
+    const float arpCenter = 0.42f + 0.20f * std::sin((float)(t * 1.65)) + 0.08f * std::cos((float)(t * 0.7));
+
+    b.beat = std::clamp(std::pow(std::max(0.0f, 1.0f - beatPhase * 2.8f), 1.6f), 0.0f, 1.0f);
+    b.bass = std::clamp(0.28f + 0.54f * kickEnv + 0.12f * (0.5f + 0.5f * std::sin((float)(t * 1.5))), 0.0f, 1.0f);
+    b.mid = std::clamp(0.24f + 0.44f * snareEnv + 0.20f * padSwirl, 0.0f, 1.0f);
+    b.treble = std::clamp(0.18f + 0.46f * hatEnv + 0.22f * snareEnv + 0.10f * (0.5f + 0.5f * std::cos((float)(t * 2.9))), 0.0f, 1.0f);
+    b.level = std::clamp(0.45f * b.bass + 0.35f * b.mid + 0.20f * b.treble, 0.0f, 1.0f);
+
+    // Crisp positive spectral flux for snare / hi-hat transients
+    const float snareTrans = (beatIdx == 1 || beatIdx == 3) ? std::exp(-beatPhase * 18.0f) : 0.0f;
+    const float hatTrans = std::exp(-subPhase * 24.0f) * hatAccent;
+    const float kickTrans = std::exp(-beatPhase * 20.0f);
+    b.flux = std::clamp(0.75f * snareTrans + 0.55f * hatTrans + 0.35f * kickTrans, 0.0f, 1.0f);
+
+    // Evolving 64-band log-spaced spectrum + gravity-decaying peakHold
+    float cenNum = 0.0f, cenDen = 0.0f;
+    for (int i = 0; i < 64; ++i) {
+        const float x = (float)i / 63.0f;
+        const float kickBump = kickEnv * std::exp(-std::pow((x - 0.11f) / 0.09f, 2.0f));
+        const float bassBump = (0.35f + 0.25f * std::sin((float)(t * 1.3 + i * 0.2))) * std::exp(-std::pow((x - 0.22f) / 0.10f, 2.0f));
+        const float arpBump = (0.28f + 0.28f * padSwirl) * std::exp(-std::pow((x - arpCenter) / 0.08f, 2.0f));
+        const float snareBump = snareEnv * 0.72f * std::exp(-std::pow((x - 0.48f) / 0.18f, 2.0f));
+        const float hatBump = hatEnv * 0.78f * std::exp(-std::pow((x - 0.84f) / 0.12f, 2.0f));
+        const float shimmer = 0.05f + 0.04f * std::sin((float)(t * 3.7 + i * 0.45));
+        const float v = std::clamp(kickBump + bassBump + arpBump + snareBump + hatBump + shimmer, 0.0f, 1.0f);
+        b.spectrum[i] = v;
+
+        if (v >= synthPeak[i]) {
+            synthPeak[i] = v;
+            synthPeakVel[i] = 0.0f;
+        } else {
+            synthPeakVel[i] += 2.0f * std::max(dt, 0.0f);
+            synthPeak[i] = std::max(v, synthPeak[i] - synthPeakVel[i] * std::max(dt, 0.0f));
+        }
+        b.peakHold[i] = std::clamp(synthPeak[i], 0.0f, 1.0f);
+
+        cenNum += v * x;
+        cenDen += v;
+    }
+    b.centroid = cenDen > 1e-6f ? std::clamp(cenNum / cenDen, 0.0f, 1.0f) : 0.5f;
+
+    // Rich harmonic stereo waveform with slowly precessing quadrature phase for XY Lissajous
+    const double stereoPhase = 1.57079632679 + 0.65 * std::sin(t * 0.48);
+    const float amp = 0.52f + 0.38f * b.level;
+    for (int i = 0; i < 256; ++i) {
+        const double u = (double)i / 256.0;
+        const double th = kTau * (2.5 * u) + t * 4.5;
+        const double l = 0.54 * std::sin(th)
+                       + 0.24 * std::sin(2.0 * th + t * 0.85)
+                       + 0.14 * std::sin(3.0 * th - t * 1.25)
+                       + 0.08 * std::sin(5.0 * th + t * 2.10);
+        const double r = 0.54 * std::sin(th + stereoPhase)
+                       + 0.24 * std::sin(2.0 * th + stereoPhase * 1.3 + t * 0.92)
+                       + 0.14 * std::sin(3.0 * th - stereoPhase * 0.7 - t * 1.15)
+                       + 0.08 * std::sin(5.0 * th + stereoPhase * 0.5 + t * 2.25);
+        b.waveL[i] = std::clamp((float)(l * amp), -1.0f, 1.0f);
+        b.waveR[i] = std::clamp((float)(r * amp), -1.0f, 1.0f);
+    }
+}
+
 void App::UpdateVisualizer(float dt)
 {
     bands_ = audio_.Get();
@@ -320,8 +403,8 @@ void App::UpdateVisualizer(float dt)
     {   // Paused: only draw when the scene or a setting changed (a new scene needs a few frames to build up).
         const float f[3] = { visQuality_, visRes_, visIntensity_ };
         const uint64_t sceneKey = (uint64_t)scene_ + 1;
-        const uint64_t key = (ShaderCache::Hash64(f, sizeof f) ^ ((uint64_t)visW << 20) ^ ((uint64_t)visH << 40)) * 16 + sceneKey;
-        const bool newScene = (key & 15) != (visKey_ & 15);
+        const uint64_t key = (ShaderCache::Hash64(f, sizeof f) ^ ((uint64_t)visW << 20) ^ ((uint64_t)visH << 40)) * 32 + sceneKey;
+        const bool newScene = (key & 31) != (visKey_ & 31);
         if (key != visKey_) { visKey_ = key; visWarm_ = newScene ? 45 : 3; }
         if (paused_) {
             if (visWarm_ <= 0) return;
@@ -335,12 +418,19 @@ void App::UpdateVisualizer(float dt)
         sceneTitleT_ = 0;
     }
     sceneTitleT_ += dt;
+    if (!bands_.live) SynthesizeAudioBands(bands_, dt);
     VisInputs in;
     // Reactivity weights let the user choose what drives the visuals.
     in.bass = std::min(1.5f, bands_.bass * visWeight_[0]); in.mid = std::min(1.5f, bands_.mid * visWeight_[1]);
     in.treble = std::min(1.5f, bands_.treble * visWeight_[2]); in.beat = std::min(1.5f, bands_.beat * visWeight_[3]);
-    in.level = bands_.level; in.synthetic = !bands_.live;
+    in.level = bands_.level;
+    in.flux = bands_.flux;
+    in.centroid = bands_.centroid;
+    in.synthetic = !bands_.live;
     std::memcpy(in.spectrum, bands_.spectrum, sizeof(in.spectrum));
+    std::memcpy(in.peakHold, bands_.peakHold, sizeof(in.peakHold));
+    std::memcpy(in.waveL, bands_.waveL, sizeof(in.waveL));
+    std::memcpy(in.waveR, bands_.waveR, sizeof(in.waveR));
     const int w = visW, h = visH;
     visSrv_ = vis_.Render(scene_, in, w, h, dt, visQuality_, visIntensity_);
     // Track the visualizer's throughput in the same history graph (G work-units per second).
@@ -360,7 +450,7 @@ void App::UpdateVisualizer(float dt)
 void App::DrawVisualizerOverlay()
 {
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
-    const ImU32 acc = Glass::kPink;
+    const ImU32 acc = GetVisScene(scene_).color;
     if (!vis_.Finished()) {
         const char* msg = "Compiling visualizer shaders...";
         const ImVec2 ts = ImGui::CalcTextSize(msg);

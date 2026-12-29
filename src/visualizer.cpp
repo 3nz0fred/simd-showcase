@@ -5,6 +5,7 @@
 #include <d3dcompiler.h>
 #include <windows.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -14,13 +15,13 @@
 
 namespace {
 
-const VisSceneInfo kScenes[kVisSceneCount] = {
-    { "Julia Dance",   "Supersampled Julia set whose constant c rides the Mandelbrot cardioid; bass pushes it, mids bend the orbit-trap glow.", "iterations" },
-    { "Mandelbulb",    "Raymarched power-n Mandelbulb with soft AO, rim light and glow. The power breathes with the bass; mids fly the camera.", "DE iterations" },
-    { "Nebulabrot",    "Buddhabrot nebula: millions of escaping orbits per frame splatted with atomics, rotating through 4D (z, c) space.", "orbit steps" },
-    { "Fractal Flame", "Electric-Sheep style iterated function system: four morphing transforms with eight non-linear variations, log-density tone mapped.", "chaos-game points" },
-    { "Liquid Tunnel", "MilkDrop-style feedback: the last frame warped, swirled and hue-shifted, with a live spectrum ring and Julia petals.", "iterations" },
-    { "Rollercoaster", "Ride a neon coaster through a synthwave night: beats fire the arches and surge the speed, bass pulses the grid, the skyline is the spectrum.", "march steps" },
+const VisSceneInfo kOriginalScenes[6] = {
+    { "Julia Dance",   "Supersampled Julia set whose constant c rides the Mandelbrot cardioid; bass pushes it, mids bend the orbit-trap glow.", "iterations", "J", 0xFFFFD264u, VisCategory::Original },
+    { "Mandelbulb",    "Raymarched power-n Mandelbulb with soft AO, rim light and glow. The power breathes with the bass; mids fly the camera.", "DE iterations", "MB", 0xFFF25ABFu, VisCategory::Original },
+    { "Nebulabrot",    "Buddhabrot nebula: millions of escaping orbits per frame splatted with atomics, rotating through 4D (z, c) space.", "orbit steps", "NB", 0xFF5F37FFu, VisCategory::Original },
+    { "Fractal Flame", "Electric-Sheep style iterated function system: four morphing transforms with eight non-linear variations, log-density tone mapped.", "chaos-game points", "FF", 0xFF0A9FFFu, VisCategory::Original },
+    { "Liquid Tunnel", "MilkDrop-style feedback: the last frame warped, swirled and hue-shifted, with a live spectrum ring and Julia petals.", "iterations", "LT", 0xFF58D130u, VisCategory::Original },
+    { "Rollercoaster", "Ride a neon coaster through a synthwave night: beats fire the arches and surge the speed, bass pulses the grid, the skyline is the spectrum.", "march steps", "RC", 0xFF0AD6FFu, VisCategory::Original },
 };
 
 const char* kShader = R"(
@@ -583,7 +584,21 @@ float& GetQualityScale(const Visualizer* v)
 
 } // namespace
 
-const VisSceneInfo& GetVisScene(VisScene s) { return kScenes[(int)s]; }
+const VisSceneInfo& GetVisScene(VisScene s)
+{
+    static const std::array<VisSceneInfo, kVisSceneCount> kAllScenes = [] {
+        std::array<VisSceneInfo, kVisSceneCount> arr{};
+        for (int i = 0; i < 6; ++i) arr[i] = kOriginalScenes[i];
+        auto fromDesc = [](const VisPackSceneDesc& d) {
+            return VisSceneInfo{ d.name, d.blurb, d.metric, d.glyph, d.color, d.category };
+        };
+        for (int i = 0; i < ClassicVisPack::kCount; ++i) arr[6 + i] = fromDesc(ClassicVisPack::Desc(i));
+        for (int i = 0; i < ModernVisPack::kCount; ++i) arr[16 + i] = fromDesc(ModernVisPack::Desc(i));
+        return arr;
+    }();
+    const int idx = std::clamp((int)s, 0, kVisSceneCount - 1);
+    return kAllScenes[(size_t)idx];
+}
 
 bool Visualizer::Init(ID3D11Device* dev, ID3D11DeviceContext* ctx)
 {
@@ -607,7 +622,7 @@ bool Visualizer::Init(ID3D11Device* dev, ID3D11DeviceContext* ctx)
     // The shaders compile (and are created from the blobs; device creation calls are free-threaded) on a worker.
     Startup::Async("Visualizer", [this] {
         CompileShaders();
-        return csJulia_ && csBulb_ && csDecay_ && csBuddha_ && csBuddhaResolve_ && csFlame_ && csFlameResolve_ && csTunnel_ && csCoaster_;
+        return ok_.load(std::memory_order_acquire);
     });
     return true;
 }
@@ -649,8 +664,18 @@ void Visualizer::CompileShaders()
     csTunnel_ = cs("CSTunnel");
     csCoaster_ = cs("CSCoaster");
     ShaderCache::ThreadCounters().hits += cacheHits; ShaderCache::ThreadCounters().misses += cacheMisses;
-    if (!csJulia_ || !csBulb_ || !csDecay_ || !csBuddha_ || !csBuddhaResolve_ || !csFlame_ || !csFlameResolve_ || !csTunnel_ || !csCoaster_)
+
+    const bool origOk = csJulia_ && csBulb_ && csDecay_ && csBuddha_ && csBuddhaResolve_ &&
+                        csFlame_ && csFlameResolve_ && csTunnel_ && csCoaster_;
+    const bool classicOk = classic_.Init(dev_.Get(), ctx_.Get());
+    const bool modernOk = modern_.Init(dev_.Get(), ctx_.Get());
+
+    if (!origOk)
         error_ = "visualizer shader compile failed";
+    else if (!classicOk || !classic_.Ok())
+        error_ = (classic_.Error() && *classic_.Error()) ? classic_.Error() : "classic visualizer pack init failed";
+    else if (!modernOk || !modern_.Ok())
+        error_ = (modern_.Error() && *modern_.Error()) ? modern_.Error() : "modern visualizer pack init failed";
     else
         ok_.store(cb_ && samp_, std::memory_order_release);
     finished_.store(true, std::memory_order_release);
@@ -664,6 +689,8 @@ void Visualizer::ReleaseTargets()
 
 void Visualizer::Shutdown()
 {
+    classic_.Shutdown();
+    modern_.Shutdown();
     ReleaseTargets();
     csJulia_.Reset(); csBulb_.Reset(); csDecay_.Reset(); csBuddha_.Reset(); csBuddhaResolve_.Reset();
     csFlame_.Reset(); csFlameResolve_.Reset(); csTunnel_.Reset(); csCoaster_.Reset(); cb_.Reset(); samp_.Reset();
@@ -677,6 +704,7 @@ void Visualizer::Shutdown()
     work_ = 0;
     lastScene_ = VisScene::Count;
     g_qualityScale.erase(this);
+    error_ = "";
     ok_ = false;
     finished_ = false;
 }
@@ -757,7 +785,8 @@ ID3D11ShaderResourceView* Visualizer::Render(VisScene scene, const VisInputs& in
     if (!Resize(w, h)) return nullptr;
     PollTimers();
     const UINT zero[4] = {};
-    if (scene != lastScene_) {                       // fresh canvas for the new scene
+    const bool sceneChanged = (scene != lastScene_);
+    if (sceneChanged) {                              // fresh canvas for the new scene
         ctx_->ClearUnorderedAccessViewUint(accumUav_.Get(), zero);
         const float black[4] = { 0, 0, 0, 1 };
         for (auto& t : tex_) ctx_->ClearUnorderedAccessViewFloat(t.uav.Get(), black);
@@ -775,6 +804,39 @@ ID3D11ShaderResourceView* Visualizer::Render(VisScene scene, const VisInputs& in
     else if (gpuMs_ < 120.0)
         qScale += (2.0f - qScale) * (1.0f - std::exp(-dtq * 0.5f));
     const float effectiveQuality = std::clamp(std::min(quality, qScale), 0.0f, 2.0f);
+
+    const int sceneIdx = (int)scene;
+    if (sceneIdx >= 6 && sceneIdx < kVisSceneCount) {
+        VisPackFrame pf{};
+        pf.bass = in.bass;
+        pf.mid = in.mid;
+        pf.treble = in.treble;
+        pf.level = in.level;
+        pf.beat = in.beat;
+        pf.flux = in.flux;
+        pf.centroid = in.centroid;
+        pf.time = time_;
+        pf.dt = dt;
+        pf.quality = effectiveQuality;
+        pf.intensity = intensity;
+        pf.frame = (int)frame_;
+        pf.synthetic = in.synthetic;
+        std::memcpy(pf.spectrum, in.spectrum, sizeof(pf.spectrum));
+        std::memcpy(pf.peakHold, in.peakHold, sizeof(pf.peakHold));
+        std::memcpy(pf.waveL, in.waveL, sizeof(pf.waveL));
+        std::memcpy(pf.waveR, in.waveR, sizeof(pf.waveR));
+
+        ID3D11ShaderResourceView* prevSrv = sceneChanged ? nullptr : tex_[1 - cur_].srv.Get();
+        auto& tm = timers_[timerIdx_ = (timerIdx_ + 1) % 4];
+        const bool timeIt = !tm.pending && tm.disjoint && tm.t0 && tm.t1;
+        if (timeIt) { ctx_->Begin(tm.disjoint.Get()); ctx_->End(tm.t0.Get()); }
+        if (sceneIdx < 16)
+            work_ = classic_.Render(sceneIdx - 6, pf, w, h, tex_[cur_].uav.Get(), prevSrv);
+        else
+            work_ = modern_.Render(sceneIdx - 16, pf, w, h, tex_[cur_].uav.Get(), prevSrv);
+        if (timeIt) { ctx_->End(tm.t1.Get()); ctx_->End(tm.disjoint.Get()); tm.pending = true; }
+        return tex_[cur_].srv.Get();
+    }
 
     // Phases advance faster when the music is louder: smooth and never jumps backwards.
     phase_[0] += dt * (0.10f + 0.55f * in.bass * intensity);
