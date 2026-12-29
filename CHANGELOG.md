@@ -10,6 +10,17 @@ self-tests the exe, and publishes the release with this section as its notes.
 
 ## [Unreleased]
 
+## [0.16.1] - 2026-12-29
+
+### Changed
+- **Correlated CPU / GPU / iGPU Memory Bus Widths (`src/sys_hw_info.*`, `src/silicon_view.cpp`):**
+  - Computes exact aggregate system memory bus width (`totalBusBits`, e.g. `256-bit Bus · Quad-Channel` / `128-bit Bus · Dual-Channel`) from SMBIOS Type 17 channels & DIMM widths and displays it in the **System Memory Subsystem** card.
+  - Automatically correlates **Integrated GPU (UMA)** `memBusBits` and `memType` directly with the system's live RAM channels & DDR/LPDDR type.
+  - Scales the left/right **Memory Controller (`MC`)** blocks on the GPU die diagram to match `memBusBits` and displays each controller's per-channel width rather than repeating total bus width on every MC.
+- **Full-Width Exact-Factorization CPU Core Grid (`src/silicon_view.cpp`):** replaced `ceil(sqrt(n * gw / gh))` in `DrawClusterBox` with a minimal-waste grid layout spanning the full die width (`gw`) so an 8 P-core cluster lays out as `8×1` or `4×2` with zero empty 9th-core gap, and prime core counts stretch their final row cleanly across the full width.
+- **Start App Paused (`src/app.h`, `src/app.cpp`):** interactive GUI launches now start paused (rendering one initial frame without auto-zooming or burning CPU/GPU until unpaused with `P`), while automated CLI runs (`--bench`, `--modeflip`, `--demo=...`, `--vis`) continue unpaused unless `--pause` is passed.
+- **Docs & Roadmap (`ROADMAP.md`, `README.md`, `docs/images/silicon.jpg`):** added the full **Mode Optimization Roadmap** (18 prioritized Easy / Medium / Deep optimization items across CPU SIMD, GPU Backends, Demos & Visualizers with speedups and hour estimates) and added a Silicon Architecture Explorer screenshot to the README gallery.
+
 ## [0.16.0] - 2026-12-29
 
 ### Added

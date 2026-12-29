@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 # The single source of truth for the version. Bump it here and add a matching
 # "## [x.y.z]" section to CHANGELOG.md; tagging vX.Y.Z publishes a release.
-project(SimdShowcase VERSION 0.16.0 LANGUAGES C CXX RC)
+project(SimdShowcase VERSION 0.16.1 LANGUAGES C CXX RC)
 
 set(SIMD_TARGET_ARM64 OFF)
 if(CMAKE_GENERATOR_PLATFORM MATCHES "^(ARM64|arm64)$"
