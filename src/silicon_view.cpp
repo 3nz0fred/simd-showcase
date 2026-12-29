@@ -14,6 +14,7 @@
 #include "hw_stats.h"
 #include "imgui.h"
 #include "imgui_internal.h"
+#include "sys_hw_info.h"
 
 namespace {
 
@@ -65,6 +66,28 @@ void DrawHatchedRect(ImDrawList* dl, ImVec2 a, ImVec2 b, ImU32 col, float step)
     dl->PopClipRect();
 }
 
+void DrawDashedLine(ImDrawList* dl, ImVec2 p0, ImVec2 p1, ImU32 col, float dashLen, float gapLen, float thickness)
+{
+    const float dx = p1.x - p0.x, dy = p1.y - p0.y;
+    const float len = std::sqrt(dx * dx + dy * dy);
+    if (len < 1.0f) return;
+    const float ux = dx / len, uy = dy / len;
+    const float step = std::max(2.0f, dashLen + gapLen);
+    for (float d = 0.0f; d < len; d += step) {
+        const float d2 = std::min(len, d + dashLen);
+        dl->AddLine(ImVec2(p0.x + ux * d, p0.y + uy * d),
+                    ImVec2(p0.x + ux * d2, p0.y + uy * d2), col, thickness);
+    }
+}
+
+void DrawDashedRect(ImDrawList* dl, ImVec2 a, ImVec2 b, ImU32 col, float dashLen = 5.0f, float gapLen = 4.0f, float thickness = 1.0f)
+{
+    DrawDashedLine(dl, ImVec2(a.x, a.y), ImVec2(b.x, a.y), col, dashLen, gapLen, thickness);
+    DrawDashedLine(dl, ImVec2(b.x, a.y), ImVec2(b.x, b.y), col, dashLen, gapLen, thickness);
+    DrawDashedLine(dl, ImVec2(b.x, b.y), ImVec2(a.x, b.y), col, dashLen, gapLen, thickness);
+    DrawDashedLine(dl, ImVec2(a.x, b.y), ImVec2(a.x, a.y), col, dashLen, gapLen, thickness);
+}
+
 void DrawTextFit(ImDrawList* dl, ImFont* font, float size, ImVec2 pos, float maxW, ImU32 col, const char* text)
 {
     if (!text || !*text || maxW <= 2.0f) return;
@@ -99,6 +122,21 @@ std::string FormatSizeKB(uint32_t kb)
         else std::snprintf(buf, sizeof(buf), "%.1f MB", mb);
     } else {
         std::snprintf(buf, sizeof(buf), "%u KB", kb);
+    }
+    return buf;
+}
+
+std::string FormatRamSizeMB(uint64_t mb)
+{
+    char buf[32];
+    if (mb >= 1024u) {
+        const double gb = mb / 1024.0;
+        if (std::fabs(gb - std::round(gb)) < 0.05) std::snprintf(buf, sizeof(buf), "%.0f GB", gb);
+        else std::snprintf(buf, sizeof(buf), "%.1f GB", gb);
+    } else if (mb > 0) {
+        std::snprintf(buf, sizeof(buf), "%llu MB", static_cast<unsigned long long>(mb));
+    } else {
+        std::snprintf(buf, sizeof(buf), "-");
     }
     return buf;
 }
@@ -238,6 +276,74 @@ void DrawGlassCardFrame(ImDrawList* dl, ImVec2 a, ImVec2 b, ImU32 accent, const 
 }
 
 // ---------------------------------------------------------------------------
+// Thread Load Lookup (handles both 2*core + smt and flat logical indices)
+// ---------------------------------------------------------------------------
+inline float ReadThreadLoad(const CpuFeatures& cpu, const std::vector<float>& cpuLoad,
+                            int coreId, int smtSlot, int logicalIdx)
+{
+    if (cpuLoad.empty()) return 0.0f;
+    const size_t nCores = static_cast<size_t>(std::max(1, cpu.physicalCores));
+    const size_t nLogical = cpu.logical.size();
+    // App::cpuCard_.threadLoad is sized physicalCores * 2 and indexed by 2 * core + smt.
+    // Fall back to global logical index when cpuLoad matches logical.size() rather than 2*cores.
+    const bool useLogical = (nLogical > 0 && cpuLoad.size() == nLogical && cpuLoad.size() != nCores * 2);
+    if (!useLogical) {
+        const size_t slot = static_cast<size_t>(std::max(0, coreId)) * 2u + static_cast<size_t>(std::max(0, smtSlot));
+        if (slot < cpuLoad.size()) return Clamp01(cpuLoad[slot]);
+    }
+    if (logicalIdx >= 0 && static_cast<size_t>(logicalIdx) < cpuLoad.size())
+        return Clamp01(cpuLoad[static_cast<size_t>(logicalIdx)]);
+    return 0.0f;
+}
+
+// ---------------------------------------------------------------------------
+// Interactive PCIe Root Block (inside CPU I/O Die / SoC Uncore strip)
+// ---------------------------------------------------------------------------
+void DrawPcieRootTile(ImDrawList* dl, const char* id, ImVec2 a, ImVec2 b,
+                      const PcieTopologyInfo& pcie, float time, bool reducedMotion, bool& clickedOut)
+{
+    const float em = Glass::Em();
+    const ImVec2 sz(std::max(2.0f, b.x - a.x), std::max(2.0f, b.y - a.y));
+    ImGui::SetCursorScreenPos(a);
+    const bool pressed = ImGui::InvisibleButton(id, sz);
+    const bool hov = ImGui::IsItemHovered();
+    if (pressed) clickedOut = true;
+    if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+
+    const float pulse = reducedMotion ? 0.5f : (0.5f + 0.5f * std::sin(time * 2.5f));
+    const ImU32 baseCol = Mix32(Glass::kPurple, Glass::kTeal, hov ? 0.85f : 0.45f);
+    dl->AddRectFilled(a, b, WithAlpha(baseCol, hov ? 0.30f : 0.17f), 4.0f);
+    dl->AddRect(a, b,
+                hov ? Glass::kTeal : WithAlpha(Glass::kTeal, 0.52f + 0.18f * pulse),
+                4.0f, 0, hov ? 2.0f : 1.15f);
+
+    const float h = b.y - a.y;
+    if (h >= em * 1.9f) {
+        const float midY = a.y + h * 0.54f;
+        DrawCenteredText(dl, Glass::GetFonts().semibold, em * 0.72f, a, ImVec2(b.x, midY),
+                         Col(236, 245, 255, 0.96f), "PCIe Root");
+        DrawCenteredText(dl, nullptr, em * 0.60f, ImVec2(a.x, midY - 2.0f), b,
+                         WithAlpha(Glass::kTeal, hov ? 1.0f : 0.82f), "Click -> PCIe");
+    } else {
+        DrawCenteredText(dl, Glass::GetFonts().semibold, em * 0.70f, a, b,
+                         Col(236, 245, 255, 0.96f), hov ? "Click -> PCIe" : "PCIe Root");
+    }
+
+    if (hov && Glass::TipBegin()) {
+        ImGui::Text("PCIe Root Complex  [Click -> PCIe Fabric & Devices]");
+        if (pcie.queried && pcie.totalDevices > 0) {
+            ImGui::Text("Active Peak: PCIe Gen %d  \xC2\xB7  %d Active Endpoint Lanes",
+                        pcie.highestGen, pcie.activeLanes);
+            Glass::Secondary("%.1f GB/s aggregate endpoint bandwidth  \xC2\xB7  %d PCIe devices detected.",
+                             pcie.totalEndpointBwGBs, pcie.totalDevices);
+        } else {
+            Glass::Secondary("Inspect PCIe Gen, lane widths, bandwidth, and endpoint topology.");
+        }
+        Glass::TipEnd();
+    }
+}
+
+// ---------------------------------------------------------------------------
 // CPU Model & Topology Analysis
 // ---------------------------------------------------------------------------
 enum class CoreRole { Performance, Efficiency, LpEfficiency };
@@ -250,6 +356,10 @@ struct CpuCoreModel {
     CoreRole role = CoreRole::Performance;
     std::vector<int> threads;
     uint32_t l1iKB = 0, l1dKB = 0, l2KB = 0;
+    uint32_t l2ClusterKB = 0;
+    int l2SharedCores = 1;
+    uint32_t l3DomainKB = 0;
+    int l3ClusterCores = 1;
 };
 
 struct CpuClusterModel {
@@ -325,19 +435,54 @@ CpuExplorerModel BuildCpuModel(const CpuFeatures& cpu)
         }
     }
 
-    // Cache summaries
-    uint32_t pL1I = 0, pL1D = 0, pL2 = 0;
-    uint32_t eL1I = 0, eL1D = 0, eL2 = 0;
+    // Cache summaries & accurate per-core allocations (handling P/E hybrid & shared L2 clusters)
+    uint32_t pL1I = 0, pL1D = 0, pL2 = 0, pL2Cluster = 0;
+    int pL2SharedCores = 1;
+    uint32_t eL1I = 0, eL1D = 0, eL2 = 0, eL2Cluster = 0;
+    int eL2SharedCores = 1;
+
+    const int maxThreadsPerCore = [&] {
+        int mt = 1;
+        for (const auto& c : m.cores) mt = std::max(mt, static_cast<int>(c.threads.size()));
+        return mt;
+    }();
+
     for (const auto& cd : cpu.caches) {
         const uint32_t tot = cd.sizeKB * static_cast<uint32_t>(std::max(1, cd.instanceCount));
         if (cd.level == 1) {
             m.totalL1KB += tot;
-            if (cd.type == 1) { if (!pL1I || cd.sizeKB >= pL1I) pL1I = cd.sizeKB; if (!eL1I || cd.sizeKB <= eL1I) eL1I = cd.sizeKB; }
-            if (cd.type == 2) { if (!pL1D || cd.sizeKB >= pL1D) pL1D = cd.sizeKB; if (!eL1D || cd.sizeKB <= eL1D) eL1D = cd.sizeKB; }
+            const bool matchP = cpu.hybrid && cpu.pCoreCount > 0 && cd.instanceCount == cpu.pCoreCount;
+            const bool matchE = cpu.hybrid && cpu.eCoreCount > 0 && cd.instanceCount == cpu.eCoreCount;
+            if (cd.type == 1) {
+                if (matchP) pL1I = cd.sizeKB;
+                else if (matchE) eL1I = cd.sizeKB;
+                else {
+                    if (!pL1I || cd.sharedByLogical >= maxThreadsPerCore) pL1I = cd.sizeKB;
+                    if (!eL1I || cd.sharedByLogical == 1) eL1I = cd.sizeKB;
+                }
+            } else if (cd.type == 2) {
+                if (matchP) pL1D = cd.sizeKB;
+                else if (matchE) eL1D = cd.sizeKB;
+                else {
+                    if (!pL1D || cd.sizeKB >= pL1D) pL1D = cd.sizeKB;
+                    if (!eL1D || cd.sizeKB <= eL1D) eL1D = cd.sizeKB;
+                }
+            }
         } else if (cd.level == 2) {
             m.totalL2KB += tot;
-            if (!pL2 || (cd.sharedByLogical <= 2 && cd.sizeKB > pL2)) pL2 = cd.sizeKB;
-            if (!eL2 || cd.sharedByLogical > 2 || cd.sizeKB < eL2) eL2 = cd.sizeKB;
+            if (cd.sharedByLogical <= maxThreadsPerCore) {
+                if (!pL2 || cd.sizeKB > pL2) {
+                    pL2 = cd.sizeKB;
+                    pL2Cluster = cd.sizeKB;
+                    pL2SharedCores = 1;
+                }
+            } else {
+                // Shared L2 (e.g. Intel E-core 4-core L2 module)
+                const int coresSharing = std::max(1, cd.sharedByLogical);
+                eL2Cluster = cd.sizeKB;
+                eL2SharedCores = coresSharing;
+                eL2 = cd.sizeKB / static_cast<uint32_t>(coresSharing);
+            }
         } else if (cd.level == 3) {
             m.totalL3KB += tot;
             if (!m.l3Sample || cd.sizeKB > m.l3Sample->sizeKB) m.l3Sample = &cd;
@@ -346,11 +491,50 @@ CpuExplorerModel BuildCpuModel(const CpuFeatures& cpu)
             if (!m.l4Sample) m.l4Sample = &cd;
         }
     }
+
+    // Fallback when non-hybrid CPU shares L2 across >maxThreadsPerCore or hybrid has identical L1/L2
+    if (!pL2 && eL2) {
+        pL2 = eL2;
+        pL2Cluster = eL2Cluster;
+        pL2SharedCores = eL2SharedCores;
+    }
+
+    // Count cores in each L3 domain for exact per-core shared L3 allocation
+    const int maxL3Idx = [&] {
+        int mx = std::max(0, cpu.l3Groups - 1);
+        for (const auto& c : m.cores) mx = std::max(mx, c.l3Group);
+        return mx;
+    }();
+    std::vector<int> coresInL3(static_cast<size_t>(maxL3Idx + 1), 0);
+    for (const auto& c : m.cores) {
+        if (c.l3Group >= 0 && c.l3Group <= maxL3Idx)
+            ++coresInL3[static_cast<size_t>(c.l3Group)];
+    }
+
     for (auto& c : m.cores) {
         const bool isP = (c.role == CoreRole::Performance);
-        c.l1iKB = isP ? pL1I : (eL1I ? eL1I : pL1I);
-        c.l1dKB = isP ? pL1D : (eL1D ? eL1D : pL1D);
-        c.l2KB  = isP ? pL2  : (eL2  ? eL2  : pL2);
+        c.l1iKB = isP ? (pL1I ? pL1I : eL1I) : (eL1I ? eL1I : pL1I);
+        c.l1dKB = isP ? (pL1D ? pL1D : eL1D) : (eL1D ? eL1D : pL1D);
+        if (isP) {
+            c.l2KB = pL2;
+            c.l2ClusterKB = pL2Cluster;
+            c.l2SharedCores = pL2SharedCores;
+        } else {
+            c.l2KB = eL2 ? eL2 : pL2;
+            c.l2ClusterKB = eL2 ? eL2Cluster : pL2Cluster;
+            c.l2SharedCores = eL2 ? eL2SharedCores : pL2SharedCores;
+        }
+        if (m.l3Sample) {
+            // LP-E cores on separate L3 domain without L3 on ring get 0 if separated
+            const bool lpNoL3 = (c.role == CoreRole::LpEfficiency && cpu.l3Groups > 1 &&
+                                 m.l3Sample->sharedByLogical < static_cast<int>(cpu.logical.size()));
+            if (!lpNoL3) {
+                c.l3DomainKB = m.l3Sample->sizeKB;
+                c.l3ClusterCores = (c.l3Group >= 0 && c.l3Group <= maxL3Idx)
+                                 ? std::max(1, coresInL3[static_cast<size_t>(c.l3Group)])
+                                 : std::max(1, nCores);
+            }
+        }
     }
 
     const bool amdZen = (cpu.vendor == "AuthenticAMD" && cpu.microarch.find("Zen") != std::string::npos);
@@ -368,7 +552,6 @@ CpuExplorerModel BuildCpuModel(const CpuFeatures& cpu)
 
     // Build visual clusters
     if (cpu.hybrid) {
-        // Group by (role, l3Group, procGroup) and split large E-core pools into 4-core L2 modules
         for (int rIdx = 0; rIdx < 3; ++rIdx) {
             const CoreRole wantRole = rIdx == 0 ? CoreRole::Performance : (rIdx == 1 ? CoreRole::Efficiency : CoreRole::LpEfficiency);
             std::vector<int> ids;
@@ -389,6 +572,12 @@ CpuExplorerModel BuildCpuModel(const CpuFeatures& cpu)
                     cl.label = lb;
                     for (size_t j = static_cast<size_t>(k * 4); j < std::min(ids.size(), static_cast<size_t>((k + 1) * 4)); ++j)
                         cl.coreIndices.push_back(ids[j]);
+                    if (m.l3Sample) {
+                        cl.l3KB = m.l3Sample->sizeKB;
+                        cl.l3Ways = m.l3Sample->ways;
+                        cl.l3Line = m.l3Sample->lineBytes;
+                        cl.l3Shared = m.l3Sample->sharedByLogical;
+                    }
                     m.clusters.push_back(std::move(cl));
                 }
             } else {
@@ -400,6 +589,12 @@ CpuExplorerModel BuildCpuModel(const CpuFeatures& cpu)
                 cl.label = wantRole == CoreRole::Performance ? "P-Core Cluster"
                          : (wantRole == CoreRole::Efficiency ? "E-Core Cluster" : "LP-E SoC Island");
                 cl.coreIndices = std::move(ids);
+                if (m.l3Sample && wantRole != CoreRole::LpEfficiency) {
+                    cl.l3KB = m.l3Sample->sizeKB;
+                    cl.l3Ways = m.l3Sample->ways;
+                    cl.l3Line = m.l3Sample->lineBytes;
+                    cl.l3Shared = m.l3Sample->sharedByLogical;
+                }
                 m.clusters.push_back(std::move(cl));
             }
         }
@@ -465,10 +660,12 @@ void DrawCoreTile(ImDrawList* dl, const CpuExplorerModel& model, const CpuCoreMo
     const float em = Glass::Em();
     const ImU32 roleCol = CoreRoleColor(core.role, model.isZenChiplet, core.l3Group, vendorAcc);
 
-    // Average core load
+    // Peak core load across its hardware threads (indexed safely via 2*core + smt)
     float avgLoad = 0.0f;
-    for (int tidx : core.threads) {
-        if (tidx >= 0 && tidx < static_cast<int>(cpuLoad.size())) avgLoad = std::max(avgLoad, Clamp01(cpuLoad[static_cast<size_t>(tidx)]));
+    const int nThreads = std::max(1, static_cast<int>(core.threads.size()));
+    for (int t = 0; t < nThreads; ++t) {
+        const int tidx = (t < static_cast<int>(core.threads.size())) ? core.threads[static_cast<size_t>(t)] : -1;
+        avgLoad = std::max(avgLoad, ReadThreadLoad(cpu, cpuLoad, core.id, t, tidx));
     }
 
     // Tile background
@@ -508,13 +705,12 @@ void DrawCoreTile(ImDrawList* dl, const CpuExplorerModel& model, const CpuCoreMo
     const float barTop = a.y + headH + 2.0f;
     const float barBot = b.y - pad - (showCacheStrips ? (stripH + 3.0f) : 0.0f);
     if (barBot > barTop + 3.0f) {
-        const int nThreads = std::max(1, static_cast<int>(core.threads.size()));
         const float bwTotal = w - pad * 2.0f;
         const float bgap = (nThreads > 1) ? std::clamp(bwTotal * 0.08f, 1.5f, 3.5f) : 0.0f;
         const float tw = (bwTotal - bgap * (nThreads - 1)) / nThreads;
         for (int t = 0; t < nThreads; ++t) {
             const int tidx = (t < static_cast<int>(core.threads.size())) ? core.threads[static_cast<size_t>(t)] : -1;
-            const float load = (tidx >= 0 && tidx < static_cast<int>(cpuLoad.size())) ? Clamp01(cpuLoad[static_cast<size_t>(tidx)]) : 0.0f;
+            const float load = ReadThreadLoad(cpu, cpuLoad, core.id, t, tidx);
             const ImVec2 ta(a.x + pad + t * (tw + bgap), barTop);
             const ImVec2 tb(ta.x + tw, barBot);
             const bool idle = load < 0.02f;
@@ -526,13 +722,12 @@ void DrawCoreTile(ImDrawList* dl, const CpuExplorerModel& model, const CpuCoreMo
                 dl->AddRectFilled(fa, tb, WithAlpha(roleCol, 0.75f + 0.25f * load), 2.0f);
                 if (load > 0.35f) dl->AddRect(ta, tb, WithAlpha(roleCol, 0.55f * load), 2.0f);
             } else {
-                // Hatched when idle / parked
                 DrawHatchedRect(dl, ta, tb, Col(140, 150, 175, 0.30f), 4.0f);
             }
         }
     }
 
-    // Hover interaction + Glass tooltip
+    // Hover interaction + Glass tooltip with audited per-core cache allocations
     char hid[32];
     std::snprintf(hid, sizeof(hid), "##core_%d", core.id);
     const bool hov = HitZone(hid, a, b);
@@ -550,14 +745,29 @@ void DrawCoreTile(ImDrawList* dl, const CpuExplorerModel& model, const CpuCoreMo
             Glass::Secondary("L3 Domain %d  \xC2\xB7  Efficiency Class %d", core.l3Group, core.effClass);
         for (size_t t = 0; t < core.threads.size(); ++t) {
             const int tidx = core.threads[t];
-            const float load = (tidx >= 0 && tidx < static_cast<int>(cpuLoad.size())) ? Clamp01(cpuLoad[static_cast<size_t>(tidx)]) : 0.0f;
+            const float load = ReadThreadLoad(cpu, cpuLoad, core.id, static_cast<int>(t), tidx);
             ImGui::Text("Thread %zu (CPU %d): %.1f%%%s", t, tidx, load * 100.0f, load < 0.02f ? " (idle/parked)" : "");
         }
         if (core.l1iKB || core.l1dKB || core.l2KB) {
-            Glass::Secondary("Private: L1I %s  \xC2\xB7  L1D %s  \xC2\xB7  L2 %s",
-                             core.l1iKB ? FormatSizeKB(core.l1iKB).c_str() : "-",
-                             core.l1dKB ? FormatSizeKB(core.l1dKB).c_str() : "-",
-                             core.l2KB  ? FormatSizeKB(core.l2KB).c_str()  : "-");
+            if (core.l2SharedCores > 1 && core.l2ClusterKB > 0) {
+                Glass::Secondary("Private L1I: %s  \xC2\xB7  L1D: %s  \xC2\xB7  L2: %s/core (%s / %dC)",
+                                 core.l1iKB ? FormatSizeKB(core.l1iKB).c_str() : "-",
+                                 core.l1dKB ? FormatSizeKB(core.l1dKB).c_str() : "-",
+                                 FormatSizeKB(core.l2KB).c_str(),
+                                 FormatSizeKB(core.l2ClusterKB).c_str(), core.l2SharedCores);
+            } else {
+                Glass::Secondary("Private: L1I %s  \xC2\xB7  L1D %s  \xC2\xB7  L2 %s",
+                                 core.l1iKB ? FormatSizeKB(core.l1iKB).c_str() : "-",
+                                 core.l1dKB ? FormatSizeKB(core.l1dKB).c_str() : "-",
+                                 core.l2KB  ? FormatSizeKB(core.l2KB).c_str()  : "-");
+            }
+        }
+        if (core.l3DomainKB > 0) {
+            const uint32_t l3PerCoreKB = core.l3DomainKB / static_cast<uint32_t>(std::max(1, core.l3ClusterCores));
+            Glass::Secondary("Shared L3: %s / core  (%s cluster / %d core%s)",
+                             FormatSizeKB(l3PerCoreKB).c_str(),
+                             FormatSizeKB(core.l3DomainKB).c_str(),
+                             core.l3ClusterCores, core.l3ClusterCores == 1 ? "" : "s");
         }
         (void)time; (void)reducedMotion;
         Glass::TipEnd();
@@ -664,8 +874,15 @@ void DrawClusterBox(ImDrawList* dl, const CpuExplorerModel& model, const CpuClus
     }
 }
 
-void DrawCpuDie(const SiliconViewContext& ctx, const CpuExplorerModel& model, float width)
+struct CpuDieResult {
+    bool pcieClicked = false;
+    ImVec2 memAnchor{};
+};
+
+CpuDieResult DrawCpuDie(const SiliconViewContext& ctx, const CpuExplorerModel& model,
+                        const PcieTopologyInfo& pcie, float width)
 {
+    CpuDieResult res;
     const CpuFeatures& cpu = ctx.cpu;
     const float em = Glass::Em();
     const bool rm = Glass::ReducedMotion();
@@ -674,16 +891,16 @@ void DrawCpuDie(const SiliconViewContext& ctx, const CpuExplorerModel& model, fl
 
     // Compute dynamic diagram height from core/cluster count
     const int nClust = std::max(1, static_cast<int>(model.clusters.size()));
-    float dieH = em * 20.5f;
+    float dieH = em * 21.0f;
     if (model.isZenChiplet) {
         const int perSide = (nClust == 1) ? 1 : (nClust + 1) / 2;
         const int flankRows = (perSide > 2) ? (perSide + 1) / 2 : perSide;
-        dieH = std::max(em * 19.0f, flankRows * em * 8.6f + em * 3.8f);
+        dieH = std::max(em * 19.5f, flankRows * em * 8.6f + em * 3.8f);
     } else if (cpu.hybrid) {
-        dieH = std::max(em * 20.0f, nClust * em * 6.5f + em * 6.0f);
+        dieH = std::max(em * 21.5f, nClust * em * 6.5f + em * 8.2f);
     } else {
         const int rows = std::max(1, static_cast<int>(std::ceil(std::sqrt(static_cast<double>(cpu.physicalCores) * 0.55))));
-        dieH = std::clamp(rows * em * 3.6f + em * 8.0f, em * 18.0f, em * 32.0f);
+        dieH = std::clamp(rows * em * 3.6f + em * 10.2f, em * 19.5f, em * 33.5f);
     }
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -691,6 +908,7 @@ void DrawCpuDie(const SiliconViewContext& ctx, const CpuExplorerModel& model, fl
     const ImVec2 pkgA = origin;
     const ImVec2 pkgB(origin.x + width, origin.y + dieH);
     DrawPackageSubstrate(dl, pkgA, pkgB, acc, ctx.time, 1234u, emeraldPkg, rm);
+    res.memAnchor = ImVec2((pkgA.x + pkgB.x) * 0.5f, pkgB.y);
 
     // Top-inside package header strip
     const float pad = em * 1.15f;
@@ -714,17 +932,22 @@ void DrawCpuDie(const SiliconViewContext& ctx, const CpuExplorerModel& model, fl
         const float linkGap = std::clamp(iw * 0.035f, em * 1.2f, em * 2.4f);
 
         const ImVec2 iodA = singleCcd
-            ? ImVec2(innerB.x - iodW, innerA.y + ih * 0.08f)
+            ? ImVec2(innerB.x - iodW, innerA.y + ih * 0.06f)
             : ImVec2(innerA.x + (iw - iodW) * 0.5f, innerA.y + ih * 0.04f);
         const ImVec2 iodB = singleCcd
-            ? ImVec2(innerB.x, innerB.y - ih * 0.08f)
+            ? ImVec2(innerB.x, innerB.y - ih * 0.06f)
             : ImVec2(iodA.x + iodW, innerB.y - ih * 0.04f);
+        res.memAnchor = ImVec2((iodA.x + iodB.x) * 0.5f, pkgB.y);
 
         auto clusterActivity = [&](const CpuClusterModel& cl) {
             float sum = 0.0f; int cnt = 0;
             for (int cid : cl.coreIndices) {
-                for (int tidx : model.cores[static_cast<size_t>(cid)].threads) {
-                    if (tidx >= 0 && tidx < static_cast<int>(ctx.cpuLoad.size())) { sum += ctx.cpuLoad[static_cast<size_t>(tidx)]; ++cnt; }
+                const auto& cm = model.cores[static_cast<size_t>(cid)];
+                const int nT = std::max(1, static_cast<int>(cm.threads.size()));
+                for (int t = 0; t < nT; ++t) {
+                    const int tidx = (t < static_cast<int>(cm.threads.size())) ? cm.threads[static_cast<size_t>(t)] : -1;
+                    sum += ReadThreadLoad(cpu, ctx.cpuLoad, cid, t, tidx);
+                    ++cnt;
                 }
             }
             return cnt > 0 ? sum / cnt : 0.0f;
@@ -764,24 +987,31 @@ void DrawCpuDie(const SiliconViewContext& ctx, const CpuExplorerModel& model, fl
             layoutFlank(leftN, rightN, ImVec2(iodB.x + linkGap, innerA.y), innerB, false);
         }
 
-        // Draw Central I/O Die
+        // Draw Central I/O Die (submit background HitZone with AllowOverlap BEFORE clickable PCIe Root)
         DrawSiliconDieSlab(dl, iodA, iodB, 7.0f, WithAlpha(acc, 0.70f), ctx.time, 77u, rm);
+        ImGui::SetNextItemAllowOverlap();
+        const bool iodHov = HitZone("##cpu_iod", iodA, iodB);
+
         const float ip = 6.0f;
         DrawCenteredText(dl, Glass::GetFonts().bold, em * 0.85f,
                          ImVec2(iodA.x + ip, iodA.y + ip), ImVec2(iodB.x - ip, iodA.y + em * 2.0f),
                          WithAlpha(acc, 0.98f), "I/O DIE");
-        const float bh = std::clamp((iodB.y - iodA.y - em * 3.0f) / 4.2f, em * 1.5f, em * 2.4f);
+        const float bh = std::clamp((iodB.y - iodA.y - em * 3.1f) / 4.25f, em * 1.65f, em * 2.55f);
         const char* iodBlocks[] = { "Infinity Fabric", "Memory Ctrl", "PCIe Root", "UMC / SMU" };
         const ImU32 iodCols[] = { acc, Glass::kTeal, Glass::kPurple, Glass::kOrange };
         for (int b = 0; b < 4; ++b) {
-            const ImVec2 ba(iodA.x + ip, iodA.y + em * 2.2f + b * (bh + 5.0f));
+            const ImVec2 ba(iodA.x + ip, iodA.y + em * 2.15f + b * (bh + 5.0f));
             const ImVec2 bb(iodB.x - ip, ba.y + bh);
             if (bb.y > iodB.y - ip) break;
-            dl->AddRectFilled(ba, bb, WithAlpha(iodCols[b], 0.16f), 4.0f);
-            dl->AddRect(ba, bb, WithAlpha(iodCols[b], 0.50f), 4.0f);
-            DrawCenteredText(dl, Glass::GetFonts().semibold, em * 0.72f, ba, bb, Col(230, 238, 250, 0.92f), iodBlocks[b]);
+            if (b == 2) {
+                DrawPcieRootTile(dl, "##cpu_iod_pcie_root", ba, bb, pcie, ctx.time, rm, res.pcieClicked);
+            } else {
+                dl->AddRectFilled(ba, bb, WithAlpha(iodCols[b], 0.16f), 4.0f);
+                dl->AddRect(ba, bb, WithAlpha(iodCols[b], 0.50f), 4.0f);
+                DrawCenteredText(dl, Glass::GetFonts().semibold, em * 0.72f, ba, bb, Col(230, 238, 250, 0.92f), iodBlocks[b]);
+            }
         }
-        if (HitZone("##cpu_iod", iodA, iodB) && Glass::TipBegin()) {
+        if (iodHov && Glass::TipBegin()) {
             ImGui::Text("Central I/O Die (cIOD / sIOD)");
             ImGui::Text("Interconnect: %s", model.fabricName.c_str());
             Glass::Secondary("Houses multi-channel DDR memory controllers, PCIe lanes, USB/SATA I/O, and the coherent Infinity Fabric switch connecting %d CCX/CCD domain%s.",
@@ -789,16 +1019,16 @@ void DrawCpuDie(const SiliconViewContext& ctx, const CpuExplorerModel& model, fl
             Glass::TipEnd();
         }
     } else {
-        // Hybrid (P+E+LP-E) or Monolithic (Ring / 2D Mesh)
+        // Hybrid (P+E+LP-E) or Monolithic (Ring / 2D Mesh) with SoC / Uncore I/O strip
         const bool hasL3Bar = (model.l3Sample != nullptr);
         const bool hasL4Bar = (model.l4Sample != nullptr);
-        const float cacheBandH = (hasL3Bar ? em * 1.6f : 0.0f) + (hasL4Bar ? em * 1.45f : 0.0f);
+        const float cacheBandH = (hasL3Bar ? em * 1.55f : 0.0f) + (hasL4Bar ? em * 1.40f : 0.0f);
         const float busH = em * 1.0f;
+        const float socIoH = em * 2.25f;
         const ImVec2 coresAreaA = innerA;
-        const ImVec2 coresAreaB(innerB.x, innerB.y - cacheBandH - busH - 4.0f);
+        const ImVec2 coresAreaB(innerB.x, innerB.y - cacheBandH - busH - socIoH - 8.0f);
 
         if (cpu.hybrid) {
-            // Lay clusters side-by-side / grid inside coresArea
             const int cols = (nClust == 1) ? 1 : (nClust == 2 ? 2 : std::min(3, nClust));
             const int rows = (nClust + cols - 1) / cols;
             const float gap = em * 0.65f;
@@ -824,14 +1054,14 @@ void DrawCpuDie(const SiliconViewContext& ctx, const CpuExplorerModel& model, fl
         // Shared L3 & L4 bars
         float cy = coresAreaB.y + busH + 3.0f;
         if (hasL3Bar) {
-            const float h3 = em * 1.45f;
+            const float h3 = em * 1.40f;
             DrawL3Bar(dl, "##mono_l3", ImVec2(innerA.x, cy), ImVec2(innerB.x, cy + h3),
                       model.totalL3KB, model.l3Sample->ways, model.l3Sample->lineBytes,
                       model.l3Sample->sharedByLogical, cpu.has3DVCache, acc, ctx.time, rm);
             cy += h3 + 4.0f;
         }
         if (hasL4Bar) {
-            const float h4 = em * 1.30f;
+            const float h4 = em * 1.25f;
             const ImVec2 a4(innerA.x, cy), b4(innerB.x, cy + h4);
             GradRect(dl, a4, b4, 4.0f, Col(24, 38, 56), Col(14, 22, 34), 0.95f);
             char l4txt[64];
@@ -844,15 +1074,296 @@ void DrawCpuDie(const SiliconViewContext& ctx, const CpuExplorerModel& model, fl
                             FormatWays(model.l4Sample->ways).c_str(), static_cast<unsigned>(model.l4Sample->lineBytes));
                 Glass::TipEnd();
             }
+            cy += h4 + 4.0f;
+        }
+
+        // SoC / Ring / Mesh Uncore I/O Strip: Memory Ctrl | Clickable PCIe Root | Display / DMI / Uncore
+        const ImVec2 ioA(innerA.x, cy + 2.0f), ioB(innerB.x, innerB.y);
+        const float ioGap = em * 0.55f;
+        const float ioW = ((ioB.x - ioA.x) - ioGap * 2.0f) / 3.0f;
+
+        const ImVec2 mcA(ioA.x, ioA.y), mcB(ioA.x + ioW, ioB.y);
+        res.memAnchor = ImVec2((mcA.x + mcB.x) * 0.5f, pkgB.y);
+        dl->AddRectFilled(mcA, mcB, WithAlpha(Glass::kTeal, 0.16f), 4.0f);
+        dl->AddRect(mcA, mcB, WithAlpha(Glass::kTeal, 0.50f), 4.0f);
+        DrawCenteredText(dl, Glass::GetFonts().semibold, em * 0.74f, mcA, mcB, Col(220, 242, 255, 0.94f), "Memory Ctrl");
+        if (HitZone("##soc_mc", mcA, mcB) && Glass::TipBegin()) {
+            ImGui::Text("Integrated Memory Controller (IMC)");
+            Glass::Secondary("Connects CPU cores and shared LLC to system DRAM DIMM channels below.");
+            Glass::TipEnd();
+        }
+
+        const ImVec2 pcA(mcB.x + ioGap, ioA.y), pcB(pcA.x + ioW, ioB.y);
+        DrawPcieRootTile(dl, "##soc_pcie_root", pcA, pcB, pcie, ctx.time, rm, res.pcieClicked);
+
+        const ImVec2 unA(pcB.x + ioGap, ioA.y), unB(ioB.x, ioB.y);
+        dl->AddRectFilled(unA, unB, WithAlpha(acc, 0.14f), 4.0f);
+        dl->AddRect(unA, unB, WithAlpha(acc, 0.44f), 4.0f);
+        DrawCenteredText(dl, Glass::GetFonts().semibold, em * 0.74f, unA, unB, Col(225, 232, 248, 0.90f),
+                         ShortCpuVendor(cpu) == "Qualcomm" ? "SoC Fabric / NPU" : "Uncore / DMI");
+        if (HitZone("##soc_uncore", unA, unB) && Glass::TipBegin()) {
+            ImGui::Text("Uncore / Chipset Link");
+            Glass::Secondary("Bridges platform I/O, chipset DMI lanes, and integrated display/media engines.");
+            Glass::TipEnd();
         }
     }
 
     ImGui::SetCursorScreenPos(ImVec2(origin.x, origin.y + dieH));
-    ImGui::Dummy(ImVec2(width, em * 0.55f));
+    ImGui::Dummy(ImVec2(width, em * 0.05f));
+    return res;
 }
 
 // ---------------------------------------------------------------------------
-// CPU Dedicated Hardware Layers (2x2 Grid below Die)
+// System Memory Subsystem Card (attached beneath CPU Die)
+// ---------------------------------------------------------------------------
+std::string ChannelCountLabel(int channels)
+{
+    if (channels <= 0) return "Multi-Channel";
+    if (channels == 1) return "Single-Channel";
+    if (channels == 2) return "Dual-Channel";
+    if (channels == 3) return "Triple-Channel";
+    if (channels == 4) return "Quad-Channel";
+    if (channels == 6) return "Hexa-Channel";
+    if (channels == 8) return "Octa-Channel";
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%d-Channel", channels);
+    return buf;
+}
+
+void DrawSystemMemorySubsystem(const SiliconViewContext& ctx, const CpuExplorerModel& model,
+                               float width, ImVec2 memAnchor)
+{
+    static bool s_memProbeTriggered = false;
+    if (!s_memProbeTriggered) {
+        s_memProbeTriggered = true;
+        StartMemoryBenchmarkProbe(model.totalL3KB);
+    }
+
+    const SystemMemoryInfo& mem = GetSystemMemoryInfo();
+    const float em = Glass::Em();
+    const bool rm = Glass::ReducedMotion();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+
+    // Animated memory channel bus traces connecting CPU Memory Ctrl down into the DRAM card
+    const float busGapH = em * 1.15f;
+    const ImVec2 topOrigin = ImGui::GetCursorScreenPos();
+    const ImVec2 cardA(topOrigin.x, topOrigin.y + busGapH);
+    const float busX = std::clamp(memAnchor.x, topOrigin.x + em * 4.0f, topOrigin.x + width - em * 4.0f);
+    const int nTraces = std::clamp(mem.channels > 0 ? mem.channels : 2, 2, 8);
+    for (int i = 0; i < nTraces; ++i) {
+        const float off = (static_cast<float>(i) - (nTraces - 1) * 0.5f) * em * 0.75f;
+        DrawAnimatedLink(dl, ImVec2(busX + off, topOrigin.y - em * 0.15f),
+                         ImVec2(busX + off, cardA.y + 2.0f),
+                         Glass::kTeal, mem.measuring ? 0.95f : 0.45f, ctx.time, i, rm);
+    }
+
+    // Card height depends on whether DIMMs exist and if >8 DIMMs wrap into 2 rows
+    const int slotCount = static_cast<int>(mem.slots.size());
+    const int dimmRows = (slotCount > 8) ? 2 : (slotCount > 0 ? 1 : 0);
+    const float dimmSectionH = (dimmRows > 0) ? (dimmRows * em * 6.4f + (dimmRows - 1) * em * 0.55f + em * 1.1f) : em * 2.5f;
+    const float headerH = em * 4.4f;
+    const float metricsH = em * 4.1f;
+    const float cardH = headerH + metricsH + dimmSectionH + em * 1.3f;
+    const ImVec2 cardB(cardA.x + width, cardA.y + cardH);
+
+    const char* ramBadge = mem.typeName.empty() ? "DRAM" : mem.typeName.c_str();
+    DrawGlassCardFrame(dl, cardA, cardB, Glass::kTeal, "SYSTEM MEMORY SUBSYSTEM", ramBadge);
+
+    // Interactive "Re-test RAM" button inside top-right of card (left of badge)
+    {
+        const float btnW = em * 7.6f;
+        const float badgeReserve = em * 6.8f;
+        ImGui::SetCursorScreenPos(ImVec2(cardB.x - badgeReserve - btnW, cardA.y + em * 0.32f));
+        const char* btnLabel = mem.measuring ? "Testing..." : "Re-test RAM";
+        if (Glass::Button(btnLabel, false, btnW, Glass::kTeal) && !mem.measuring) {
+            StartMemoryBenchmarkProbe(model.totalL3KB);
+        }
+        Glass::Tip("Re-runs the live multi-threaded sequential read and pointer-chase DRAM latency benchmark.");
+    }
+
+    // Summary specs line under header
+    const std::string totalStr = FormatRamSizeMB(mem.totalMB);
+    const std::string chanStr = ChannelCountLabel(mem.channels);
+    const std::string interleaveStr = !mem.interleaving.empty()
+                                    ? mem.interleaving
+                                    : (mem.channels > 1 ? (std::to_string(mem.channels) + "-Way Channel Interleave") : "Single-Channel");
+    char spdBuf[32];
+    if (mem.speedMTs > 0) std::snprintf(spdBuf, sizeof(spdBuf), "%u MT/s", mem.speedMTs);
+    else std::snprintf(spdBuf, sizeof(spdBuf), "- MT/s");
+
+    {
+        const float sumY = cardA.y + em * 2.45f;
+        char sumLine[256];
+        std::snprintf(sumLine, sizeof(sumLine), "%s %s  \xC2\xB7  %s  \xC2\xB7  %s  \xC2\xB7  %s  \xC2\xB7  %s",
+                      totalStr.c_str(),
+                      mem.typeName.empty() ? "RAM" : mem.typeName.c_str(),
+                      spdBuf,
+                      chanStr.c_str(),
+                      mem.ecc ? "ECC Enabled" : "Non-ECC",
+                      interleaveStr.c_str());
+        DrawTextFit(dl, Glass::GetFonts().semibold, em * 0.80f,
+                    ImVec2(cardA.x + em * 0.85f, sumY), width - em * 1.7f,
+                    Col(228, 240, 255, 0.92f), sumLine);
+    }
+
+    // Bandwidth & Latency 3-tile row
+    const float innerX = cardA.x + em * 0.8f;
+    const float innerW = width - em * 1.6f;
+    const float mY = cardA.y + headerH;
+    const float mGap = em * 0.6f;
+    const float tileW = (innerW - mGap * 2.0f) / 3.0f;
+    const float tileH = em * 3.55f;
+
+    struct MemMetric { const char* label; std::string val; const char* sub; ImU32 col; };
+    char theoBuf[32], readBuf[32], latBuf[32];
+    if (mem.theoreticalGBs > 0.0) std::snprintf(theoBuf, sizeof(theoBuf), "%.1f GB/s", mem.theoreticalGBs);
+    else std::snprintf(theoBuf, sizeof(theoBuf), "-");
+
+    if (mem.measuring) std::snprintf(readBuf, sizeof(readBuf), "Measuring...");
+    else if (mem.measured && mem.measuredReadGBs > 0.0) std::snprintf(readBuf, sizeof(readBuf), "%.1f GB/s", mem.measuredReadGBs);
+    else std::snprintf(readBuf, sizeof(readBuf), "-");
+
+    if (mem.measuring) std::snprintf(latBuf, sizeof(latBuf), "Measuring...");
+    else if (mem.measured && mem.measuredLatencyNs > 0.0) std::snprintf(latBuf, sizeof(latBuf), "%.1f ns", mem.measuredLatencyNs);
+    else std::snprintf(latBuf, sizeof(latBuf), "-");
+
+    const MemMetric metrics[3] = {
+        { "THEORETICAL PEAK",      theoBuf, "Channels x 8B x MT/s", Glass::kTeal },
+        { "MEASURED SEQ. READ",    readBuf, "Multi-threaded stream", Glass::kGreen },
+        { "MEASURED DRAM LATENCY", latBuf,  "Pointer-chase > L3",    Glass::kOrange },
+    };
+    for (int i = 0; i < 3; ++i) {
+        const ImVec2 ta(innerX + i * (tileW + mGap), mY);
+        const ImVec2 tb(ta.x + tileW, ta.y + tileH);
+        dl->AddRectFilled(ta, tb, Col(255, 255, 255, 0.045f), 6.0f);
+        dl->AddRect(ta, tb, WithAlpha(metrics[i].col, 0.35f), 6.0f);
+        dl->AddRectFilled(ImVec2(ta.x, ta.y + 4.0f), ImVec2(ta.x + 3.0f, tb.y - 4.0f), metrics[i].col, 2.0f);
+        DrawTextFit(dl, Glass::GetFonts().semibold, em * 0.68f, ImVec2(ta.x + em * 0.65f, ta.y + em * 0.38f),
+                    tileW - em * 1.0f, Col(175, 190, 212, 0.85f), metrics[i].label);
+        DrawTextFit(dl, Glass::GetFonts().bold, em * 1.05f, ImVec2(ta.x + em * 0.65f, ta.y + em * 1.25f),
+                    tileW - em * 1.0f, Col(242, 248, 255, 0.98f), metrics[i].val.c_str());
+        DrawTextFit(dl, nullptr, em * 0.64f, ImVec2(ta.x + em * 0.65f, ta.y + em * 2.50f),
+                    tileW - em * 1.0f, Col(160, 175, 198, 0.72f), metrics[i].sub);
+    }
+
+    // Physical DIMM Slot Layout
+    const float dimmY0 = mY + tileH + em * 0.8f;
+    if (slotCount > 0) {
+        const int perRow = (dimmRows == 2) ? ((slotCount + 1) / 2) : slotCount;
+        const float dGap = em * 0.55f;
+        const float stickW = (innerW - dGap * (perRow - 1)) / std::max(1, perRow);
+        const float stickH = em * 6.1f;
+
+        for (int i = 0; i < slotCount; ++i) {
+            const auto& slot = mem.slots[static_cast<size_t>(i)];
+            const int row = i / perRow;
+            const int col = i % perRow;
+            const ImVec2 sa(innerX + col * (stickW + dGap), dimmY0 + row * (stickH + em * 0.55f));
+            const ImVec2 sb(sa.x + stickW, sa.y + stickH);
+
+            char sid[32];
+            std::snprintf(sid, sizeof(sid), "##dimm_slot_%d", i);
+            const bool hov = HitZone(sid, sa, sb);
+
+            if (slot.populated) {
+                GradRect(dl, sa, sb, 5.0f, Mix32(Col(20, 44, 58), Glass::kTeal, 0.25f),
+                         Col(10, 22, 32), 0.96f);
+                // Top retention notch / heatspreader bevel
+                dl->AddRectFilled(ImVec2(sa.x + 6.0f, sa.y + 3.0f), ImVec2(sb.x - 6.0f, sa.y + 6.0f),
+                                  WithAlpha(Glass::kTeal, 0.55f), 1.5f);
+                // Bottom gold DIMM edge connector pins with key notch
+                const int nPins = std::clamp(static_cast<int>(stickW / 6.0f), 6, 22);
+                const float pinStep = (stickW - 10.0f) / nPins;
+                for (int p = 0; p < nPins; ++p) {
+                    if (p == nPins / 2) continue; // DIMM key notch
+                    const float px = sa.x + 5.0f + p * pinStep;
+                    dl->AddRectFilled(ImVec2(px, sb.y - 5.0f), ImVec2(px + std::max(2.0f, pinStep - 2.0f), sb.y - 1.5f),
+                                      Col(228, 188, 86, 0.85f), 0.5f);
+                }
+                // DRAM IC chips along middle band
+                const int nChips = std::clamp(static_cast<int>(stickW / 24.0f), 3, 8);
+                const float chipAreaW = stickW - 14.0f;
+                const float chipW = (chipAreaW - (nChips - 1) * 3.0f) / nChips;
+                for (int ic = 0; ic < nChips; ++ic) {
+                    const float cx = sa.x + 7.0f + ic * (chipW + 3.0f);
+                    dl->AddRectFilled(ImVec2(cx, sb.y - 15.0f), ImVec2(cx + chipW, sb.y - 8.0f),
+                                      Col(14, 18, 28, 0.85f), 1.5f);
+                }
+
+                const std::string capStr = FormatRamSizeMB(slot.sizeMB);
+                const uint32_t effSpd = slot.configuredSpeedMTs ? slot.configuredSpeedMTs : slot.speedMTs;
+                char specTxt[48];
+                if (slot.rank > 0 && effSpd > 0)
+                    std::snprintf(specTxt, sizeof(specTxt), "%u MT/s  \xC2\xB7  %uR", effSpd, static_cast<unsigned>(slot.rank));
+                else if (effSpd > 0)
+                    std::snprintf(specTxt, sizeof(specTxt), "%u MT/s", effSpd);
+                else if (slot.rank > 0)
+                    std::snprintf(specTxt, sizeof(specTxt), "%uR", static_cast<unsigned>(slot.rank));
+                else
+                    std::snprintf(specTxt, sizeof(specTxt), "%s", slot.typeName.empty() ? "Populated" : slot.typeName.c_str());
+
+                const char* loc = slot.deviceLocator.empty() ? "DIMM" : slot.deviceLocator.c_str();
+                DrawTextFit(dl, Glass::GetFonts().semibold, em * 0.72f, ImVec2(sa.x + 7.0f, sa.y + em * 0.65f),
+                            stickW - 14.0f, Col(175, 238, 255, 0.92f), loc);
+                DrawTextFit(dl, Glass::GetFonts().bold, em * 0.95f, ImVec2(sa.x + 7.0f, sa.y + em * 1.65f),
+                            stickW - 14.0f, Col(242, 248, 255, 0.98f), capStr.c_str());
+                DrawTextFit(dl, nullptr, em * 0.68f, ImVec2(sa.x + 7.0f, sa.y + em * 2.95f),
+                            stickW - 14.0f, Col(210, 228, 245, 0.84f), specTxt);
+
+                dl->AddRect(sa, sb, hov ? IM_COL32_WHITE : WithAlpha(Glass::kTeal, 0.62f), 5.0f, 0, hov ? 1.8f : 1.1f);
+            } else {
+                dl->AddRectFilled(sa, sb, Col(16, 20, 30, 0.48f), 5.0f);
+                DrawDashedRect(dl, sa, sb, hov ? IM_COL32_WHITE : Col(140, 155, 180, 0.32f), 5.0f, 4.0f, hov ? 1.4f : 1.0f);
+                const char* loc = slot.deviceLocator.empty() ? "DIMM" : slot.deviceLocator.c_str();
+                DrawTextFit(dl, Glass::GetFonts().semibold, em * 0.72f, ImVec2(sa.x + 7.0f, sa.y + em * 0.65f),
+                            stickW - 14.0f, Col(150, 165, 190, 0.65f), loc);
+                DrawCenteredText(dl, nullptr, em * 0.74f, ImVec2(sa.x, sa.y + em * 1.4f), sb,
+                                 Col(140, 155, 180, 0.50f), "Empty");
+            }
+
+            if (hov && Glass::TipBegin()) {
+                ImGui::Text("%s  [%s]",
+                            slot.deviceLocator.empty() ? "DIMM Slot" : slot.deviceLocator.c_str(),
+                            slot.populated ? "Populated" : "Empty");
+                if (!slot.bankLocator.empty()) Glass::Secondary("Bank / Channel: %s", slot.bankLocator.c_str());
+                if (slot.populated) {
+                    ImGui::Text("Capacity: %s %s  \xC2\xB7  Rank: %s",
+                                FormatRamSizeMB(slot.sizeMB).c_str(),
+                                slot.typeName.empty() ? "DRAM" : slot.typeName.c_str(),
+                                slot.rank > 0 ? (std::to_string(slot.rank) + "R").c_str() : "-");
+                    ImGui::Text("Configured Speed: %u MT/s  (Rated: %u MT/s)",
+                                slot.configuredSpeedMTs ? slot.configuredSpeedMTs : slot.speedMTs,
+                                slot.speedMTs);
+                    ImGui::Text("Bus Width: %u-bit data / %u-bit total%s",
+                                static_cast<unsigned>(slot.dataWidthBits),
+                                static_cast<unsigned>(slot.totalWidthBits),
+                                slot.totalWidthBits > slot.dataWidthBits ? " (ECC)" : "");
+                    if (!slot.manufacturer.empty() || !slot.partNumber.empty()) {
+                        Glass::Secondary("Module: %s  %s",
+                                         slot.manufacturer.empty() ? "-" : slot.manufacturer.c_str(),
+                                         slot.partNumber.c_str());
+                    }
+                } else {
+                    Glass::Secondary("No DIMM installed in this physical slot.");
+                }
+                Glass::TipEnd();
+            }
+        }
+    } else {
+        const ImVec2 fbA(innerX, dimmY0), fbB(innerX + innerW, dimmY0 + em * 2.0f);
+        dl->AddRectFilled(fbA, fbB, Col(255, 255, 255, 0.03f), 5.0f);
+        DrawDashedRect(dl, fbA, fbB, Col(140, 160, 190, 0.30f));
+        DrawCenteredText(dl, nullptr, em * 0.74f, fbA, fbB, Col(180, 195, 220, 0.72f),
+                         mem.queried ? "SMBIOS Type 17 physical DIMM slot table unavailable on this firmware/VM."
+                                     : "Memory slot layout pending SMBIOS query.");
+    }
+
+    ImGui::SetCursorScreenPos(ImVec2(topOrigin.x, cardB.y));
+    ImGui::Dummy(ImVec2(width, em * 0.65f));
+}
+
+// ---------------------------------------------------------------------------
+// CPU Dedicated Hardware Layers (2x2 Grid below Die + Memory)
 // ---------------------------------------------------------------------------
 struct IsaChip {
     const char* name;
@@ -1048,7 +1559,363 @@ void DrawCpuHardwareLayers(const SiliconViewContext& ctx, const CpuExplorerModel
 }
 
 // ---------------------------------------------------------------------------
-// GPU Interactive Die Diagram & Surrounding Architectural Layers
+// PCIe Fabric & Devices Explorer (Tab 1)
+// ---------------------------------------------------------------------------
+ImU32 PcieLinkColor(int gen, bool downgraded, float time, bool reducedMotion)
+{
+    if (downgraded) {
+        const float pulse = reducedMotion ? 0.65f : (0.5f + 0.5f * std::sin(time * 4.5f));
+        return Mix32(Glass::kOrange, Col(255, 92, 32), 0.45f * pulse);
+    }
+    if (gen >= 5) return Col(48, 224, 132);  // Gen 5/6 Emerald
+    if (gen == 4) return Glass::kTeal;       // Gen 4 Cyan
+    if (gen == 3) return Glass::kBlue;       // Gen 3 Blue
+    if (gen >= 1) return Glass::kOrange;     // Gen 1-2 Amber
+    return Col(135, 150, 175);
+}
+
+const char* PcieClassTag(const PcieDeviceInfo& d)
+{
+    if (d.isRootOrBridge) return "ROOT";
+    if (HasCI(d.deviceClass, "Display")) return "GPU";
+    if (HasCI(d.deviceClass, "SCSI") || HasCI(d.deviceClass, "NVMe") || HasCI(d.deviceClass, "Disk")) return "NVMe";
+    if (HasCI(d.deviceClass, "Net")) return "NIC";
+    if (HasCI(d.deviceClass, "USB")) return "USB";
+    if (HasCI(d.deviceClass, "Media") || HasCI(d.deviceClass, "Audio")) return "AUDIO";
+    return "PCIe";
+}
+
+void DrawPcieExplorer(const SiliconViewContext& ctx, const CpuExplorerModel& cpuModel, float width)
+{
+    const PcieTopologyInfo& pcie = GetPcieTopologyInfo();
+    const float em = Glass::Em();
+    const bool rm = Glass::ReducedMotion();
+    const ImU32 cpuAcc = VendorAccent(cpuModel.vendorShort);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+
+    int endpointCount = 0;
+    int downgradedCount = 0;
+    std::string downgradedList;
+    for (const auto& d : pcie.devices) {
+        if (!d.isRootOrBridge) ++endpointCount;
+        if (d.downgraded) {
+            ++downgradedCount;
+            if (downgradedCount <= 4) {
+                if (!downgradedList.empty()) downgradedList += ", ";
+                downgradedList += d.name.empty() ? "Device" : d.name;
+            }
+        }
+    }
+
+    // 1. Top KPI Strip
+    {
+        const ImVec2 rowA = ImGui::GetCursorScreenPos();
+        const float kpiGap = em * 0.55f;
+        const int cols = (width >= em * 44.0f) ? 5 : 2;
+        const float cardW = (width - kpiGap * (cols - 1)) / cols;
+        const float cardH = em * 3.8f;
+
+        struct KpiItem { const char* title; std::string val; std::string sub; ImU32 col; };
+        char genVal[24], laneVal[24], bwVal[32], devVal[24], devSub[32], warnVal[32];
+        if (pcie.highestGen > 0) std::snprintf(genVal, sizeof(genVal), "PCIe Gen %d", pcie.highestGen);
+        else std::snprintf(genVal, sizeof(genVal), "N/A");
+        std::snprintf(laneVal, sizeof(laneVal), "%dx", pcie.activeLanes);
+        std::snprintf(bwVal, sizeof(bwVal), "%.1f GB/s", pcie.totalEndpointBwGBs);
+        std::snprintf(devVal, sizeof(devVal), "%d", pcie.totalDevices);
+        std::snprintf(devSub, sizeof(devSub), "%d endpoint%s", endpointCount, endpointCount == 1 ? "" : "s");
+        if (downgradedCount > 0) std::snprintf(warnVal, sizeof(warnVal), "%d Downgraded", downgradedCount);
+        else std::snprintf(warnVal, sizeof(warnVal), pcie.totalDevices > 0 ? "All Optimal" : "No Data");
+
+        const ImU32 genCol = PcieLinkColor(pcie.highestGen, false, ctx.time, rm);
+        const ImU32 warnCol = downgradedCount > 0
+                            ? PcieLinkColor(1, true, ctx.time, rm)
+                            : (pcie.totalDevices > 0 ? Glass::kGreen : Col(145, 160, 185));
+
+        const KpiItem kpis[5] = {
+            { "HIGHEST LINK GEN",    genVal,  "Peak active link",       genCol },
+            { "ACTIVE ENDPOINT LANES",laneVal,"Active endpoint width",   Glass::kTeal },
+            { "AGGREGATE ENDPOINT BW",bwVal,  "Unidirectional sum",     Glass::kBlue },
+            { "PCIe DEVICES DETECTED",devVal, devSub,                   Glass::kPurple },
+            { "LINK HEALTH",         warnVal, downgradedCount > 0 ? "Below max speed/width" : "Running at rated link", warnCol },
+        };
+
+        for (int i = 0; i < 5; ++i) {
+            const int r = i / cols, c = i % cols;
+            const ImVec2 a(rowA.x + c * (cardW + kpiGap), rowA.y + r * (cardH + kpiGap));
+            const ImVec2 b(a.x + cardW, a.y + cardH);
+            const bool isWarn = (i == 4 && downgradedCount > 0);
+            dl->AddRectFilled(a, b, isWarn ? WithAlpha(Glass::kOrange, 0.14f) : Col(14, 17, 26, 0.80f), em * 0.55f);
+            dl->AddRect(a, b, WithAlpha(kpis[i].col, isWarn ? 0.72f : 0.38f), em * 0.55f, 0, isWarn ? 1.4f : 1.0f);
+            DrawTextFit(dl, Glass::GetFonts().semibold, em * 0.66f, ImVec2(a.x + em * 0.65f, a.y + em * 0.42f),
+                        cardW - em * 1.3f, Col(175, 190, 212, 0.86f), kpis[i].title);
+            DrawTextFit(dl, Glass::GetFonts().bold, em * 1.04f, ImVec2(a.x + em * 0.65f, a.y + em * 1.35f),
+                        cardW - em * 1.3f, isWarn ? Col(255, 215, 145, 0.98f) : Col(240, 246, 255, 0.98f), kpis[i].val.c_str());
+            DrawTextFit(dl, nullptr, em * 0.64f, ImVec2(a.x + em * 0.65f, a.y + em * 2.65f),
+                        cardW - em * 1.3f, Col(165, 180, 202, 0.74f), kpis[i].sub.c_str());
+            if (i == 4 && downgradedCount > 0 && HitZone("##pcie_warn_kpi", a, b) && Glass::TipBegin()) {
+                ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.28f, 1.0f), "%d Downgraded Link Warning%s",
+                                   downgradedCount, downgradedCount == 1 ? "" : "s");
+                Glass::Secondary("Running below maximum rated PCIe generation or lane width: %s", downgradedList.c_str());
+                Glass::TipEnd();
+            }
+        }
+        const int totalRows = (5 + cols - 1) / cols;
+        ImGui::SetCursorScreenPos(ImVec2(rowA.x, rowA.y + totalRows * cardH + (totalRows - 1) * kpiGap + em * 0.75f));
+    }
+
+    // 2. Visual PCIe Root Complex Diagram
+    {
+        std::vector<const PcieDeviceInfo*> vis;
+        for (const auto& d : pcie.devices) {
+            if (!d.isRootOrBridge) vis.push_back(&d);
+        }
+        if (vis.empty()) {
+            for (const auto& d : pcie.devices) vis.push_back(&d);
+        }
+        auto prioScore = [](const PcieDeviceInfo* d) {
+            int s = 0;
+            if (d->downgraded) s += 10000;
+            if (HasCI(d->deviceClass, "Display")) s += 5000;
+            else if (HasCI(d->deviceClass, "SCSI") || HasCI(d->deviceClass, "NVMe")) s += 3000;
+            else if (HasCI(d->deviceClass, "Net")) s += 2000;
+            s += d->currentWidth * 100 + d->currentGen * 20;
+            return s;
+        };
+        std::sort(vis.begin(), vis.end(), [&](const PcieDeviceInfo* a, const PcieDeviceInfo* b) {
+            const int sa = prioScore(a), sb = prioScore(b);
+            if (sa != sb) return sa > sb;
+            return a->currentBwGBs > b->currentBwGBs;
+        });
+        const size_t maxNodes = std::min<size_t>(vis.size(), 8);
+        const int diagCols = (maxNodes <= 4) ? std::max(1, static_cast<int>(maxNodes)) : static_cast<int>((maxNodes + 1) / 2);
+        const int diagRows = maxNodes > 0 ? static_cast<int>((maxNodes + static_cast<size_t>(diagCols) - 1) / static_cast<size_t>(diagCols)) : 0;
+
+        const ImVec2 diagA = ImGui::GetCursorScreenPos();
+        const float diagH = diagRows == 0 ? em * 9.5f : (diagRows == 1 ? em * 14.5f : em * 19.2f);
+        const ImVec2 diagB(diagA.x + width, diagA.y + diagH);
+        DrawGlassCardFrame(dl, diagA, diagB, Glass::kTeal, "PCIe ROOT COMPLEX TOPOLOGY",
+                           maxNodes > 0 ? "Live Link Map" : "No Endpoints");
+
+        // Color legend in top-right (left of badge)
+        if (width >= em * 40.0f) {
+            struct Leg { const char* name; ImU32 col; };
+            const Leg legs[] = {
+                { "Gen 5+", Col(48, 224, 132) },
+                { "Gen 4",  Glass::kTeal },
+                { "Gen 3",  Glass::kBlue },
+                { "Gen 1-2",Glass::kOrange },
+                { "Downgraded", PcieLinkColor(1, true, ctx.time, rm) },
+            };
+            float lx = diagB.x - em * 33.5f;
+            const float ly = diagA.y + em * 0.65f;
+            for (const auto& l : legs) {
+                dl->AddCircleFilled(ImVec2(lx, ly + em * 0.38f), em * 0.22f, l.col);
+                dl->AddText(nullptr, em * 0.68f, ImVec2(lx + em * 0.40f, ly + em * 0.04f),
+                            Col(205, 218, 238, 0.85f), l.name);
+                lx += em * 5.1f;
+            }
+        }
+
+        // CPU PCIe Root Complex hub
+        const float hubW = std::clamp(width * 0.42f, em * 16.0f, em * 26.0f);
+        const float hubH = em * 3.3f;
+        const ImVec2 hubA(diagA.x + (width - hubW) * 0.5f, diagA.y + em * 2.5f);
+        const ImVec2 hubB(hubA.x + hubW, hubA.y + hubH);
+        DrawSiliconDieSlab(dl, hubA, hubB, 6.0f, WithAlpha(cpuAcc, 0.72f), ctx.time, 505u, rm);
+        DrawCenteredText(dl, Glass::GetFonts().bold, em * 0.88f, hubA, ImVec2(hubB.x, hubA.y + hubH * 0.55f),
+                         Col(240, 246, 255, 0.96f), "CPU PCIe Root Complex");
+        char hubSub[64];
+        std::snprintf(hubSub, sizeof(hubSub), "%s  \xC2\xB7  %d Lanes Active  \xC2\xB7  %.1f GB/s",
+                      cpuModel.vendorShort.c_str(), pcie.activeLanes, pcie.totalEndpointBwGBs);
+        DrawCenteredText(dl, nullptr, em * 0.68f, ImVec2(hubA.x, hubA.y + hubH * 0.50f), hubB,
+                         Col(185, 222, 250, 0.85f), hubSub);
+
+        if (maxNodes > 0) {
+            const int cols = (maxNodes <= 4) ? static_cast<int>(maxNodes) : static_cast<int>((maxNodes + 1) / 2);
+            const int rows = static_cast<int>((maxNodes + static_cast<size_t>(cols) - 1) / static_cast<size_t>(cols));
+            const float padX = em * 0.9f;
+            const float gapX = em * 0.65f;
+            const float gapY = em * 1.15f;
+            const float areaTop = hubB.y + em * 2.55f;
+            const float areaBot = diagB.y - em * 0.85f;
+            const float nodeW = (width - padX * 2.0f - gapX * (cols - 1)) / cols;
+            const float nodeH = (areaBot - areaTop - gapY * (rows - 1)) / rows;
+
+            for (size_t i = 0; i < maxNodes; ++i) {
+                const PcieDeviceInfo& dev = *vis[i];
+                const int r = static_cast<int>(i) / cols;
+                const int c = static_cast<int>(i) % cols;
+                const ImVec2 na(diagA.x + padX + c * (nodeW + gapX), areaTop + r * (nodeH + gapY));
+                const ImVec2 nb(na.x + nodeW, na.y + nodeH);
+
+                const ImU32 linkCol = PcieLinkColor(dev.currentGen, dev.downgraded, ctx.time, rm);
+                const float laneAct = std::clamp(0.25f + dev.currentWidth / 16.0f * 0.70f, 0.25f, 0.95f);
+
+                // Branching trace from Root Complex Hub down to node
+                const float hubFrac = (static_cast<float>(c) + 0.5f) / static_cast<float>(cols);
+                const ImVec2 src(hubA.x + hubW * (0.12f + 0.76f * hubFrac), hubB.y);
+                const ImVec2 mid0(src.x, hubB.y + em * 1.0f + r * em * 0.35f);
+                const ImVec2 mid1((na.x + nb.x) * 0.5f, mid0.y);
+                const ImVec2 dst((na.x + nb.x) * 0.5f, na.y);
+                dl->AddLine(src, mid0, WithAlpha(linkCol, 0.55f), 1.6f);
+                dl->AddLine(mid0, mid1, WithAlpha(linkCol, 0.55f), 1.6f);
+                DrawAnimatedLink(dl, mid1, dst, linkCol, laneAct, ctx.time, static_cast<int>(i), rm);
+
+                GradRect(dl, na, nb, 5.0f, Mix32(Col(20, 26, 38), linkCol, 0.14f), Col(12, 16, 25), 0.95f);
+                char nid[32];
+                std::snprintf(nid, sizeof(nid), "##pcie_node_%zu", i);
+                const bool hov = HitZone(nid, na, nb);
+                dl->AddRect(na, nb, hov ? IM_COL32_WHITE : WithAlpha(linkCol, dev.downgraded ? 0.85f : 0.58f),
+                            5.0f, 0, (hov || dev.downgraded) ? 1.6f : 1.0f);
+
+                // Class tag pill
+                const char* tag = PcieClassTag(dev);
+                const ImVec2 tagA(na.x + 6.0f, na.y + 5.0f), tagB(tagA.x + em * 2.9f, tagA.y + em * 1.05f);
+                dl->AddRectFilled(tagA, tagB, WithAlpha(linkCol, 0.22f), 3.0f);
+                DrawCenteredText(dl, Glass::GetFonts().semibold, em * 0.64f, tagA, tagB,
+                                 Col(238, 245, 255, 0.95f), tag);
+
+                // Link speed + width on top-right
+                char lnk[24];
+                if (dev.currentGen > 0 && dev.currentWidth > 0)
+                    std::snprintf(lnk, sizeof(lnk), "Gen %d x%d", dev.currentGen, dev.currentWidth);
+                else
+                    std::snprintf(lnk, sizeof(lnk), "Link ?");
+                DrawTextFit(dl, Glass::GetFonts().semibold, em * 0.68f, ImVec2(tagB.x + 6.0f, na.y + 6.0f),
+                            nb.x - tagB.x - 10.0f, WithAlpha(linkCol, 0.98f), lnk);
+
+                DrawTextFit(dl, Glass::GetFonts().semibold, em * 0.74f, ImVec2(na.x + 6.0f, na.y + em * 1.78f),
+                            nodeW - 12.0f, Col(235, 242, 252, 0.94f),
+                            dev.name.empty() ? "PCIe Endpoint" : dev.name.c_str());
+
+                const double uniBw = dev.currentBwGBs > 0.0 ? dev.currentBwGBs : PcieBandwidthGBs(dev.currentGen, dev.currentWidth);
+                char bwStr[48];
+                if (dev.downgraded)
+                    std::snprintf(bwStr, sizeof(bwStr), "%.1f GB/s  [DOWNGRADED]", uniBw);
+                else
+                    std::snprintf(bwStr, sizeof(bwStr), "%.1f GB/s  (%02X:%02X.%X)", uniBw, dev.bus, dev.device, dev.function);
+                DrawTextFit(dl, nullptr, em * 0.64f, ImVec2(na.x + 6.0f, na.y + em * 2.90f),
+                            nodeW - 12.0f, dev.downgraded ? Col(255, 195, 120, 0.94f) : Col(175, 192, 214, 0.78f), bwStr);
+
+                if (hov && Glass::TipBegin()) {
+                    ImGui::Text("%s", dev.name.empty() ? "PCIe Device" : dev.name.c_str());
+                    Glass::Secondary("Class: %s  \xC2\xB7  BDF: %02X:%02X.%X  \xC2\xB7  %s",
+                                     dev.deviceClass.c_str(), dev.bus, dev.device, dev.function,
+                                     dev.manufacturer.empty() ? "-" : dev.manufacturer.c_str());
+                    ImGui::Text("Current: Gen %d x%d (%.2f GB/s uni / %.2f GB/s bidi)",
+                                dev.currentGen, dev.currentWidth, uniBw, uniBw * 2.0);
+                    const double maxBw = dev.maxBwGBs > 0.0 ? dev.maxBwGBs : PcieBandwidthGBs(dev.maxGen, dev.maxWidth);
+                    ImGui::Text("Max Rated: Gen %d x%d (%.2f GB/s uni)",
+                                dev.maxGen, dev.maxWidth, maxBw);
+                    if (dev.downgraded) {
+                        ImGui::TextColored(ImVec4(1.0f, 0.68f, 0.22f, 1.0f),
+                                           "Status: Downgraded (slot, riser, bifurcation, or ASPM power state)");
+                    }
+                    Glass::TipEnd();
+                }
+            }
+        } else {
+            DrawCenteredText(dl, nullptr, em * 0.78f, ImVec2(diagA.x, hubB.y), diagB,
+                             Col(175, 190, 212, 0.75f), "No PCIe endpoints reported by SetupDi.");
+        }
+
+        ImGui::SetCursorScreenPos(ImVec2(diagA.x, diagB.y));
+        ImGui::Dummy(ImVec2(width, em * 0.75f));
+    }
+
+    // 3. Detailed PCIe Devices Table with Filter Toggles
+    {
+        static int s_pcieFilter = 0; // 0 = Endpoints Only, 1 = All PCIe
+        const char* const kFilters[] = { "Endpoints Only", "All PCIe" };
+        Glass::Segmented("##pcie_filter_seg", &s_pcieFilter, kFilters, 2, std::min(width, em * 18.0f));
+        ImGui::SameLine();
+        const int shownCount = (s_pcieFilter == 0) ? endpointCount : static_cast<int>(pcie.devices.size());
+        char cntBadge[48];
+        std::snprintf(cntBadge, sizeof(cntBadge), "%d device%s", shownCount, shownCount == 1 ? "" : "s");
+        Glass::Capsule(cntBadge, Glass::kTeal, false);
+        ImGui::Dummy(ImVec2(0, em * 0.35f));
+
+        const ImVec2 tblA = ImGui::GetCursorScreenPos();
+        const float tblH = std::clamp((static_cast<float>(std::max(3, shownCount)) + 2.2f) * em * 1.55f + em * 2.4f,
+                                      em * 12.0f, em * 26.0f);
+        const ImVec2 tblB(tblA.x + width, tblA.y + tblH);
+        DrawGlassCardFrame(dl, tblA, tblB, Glass::kBlue, "DETAILED PCIe DEVICES",
+                           s_pcieFilter == 0 ? "Endpoints" : "Full Bus");
+
+        ImGui::SetCursorScreenPos(ImVec2(tblA.x + em * 0.75f, tblA.y + em * 2.2f));
+        ImGui::BeginChild("##pcie_tbl_wrap", ImVec2(width - em * 1.5f, tblH - em * 2.7f),
+                          ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
+        if (shownCount == 0) {
+            Glass::Secondary(pcie.devices.empty()
+                             ? "No PCIe devices enumerated on this system."
+                             : "No non-bridge PCIe endpoints found. Switch to \"All PCIe\" to inspect bridges/root ports.");
+        } else if (ImGui::BeginTable("##pcie_dev_tbl", 7,
+                                     ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp)) {
+            ImGui::TableSetupScrollFreeze(0, 1);
+            ImGui::TableSetupColumn("Device", ImGuiTableColumnFlags_WidthStretch, 2.2f);
+            ImGui::TableSetupColumn("Class", ImGuiTableColumnFlags_WidthFixed, em * 5.8f);
+            ImGui::TableSetupColumn("BDF", ImGuiTableColumnFlags_WidthFixed, em * 4.8f);
+            ImGui::TableSetupColumn("Link (Cur / Max)", ImGuiTableColumnFlags_WidthFixed, em * 9.8f);
+            ImGui::TableSetupColumn("Uni GB/s", ImGuiTableColumnFlags_WidthFixed, em * 4.8f);
+            ImGui::TableSetupColumn("Bidi GB/s", ImGuiTableColumnFlags_WidthFixed, em * 4.8f);
+            ImGui::TableSetupColumn("Status", ImGuiTableColumnFlags_WidthFixed, em * 5.6f);
+            ImGui::TableHeadersRow();
+
+            for (const auto& d : pcie.devices) {
+                if (s_pcieFilter == 0 && d.isRootOrBridge) continue;
+                const double uniBw = d.currentBwGBs > 0.0 ? d.currentBwGBs : PcieBandwidthGBs(d.currentGen, d.currentWidth);
+                const double bidiBw = uniBw * 2.0;
+
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(d.name.empty() ? "PCIe Device" : d.name.c_str());
+                if (ImGui::IsItemHovered() && !d.manufacturer.empty() && Glass::TipBegin()) {
+                    ImGui::TextUnformatted(d.name.c_str());
+                    Glass::Secondary("Manufacturer: %s", d.manufacturer.c_str());
+                    Glass::TipEnd();
+                }
+
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(d.deviceClass.empty() ? "-" : d.deviceClass.c_str());
+
+                ImGui::TableNextColumn();
+                ImGui::Text("%02X:%02X.%X", d.bus, d.device, d.function);
+
+                ImGui::TableNextColumn();
+                if (d.currentGen > 0 || d.maxGen > 0) {
+                    ImGui::Text("Gen %d x%d / Gen %d x%d", d.currentGen, d.currentWidth, d.maxGen, d.maxWidth);
+                } else {
+                    ImGui::TextUnformatted("-");
+                }
+
+                ImGui::TableNextColumn();
+                if (uniBw > 0.0) ImGui::Text("%.2f", uniBw);
+                else ImGui::TextUnformatted("-");
+
+                ImGui::TableNextColumn();
+                if (bidiBw > 0.0) ImGui::Text("%.2f", bidiBw);
+                else ImGui::TextUnformatted("-");
+
+                ImGui::TableNextColumn();
+                if (d.downgraded) {
+                    ImGui::TextColored(ImVec4(1.0f, 0.68f, 0.22f, 1.0f), "Downgraded");
+                } else if (d.currentGen > 0 && d.currentWidth > 0) {
+                    ImGui::TextColored(ImVec4(0.32f, 0.88f, 0.50f, 1.0f), "Optimal");
+                } else {
+                    ImGui::TextDisabled("%s", d.isRootOrBridge ? "Bridge" : "Unknown");
+                }
+            }
+            ImGui::EndTable();
+        }
+        ImGui::EndChild();
+
+        ImGui::SetCursorScreenPos(ImVec2(tblA.x, tblB.y));
+        ImGui::Dummy(ImVec2(width, em * 0.5f));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GPU Interactive Die Diagram & Surrounding Hardware Layer Cards (Tab 2)
 // ---------------------------------------------------------------------------
 struct D3d12Feature {
     const char* name;
@@ -1091,23 +1958,27 @@ void DrawGpuDieAndLayers(const SiliconViewContext& ctx, float width)
     const float util = Clamp01(ctx.gpuUtil);
     const bool unifiedMem = HasCI(u.memType, "Unified") || HasCI(u.memType, "DDR");
 
-    // Layout geometry
+    const int totalAlus = units * u.coresPerUnit;
+    const int totalTensor = units * u.tensorPerUnit;
+    const int totalRt = units * u.rtPerUnit;
+    const uint32_t totalL1KB = static_cast<uint32_t>(units * std::max(0, u.l1PerUnitKB));
+
+    // Layout geometry for GPU Package Substrate
     const float pad = em * 1.15f;
-    const float memColW = std::clamp(width * 0.10f, em * 4.8f, em * 7.2f);
+    const float memColW = std::clamp(width * 0.11f, em * 5.2f, em * 7.6f);
     const float topBarH = em * 3.1f;
-    const float botBarH = em * 7.2f;
 
     const int gcols = std::max(1, static_cast<int>(std::ceil(std::sqrt(static_cast<double>(groups) * 1.65))));
     const int grows = (groups + gcols - 1) / gcols;
     const int unitsPerGrpMax = (units + groups - 1) / groups;
     const int urows = std::max(1, static_cast<int>(std::ceil(std::sqrt(static_cast<double>(unitsPerGrpMax) * 0.65))));
-    const float coreAreaH = std::clamp(grows * (urows * em * 2.15f + em * 2.6f), em * 16.0f, em * 32.0f);
-    const float totalH = topBarH + coreAreaH + botBarH + pad * 2.6f;
+    const float coreAreaH = std::clamp(grows * (urows * em * 2.15f + em * 2.6f), em * 16.0f, em * 30.0f);
+    const float diePkgH = topBarH + coreAreaH + pad * 2.3f;
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const ImVec2 origin = ImGui::GetCursorScreenPos();
     const ImVec2 pkgA = origin;
-    const ImVec2 pkgB(origin.x + width, origin.y + totalH);
+    const ImVec2 pkgB(origin.x + width, origin.y + diePkgH);
     DrawPackageSubstrate(dl, pkgA, pkgB, acc, ctx.time, 777u, false, rm);
 
     // PCIe / SoC Interconnect Edge Fingers along bottom edge
@@ -1124,12 +1995,16 @@ void DrawGpuDieAndLayers(const SiliconViewContext& ctx, float width)
 
     // Inner die bounds
     const ImVec2 dieA(pkgA.x + pad + memColW + em * 0.6f, pkgA.y + pad);
-    const ImVec2 dieB(pkgB.x - pad - memColW - em * 0.6f, pkgB.y - pad - botBarH - em * 0.65f);
+    const ImVec2 dieB(pkgB.x - pad - memColW - em * 0.6f, pkgB.y - pad);
     DrawSiliconDieSlab(dl, dieA, dieB, 8.0f, WithAlpha(acc, 0.55f), ctx.time, 99u, rm);
 
     // Left & Right Memory Controllers + PHY
     const double vramGB = ctx.gpuVramMB >= 1024 ? std::ceil(ctx.gpuVramMB / 1024.0 - 0.25) : 0.0;
     const char* memLabel = (u.memType && *u.memType) ? u.memType : "VRAM";
+    char busDesc[48];
+    if (u.memBusBits > 0) std::snprintf(busDesc, sizeof(busDesc), "%d-bit %s", u.memBusBits, memLabel);
+    else std::snprintf(busDesc, sizeof(busDesc), "%s", memLabel);
+
     for (int side = 0; side < 2; ++side) {
         const ImVec2 ma(side == 0 ? (pkgA.x + pad) : (dieB.x + em * 0.6f), dieA.y);
         const ImVec2 mb(side == 0 ? (dieA.x - em * 0.6f) : (pkgB.x - pad), dieB.y);
@@ -1149,39 +2024,46 @@ void DrawGpuDieAndLayers(const SiliconViewContext& ctx, float width)
             std::snprintf(mcTxt, sizeof(mcTxt), "MC %d", side * chans + c);
             DrawCenteredText(dl, Glass::GetFonts().semibold, em * 0.72f, ca, ImVec2(cb.x, cy),
                              Col(180, 235, 255, 0.92f), mcTxt);
-            DrawCenteredText(dl, nullptr, em * 0.66f, ImVec2(ca.x, cy), cb,
-                             Col(220, 230, 245, 0.75f), memLabel);
+            DrawCenteredText(dl, nullptr, em * 0.64f, ImVec2(ca.x, cy), cb,
+                             Col(220, 230, 245, 0.78f), busDesc);
         }
         char mid[24];
         std::snprintf(mid, sizeof(mid), "##gpu_mem_%d", side);
         if (HitZone(mid, ma, mb) && Glass::TipBegin()) {
-            ImGui::Text("Memory Controllers & PHY (%s)", memLabel);
-            if (vramGB > 0) ImGui::Text("Dedicated VRAM: %.0f GB %s", vramGB, memLabel);
-            else ImGui::Text("Shared System Memory (%llu MB)", static_cast<unsigned long long>(ctx.gpuVramMB));
+            ImGui::Text("Memory Controllers & PHY (%s)", busDesc);
+            if (vramGB > 0) ImGui::Text("Dedicated VRAM: %.0f GB  (%s)", vramGB, busDesc);
+            else ImGui::Text("Shared System Memory (%llu MB, %s)", static_cast<unsigned long long>(ctx.gpuVramMB), busDesc);
+            if (u.l2CacheMB > 0) ImGui::Text("L2 / Infinity Cache: %d MB", u.l2CacheMB);
             Glass::Secondary("Feeds the L2 / Infinity Cache crossbar across distributed memory channels.");
             Glass::TipEnd();
         }
     }
 
-    // Top inside Silicon Die: GigaThread / Command Processor + L2 / Infinity Cache Crossbar
+    // Top inside Silicon Die: Command Processor + L2 / Infinity Cache Crossbar
     const ImVec2 l2A(dieA.x + em * 0.6f, dieA.y + em * 0.5f);
     const ImVec2 l2B(dieB.x - em * 0.6f, l2A.y + topBarH - em * 0.4f);
     GradRect(dl, l2A, l2B, 5.0f, Mix32(Col(26, 32, 48), acc, 0.24f), Col(14, 18, 28), 0.96f);
     const bool l2Hov = HitZone("##gpu_l2_bar", l2A, l2B);
     dl->AddRect(l2A, l2B, l2Hov ? IM_COL32_WHITE : WithAlpha(acc, 0.65f), 5.0f);
     {
-        char l2Txt[96];
+        char l2Txt[128];
         const char* cacheKind = (HasCI(u.archName, "RDNA 2") || HasCI(u.archName, "RDNA 3") || HasCI(u.archName, "RDNA 4"))
                               ? "Infinity Cache / L2 Crossbar" : "L2 Cache Crossbar & Command Processor";
-        if (u.l2CacheMB > 0) std::snprintf(l2Txt, sizeof(l2Txt), "%d MB %s", u.l2CacheMB, cacheKind);
-        else std::snprintf(l2Txt, sizeof(l2Txt), "%s", cacheKind);
-        DrawCenteredText(dl, Glass::GetFonts().semibold, em * 0.84f, l2A, l2B, Col(238, 244, 255, 0.95f), l2Txt);
+        if (u.l2CacheMB > 0 && u.l1PerUnitKB > 0)
+            std::snprintf(l2Txt, sizeof(l2Txt), "%d MB %s  \xC2\xB7  %d KB L1/unit", u.l2CacheMB, cacheKind, u.l1PerUnitKB);
+        else if (u.l2CacheMB > 0)
+            std::snprintf(l2Txt, sizeof(l2Txt), "%d MB %s", u.l2CacheMB, cacheKind);
+        else
+            std::snprintf(l2Txt, sizeof(l2Txt), "%s", cacheKind);
+        DrawCenteredText(dl, Glass::GetFonts().semibold, em * 0.82f, l2A, l2B, Col(238, 244, 255, 0.95f), l2Txt);
     }
     if (l2Hov && Glass::TipBegin()) {
         ImGui::Text("L2 / Last-Level Cache & Scheduler");
-        if (u.l2CacheMB > 0) ImGui::Text("Estimated Cache: %d MB", u.l2CacheMB);
-        Glass::Secondary("Coherent crossbar connecting all %d %s (%d %s) to memory controllers.",
-                         groups, u.groupName, units, u.unitName);
+        if (u.l2CacheMB > 0) ImGui::Text("L2 / Infinity Cache: %d MB", u.l2CacheMB);
+        if (u.l1PerUnitKB > 0)
+            ImGui::Text("L1 / Shared Memory: %d KB / unit (%s chip total)", u.l1PerUnitKB, FormatSizeKB(totalL1KB).c_str());
+        Glass::Secondary("Coherent crossbar connecting all %d %s (%d %s, %d FP32 ALUs) to %s.",
+                         groups, u.groupName, units, u.unitName, totalAlus, busDesc);
         Glass::TipEnd();
     }
 
@@ -1219,9 +2101,17 @@ void DrawGpuDieAndLayers(const SiliconViewContext& ctx, float width)
         dl->AddRect(ga, gb, gHov ? IM_COL32_WHITE : WithAlpha(acc, 0.35f), 5.0f);
         if (gHov && Glass::TipBegin()) {
             ImGui::Text("%s %d  (%s)", grpSingular, g, u.archName);
-            ImGui::Text("%d %s  \xC2\xB7  %d FP32 ALUs", nInGrp, u.unitName, nInGrp * u.coresPerUnit);
-            if (u.tensorPerUnit > 0) ImGui::Text("Tensor/AI/XMX: %d per unit (%d total)", u.tensorPerUnit, nInGrp * u.tensorPerUnit);
-            if (u.rtPerUnit > 0) ImGui::Text("RT Accelerators: %d per unit", u.rtPerUnit);
+            ImGui::Text("%d %s (of %d total)  \xC2\xB7  %d FP32 ALUs (%d total)",
+                        nInGrp, u.unitName, units, nInGrp * u.coresPerUnit, totalAlus);
+            if (u.tensorPerUnit > 0)
+                ImGui::Text("Tensor/AI/XMX: %d/unit (%d in %s, %d chip total)",
+                            u.tensorPerUnit, nInGrp * u.tensorPerUnit, grpSingular, totalTensor);
+            if (u.rtPerUnit > 0)
+                ImGui::Text("RT Cores: %d/unit (%d in %s, %d chip total)",
+                            u.rtPerUnit, nInGrp * u.rtPerUnit, grpSingular, totalRt);
+            if (u.l1PerUnitKB > 0)
+                ImGui::Text("L1 / Shared: %d KB/unit (%s in %s)",
+                            u.l1PerUnitKB, FormatSizeKB(static_cast<uint32_t>(nInGrp * u.l1PerUnitKB)).c_str(), grpSingular);
             Glass::TipEnd();
         }
 
@@ -1250,7 +2140,6 @@ void DrawGpuDieAndLayers(const SiliconViewContext& ctx, float width)
 
             dl->AddRectFilled(ca, cb, Mix32(Col(38, 43, 56), acc, act * 0.65f), 2.0f);
 
-            // Unit label when cell is large enough
             if (cw >= 24.0f && ch >= 16.0f) {
                 char ulb[12];
                 std::snprintf(ulb, sizeof(ulb), "%s%d", unitPrefix, unitIdx);
@@ -1266,7 +2155,6 @@ void DrawGpuDieAndLayers(const SiliconViewContext& ctx, float width)
                 float by = cb.y - 2.0f - totalBarH;
                 if (by < ca.y + 2.0f) by = ca.y + 2.0f;
 
-                // FP32/INT32
                 dl->AddRectFilled(ImVec2(ca.x + 2.0f, by), ImVec2(cb.x - 2.0f, by + barH),
                                   Mix32(Col(55, 62, 78), acc, 0.30f + 0.70f * act), 1.0f);
                 by += barH + 1.0f;
@@ -1288,67 +2176,226 @@ void DrawGpuDieAndLayers(const SiliconViewContext& ctx, float width)
                 dl->AddRect(ca, cb, uHov ? IM_COL32_WHITE : WithAlpha(acc, 0.50f * act), 2.0f);
             }
             if (uHov && Glass::TipBegin()) {
-                ImGui::Text("%s %d  (%s %d)", unitPrefix, unitIdx, grpSingular, g);
-                ImGui::Text("FP32/INT32 ALUs: %d  \xC2\xB7  Est. Activity: %.0f%%", u.coresPerUnit, act * 100.0f);
-                if (u.tensorPerUnit > 0) ImGui::Text("Tensor / AI / XMX Units: %d", u.tensorPerUnit);
-                if (u.rtPerUnit > 0) ImGui::Text("Ray Tracing Cores / RTUs: %d", u.rtPerUnit);
+                ImGui::Text("%s %d  (%s %d)  |  %d %s total", unitPrefix, unitIdx, grpSingular, g, units, u.unitName);
+                ImGui::Text("FP32 ALUs: %d / unit (%d chip total)  \xC2\xB7  Est. Activity: %.0f%%",
+                            u.coresPerUnit, totalAlus, act * 100.0f);
+                if (u.tensorPerUnit > 0)
+                    ImGui::Text("Tensor / AI / XMX: %d / unit (%d chip total)", u.tensorPerUnit, totalTensor);
+                if (u.rtPerUnit > 0)
+                    ImGui::Text("RT Cores / Ray Accel: %d / unit (%d chip total)", u.rtPerUnit, totalRt);
+                if (u.l1PerUnitKB > 0)
+                    ImGui::Text("L1 / Shared: %d KB / unit (%s chip total)", u.l1PerUnitKB, FormatSizeKB(totalL1KB).c_str());
+                Glass::Secondary("L2 / Infinity Cache: %d MB  \xC2\xB7  Memory Bus: %s", u.l2CacheMB, busDesc);
                 Glass::TipEnd();
             }
         }
     }
 
-    // Bottom Architectural Layer Row: Media Engine | Display Engine | D3D12.2 Ultimate Layer
-    const ImVec2 botA(pkgA.x + pad, dieB.y + em * 0.65f);
-    const ImVec2 botB(pkgB.x - pad, pkgB.y - pad);
-    const float bwGap = em * 0.65f;
-    const float mediaW = (botB.x - botA.x - bwGap * 2.0f) * 0.27f;
-    const float dispW  = (botB.x - botA.x - bwGap * 2.0f) * 0.27f;
-    const float d3dW   = (botB.x - botA.x - bwGap * 2.0f) - mediaW - dispW;
+    ImGui::SetCursorScreenPos(ImVec2(origin.x, pkgB.y));
+    ImGui::Dummy(ImVec2(width, em * 0.75f));
 
-    // 1. Hardware Media Engine
+    // Hardware Layer Cards Grid below GPU Package Substrate (2x2 on wide, stacked on narrow)
+    const bool twoCol = width >= em * 42.0f;
+    const float gap = em * 0.75f;
+    const float cardW = twoCol ? (width - gap) * 0.5f : width;
+
+    // Row 1: Compute & Memory Subsystem  |  D3D12.2 Ultimate / Compute Layer
     {
-        const ImVec2 a(botA.x, botA.y), b(botA.x + mediaW, botB.y);
-        DrawGlassCardFrame(dl, a, b, Glass::kOrange, "MEDIA ENGINE", (u.mediaEngine && *u.mediaEngine) ? u.mediaEngine : "Video");
-        DrawTextFit(dl, Glass::GetFonts().semibold, em * 0.78f, ImVec2(a.x + em * 0.8f, a.y + em * 2.4f),
-                    mediaW - em * 1.6f, Col(235, 240, 250, 0.90f), "AV1 / HEVC / H.264");
-        DrawTextFit(dl, nullptr, em * 0.74f, ImVec2(a.x + em * 0.8f, a.y + em * 3.8f),
-                    mediaW - em * 1.6f, Col(185, 195, 215, 0.78f), "Dedicated Encode & Decode");
-        if (HitZone("##gpu_media", a, b) && Glass::TipBegin()) {
-            ImGui::Text("Hardware Media Engine: %s", (u.mediaEngine && *u.mediaEngine) ? u.mediaEngine : "Video Codec");
-            Glass::Secondary("Offloads AV1, HEVC (H.265), and H.264 hardware encode/decode without consuming %s.", u.unitName);
-            Glass::TipEnd();
+        const ImVec2 rowStart = ImGui::GetCursorScreenPos();
+        const float h1 = em * 10.6f;
+
+        // Card 1: Compute & Memory Subsystem Breakdown
+        const ImVec2 c1A = rowStart, c1B(c1A.x + cardW, c1A.y + h1);
+        DrawGlassCardFrame(dl, c1A, c1B, acc, "COMPUTE & MEMORY SUBSYSTEM", busDesc);
+
+        struct GpuSpec { const char* k; std::string v; ImU32 c; };
+        char cuVal[48], aluVal[48], aiRtVal[64], cacheVal[64], memVal[64];
+        std::snprintf(cuVal, sizeof(cuVal), "%d %s  (%d %s)", units, u.unitName, groups, u.groupName);
+        std::snprintf(aluVal, sizeof(aluVal), "%d / unit  (%d chip total)", u.coresPerUnit, totalAlus);
+        if (u.tensorPerUnit > 0 && u.rtPerUnit > 0)
+            std::snprintf(aiRtVal, sizeof(aiRtVal), "%d Tensor (%d)  \xC2\xB7  %d RT (%d)",
+                          u.tensorPerUnit, totalTensor, u.rtPerUnit, totalRt);
+        else if (u.tensorPerUnit > 0)
+            std::snprintf(aiRtVal, sizeof(aiRtVal), "%d Tensor / AI (%d total)", u.tensorPerUnit, totalTensor);
+        else if (u.rtPerUnit > 0)
+            std::snprintf(aiRtVal, sizeof(aiRtVal), "%d RT / unit (%d total)", u.rtPerUnit, totalRt);
+        else
+            std::snprintf(aiRtVal, sizeof(aiRtVal), "Shader-only (no fixed Tensor/RT)");
+
+        std::snprintf(cacheVal, sizeof(cacheVal), "%d KB L1/unit  \xC2\xB7  %d MB L2/LLC", u.l1PerUnitKB, u.l2CacheMB);
+        if (vramGB > 0)
+            std::snprintf(memVal, sizeof(memVal), "%.0f GB  \xC2\xB7  %s", vramGB, busDesc);
+        else
+            std::snprintf(memVal, sizeof(memVal), "%llu MB  \xC2\xB7  %s",
+                          static_cast<unsigned long long>(ctx.gpuVramMB), busDesc);
+
+        const GpuSpec specs[] = {
+            { "Units",     cuVal,    acc },
+            { "FP32 ALUs", aluVal,   Glass::kBlue },
+            { "AI / RT",   aiRtVal,  Glass::kPurple },
+            { "Caches",    cacheVal, Glass::kYellow },
+            { "VRAM Bus",  memVal,   Glass::kTeal },
+        };
+        float sy = c1A.y + em * 2.15f;
+        const float rowH = (h1 - em * 2.55f) / 5.0f;
+        for (int i = 0; i < 5; ++i) {
+            const ImVec2 ra(c1A.x + em * 0.75f, sy), rb(c1B.x - em * 0.75f, sy + rowH - 2.5f);
+            dl->AddRectFilled(ra, rb, Col(255, 255, 255, 0.04f), 4.0f);
+            dl->AddRectFilled(ra, ImVec2(ra.x + 3.0f, rb.y), specs[i].c, 2.0f);
+            dl->AddText(Glass::GetFonts().semibold, em * 0.74f, ImVec2(ra.x + em * 0.55f, ra.y + (rowH - em * 0.9f) * 0.35f),
+                        Col(175, 188, 208, 0.85f), specs[i].k);
+            DrawTextFit(dl, Glass::GetFonts().semibold, em * 0.76f, ImVec2(ra.x + em * 5.2f, ra.y + (rowH - em * 0.9f) * 0.35f),
+                        (rb.x - ra.x) - em * 5.7f, Col(240, 245, 255, 0.96f), specs[i].v.c_str());
+            sy += rowH;
         }
-    }
 
-    // 2. Display Engine
-    {
-        const ImVec2 a(botA.x + mediaW + bwGap, botA.y), b(a.x + dispW, botB.y);
-        DrawGlassCardFrame(dl, a, b, Glass::kTeal, "DISPLAY ENGINE", "HDR10 / scRGB");
-        DrawTextFit(dl, Glass::GetFonts().semibold, em * 0.78f, ImVec2(a.x + em * 0.8f, a.y + em * 2.4f),
-                    dispW - em * 1.6f, Col(235, 240, 250, 0.90f), "10/12/16-bit Scanout");
-        DrawTextFit(dl, nullptr, em * 0.74f, ImVec2(a.x + em * 0.8f, a.y + em * 3.8f),
-                    dispW - em * 1.6f, Col(185, 195, 215, 0.78f), "DP / HDMI / VRR Timing");
-        if (HitZone("##gpu_display", a, b) && Glass::TipBegin()) {
-            ImGui::Text("Display Engine (HDR10 / scRGB)");
-            Glass::Secondary("Drives high-refresh DisplayPort / HDMI outputs, wide-gamut Rec.2020 / scRGB FP16 composition, and VRR sync.");
-            Glass::TipEnd();
-        }
-    }
-
-    // 3. D3D12.2 Ultimate / Compute API Layer
-    {
-        const ImVec2 a(botA.x + mediaW + dispW + bwGap * 2.0f, botA.y), b(botB.x, botB.y);
-        DrawGlassCardFrame(dl, a, b, acc, "D3D12.2 ULTIMATE / COMPUTE LAYER", u.archName);
+        // Card 2: D3D12.2 Ultimate / Compute Layer
+        const ImVec2 c2A = twoCol ? ImVec2(rowStart.x + cardW + gap, rowStart.y) : ImVec2(rowStart.x, rowStart.y + h1 + gap);
+        const ImVec2 c2B(c2A.x + cardW, c2A.y + h1);
+        DrawGlassCardFrame(dl, c2A, c2B, Glass::kBlue, "D3D12.2 ULTIMATE / COMPUTE LAYER", u.archName);
         const auto feats = ParseD3d12Features(ctx);
         std::vector<IsaChip> chips;
         chips.reserve(feats.size());
         for (const auto& f : feats) chips.push_back({ f.name, "", f.active, f.tip });
-        DrawIsaPillGrid(dl, ImVec2(a.x + em * 0.8f, a.y + em * 2.25f), d3dW - em * 1.6f,
-                        chips.data(), static_cast<int>(chips.size()), acc, "d3d12");
+        DrawIsaPillGrid(dl, ImVec2(c2A.x + em * 0.8f, c2A.y + em * 2.35f), cardW - em * 1.6f,
+                        chips.data(), static_cast<int>(chips.size()), Glass::kBlue, "d3d12");
+        if (!ctx.d3d12CapsSummary.empty()) {
+            DrawTextFit(dl, nullptr, em * 0.72f, ImVec2(c2A.x + em * 0.8f, c2B.y - em * 1.65f),
+                        cardW - em * 1.6f, Col(185, 200, 222, 0.80f), ctx.d3d12CapsSummary.c_str());
+        }
+
+        const float nextY = twoCol ? (rowStart.y + h1 + gap) : (c2B.y + gap);
+        ImGui::SetCursorScreenPos(ImVec2(rowStart.x, nextY));
     }
 
-    ImGui::SetCursorScreenPos(ImVec2(origin.x, origin.y + totalH));
-    ImGui::Dummy(ImVec2(width, em * 0.6f));
+    // Row 2: Media Engines (with engine block icons)  |  Display Engines (with display pipe icons)
+    {
+        const ImVec2 rowStart = ImGui::GetCursorScreenPos();
+        const float h2 = em * 9.8f;
+
+        // Card 3: Media Engines
+        const ImVec2 c3A = rowStart, c3B(c3A.x + cardW, c3A.y + h2);
+        const char* mediaName = (u.mediaEngine && *u.mediaEngine) ? u.mediaEngine : "Video Codec";
+        DrawGlassCardFrame(dl, c3A, c3B, Glass::kOrange, "MEDIA ENGINES", mediaName);
+
+        char mediaCounts[96];
+        if (u.encodeEngines > 0 && u.decodeEngines > 0) {
+            const char* encName = HasCI(mediaName, "NVENC") ? "NVENC"
+                                : (HasCI(mediaName, "VCN") ? "VCN"
+                                : (HasCI(mediaName, "QuickSync") ? "QuickSync" : "Encode"));
+            const char* decName = HasCI(mediaName, "NVDEC") ? "NVDEC"
+                                : (HasCI(mediaName, "VCN") ? "VCN"
+                                : (HasCI(mediaName, "QuickSync") ? "QuickSync" : "Decode"));
+            std::snprintf(mediaCounts, sizeof(mediaCounts), "%dx %s (Encode)  \xC2\xB7  %dx %s (Decode)",
+                          u.encodeEngines, encName, u.decodeEngines, decName);
+        } else if (u.encodeEngines > 0) {
+            std::snprintf(mediaCounts, sizeof(mediaCounts), "%dx %s Hardware Engines", u.encodeEngines, mediaName);
+        } else {
+            std::snprintf(mediaCounts, sizeof(mediaCounts), "%s Hardware Encode & Decode", mediaName);
+        }
+        DrawTextFit(dl, Glass::GetFonts().semibold, em * 0.80f, ImVec2(c3A.x + em * 0.8f, c3A.y + em * 2.25f),
+                    cardW - em * 1.6f, Col(242, 246, 255, 0.95f), mediaCounts);
+
+        // Visual engine block icons (ENC blocks + DEC blocks)
+        {
+            const bool hasMediaCounts = (u.encodeEngines > 0 || u.decodeEngines > 0);
+            const int nEnc = hasMediaCounts ? std::min(u.encodeEngines, 6) : 1;
+            const int nDec = hasMediaCounts ? std::min(u.decodeEngines, 6) : 1;
+            const int totalBlocks = nEnc + nDec;
+            const float bx0 = c3A.x + em * 0.8f;
+            const float by0 = c3A.y + em * 3.85f;
+            const float blockGap = em * 0.4f;
+            const float availBW = cardW - em * 1.6f;
+            const float bw = std::min(em * 4.4f, (availBW - blockGap * (totalBlocks - 1)) / std::max(1, totalBlocks));
+            const float bh = em * 2.45f;
+            float bx = bx0;
+            for (int i = 0; i < nEnc; ++i) {
+                const ImVec2 ba(bx, by0), bb(bx + bw, by0 + bh);
+                dl->AddRectFilled(ba, bb, WithAlpha(Glass::kOrange, 0.22f), 4.0f);
+                dl->AddRect(ba, bb, WithAlpha(Glass::kOrange, 0.72f), 4.0f);
+                char lb[16];
+                std::snprintf(lb, sizeof(lb), u.encodeEngines > 0 ? "ENC %d" : "ENC", i);
+                DrawCenteredText(dl, Glass::GetFonts().semibold, em * 0.68f, ba, bb, Col(255, 232, 195, 0.96f), lb);
+                bx += bw + blockGap;
+            }
+            for (int i = 0; i < nDec; ++i) {
+                const ImVec2 ba(bx, by0), bb(bx + bw, by0 + bh);
+                dl->AddRectFilled(ba, bb, WithAlpha(Glass::kPurple, 0.22f), 4.0f);
+                dl->AddRect(ba, bb, WithAlpha(Glass::kPurple, 0.72f), 4.0f);
+                char lb[16];
+                std::snprintf(lb, sizeof(lb), u.decodeEngines > 0 ? "DEC %d" : "DEC", i);
+                DrawCenteredText(dl, Glass::GetFonts().semibold, em * 0.68f, ba, bb, Col(238, 210, 255, 0.96f), lb);
+                bx += bw + blockGap;
+            }
+        }
+        DrawTextFit(dl, nullptr, em * 0.72f, ImVec2(c3A.x + em * 0.8f, c3B.y - em * 1.85f),
+                    cardW - em * 1.6f, Col(185, 198, 218, 0.82f), "AV1 / HEVC (H.265) / H.264 Fixed-Function Silicon");
+
+        if (HitZone("##gpu_media_card", c3A, c3B) && Glass::TipBegin()) {
+            ImGui::Text("Hardware Media Engines (%s)", mediaName);
+            ImGui::Text("%s", mediaCounts);
+            Glass::Secondary("Dedicated fixed-function video encode/decode engines operate independently of %s.", u.unitName);
+            Glass::TipEnd();
+        }
+
+        // Card 4: Display Engines
+        const ImVec2 c4A = twoCol ? ImVec2(rowStart.x + cardW + gap, rowStart.y) : ImVec2(rowStart.x, rowStart.y + h2 + gap);
+        const ImVec2 c4B(c4A.x + cardW, c4A.y + h2);
+        const char* dispBadge = (u.displayOutputs && *u.displayOutputs) ? u.displayOutputs : "HDR10 / scRGB";
+        DrawGlassCardFrame(dl, c4A, c4B, Glass::kTeal, "DISPLAY ENGINES", dispBadge);
+
+        char dispHeader[128];
+        if (u.displayEngines > 0 && u.displayOutputs && *u.displayOutputs)
+            std::snprintf(dispHeader, sizeof(dispHeader), "%dx Display Heads  \xC2\xB7  %s", u.displayEngines, u.displayOutputs);
+        else if (u.displayEngines > 0)
+            std::snprintf(dispHeader, sizeof(dispHeader), "%dx Concurrent Display Heads / Scanout Pipes", u.displayEngines);
+        else
+            std::snprintf(dispHeader, sizeof(dispHeader), "Multi-Head HDR10 / scRGB Display Scanout");
+
+        DrawTextFit(dl, Glass::GetFonts().semibold, em * 0.80f, ImVec2(c4A.x + em * 0.8f, c4A.y + em * 2.25f),
+                    cardW - em * 1.6f, Col(242, 246, 255, 0.95f), dispHeader);
+
+        // Visual display pipe / monitor icons
+        {
+            const int nHeads = u.displayEngines > 0 ? std::min(u.displayEngines, 6) : 4;
+            const float px0 = c4A.x + em * 0.8f;
+            const float py0 = c4A.y + em * 3.85f;
+            const float pipeGap = em * 0.45f;
+            const float availPW = cardW - em * 1.6f;
+            const float pw = std::min(em * 4.8f, (availPW - pipeGap * (nHeads - 1)) / std::max(1, nHeads));
+            const float ph = em * 2.15f;
+            for (int i = 0; i < nHeads; ++i) {
+                const ImVec2 pa(px0 + i * (pw + pipeGap), py0), pb(pa.x + pw, py0 + ph);
+                dl->AddRectFilled(pa, pb, WithAlpha(Glass::kTeal, 0.18f), 3.5f);
+                dl->AddRect(pa, pb, WithAlpha(Glass::kTeal, 0.72f), 3.5f);
+                // Tiny monitor stand neck + base
+                const float mx = (pa.x + pb.x) * 0.5f;
+                dl->AddLine(ImVec2(mx, pb.y), ImVec2(mx, pb.y + em * 0.28f), WithAlpha(Glass::kTeal, 0.65f), 1.4f);
+                dl->AddLine(ImVec2(mx - em * 0.7f, pb.y + em * 0.28f), ImVec2(mx + em * 0.7f, pb.y + em * 0.28f),
+                            WithAlpha(Glass::kTeal, 0.65f), 1.4f);
+                char lb[16];
+                std::snprintf(lb, sizeof(lb), "PIPE %d", i);
+                DrawCenteredText(dl, Glass::GetFonts().semibold, em * 0.66f, pa, pb, Col(215, 245, 255, 0.95f), lb);
+            }
+        }
+
+        const char* maxSpec = (u.maxDisplaySpec && *u.maxDisplaySpec)
+                            ? u.maxDisplaySpec
+                            : "10/12/16-bit HDR10 & scRGB  \xC2\xB7  VRR Adaptive Sync";
+        DrawTextFit(dl, nullptr, em * 0.72f, ImVec2(c4A.x + em * 0.8f, c4B.y - em * 1.85f),
+                    cardW - em * 1.6f, Col(185, 212, 228, 0.85f), maxSpec);
+
+        if (HitZone("##gpu_disp_card", c4A, c4B) && Glass::TipBegin()) {
+            ImGui::Text("Display Scanout Engines");
+            ImGui::Text("%s", dispHeader);
+            Glass::Secondary("Max Output: %s", maxSpec);
+            Glass::TipEnd();
+        }
+
+        const float endY = twoCol ? (rowStart.y + h2 + gap) : (c4B.y + gap);
+        ImGui::SetCursorScreenPos(ImVec2(rowStart.x, endY));
+        ImGui::Dummy(ImVec2(width, em * 0.5f));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1386,6 +2433,33 @@ void DrawIdentityHeader(const SiliconViewContext& ctx, int viewMode, const CpuEx
                          cpuModel.totalL1KB ? FormatSizeKB(cpuModel.totalL1KB).c_str() : "-",
                          cpuModel.totalL2KB ? FormatSizeKB(cpuModel.totalL2KB).c_str() : "-",
                          cpuModel.totalL3KB ? FormatSizeKB(cpuModel.totalL3KB).c_str() : "-");
+    } else if (viewMode == 1) {
+        const PcieTopologyInfo& pcie = GetPcieTopologyInfo();
+        const ImU32 acc = VendorAccent(cpuModel.vendorShort);
+        ImGui::PushFont(Glass::GetFonts().bold);
+        ImGui::TextUnformatted("PCIe Root Complex & Bus Topology");
+        ImGui::PopFont();
+        ImGui::SameLine();
+        if (pcie.highestGen > 0) {
+            char genCap[24];
+            std::snprintf(genCap, sizeof(genCap), "PCIe Gen %d", pcie.highestGen);
+            Glass::Capsule(genCap, PcieLinkColor(pcie.highestGen, false, ctx.time, Glass::ReducedMotion()), true);
+        } else {
+            Glass::Capsule("PCIe Bus", acc, true);
+        }
+        int endpoints = 0, downgraded = 0;
+        for (const auto& d : pcie.devices) {
+            if (!d.isRootOrBridge) ++endpoints;
+            if (d.downgraded) ++downgraded;
+        }
+        if (downgraded > 0) {
+            ImGui::SameLine();
+            char dwCap[32];
+            std::snprintf(dwCap, sizeof(dwCap), "%d Downgraded", downgraded);
+            Glass::Capsule(dwCap, Glass::kOrange, true);
+        }
+        Glass::Secondary("%d PCIe Devices (%d Endpoints)  \xC2\xB7  %d Active Endpoint Lanes  \xC2\xB7  %.1f GB/s Aggregate Endpoint BW",
+                         pcie.totalDevices, endpoints, pcie.activeLanes, pcie.totalEndpointBwGBs);
     } else {
         const GpuUnits& u = ctx.gpuUnits;
         const ImU32 acc = VendorAccent(ctx.gpuVendor);
@@ -1398,14 +2472,18 @@ void DrawIdentityHeader(const SiliconViewContext& ctx, int viewMode, const CpuEx
         }
         const double vramGB = ctx.gpuVramMB >= 1024 ? std::ceil(ctx.gpuVramMB / 1024.0 - 0.25) : 0.0;
         const int totalAlus = u.units * u.coresPerUnit;
+        char busStr[48];
+        if (u.memBusBits > 0) std::snprintf(busStr, sizeof(busStr), "%d-bit %s", u.memBusBits, (u.memType && *u.memType) ? u.memType : "VRAM");
+        else std::snprintf(busStr, sizeof(busStr), "%s", (u.memType && *u.memType) ? u.memType : "VRAM");
+
         if (vramGB > 0) {
-            Glass::Secondary("%d %s (%d %s)  \xC2\xB7  %d FP32 ALUs  \xC2\xB7  %.0f GB %s  \xC2\xB7  %.0f%% Util",
-                             u.units, u.unitName, u.groups, u.groupName, totalAlus,
-                             vramGB, (u.memType && *u.memType) ? u.memType : "VRAM", Clamp01(ctx.gpuUtil) * 100.0f);
+            Glass::Secondary("%d %s (%d %s)  \xC2\xB7  %d FP32 ALUs (%d/unit)  \xC2\xB7  %.0f GB %s  \xC2\xB7  %.0f%% Util",
+                             u.units, u.unitName, u.groups, u.groupName, totalAlus, u.coresPerUnit,
+                             vramGB, busStr, Clamp01(ctx.gpuUtil) * 100.0f);
         } else {
-            Glass::Secondary("%d %s (%d %s)  \xC2\xB7  %d FP32 ALUs  \xC2\xB7  %s  \xC2\xB7  %.0f%% Util",
-                             u.units, u.unitName, u.groups, u.groupName, totalAlus,
-                             (u.memType && *u.memType) ? u.memType : "Shared", Clamp01(ctx.gpuUtil) * 100.0f);
+            Glass::Secondary("%d %s (%d %s)  \xC2\xB7  %d FP32 ALUs (%d/unit)  \xC2\xB7  %s  \xC2\xB7  %.0f%% Util",
+                             u.units, u.unitName, u.groups, u.groupName, totalAlus, u.coresPerUnit,
+                             busStr, Clamp01(ctx.gpuUtil) * 100.0f);
         }
     }
     ImGui::Dummy(ImVec2(0, em * 0.35f));
@@ -1415,21 +2493,26 @@ void DrawIdentityHeader(const SiliconViewContext& ctx, int viewMode, const CpuEx
 
 void DrawSiliconExplorer(const SiliconViewContext& ctx)
 {
-    static int s_viewMode = 0;   // 0 = CPU Die & Topology, 1 = GPU Die & Architecture
+    static int s_tab = 0;   // 0 = CPU Die & Topology, 1 = PCIe Fabric & Devices, 2 = GPU Die & Architecture
     const float em = Glass::Em();
-    const char* const kTabs[] = { "CPU Die & Topology", "GPU Die & Architecture" };
+    const char* const kTabs[] = { "CPU Die & Topology", "PCIe Fabric & Devices", "GPU Die & Architecture" };
 
-    Glass::Segmented("##silicon_explorer_tab", &s_viewMode, kTabs, 2, std::min(ImGui::GetContentRegionAvail().x, em * 26.0f));
+    Glass::Segmented("##silicon_explorer_tab", &s_tab, kTabs, 3, std::min(ImGui::GetContentRegionAvail().x, em * 42.0f));
     ImGui::Dummy(ImVec2(0, em * 0.35f));
 
     const CpuExplorerModel cpuModel = BuildCpuModel(ctx.cpu);
-    DrawIdentityHeader(ctx, s_viewMode, cpuModel);
+    DrawIdentityHeader(ctx, s_tab, cpuModel);
 
     ImGui::BeginChild("##silicon_canvas", ImVec2(0, 0), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
     const float availW = std::max(em * 18.0f, ImGui::GetContentRegionAvail().x);
-    if (s_viewMode == 0) {
-        DrawCpuDie(ctx, cpuModel, availW);
+    if (s_tab == 0) {
+        const PcieTopologyInfo& pcie = GetPcieTopologyInfo();
+        const CpuDieResult dieRes = DrawCpuDie(ctx, cpuModel, pcie, availW);
+        if (dieRes.pcieClicked) s_tab = 1;
+        DrawSystemMemorySubsystem(ctx, cpuModel, availW, dieRes.memAnchor);
         DrawCpuHardwareLayers(ctx, cpuModel, availW);
+    } else if (s_tab == 1) {
+        DrawPcieExplorer(ctx, cpuModel, availW);
     } else {
         DrawGpuDieAndLayers(ctx, availW);
     }
