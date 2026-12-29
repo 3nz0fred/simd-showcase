@@ -68,6 +68,7 @@ struct TraceCB {
     int i0[4];
     int i1[4];
     int i2[4];
+    float postParams[4];
 };
 struct GpuReservoir {
     float visPosNorm[4];
@@ -83,7 +84,7 @@ struct GpuSurface {
 static_assert(sizeof(GpuTri) == 96, "GpuTri size");
 static_assert(sizeof(GpuMat) == 48, "GpuMat size");
 static_assert(sizeof(GpuBvhNode) == 32, "GpuBvhNode size");
-static_assert(sizeof(TraceCB) == 224, "TraceCB size");
+static_assert(sizeof(TraceCB) == 240, "TraceCB size");
 static_assert(sizeof(GpuReservoir) == 64, "GpuReservoir size");
 static_assert(sizeof(GpuSurface) == 48, "GpuSurface size");
 
@@ -902,6 +903,16 @@ public:
                     Glass::SliderInt("Max history M", &maxHistoryM_, 4, 32, "%d", false, restirEnabled_ && dxrOk);
                 }
             }
+        } else if (pane == Glass::kLook) {
+            if (Glass::Section("TONEMAPPING & EXPOSURE", true)) {
+                static const char* const kToneNames[3] = { "ACES", "AgX", "HDR" };
+                pd |= Glass::Segmented("tonemap", &tonemap_, kToneNames, 3, 0,
+                    "ACES: punchy filmic curve. AgX: preserves saturated hues in glass caustics & neon emitters. HDR: extended highlight shoulder for wider specular headroom.");
+                pd |= Glass::SliderFloat("Exposure", &exposure_, -3.0f, 3.0f, "%+.2f EV");
+                Glass::Tip("Brightness in photographic stops.");
+                pd |= Glass::SliderFloat("Highlight shoulder", &shoulder_, 0.5f, 2.5f, "%.2fx");
+                Glass::Tip("Highlight compression knee / headroom. Higher values retain more detail and colour in bright caustics and emitters.");
+            }
         } else if (pane == Glass::kEngine) {
             if (Glass::Section("RAY TRACING ENGINE", true)) {
                 Demos::ApiSelector(c_.gpu12, xc_.G(), &api_);
@@ -938,6 +949,7 @@ public:
         io.Float("yaw", yaw_); io.Float("pitch", pitch_); io.Float("dist", dist_);
         io.Float("tx", target_[0]); io.Float("ty", target_[1]); io.Float("tz", target_[2]);
         io.Float("fov", fov_); io.Float("expo", exposure_);
+        io.Int("tonemap", tonemap_); io.Float("shoulder", shoulder_);
         io.Int("bounces", bounces_);
         io.Float("res", resScale_);
         io.Bool("stop", stopAtTarget_); io.Int("target", targetSpp_);
@@ -953,6 +965,8 @@ public:
         if (io.Loading()) {
             api_ = std::clamp(api_, 0, 1);
             preset = std::clamp(preset, 0, kPresetCount - 1);
+            tonemap_ = std::clamp(tonemap_, 0, 2);
+            shoulder_ = std::clamp(shoulder_, 0.5f, 2.5f);
             bounces_ = std::clamp(bounces_, 1, 12);
             sppSetting_ = std::clamp(sppSetting_, 1, 16);
             targetSpp_ = std::clamp(targetSpp_, 16, 8192);
@@ -1019,6 +1033,23 @@ public:
 
     void Arg(const std::string& kv) override
     {
+        size_t start = 0;
+        while (start < kv.size()) {
+            size_t split = kv.find(',', start);
+            while (split != std::string::npos) {
+                const size_t nextComma = kv.find(',', split + 1);
+                const size_t eq = kv.find('=', split + 1);
+                if (eq != std::string::npos && (nextComma == std::string::npos || eq < nextComma)) break;
+                split = nextComma;
+            }
+            ArgOne(split == std::string::npos ? kv.substr(start) : kv.substr(start, split - start));
+            if (split == std::string::npos) break;
+            start = split + 1;
+        }
+    }
+
+    void ArgOne(const std::string& kv)
+    {
         const size_t eq = kv.find('=');
         if (eq == std::string::npos) return;
         std::string k = kv.substr(0, eq), v = kv.substr(eq + 1);
@@ -1041,6 +1072,14 @@ public:
             resScale_ = std::clamp((float)std::atof(v.c_str()), 0.25f, 1.0f);
         } else if (k == "expo") {
             exposure_ = std::clamp((float)std::atof(v.c_str()), -4.0f, 4.0f); postDirty_ = true;
+        } else if (k == "tonemap") {
+            if (lv == "aces") tonemap_ = 0;
+            else if (lv == "agx") tonemap_ = 1;
+            else if (lv == "hdr") tonemap_ = 2;
+            else tonemap_ = std::clamp(std::atoi(v.c_str()), 0, 2);
+            postDirty_ = true;
+        } else if (k == "shoulder") {
+            shoulder_ = std::clamp((float)std::atof(v.c_str()), 0.5f, 2.5f); postDirty_ = true;
         } else if (k == "restir") {
             restirEnabled_ = asBool(); ResetRestir(); Dirty();
         } else if (k == "split") {
@@ -1362,6 +1401,10 @@ private:
         cb.i2[1] = rFlags;
         cb.i2[2] = spatialTaps_;
         cb.i2[3] = maxHistoryM_;
+        cb.postParams[0] = (float)tonemap_;
+        cb.postParams[1] = shoulder_;
+        cb.postParams[2] = 0.0f;
+        cb.postParams[3] = 0.0f;
         return cb;
     }
 
@@ -1417,6 +1460,8 @@ private:
 
     float yaw_ = 0.24f, pitch_ = 0.20f, dist_ = 7.6f, target_[3] = { 0.0f, 1.35f, 0.0f }, fov_ = 40.0f;
     float exposure_ = 0.05f;
+    int tonemap_ = 0;
+    float shoulder_ = 1.0f;
     float safeCx_ = 0.5f, safeCy_ = 0.5f;
 
     uint32_t triCount_ = 0, bvhCount_ = 0, lightTriCount_ = 0;

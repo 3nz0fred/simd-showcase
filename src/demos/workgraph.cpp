@@ -60,8 +60,9 @@ struct WgCB {
     float viewParams[4];
     uint32_t counts[4];
     float audioParams[4];
+    float postParams[4];
 };
-static_assert(sizeof(WgCB) == 160, "WgCB size");
+static_assert(sizeof(WgCB) == 176, "WgCB size");
 
 struct CpuEmitRecord {
     uint32_t dispatchGrid[3];
@@ -297,6 +298,18 @@ public:
                 Glass::Secondary("Left-click = shatter impulse, drag = orbit, scroll wheel = zoom.");
                 ImGui::PopTextWrapPos();
             }
+        } else if (pane == Glass::kLook) {
+            if (Glass::Section("TONEMAPPING & EXPOSURE", true)) {
+                static const char* const kToneNames[3] = { "ACES", "AgX", "HDR" };
+                if (Glass::Segmented("tonemap", &tonemap_, kToneNames, 3, 0,
+                    "ACES: punchy filmic curve. AgX: preserves saturated cyan/violet/gold hues in dense lightning & crystal sparks. HDR: extended highlight shoulder.")) {
+                    forceDraw_ = true;
+                }
+                if (Glass::SliderFloat("Exposure", &exposure_, -2.0f, 2.5f, "%+.2f EV")) forceDraw_ = true;
+                Glass::Tip("Brightness in photographic stops.");
+                if (Glass::SliderFloat("Highlight shoulder", &shoulder_, 0.5f, 2.5f, "%.2fx")) forceDraw_ = true;
+                Glass::Tip("Highlight compression knee / headroom. Higher values preserve detail in intense lightning cores and fracture cascades.");
+            }
         } else if (pane == Glass::kEngine) {
             if (Glass::Section("WORK GRAPH ENGINE", true)) {
                 Demos::ApiSelector(c_.gpu12, xc_.G(), &api_);
@@ -343,6 +356,8 @@ public:
         io.Float("decay", trailDecay_);
         io.Float("glow", glowStrength_);
         io.Float("expo", exposure_);
+        io.Int("tonemap", tonemap_);
+        io.Float("shoulder", shoulder_);
         io.Float("res", resScale_);
         io.Float("yaw", yaw_);
         io.Float("pitch", pitch_);
@@ -358,6 +373,8 @@ public:
             trailDecay_ = std::clamp(trailDecay_, 0.00f, 0.90f);
             glowStrength_ = std::clamp(glowStrength_, 0.00f, 1.20f);
             exposure_ = std::clamp(exposure_, -2.0f, 2.5f);
+            tonemap_ = std::clamp(tonemap_, 0, 2);
+            shoulder_ = std::clamp(shoulder_, 0.5f, 2.5f);
             resScale_ = std::clamp(resScale_, 0.50f, 1.00f);
             pitch_ = std::clamp(pitch_, -1.2f, 1.2f);
             dist_ = std::clamp(dist_, 2.2f, 16.0f);
@@ -434,6 +451,23 @@ public:
 
     void Arg(const std::string& kv) override
     {
+        size_t start = 0;
+        while (start < kv.size()) {
+            size_t split = kv.find(',', start);
+            while (split != std::string::npos) {
+                const size_t nextComma = kv.find(',', split + 1);
+                const size_t eq = kv.find('=', split + 1);
+                if (eq != std::string::npos && (nextComma == std::string::npos || eq < nextComma)) break;
+                split = nextComma;
+            }
+            ArgOne(split == std::string::npos ? kv.substr(start) : kv.substr(start, split - start));
+            if (split == std::string::npos) break;
+            start = split + 1;
+        }
+    }
+
+    void ArgOne(const std::string& kv)
+    {
         const size_t eq = kv.find('=');
         if (eq == std::string::npos) return;
         std::string k = kv.substr(0, eq), v = kv.substr(eq + 1);
@@ -459,6 +493,15 @@ public:
             driveRate_ = std::clamp((float)std::atof(v.c_str()), 0.20f, 2.50f);
         } else if (k == "expo") {
             exposure_ = std::clamp((float)std::atof(v.c_str()), -2.0f, 2.5f);
+            forceDraw_ = true;
+        } else if (k == "tonemap") {
+            if (lv == "aces") tonemap_ = 0;
+            else if (lv == "agx") tonemap_ = 1;
+            else if (lv == "hdr") tonemap_ = 2;
+            else tonemap_ = std::clamp(std::atoi(v.c_str()), 0, 2);
+            forceDraw_ = true;
+        } else if (k == "shoulder") {
+            shoulder_ = std::clamp((float)std::atof(v.c_str()), 0.5f, 2.5f);
             forceDraw_ = true;
         } else if (k == "res") {
             resScale_ = std::clamp((float)std::atof(v.c_str()), 0.50f, 1.00f);
@@ -1198,6 +1241,10 @@ private:
         cb.audioParams[1] = glowStrength_;
         cb.audioParams[2] = audioBoost;
         cb.audioParams[3] = shardScale_;
+        cb.postParams[0] = (float)tonemap_;
+        cb.postParams[1] = shoulder_;
+        cb.postParams[2] = 0.0f;
+        cb.postParams[3] = 0.0f;
         return cb;
     }
 
@@ -1252,6 +1299,8 @@ private:
     float trailDecay_ = 0.72f;
     float glowStrength_ = 0.42f;
     float exposure_ = 0.10f;
+    int tonemap_ = 0;
+    float shoulder_ = 1.0f;
     float resScale_ = 1.0f;
 
     float yaw_ = 0.38f, pitch_ = 0.24f, dist_ = 6.2f, fov_ = 44.0f;

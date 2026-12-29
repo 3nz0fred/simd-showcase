@@ -84,7 +84,12 @@ cbuffer P : register(b0) {
     float exposure;
     float bloomStrength;
     uint useBlackbody;
-    float pad0;
+    uint tonemap;
+
+    float shoulder;
+    float pad1;
+    float pad2;
+    float pad3;
 };
 
 Texture2D<float4> palTex : register(t0);
@@ -395,10 +400,70 @@ void CSBlurV(uint3 id : SV_DispatchThreadID)
     rwBloom[id.xy] = float4(sum, 1.0);
 }
 
-float3 ACES(float3 x)
+float3 AcesTonemap(float3 x, float s)
 {
     x = max(x, 0.0);
-    return saturate((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14));
+    float3 hi = max(x - 0.5, 0.0);
+    float3 xAdj = min(x, 0.5) + hi / max(s, 0.25);
+    return saturate((xAdj * (2.51 * xAdj + 0.03)) / (xAdj * (2.43 * xAdj + 0.59) + 0.14));
+}
+
+float3 AgxContrast(float3 x)
+{
+    float3 x2 = x * x;
+    float3 x4 = x2 * x2;
+    return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
+}
+
+float3 AgxTonemap(float3 v, float s)
+{
+    const float3x3 agxMat = float3x3(
+        0.842479062253094, 0.0784335999999992, 0.0792237451477643,
+        0.0423282422610123, 0.878468636469772,  0.0791661274605434,
+        0.0423756549057051, 0.0784336,          0.879142973793104);
+    const float3x3 agxMatInv = float3x3(
+        1.19687900512017,  -0.0980208811401368, -0.0990297440797205,
+       -0.0528968517574562, 1.15190312990417,   -0.0989611768448433,
+       -0.0529716355144438,-0.0980434501171241,  1.15107367264116);
+
+    const float minEv = -12.47393;
+    const float midEv = -2.47393;
+    const float tMid  = 10.0 / 16.5;
+    const float hiSpan = 6.5 * max(s, 0.25);
+
+    v = mul(agxMat, max(v, 0.0));
+    float3 ev = log2(max(v, 1e-10));
+    float3 tLo = (ev - minEv) / 16.5;
+    float3 tHi = tMid + (1.0 - tMid) * (ev - midEv) / hiSpan;
+    float3 t = saturate(lerp(tLo, tHi, step(midEv, ev)));
+    t = AgxContrast(t);
+    v = saturate(mul(agxMatInv, t));
+    return pow(v, 2.2);
+}
+
+float3 HdrShoulderTonemap(float3 x, float s)
+{
+    x = max(x, 0.0);
+    float knee = 0.35;
+    float w = max(3.5 * s, 1.25);
+    float l = dot(x, float3(0.2126, 0.7152, 0.0722));
+    if (l <= 1e-6) return 0.0;
+    float lOut;
+    if (l <= knee) {
+        lOut = l;
+    } else {
+        float over = (l - knee) / max(1.0 - knee, 1e-4);
+        float wOver = max((w - knee) / max(1.0 - knee, 1e-4), 1.05);
+        float comp = (over * (1.0 + over / (wOver * wOver))) / (1.0 + over);
+        lOut = knee + (1.0 - knee) * comp;
+    }
+    float3 scaled = x * (lOut / l);
+    float maxC = max(scaled.r, max(scaled.g, scaled.b));
+    if (maxC > 1.0) {
+        float sat = saturate((maxC - 1.0) / (maxC + 0.5));
+        scaled = lerp(scaled / maxC, float3(1.0, 1.0, 1.0), sat * 0.35);
+    }
+    return saturate(scaled);
 }
 
 [numthreads(8, 8, 1)]
@@ -409,8 +474,13 @@ void CSPost(uint3 id : SV_DispatchThreadID)
     float2 uv = (id.xy + 0.5) / res;
     float3 hdr = hdrTex[id.xy].rgb;
     float3 bloom = bloomTex.SampleLevel(linClamp, uv, 0).rgb;
-    float3 col = ACES(hdr + bloom * bloomStrength);
-    col = pow(col, 1.0 / 2.2);
+    float3 c = hdr + bloom * bloomStrength;
+    float s = max(shoulder, 0.25);
+    float3 col;
+    if (tonemap == 1u)      col = AgxTonemap(c, s);
+    else if (tonemap == 2u) col = HdrShoulderTonemap(c, s);
+    else                    col = AcesTonemap(c, s);
+    col = pow(max(col, 0.0), 1.0 / 2.2);
     rwOut[id.xy] = float4(col, 1.0);
 }
 )";
@@ -447,7 +517,12 @@ struct GpuParams {
     float exposure;
     float bloomStrength;
     uint32_t useBlackbody;
-    float pad0;
+    uint32_t tonemap;
+
+    float shoulder;
+    float pad1;
+    float pad2;
+    float pad3;
 };
 
 enum Engine { kGpu = 0, kAvx512 = 1, kAvx2 = 2, kScalar = 3 };
@@ -642,6 +717,8 @@ public:
             p.exposure = exposure_;
             p.bloomStrength = bloomStrength_;
             p.useBlackbody = blackbody_ ? 1u : 0u;
+            p.tonemap = (uint32_t)std::clamp(tonemap_, 0, 2);
+            p.shoulder = shoulder_;
             cb_.Update(c_.ctx, p);
 
             ID3D11SamplerState* lin = Demos::LinearClamp(c_.dev);
@@ -747,7 +824,7 @@ public:
             Glass::Tip("Camera elevation angle above the equatorial accretion disc. Low angles reveal dramatic upper and lower Einstein lensing arcs.");
 
             Glass::SliderFloat("Exposure", &exposure_, 0.3f, 3.0f, "%.2f");
-            Glass::Tip("Scene exposure before ACES filmic tonemapping.");
+            Glass::Tip("Scene exposure before filmic tonemapping.");
 
             if (Glass::Button("Reset view", false, full)) Reset();
             Glass::Tip("Restore the current preset's camera orbit, distance, and simulation phase.");
@@ -803,8 +880,13 @@ public:
                         palDirty_ = true;
                     }
                 }
+                static const char* const kToneNames[3] = { "ACES", "AgX", "HDR" };
+                Glass::Segmented("tonemap", &tonemap_, kToneNames, 3, 0,
+                    "ACES: classic filmic curve. AgX: preserves orange/blue-white Doppler plasma chroma without chalky clipping. HDR: extended highlight shoulder (GPU compute).");
                 Glass::SliderFloat("Exposure", &exposure_, 0.3f, 3.0f, "%.2f");
-                Glass::Tip("Scene exposure before ACES filmic tonemapping.");
+                Glass::Tip("Scene exposure before filmic tonemapping.");
+                Glass::SliderFloat("Highlight shoulder", &shoulder_, 0.5f, 2.5f, "%.2fx", false, engine_ == kGpu);
+                Glass::Tip("Highlight compression knee / headroom for the photon ring and Doppler-beamed accretion crescent (GPU compute).");
 
                 Glass::SliderFloat("Photon-ring glow", &glowStrength_, 0.0f, 2.0f, "%.2f");
                 Glass::Tip("Corona radiance from rays grazing the unstable photon sphere.");
@@ -862,6 +944,8 @@ public:
         io.Int("palette", palette_);
         io.Bool("reversed", reversed_);
         io.Float("exposure", exposure_);
+        io.Int("tonemap", tonemap_);
+        io.Float("shoulder", shoulder_);
         io.Float("glow", glowStrength_);
         io.Float("stars", starStrength_);
         io.Float("bloom", bloomStrength_);
@@ -878,6 +962,8 @@ public:
             dist_ = std::clamp(dist_, 5.0f, 40.0f);
             rOut_ = std::clamp(rOut_, 7.0f, 24.0f);
             palette_ = std::clamp(palette_, 0, Demos::kPaletteCount - 1);
+            tonemap_ = std::clamp(tonemap_, 0, 2);
+            shoulder_ = std::clamp(shoulder_, 0.5f, 2.5f);
             resGpu_ = std::clamp(resGpu_, 0.25f, 1.0f);
             resCpu_ = std::clamp(resCpu_, 0.25f, 1.0f);
             maxSteps_ = std::clamp(maxSteps_, 48, 192);
@@ -922,6 +1008,23 @@ public:
 
     void Arg(const std::string& kv) override
     {
+        size_t start = 0;
+        while (start < kv.size()) {
+            size_t split = kv.find(',', start);
+            while (split != std::string::npos) {
+                const size_t nextComma = kv.find(',', split + 1);
+                const size_t eq = kv.find('=', split + 1);
+                if (eq != std::string::npos && (nextComma == std::string::npos || eq < nextComma)) break;
+                split = nextComma;
+            }
+            ArgOne(split == std::string::npos ? kv.substr(start) : kv.substr(start, split - start));
+            if (split == std::string::npos) break;
+            start = split + 1;
+        }
+    }
+
+    void ArgOne(const std::string& kv)
+    {
         const size_t eq = kv.find('=');
         if (eq == std::string::npos) return;
         std::string k = kv.substr(0, eq);
@@ -964,6 +1067,13 @@ public:
             if (d > 0.0f) dopplerStrength_ = std::clamp(d, 0.0f, 1.5f);
         } else if (k == "exposure") {
             exposure_ = std::clamp((float)std::atof(v.c_str()), 0.3f, 3.0f);
+        } else if (k == "tonemap") {
+            if (lv == "aces") tonemap_ = 0;
+            else if (lv == "agx") tonemap_ = 1;
+            else if (lv == "hdr") tonemap_ = 2;
+            else tonemap_ = std::clamp(std::atoi(v.c_str()), 0, 2);
+        } else if (k == "shoulder") {
+            shoulder_ = std::clamp((float)std::atof(v.c_str()), 0.5f, 2.5f);
         }
     }
 
@@ -1091,6 +1201,8 @@ private:
     float glowStrength_ = 0.95f;
     float starStrength_ = 1.0f;
     float exposure_ = 1.15f;
+    int tonemap_ = 0;
+    float shoulder_ = 1.0f;
     float bloomStrength_ = 0.18f;
     float resGpu_ = 1.0f;
     float resCpu_ = 0.50f;
