@@ -333,8 +333,8 @@ struct CardSettingsAccess {
         App* app = static_cast<App*>(entry);
         int v;
         if (sscanf_s(line, "GpuDie=%d", &v) == 1) { if (!app->dieArg_) app->gpuCard_.dieView = v != 0; }
-        else if (sscanf_s(line, "VSync=%d", &v) == 1) app->vsync_ = v != 0;
-        else if (sscanf_s(line, "FpsCap=%d", &v) == 1) app->fpsCap_ = std::clamp(v, 0, 1000);
+        else if (sscanf_s(line, "VSync=%d", &v) == 1) app->vsyncInterval_ = std::clamp(v, 0, 4);
+        else if (sscanf_s(line, "FpsCap=%d", &v) == 1) app->fpsCap_ = (v <= 0) ? 0 : std::clamp(v, 24, 1000);
         else if (sscanf_s(line, "Priority=%d", &v) == 1) app->priority_ = std::clamp(v, 0, 2);
         else if (sscanf_s(line, "HiResTimer=%d", &v) == 1) app->hiResTimer_ = v != 0;
         else if (sscanf_s(line, "ShowCacheHud=%d", &v) == 1) app->showCacheHud_ = v != 0;
@@ -350,7 +350,7 @@ struct CardSettingsAccess {
         const App* app = static_cast<const App*>(h->UserData);
         out->appendf("[%s][Cards]\nGpuDie=%d\n\n", h->TypeName, app->gpuCard_.dieView ? 1 : 0);
         out->appendf("[%s][Settings]\nVSync=%d\nFpsCap=%d\nPriority=%d\nHiResTimer=%d\nCheckUpdates=%d\nUpdateChannel=%d\nShowCacheHud=%d\nShaderCacheDisabled=%u\n\n", h->TypeName,
-                     app->vsync_ ? 1 : 0, app->fpsCap_, app->priority_, app->hiResTimer_ ? 1 : 0, app->checkUpdates_ ? 1 : 0, app->updateChannel_,
+                     app->vsyncInterval_, app->fpsCap_, app->priority_, app->hiResTimer_ ? 1 : 0, app->checkUpdates_ ? 1 : 0, app->updateChannel_,
                      app->showCacheHud_ ? 1 : 0, ShaderCache::DisabledMask());
         out->appendf("[%s][UI]\nInspector=%d\nTab=%d\nThroughput=%d\nPinWall=%d\n\n", h->TypeName, app->inspectorOpen_ ? 1 : 0,
                      std::clamp(app->pane_, (int)Glass::kMain, (int)Glass::kEngine), app->statsOpen_ ? 1 : 0, app->pinWall_ ? 1 : 0);

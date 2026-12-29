@@ -707,18 +707,18 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmdLine, int)
             {
                 BOOL isExclusive = FALSE;
                 if (g_swap) g_swap->GetFullscreenState(&isExclusive, nullptr);
-                const bool useTearing = !app.VSync() && g_allowTearing && !isExclusive;
-                const UINT syncInterval = app.VSync() ? 1u : 0u;
+                const UINT syncInterval = (UINT)std::clamp(app.VSyncInterval(), 0, 4);
+                const bool useTearing = (syncInterval == 0u) && g_allowTearing && !isExclusive;
                 const UINT presentFlags = useTearing ? DXGI_PRESENT_ALLOW_TEARING : 0u;
                 g_occluded = g_swap->Present(syncInterval, presentFlags) == DXGI_STATUS_OCCLUDED;
             }
             Startup::MarkFirstFrame();
 
             // Optional frame-rate cap (Settings > Performance): sleep the rest of the frame's budget,
-            // spinning only for the last fraction of a millisecond.
+            // spinning only for the last fraction of a millisecond (supports 24 Hz..1000 Hz cleanly).
             if (const int cap = app.FpsCap(); cap > 0) {
                 LARGE_INTEGER now; QueryPerformanceCounter(&now);
-                const LONGLONG step = freq.QuadPart / cap;
+                const LONGLONG step = std::max<LONGLONG>(1, (LONGLONG)std::llround((double)freq.QuadPart / (double)cap));
                 if (next.QuadPart == 0 || now.QuadPart - next.QuadPart > step) next.QuadPart = now.QuadPart;   // fell behind: resync
                 next.QuadPart += step;
                 for (;;) {

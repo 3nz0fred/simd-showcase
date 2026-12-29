@@ -109,8 +109,8 @@ bool App::LoadSettings(const std::wstring& path)
     SettingsData data;
     const bool loaded = SettingsStore::LoadFromFile(path, data);
     if (!dieArg_) gpuCard_.dieView = data.gpuDie;
-    vsync_ = data.vsync;
-    fpsCap_ = data.fpsCap;
+    vsyncInterval_ = data.vsync ? 1 : 0;
+    fpsCap_ = (data.fpsCap <= 0) ? 0 : std::clamp(data.fpsCap, 24, 1000);
     priority_ = data.priority;
     hiResTimer_ = data.hiResTimer;
     checkUpdates_ = data.checkUpdates;
@@ -127,7 +127,7 @@ bool App::SaveSettings(const std::wstring& path) const
 {
     SettingsData data;
     data.gpuDie = gpuCard_.dieView;
-    data.vsync = vsync_;
+    data.vsync = (vsyncInterval_ > 0);
     data.fpsCap = fpsCap_;
     data.priority = priority_;
     data.hiResTimer = hiResTimer_;

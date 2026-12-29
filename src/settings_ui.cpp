@@ -361,7 +361,7 @@ void App::UiSettingsBody(int tab)
         ImGui::Dummy(ImVec2(0, em * 0.4f));
         if (Glass::Button("Reset settings to defaults", false, ImGui::GetContentRegionAvail().x)) {
             Glass::tooltipsEnabled = true; Glass::SetHighContrast(false); Glass::SetReducedMotion(false); gpuCard_.dieView = false;
-            vsync_ = true; fpsCap_ = 0; priority_ = 0; hiResTimer_ = false;
+            vsyncInterval_ = 1; fpsCap_ = 0; priority_ = 0; hiResTimer_ = false;
             showCacheHud_ = false;
             ShaderCache::SetDisabledMask(0);
             checkUpdates_ = true; updateChannel_ = 0;
@@ -374,17 +374,55 @@ void App::UiSettingsBody(int tab)
     // ------------------------------------------------------------ Performance
     if (tab == 1) {
         Glass::Section("DISPLAY");
-        dirty |= Glass::ToggleRow("VSync", &vsync_, true,
-                                  "Wait for the monitor's refresh before showing each frame. Off lets the UI run as fast as it can, which "
-                                  "uses more power and can tear. Compute timings are measured on the GPU and CPU either way.");
-        RowLabel("Frame-rate cap", "Sleep between frames to cap the UI frame rate (handy with VSync off, or to keep a laptop cool).");
+        RowLabel("VSync interval", "Wait for 1..4 vertical blanks before presenting. Off allows tearing/VRR for lowest latency; 1/2, 1/3, 1/4 divide your monitor's refresh rate.");
         rightAlign(em * 17);
         {
-            static const char* caps[] = { "Off", "30", "60", "120", "144" };
-            static const int vals[] = { 0, 30, 60, 120, 144 };
-            int idx = 0;
-            for (int i = 0; i < 5; ++i) if (vals[i] == fpsCap_) idx = i;
-            if (Glass::Segmented("fpscap", &idx, caps, 5, em * 17)) { fpsCap_ = vals[idx]; dirty = true; }
+            static const char* vsLabels[] = { "Off", "1x", "1/2", "1/3", "1/4" };
+            int vsIdx = std::clamp(vsyncInterval_, 0, 4);
+            if (Glass::Segmented("vsync_int", &vsIdx, vsLabels, 5, em * 17)) { vsyncInterval_ = vsIdx; dirty = true; }
+        }
+
+        RowLabel("Frame-rate cap", "Target frame rate from 24 Hz up to 1 kHz (1000 Hz). Pick a common preset or enter any manual Hz below.");
+        {
+            char capBuf[48];
+            if (fpsCap_ <= 0) std::snprintf(capBuf, sizeof(capBuf), "Unlimited");
+            else if (fpsCap_ == 1000) std::snprintf(capBuf, sizeof(capBuf), "1 kHz (1000 Hz)");
+            else std::snprintf(capBuf, sizeof(capBuf), "%d Hz", fpsCap_);
+            rightAlign(ImGui::CalcTextSize(capBuf).x + em * 0.4f);
+            ImGui::TextUnformatted(capBuf);
+        }
+        {
+            static const struct { const char* label; int hz; } kPresets[12] = {
+                { "Unlimited", 0 }, { "24 Hz", 24 }, { "30 Hz", 30 }, { "60 Hz", 60 }, { "120 Hz", 120 }, { "144 Hz", 144 },
+                { "165 Hz", 165 }, { "240 Hz", 240 }, { "360 Hz", 360 }, { "480 Hz", 480 }, { "500 Hz", 500 }, { "1 kHz", 1000 }
+            };
+            const float gap = ImGui::GetStyle().ItemSpacing.x;
+            const float bw = (ImGui::GetContentRegionAvail().x - gap * 5.0f) / 6.0f;
+            for (int i = 0; i < 12; ++i) {
+                if (i % 6 != 0) ImGui::SameLine();
+                const bool active = (fpsCap_ == kPresets[i].hz);
+                ImGui::PushID(i);
+                if (Glass::Button(kPresets[i].label, active, bw)) { fpsCap_ = kPresets[i].hz; dirty = true; }
+                ImGui::PopID();
+            }
+        }
+        {
+            int manualHz = (fpsCap_ > 0) ? std::clamp(fpsCap_, 24, 1000) : 240;
+            const float inputW = em * 6.5f;
+            const float gap = ImGui::GetStyle().ItemSpacing.x;
+            const float sliderW = std::max(em * 8.0f, ImGui::GetContentRegionAvail().x - inputW - gap);
+            ImGui::SetNextItemWidth(sliderW);
+            if (ImGui::SliderInt("##fps_manual_slider", &manualHz, 24, 1000, "Manual: %d Hz")) {
+                fpsCap_ = std::clamp(manualHz, 24, 1000);
+                dirty = true;
+            }
+            Glass::Tip("Drag or type any manual frame-rate limit between 24 Hz and 1000 Hz (1 kHz).");
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(inputW);
+            if (ImGui::InputInt("##fps_manual_input", &manualHz, 0, 0)) {
+                fpsCap_ = std::clamp(manualHz, 24, 1000);
+                dirty = true;
+            }
         }
 
         Glass::Section("SCHEDULING");

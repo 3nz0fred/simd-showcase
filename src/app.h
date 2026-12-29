@@ -42,7 +42,8 @@ public:
     bool LoadSettings(const std::wstring& path = {});
     bool SaveSettings(const std::wstring& path = {}) const;
     // Display settings the main loop reads (Settings > Performance).
-    bool VSync() const { return vsync_; }
+    bool VSync() const { return vsyncInterval_ > 0; }
+    int VSyncInterval() const { return vsyncInterval_; }
     int FpsCap() const { return fpsCap_; }
 
 private:
@@ -303,8 +304,8 @@ private:
     // low-precision lab (tensor-core mma; runs on its own thread, GPU fractal jobs pause meanwhile)
     // settings (persisted in the ini as [SimdShowcase][Settings])
     int settingsTab_ = 0;          // General, Performance, Updates
-    bool vsync_ = true;
-    int fpsCap_ = 0;               // 0 = no cap
+    int vsyncInterval_ = 1;       // 0 = Off, 1 = 1x (native), 2 = 1/2, 3 = 1/3, 4 = 1/4
+    int fpsCap_ = 0;              // 0 = unlimited, or 24..1000 Hz
     int priority_ = 0;             // Normal, Above normal, High
     bool hiResTimer_ = false;
     int appliedPriority_ = 0;
