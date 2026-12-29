@@ -10,6 +10,7 @@
 #include <d3d10.h>
 #include <d3dcompiler.h>
 #include <dxgi1_6.h>
+#include <wrl/client.h>
 #include <cstring>
 #include <map>
 #include <string>
@@ -19,6 +20,8 @@
 #pragma comment(lib, "dxgi.lib")
 
 namespace {
+
+using Microsoft::WRL::ComPtr;
 
 const char* kShader10 = R"(
 cbuffer P : register(b0) {
@@ -67,8 +70,6 @@ std::string VariantShader(const FractalVariant& v)
            FractalLoopSrc(v.formula, v.smooth != 0, "float") + "return v;\n}\n";
 }
 
-template <class T> void Rel(T*& p) { if (p) { p->Release(); p = nullptr; } }
-
 class D3D10Backend final : public ComputeBackend {
 public:
     D3D10Backend() { ok_ = Init(); }
@@ -79,10 +80,10 @@ public:
             ctx_->Flush();
         }
         ReleaseTargets();
-        for (auto& [key, vk] : variants_) Rel(vk.ps);
-        Rel(qDisjoint_); Rel(qStart_); Rel(qEnd_);
-        Rel(cb_); Rel(rs_); Rel(ps_); Rel(vs_);
-        Rel(ctx_);
+        variants_.clear();
+        qDisjoint_.Reset(); qStart_.Reset(); qEnd_.Reset();
+        cb_.Reset(); rs_.Reset(); ps_.Reset(); vs_.Reset();
+        ctx_.Reset();
     }
 
     bool Ok() const override { return ok_; }
@@ -94,7 +95,7 @@ public:
     bool Begin(double cx, double cy, double scale, int w, int h, int maxIter, bool fp64) override
     {
         if (fp64) return false;
-        return Submit(ps_, {}, cx, cy, scale, w, h, maxIter);
+        return Submit(ps_.Get(), {}, cx, cy, scale, w, h, maxIter);
     }
 
     bool SupportsVariant(const FractalVariant& v, GpuPrecision p) const override
@@ -108,18 +109,17 @@ public:
     bool BeginVariant(const FractalVariant& v, double cx, double cy, double scale, int w, int h, int maxIter, GpuPrecision p) override
     {
         if (p != GpuPrecision::FP32 || !ok_) return false;
-        if (IsPlain(v)) return Submit(ps_, {}, cx, cy, scale, w, h, maxIter);
+        if (IsPlain(v)) return Submit(ps_.Get(), {}, cx, cy, scale, w, h, maxIter);
         Variant& vk = variants_[FractalVariantKey(v, false)];
         if (vk.failed) return false;
         if (!vk.ps) {
             const std::string src = VariantShader(v);
-            ID3DBlob* code = Compile("PSMain", "ps_4_0", src.c_str());
+            ComPtr<ID3DBlob> code = Compile("PSMain", "ps_4_0", src.c_str());
             if (!code) { vk.failed = true; return false; }
             ctx_->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), &vk.ps);
-            code->Release();
             if (!vk.ps) { vk.failed = true; return Fail("CreatePixelShader (variant)"); }
         }
-        return Submit(vk.ps, v, cx, cy, scale, w, h, maxIter);
+        return Submit(vk.ps.Get(), v, cx, cy, scale, w, h, maxIter);
     }
 
     bool Submit(ID3D10PixelShader* ps, const FractalVariant& v, double cx, double cy, double scale, int w, int h, int maxIter)
@@ -131,23 +131,25 @@ public:
         c.jx = (float)v.jx; c.jy = (float)v.jy;
         c.cx = (float)cx; c.cy = (float)cy; c.sc = (float)scale;
         c.width = w; c.height = h; c.maxIter = maxIter;
-        ctx_->UpdateSubresource(cb_, 0, nullptr, &c, 0, 0);
+        ctx_->UpdateSubresource(cb_.Get(), 0, nullptr, &c, 0, 0);
 
-        ctx_->OMSetRenderTargets(1, &rtv_, nullptr);
+        ID3D10RenderTargetView* rtv = rtv_.Get();
+        ctx_->OMSetRenderTargets(1, &rtv, nullptr);
         D3D10_VIEWPORT vp = { 0, 0, (UINT)w, (UINT)h, 0.0f, 1.0f };
         ctx_->RSSetViewports(1, &vp);
-        ctx_->RSSetState(rs_);
+        ctx_->RSSetState(rs_.Get());
         ctx_->IASetInputLayout(nullptr);
         ctx_->IASetPrimitiveTopology(D3D10_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        ctx_->VSSetShader(vs_);
+        ctx_->VSSetShader(vs_.Get());
         ctx_->PSSetShader(ps);
-        ctx_->PSSetConstantBuffers(0, 1, &cb_);
+        ID3D10Buffer* cb = cb_.Get();
+        ctx_->PSSetConstantBuffers(0, 1, &cb);
 
         qDisjoint_->Begin();
         qStart_->End();
         ctx_->Draw(3, 0);
         qEnd_->End();
-        ctx_->CopyResource(staging_, target_);
+        ctx_->CopyResource(staging_.Get(), target_.Get());
         qDisjoint_->End();
         ctx_->Flush();
 
@@ -200,30 +202,25 @@ private:
 
     bool Init()
     {
-        IDXGIFactory6* factory = nullptr;
+        ComPtr<IDXGIFactory6> factory;
         if (SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)))) {
-            IDXGIAdapter1* adapter = nullptr;
+            ComPtr<IDXGIAdapter1> adapter;
             for (UINT i = 0; factory->EnumAdapterByGpuPreference(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter)) != DXGI_ERROR_NOT_FOUND; ++i) {
                 DXGI_ADAPTER_DESC1 d = {};
                 adapter->GetDesc1(&d);
                 if (!(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) &&
-                    SUCCEEDED(D3D10CreateDevice(adapter, D3D10_DRIVER_TYPE_HARDWARE, nullptr, 0, D3D10_SDK_VERSION, &ctx_))) {
-                    adapter->Release();
+                    SUCCEEDED(D3D10CreateDevice(adapter.Get(), D3D10_DRIVER_TYPE_HARDWARE, nullptr, 0, D3D10_SDK_VERSION, &ctx_)))
                     break;
-                }
-                adapter->Release();
-                adapter = nullptr;
             }
-            factory->Release();
         }
         if (!ctx_) {
             const HRESULT hr = D3D10CreateDevice(nullptr, D3D10_DRIVER_TYPE_HARDWARE, nullptr, 0, D3D10_SDK_VERSION, &ctx_);
             if (FAILED(hr) || !ctx_) return Fail("No D3D10 hardware device");
         }
 
-        IDXGIDevice* dxgi = nullptr;
-        if (SUCCEEDED(ctx_->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgi))) {
-            IDXGIAdapter* ad = nullptr;
+        ComPtr<IDXGIDevice> dxgi;
+        if (SUCCEEDED(ctx_.As(&dxgi))) {
+            ComPtr<IDXGIAdapter> ad;
             if (SUCCEEDED(dxgi->GetAdapter(&ad))) {
                 DXGI_ADAPTER_DESC d = {};
                 if (SUCCEEDED(ad->GetDesc(&d))) {
@@ -231,17 +228,14 @@ private:
                     WideCharToMultiByte(CP_UTF8, 0, d.Description, -1, buf, sizeof(buf) - 1, nullptr, nullptr);
                     name_ = buf;
                 }
-                ad->Release();
             }
-            dxgi->Release();
         }
 
-        ID3DBlob* vsb = Compile("VSMain", "vs_4_0");
-        ID3DBlob* psb = Compile("PSMain", "ps_4_0");
-        if (!vsb || !psb) { Rel(vsb); Rel(psb); return Fail("Shader compile"); }
+        ComPtr<ID3DBlob> vsb = Compile("VSMain", "vs_4_0");
+        ComPtr<ID3DBlob> psb = Compile("PSMain", "ps_4_0");
+        if (!vsb || !psb) return Fail("Shader compile");
         const HRESULT h1 = ctx_->CreateVertexShader(vsb->GetBufferPointer(), vsb->GetBufferSize(), &vs_);
         const HRESULT h2 = ctx_->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), &ps_);
-        vsb->Release(); psb->Release();
         if (FAILED(h1) || FAILED(h2)) return Fail("CreateShader");
 
         D3D10_BUFFER_DESC bd = {};
@@ -264,19 +258,18 @@ private:
         return true;
     }
 
-    ID3DBlob* Compile(const char* entry, const char* profile, const char* source = kShader10)
+    ComPtr<ID3DBlob> Compile(const char* entry, const char* profile, const char* source = kShader10)
     {
-        ID3DBlob* code = nullptr; ID3DBlob* err = nullptr;
+        ComPtr<ID3DBlob> code, err;
         if (FAILED(ShaderCache::CompileHlsl(source, std::strlen(source), "mandel10.hlsl", entry, profile,
                               D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_IEEE_STRICTNESS, &code, &err))) {
-            if (err) { error_ = (const char*)err->GetBufferPointer(); OutputDebugStringA(error_.c_str()); err->Release(); }
+            if (err) { error_ = (const char*)err->GetBufferPointer(); OutputDebugStringA(error_.c_str()); }
             return nullptr;
         }
-        if (err) err->Release();
         return code;
     }
 
-    void ReleaseTargets() { Rel(rtv_); Rel(target_); Rel(staging_); tw_ = th_ = 0; }
+    void ReleaseTargets() { rtv_.Reset(); target_.Reset(); staging_.Reset(); tw_ = th_ = 0; }
 
     bool EnsureTargets(int w, int h)
     {
@@ -289,7 +282,7 @@ private:
         td.Usage = D3D10_USAGE_DEFAULT;
         td.BindFlags = D3D10_BIND_RENDER_TARGET;
         if (FAILED(ctx_->CreateTexture2D(&td, nullptr, &target_))) return Fail("CreateTexture2D (target)");
-        if (FAILED(ctx_->CreateRenderTargetView(target_, nullptr, &rtv_))) { ReleaseTargets(); return Fail("CreateRenderTargetView"); }
+        if (FAILED(ctx_->CreateRenderTargetView(target_.Get(), nullptr, &rtv_))) { ReleaseTargets(); return Fail("CreateRenderTargetView"); }
         td.Usage = D3D10_USAGE_STAGING;
         td.BindFlags = 0;
         td.CPUAccessFlags = D3D10_CPU_ACCESS_READ;
@@ -300,19 +293,19 @@ private:
 
     bool ok_ = false, busy_ = false;
     std::string name_, error_;
-    ID3D10Device* ctx_ = nullptr;
-    ID3D10VertexShader* vs_ = nullptr;
-    ID3D10PixelShader* ps_ = nullptr;
-    struct Variant { ID3D10PixelShader* ps = nullptr; bool failed = false; };
+    ComPtr<ID3D10Device> ctx_;
+    ComPtr<ID3D10VertexShader> vs_;
+    ComPtr<ID3D10PixelShader> ps_;
+    struct Variant { ComPtr<ID3D10PixelShader> ps; bool failed = false; };
     std::map<int, Variant> variants_;   // compiled on first use
-    ID3D10Buffer* cb_ = nullptr;
-    ID3D10RasterizerState* rs_ = nullptr;
-    ID3D10Texture2D* target_ = nullptr;
-    ID3D10Texture2D* staging_ = nullptr;
-    ID3D10RenderTargetView* rtv_ = nullptr;
-    ID3D10Query* qDisjoint_ = nullptr;
-    ID3D10Query* qStart_ = nullptr;
-    ID3D10Query* qEnd_ = nullptr;
+    ComPtr<ID3D10Buffer> cb_;
+    ComPtr<ID3D10RasterizerState> rs_;
+    ComPtr<ID3D10Texture2D> target_;
+    ComPtr<ID3D10Texture2D> staging_;
+    ComPtr<ID3D10RenderTargetView> rtv_;
+    ComPtr<ID3D10Query> qDisjoint_;
+    ComPtr<ID3D10Query> qStart_;
+    ComPtr<ID3D10Query> qEnd_;
     int tw_ = 0, th_ = 0, w_ = 0, h_ = 0;
     std::vector<uint32_t> host_;
 };

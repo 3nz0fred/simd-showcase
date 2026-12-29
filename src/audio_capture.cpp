@@ -10,6 +10,7 @@
 #include <propidl.h>
 #include <initguid.h>
 #include <functiondiscoverykeys_devpkey.h>
+#include <wrl/client.h>
 
 #include <algorithm>
 #include <chrono>
@@ -23,6 +24,8 @@
 #include <vector>
 
 #pragma comment(lib, "ole32.lib")
+
+using Microsoft::WRL::ComPtr;
 
 namespace {
 
@@ -238,7 +241,27 @@ private:
     std::atomic<bool> changed_{ false };
 };
 
-template <class T> void SafeRelease(T*& p) { if (p) { p->Release(); p = nullptr; } }
+struct ComScope {
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    ComScope() = default;
+    ComScope(const ComScope&) = delete;
+    ComScope& operator=(const ComScope&) = delete;
+    ~ComScope() { if (SUCCEEDED(hr)) CoUninitialize(); }
+    bool Ok() const { return SUCCEEDED(hr) || hr == RPC_E_CHANGED_MODE; }
+};
+
+struct NotifierGuard {
+    IMMDeviceEnumerator* en = nullptr;
+    IMMNotificationClient* cb = nullptr;
+    ~NotifierGuard()
+    {
+        if (en && cb) en->UnregisterEndpointNotificationCallback(cb);
+    }
+};
+
+struct CoTaskMemDeleter {
+    void operator()(void* p) const { if (p) CoTaskMemFree(p); }
+};
 
 std::string Utf8(const wchar_t* w)
 {
@@ -260,38 +283,35 @@ std::string Hr(HRESULT hr)
 std::string FriendlyName(IMMDevice* d)
 {
     std::string r;
-    IPropertyStore* ps = nullptr;
+    ComPtr<IPropertyStore> ps;
     if (SUCCEEDED(d->OpenPropertyStore(STGM_READ, &ps))) {
         PROPVARIANT v;
         PropVariantInit(&v);
         if (SUCCEEDED(ps->GetValue(PKEY_Device_FriendlyName, &v)) && v.vt == VT_LPWSTR) r = Utf8(v.pwszVal);
         PropVariantClear(&v);
-        ps->Release();
     }
     return r.empty() ? "Unknown device" : r;
 }
 
 void AddEndpoints(IMMDeviceEnumerator* en, EDataFlow flow, std::vector<AudioDevice>& out)
 {
-    IMMDeviceCollection* col = nullptr;
+    ComPtr<IMMDeviceCollection> col;
     if (FAILED(en->EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE, &col))) return;
     UINT n = 0;
     col->GetCount(&n);
     for (UINT i = 0; i < n; ++i) {
-        IMMDevice* d = nullptr;
+        ComPtr<IMMDevice> d;
         if (FAILED(col->Item(i, &d))) continue;
         LPWSTR id = nullptr;
         if (SUCCEEDED(d->GetId(&id)) && id) {
             AudioDevice ad;
             ad.id = id;
             ad.loopback = (flow == eRender);
-            ad.name = FriendlyName(d) + (flow == eRender ? " (output)" : "");
+            ad.name = FriendlyName(d.Get()) + (flow == eRender ? " (output)" : "");
             out.push_back(std::move(ad));
             CoTaskMemFree(id);
         }
-        d->Release();
     }
-    col->Release();
 }
 
 }  // namespace
@@ -305,15 +325,13 @@ std::vector<AudioDevice> AudioAnalyzer::ListDevices()
     def.isDefault = true;
     out.push_back(def);
 
-    const HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    IMMDeviceEnumerator* en = nullptr;
-    if ((SUCCEEDED(hrCo) || hrCo == RPC_E_CHANGED_MODE) &&
-        SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), (void**)&en))) {
-        AddEndpoints(en, eRender, out);
-        AddEndpoints(en, eCapture, out);
-        en->Release();
+    ComScope com;
+    ComPtr<IMMDeviceEnumerator> en;
+    if (com.Ok() &&
+        SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en)))) {
+        AddEndpoints(en.Get(), eRender, out);
+        AddEndpoints(en.Get(), eCapture, out);
     }
-    if (SUCCEEDED(hrCo)) CoUninitialize();
     return out;
 }
 
@@ -402,22 +420,26 @@ AudioBands AudioAnalyzer::Get() const
 
 void AudioAnalyzer::Run(AudioDevice devSel)
 {
-    const HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    IMMDeviceEnumerator* en = nullptr;
-    DefaultDeviceNotifier* notifier = nullptr;
+    // ComScope must outlive all COM pointers so every interface releases before CoUninitialize().
+    ComScope com;
+    ComPtr<IMMDeviceEnumerator> en;
+    ComPtr<DefaultDeviceNotifier> notifier;
+    NotifierGuard notifierReg;
     const EDataFlow flow = devSel.loopback ? eRender : eCapture;
     HRESULT hr = S_OK;
     std::string enumErr;
 
-    if (FAILED(hrCo) && hrCo != RPC_E_CHANGED_MODE) {
-        enumErr = "com init " + Hr(hrCo);
-    } else if (FAILED(hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), (void**)&en))) {
+    if (!com.Ok()) {
+        enumErr = "com init " + Hr(com.hr);
+    } else if (FAILED(hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en)))) {
         enumErr = "enumerator " + Hr(hr);
     } else if (devSel.id.empty()) {
-        notifier = new DefaultDeviceNotifier(flow);
-        if (FAILED(en->RegisterEndpointNotificationCallback(notifier))) {
-            notifier->Release();
-            notifier = nullptr;
+        notifier.Attach(new DefaultDeviceNotifier(flow));
+        if (SUCCEEDED(en->RegisterEndpointNotificationCallback(notifier.Get()))) {
+            notifierReg.en = en.Get();
+            notifierReg.cb = notifier.Get();
+        } else {
+            notifier.Reset();
         }
     }
 
@@ -429,8 +451,6 @@ void AudioAnalyzer::Run(AudioDevice devSel)
             initDone_.store(true, std::memory_order_release);
         }
         initCv_.notify_all();
-        SafeRelease(en);
-        if (SUCCEEDED(hrCo)) CoUninitialize();
         return;
     }
 
@@ -439,10 +459,10 @@ void AudioAnalyzer::Run(AudioDevice devSel)
     int backoffMs = 250;
 
     while (!stop_) {
-        IMMDevice* dev = nullptr;
-        IAudioClient* ac = nullptr;
-        IAudioCaptureClient* cap = nullptr;
-        WAVEFORMATEX* fmt = nullptr;
+        ComPtr<IMMDevice> dev;
+        ComPtr<IAudioClient> ac;
+        ComPtr<IAudioCaptureClient> cap;
+        std::unique_ptr<WAVEFORMATEX, CoTaskMemDeleter> fmt;
         bool ok = false;
         bool isFloat = false;
         int channels = 2, bits = 32, blockAlign = 8;
@@ -452,21 +472,23 @@ void AudioAnalyzer::Run(AudioDevice devSel)
             if (devSel.id.empty()) hr = en->GetDefaultAudioEndpoint(flow, eConsole, &dev);
             else hr = en->GetDevice(devSel.id.c_str(), &dev);
             if (FAILED(hr)) { err = devSel.id.empty() ? (devSel.loopback ? "no default output device" : "no default input device") : "device unavailable"; break; }
-            if (FAILED(hr = dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void**)&ac))) { err = "activate " + Hr(hr); break; }
-            if (FAILED(hr = ac->GetMixFormat(&fmt))) { err = "mix format " + Hr(hr); break; }
+            if (FAILED(hr = dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(ac.GetAddressOf())))) { err = "activate " + Hr(hr); break; }
+            WAVEFORMATEX* rawFmt = nullptr;
+            if (FAILED(hr = ac->GetMixFormat(&rawFmt))) { err = "mix format " + Hr(hr); break; }
+            fmt.reset(rawFmt);
             if (fmt->nSamplesPerSec == 0) { err = "invalid sample rate"; break; }
             channels = std::max<int>(fmt->nChannels, 1); bits = fmt->wBitsPerSample; blockAlign = fmt->nBlockAlign;
             if (fmt->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) isFloat = true;
             else if (fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE) {
-                const auto* ext = (const WAVEFORMATEXTENSIBLE*)fmt;
+                const auto* ext = (const WAVEFORMATEXTENSIBLE*)fmt.get();
                 if (ext->SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) isFloat = true;
                 else if (ext->SubFormat != KSDATAFORMAT_SUBTYPE_PCM) { err = "unsupported format"; break; }
             } else if (fmt->wFormatTag != WAVE_FORMAT_PCM) { err = "unsupported format"; break; }
             if (isFloat ? bits != 32 : !(bits == 16 || bits == 24 || bits == 32)) { err = "unsupported bit depth"; break; }
             if (blockAlign < channels * (bits / 8)) { err = "invalid block align"; break; }
             const DWORD sflags = devSel.loopback ? AUDCLNT_STREAMFLAGS_LOOPBACK : 0;
-            if (FAILED(hr = ac->Initialize(AUDCLNT_SHAREMODE_SHARED, sflags, 1000000 /*100 ms*/, 0, fmt, nullptr))) { err = "initialize " + Hr(hr); break; }
-            if (FAILED(hr = ac->GetService(__uuidof(IAudioCaptureClient), (void**)&cap))) { err = "capture client " + Hr(hr); break; }
+            if (FAILED(hr = ac->Initialize(AUDCLNT_SHAREMODE_SHARED, sflags, 1000000 /*100 ms*/, 0, fmt.get(), nullptr))) { err = "initialize " + Hr(hr); break; }
+            if (FAILED(hr = ac->GetService(IID_PPV_ARGS(&cap)))) { err = "capture client " + Hr(hr); break; }
             if (FAILED(hr = ac->Start())) { err = "start " + Hr(hr); break; }
             ok = true;
         } while (false);
@@ -481,14 +503,10 @@ void AudioAnalyzer::Run(AudioDevice devSel)
                 initDone_.store(true, std::memory_order_release);
             }
             initCv_.notify_all();
-            if (!ok) {
-                if (fmt) CoTaskMemFree(fmt);
-                SafeRelease(cap); SafeRelease(ac); SafeRelease(dev);
-                break;
-            }
+            if (!ok) break;
         } else if (!ok) {
-            if (fmt) CoTaskMemFree(fmt);
-            SafeRelease(cap); SafeRelease(ac); SafeRelease(dev);
+            fmt.reset();
+            cap.Reset(); ac.Reset(); dev.Reset();
             {
                 std::lock_guard<std::mutex> lk(mtx_);
                 error_ = err.empty() ? "reconnect failed" : err;
@@ -601,8 +619,8 @@ void AudioAnalyzer::Run(AudioDevice devSel)
         }
 
         ac->Stop();
-        if (fmt) { CoTaskMemFree(fmt); fmt = nullptr; }
-        SafeRelease(cap); SafeRelease(ac); SafeRelease(dev);
+        fmt.reset();
+        cap.Reset(); ac.Reset(); dev.Reset();
 
         if (needReconnect && !stop_) {
             if (!defaultChanged) {
@@ -621,14 +639,6 @@ void AudioAnalyzer::Run(AudioDevice devSel)
         }
         break;
     }
-
-    if (notifier) {
-        if (en) en->UnregisterEndpointNotificationCallback(notifier);
-        notifier->Release();
-        notifier = nullptr;
-    }
-    SafeRelease(en);
-    if (SUCCEEDED(hrCo)) CoUninitialize();
 }
 
 int RunAudioSelfTest()

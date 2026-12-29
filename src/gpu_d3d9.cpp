@@ -10,6 +10,7 @@
 #include <windows.h>
 #include <d3d9.h>
 #include <d3dcompiler.h>
+#include <wrl/client.h>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -20,6 +21,8 @@
 #pragma comment(lib, "d3d9.lib")
 
 namespace {
+
+using Microsoft::WRL::ComPtr;
 
 // ps_3_0 dynamic loops need literal trip counts of at most 255, so the
 // iteration loop is nested (outer blocks x inner 128) with an early exit.
@@ -81,8 +84,6 @@ std::string VariantShader9(const FractalVariant& v)
 struct Vtx { float x, y, z, rhw; };
 constexpr DWORD kFvf = D3DFVF_XYZRHW;
 
-template <class T> void Rel(T*& p) { if (p) { p->Release(); p = nullptr; } }
-
 class D3D9Backend final : public ComputeBackend {
 public:
     D3D9Backend() { ok_ = Init(); }
@@ -94,9 +95,9 @@ public:
             for (int i = 0; i < 2000 && qEvent_->GetData(&b, sizeof(b), D3DGETDATA_FLUSH) == S_FALSE; ++i) Sleep(1);
         }
         ReleaseTargets();
-        Rel(qEvent_); Rel(qDisjoint_); Rel(qStart_); Rel(qEnd_); Rel(qFreq_);
-        for (auto& [key, vk] : variants_) Rel(vk.ps);
-        Rel(ps_); Rel(dev_); Rel(d3d_);
+        qEvent_.Reset(); qDisjoint_.Reset(); qStart_.Reset(); qEnd_.Reset(); qFreq_.Reset();
+        variants_.clear();
+        ps_.Reset(); dev_.Reset(); d3d_.Reset();
         if (hwnd_) DestroyWindow(hwnd_);
     }
 
@@ -109,7 +110,7 @@ public:
     bool Begin(double cx, double cy, double scale, int w, int h, int maxIter, bool fp64) override
     {
         if (fp64) return false;
-        return Submit(ps_, {}, cx, cy, scale, w, h, maxIter);
+        return Submit(ps_.Get(), {}, cx, cy, scale, w, h, maxIter);
     }
 
     bool SupportsVariant(const FractalVariant& v, GpuPrecision p) const override
@@ -123,21 +124,20 @@ public:
     bool BeginVariant(const FractalVariant& v, double cx, double cy, double scale, int w, int h, int maxIter, GpuPrecision p) override
     {
         if (p != GpuPrecision::FP32 || !ok_) return false;
-        if (IsPlain(v)) return Submit(ps_, {}, cx, cy, scale, w, h, maxIter);
+        if (IsPlain(v)) return Submit(ps_.Get(), {}, cx, cy, scale, w, h, maxIter);
         Variant& vk = variants_[FractalVariantKey(v, false)];
         if (vk.failed) return false;
         if (!vk.ps) {
             const std::string src = VariantShader9(v);
-            ID3DBlob* code = nullptr; ID3DBlob* err = nullptr;
+            ComPtr<ID3DBlob> code, err;
             const HRESULT hr = ShaderCache::CompileHlsl(src.c_str(), src.size(), "fractal9.hlsl", "PSMain", "ps_3_0",
                                                         D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_IEEE_STRICTNESS, &code, &err);
-            if (err) { OutputDebugStringA((const char*)err->GetBufferPointer()); if (FAILED(hr)) error_ = (const char*)err->GetBufferPointer(); err->Release(); }
+            if (err) { OutputDebugStringA((const char*)err->GetBufferPointer()); if (FAILED(hr)) error_ = (const char*)err->GetBufferPointer(); }
             if (FAILED(hr)) { if (error_.empty()) error_ = "D3D9 variant compile failed"; vk.failed = true; return false; }
             dev_->CreatePixelShader((const DWORD*)code->GetBufferPointer(), &vk.ps);
-            code->Release();
             if (!vk.ps) { vk.failed = true; return Fail("CreatePixelShader (variant) failed"); }
         }
-        return Submit(vk.ps, v, cx, cy, scale, w, h, maxIter);
+        return Submit(vk.ps.Get(), v, cx, cy, scale, w, h, maxIter);
     }
 
     bool Submit(IDirect3DPixelShader9* ps, const FractalVariant& v, double cx, double cy, double scale, int w, int h, int maxIter)
@@ -152,7 +152,7 @@ public:
         const float l = -0.5f, t = -0.5f, r = (float)w - 0.5f, b = (float)h - 0.5f;
         const Vtx quad[4] = { { l, t, 0, 1 }, { r, t, 0, 1 }, { l, b, 0, 1 }, { r, b, 0, 1 } };
 
-        dev_->SetRenderTarget(0, rtSurf_);
+        dev_->SetRenderTarget(0, rtSurf_.Get());
         D3DVIEWPORT9 vp = { 0, 0, (DWORD)w, (DWORD)h, 0.0f, 1.0f };
         dev_->SetViewport(&vp);
         dev_->SetRenderState(D3DRS_ZENABLE, FALSE);
@@ -217,7 +217,7 @@ public:
                 kernelMs = double(t1 - t0) * 1000.0 / double(freq);
         }
 
-        if (FAILED(dev_->GetRenderTargetData(rtSurf_, sysSurf_))) {
+        if (FAILED(dev_->GetRenderTargetData(rtSurf_.Get(), sysSurf_.Get()))) {
             error_ = "GetRenderTargetData failed";
             counts = nullptr;
             return true;
@@ -279,16 +279,14 @@ private:
         dev_->GetDeviceCaps(&caps);
         if (caps.PixelShaderVersion < D3DPS_VERSION(3, 0)) return Fail("Pixel shader 3.0 not supported");
 
-        ID3DBlob* code = nullptr; ID3DBlob* err = nullptr;
+        ComPtr<ID3DBlob> code, err;
         if (FAILED(ShaderCache::CompileHlsl(kShader9, std::strlen(kShader9), "mandel9.hlsl", "PSMain", "ps_3_0",
                               D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_IEEE_STRICTNESS, &code, &err))) {
-            if (err) { error_ = std::string("ps_3_0 compile: ") + (const char*)err->GetBufferPointer(); err->Release(); }
+            if (err) error_ = std::string("ps_3_0 compile: ") + (const char*)err->GetBufferPointer();
             else error_ = "ps_3_0 compile failed";
             return false;
         }
-        if (err) err->Release();
         const HRESULT hp = dev_->CreatePixelShader((const DWORD*)code->GetBufferPointer(), &ps_);
-        code->Release();
         if (FAILED(hp)) return Fail("CreatePixelShader failed");
 
         // Timestamp queries are optional; fall back to CPU time when absent.
@@ -296,12 +294,12 @@ private:
                  SUCCEEDED(dev_->CreateQuery(D3DQUERYTYPE_TIMESTAMP, &qStart_)) &&
                  SUCCEEDED(dev_->CreateQuery(D3DQUERYTYPE_TIMESTAMP, &qEnd_)) &&
                  SUCCEEDED(dev_->CreateQuery(D3DQUERYTYPE_TIMESTAMPFREQ, &qFreq_));
-        if (!useTs_) { Rel(qDisjoint_); Rel(qStart_); Rel(qEnd_); Rel(qFreq_); }
+        if (!useTs_) { qDisjoint_.Reset(); qStart_.Reset(); qEnd_.Reset(); qFreq_.Reset(); }
         if (FAILED(dev_->CreateQuery(D3DQUERYTYPE_EVENT, &qEvent_))) return Fail("CreateQuery(EVENT) failed");
         return true;
     }
 
-    void ReleaseTargets() { Rel(rtSurf_); Rel(rtTex_); Rel(sysSurf_); tw_ = th_ = 0; }
+    void ReleaseTargets() { rtSurf_.Reset(); rtTex_.Reset(); sysSurf_.Reset(); tw_ = th_ = 0; }
 
     bool EnsureTargets(int w, int h)
     {
@@ -321,20 +319,20 @@ private:
     bool ok_ = false, busy_ = false, useTs_ = false;
     std::string name_, error_;
     HWND hwnd_ = nullptr;
-    IDirect3D9Ex* d3d_ = nullptr;
-    IDirect3DDevice9Ex* dev_ = nullptr;
-    IDirect3DPixelShader9* ps_ = nullptr;
-    struct Variant { IDirect3DPixelShader9* ps = nullptr; bool failed = false; };
+    ComPtr<IDirect3D9Ex> d3d_;
+    ComPtr<IDirect3DDevice9Ex> dev_;
+    ComPtr<IDirect3DPixelShader9> ps_;
+    struct Variant { ComPtr<IDirect3DPixelShader9> ps; bool failed = false; };
     std::map<int, Variant> variants_;   // compiled on first use
     bool smoothJob_ = false;
-    IDirect3DTexture9* rtTex_ = nullptr;
-    IDirect3DSurface9* rtSurf_ = nullptr;
-    IDirect3DSurface9* sysSurf_ = nullptr;
-    IDirect3DQuery9* qEvent_ = nullptr;
-    IDirect3DQuery9* qDisjoint_ = nullptr;
-    IDirect3DQuery9* qStart_ = nullptr;
-    IDirect3DQuery9* qEnd_ = nullptr;
-    IDirect3DQuery9* qFreq_ = nullptr;
+    ComPtr<IDirect3DTexture9> rtTex_;
+    ComPtr<IDirect3DSurface9> rtSurf_;
+    ComPtr<IDirect3DSurface9> sysSurf_;
+    ComPtr<IDirect3DQuery9> qEvent_;
+    ComPtr<IDirect3DQuery9> qDisjoint_;
+    ComPtr<IDirect3DQuery9> qStart_;
+    ComPtr<IDirect3DQuery9> qEnd_;
+    ComPtr<IDirect3DQuery9> qFreq_;
     std::chrono::steady_clock::time_point cpuStart_;
     int tw_ = 0, th_ = 0, w_ = 0, h_ = 0;
     std::vector<uint32_t> host_;
