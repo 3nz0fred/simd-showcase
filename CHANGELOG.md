@@ -10,6 +10,12 @@ self-tests the exe, and publishes the release with this section as its notes.
 
 ## [Unreleased]
 
+### Added
+- **Wide Frosted-Glass Card-Grid Browser (`src/app_shell.cpp`):** replaced the cramped narrow dropdown picker with a responsive 3-column frosted-glass modal card-grid browser across Modes (`All | CPU SIMD | Direct3D | Vulkan & GL | CUDA / CL / HIP`), all 17 Demos (`All | Physics & Fluids | Ray Tracing & GPU | Neural & AI | Cellular`), and all 26 Visualizers (`All | Original | Classic | Modern`), with an auto-focused live search bar, category pills, concise descriptions, hardware/API badges, and inline `Auto` mode toggles.
+- **Shader Model 6.6 D3D12 Fractals (`src/shaders/fractal12_sm6.hlsl`, `src/gpu_d3d12.cpp`):** precompiled DXC `cs_6_6` FP32 and native FP64 Mandelbrot compute shaders with `WaveActiveAllTrue` warp-level early exit (eliminating the FXC `/Od` workaround, improving RTX 5090 `D3D12 FP64` from `0.707 ms` to `0.599 ms`), with automatic `cs_5_0` fallback on older GPUs.
+- **True Dual-Chain `MULX`/`ADCX`/`ADOX` MASM64 Kernel (`src/kernels/k_adx.asm`, `src/ext_lab.cpp`):** hand-written Win64 MASM 1024-bit multiply kernel with SEH unwind info (`2.90×` speedup over scalar in Extensions Lab, bit-exact).
+- **`CliOptions` Subsystem & `--d3d12debug` (`src/cli_options.*`, `src/demos/demo_gpu12.*`):** extracted CLI argument parsing out of `App` into a dedicated module and added `--d3d12debug` / `SIMD_D3D12_DEBUG=1` to dynamically enable the D3D12 debug layer and `ID3D12InfoQueue` diagnostics on demand.
+
 ## [0.12.0] - 2026-12-29
 
 ### Added

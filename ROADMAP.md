@@ -17,15 +17,17 @@ them off or move them to "Done" when they ship.
 - [ ] **Optional dynamic PhysX 5 GPU adapter:** plug into `RigidBodyDemo`'s `RigidBackend` when `PhysXGpu_64.dll` is present next to the exe (DLL/version/symbol runtime probe done; full simulation bridge remains open, keeping zero bundled dependencies).
 
 ### Maintenance
-- [ ] Finish decomposing `App` into focused subsystems (`SettingsStore` extracted; `FractalEngine`, `BenchmarkSuite`, `HardwareMonitor`, `CliOptions`, and stateless UI views remain).
+- [ ] Finish decomposing `App` into focused subsystems (`SettingsStore` and `CliOptions` extracted; `FractalEngine`, `BenchmarkSuite`, `HardwareMonitor`, and stateless UI views remain).
+- [x] Replace narrow dropdown picker with wide frosted-glass 3-column Card-Grid Browser (`src/app_shell.cpp`).
+- [x] Add `--d3d12debug` / `SIMD_D3D12_DEBUG=1` dynamic D3D12 debug layer & `ID3D12InfoQueue` diagnostics (`src/demos/demo_gpu12.*`).
 - [ ] Test P/E-core styling and SMT-off hatching on a hybrid Intel CPU, and test the HIP shader cache on an AMD GPU.
 
 ## 1.0.0 ideas
 
-- [ ] **Shader Model 6.x for the fractal modes:** native FP64 without FXC's optimiser bug, wave intrinsics, and native `float16_t` across AMD, Intel and NVIDIA GPUs.
+- [x] **Shader Model 6.x for the fractal modes (FP32 + native FP64 + wave intrinsics):** precompiled DXC `cs_6_6` Mandelbrot kernels with `WaveActiveAllTrue` early exit (`src/shaders/fractal12_sm6.hlsl`, `src/gpu_d3d12.cpp`); native `float16_t` D3D12 tier remains open.
 - [ ] **Shader Model 6.10 LinAlg** for Neural Paint: matrix hardware through Direct3D 12. On NVIDIA it still needs a developer driver.
 - [ ] **HIP WMMA** in the Low-Precision Lab for AMD RDNA 3/4.
-- [ ] **More x86:** native AVX10.2 lab benchmarks, APX, and a true dual-chain `ADCX`/`ADOX` MASM kernel for `BigMulAdx`.
+- [ ] **More x86:** native AVX10.2 lab benchmarks and APX (true dual-chain `ADCX`/`ADOX` MASM kernel `src/kernels/k_adx.asm` done, `2.90×` speedup).
 
 ## Done
 _Moved here when shipped (see the changelog for details)._
