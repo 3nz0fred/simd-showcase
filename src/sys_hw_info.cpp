@@ -392,8 +392,26 @@ void PopulateSystemMemoryInfo(SystemMemoryInfo& info)
     }
 
     info.interleaving = InterleavingLabel(info.channels);
+    // Compute exact aggregate system memory bus width from channel count & DIMM data width.
+    // Note: DDR5 DIMMs have 2x 32-bit sub-channels (64-bit per channel), and some BIOSes report 32 or 64.
+    int perChanBits = 64;
+    if (ContainsCI(info.typeName, "LPDDR")) {
+        int dimmW = 0;
+        for (const DimmSlotInfo& d : info.slots) {
+            if (d.populated && d.dataWidthBits >= 16 && d.dataWidthBits <= 128) { dimmW = d.dataWidthBits; break; }
+        }
+        if (dimmW > 0 && info.populatedSlots > 0) {
+            info.totalBusBits = dimmW * info.populatedSlots;
+            if (info.channels > 0 && info.totalBusBits < info.channels * 32) info.totalBusBits = info.channels * 64;
+        }
+    }
+    if (info.totalBusBits <= 0 && info.channels > 0) {
+        info.totalBusBits = info.channels * perChanBits;
+    }
     if (info.channels > 0 && info.speedMTs > 0) {
-        info.theoreticalGBs = static_cast<double>(info.channels) * 8.0 * static_cast<double>(info.speedMTs) / 1000.0;
+        const double bytesPerTransfer = (info.totalBusBits > 0) ? (static_cast<double>(info.totalBusBits) / 8.0)
+                                                                : (static_cast<double>(info.channels) * 8.0);
+        info.theoreticalGBs = bytesPerTransfer * static_cast<double>(info.speedMTs) / 1000.0;
     }
 }
 
@@ -1309,6 +1327,20 @@ void PopulateSystemGpuAdapters(std::vector<SystemGpuAdapterInfo>& out)
         }
 
         info.units = QueryGpuUnits(info.vendor, info.name, info.dedicatedVramMB);
+        // Correlate integrated GPU (UMA) memory bus width & memory type directly with actual system RAM!
+        if (info.isIntegrated) {
+            const SystemMemoryInfo& sysMem = GetSystemMemoryInfo();
+            if (sysMem.totalBusBits > 0) {
+                info.units.memBusBits = sysMem.totalBusBits;
+            }
+            if (!sysMem.typeName.empty() && sysMem.typeName != "DRAM") {
+                if (sysMem.typeName == "DDR5")         info.units.memType = "Unified DDR5";
+                else if (sysMem.typeName == "DDR4")    info.units.memType = "Unified DDR4";
+                else if (sysMem.typeName == "DDR3")    info.units.memType = "Unified DDR3";
+                else if (sysMem.typeName == "LPDDR5")  info.units.memType = "Unified LPDDR5";
+                else if (sysMem.typeName == "LPDDR4")  info.units.memType = "Unified LPDDR4";
+            }
+        }
         out.push_back(std::move(info));
     }
 

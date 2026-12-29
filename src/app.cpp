@@ -457,6 +457,7 @@ void App::ApplyArgs(const wchar_t* cmd)
     if (opts.noSmt) smt_ = false;
     if (opts.showTiles) showTiles_ = true;
     if (opts.paused) paused_ = true;
+    else if (opts.benchPending || opts.modeFlip || opts.hasDemo || opts.hasVis) paused_ = false;
     if (opts.noWall) noWall_ = true;
     if (opts.sweep) RequestScalingSweep();
     if (opts.benchPending) bench_.pending = true;

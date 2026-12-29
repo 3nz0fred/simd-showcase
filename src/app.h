@@ -243,7 +243,7 @@ private:
     mutable int cachedCoreSel_ = -1;
     mutable bool cachedSmt_ = true;
     mutable bool allowedDirty_ = true;
-    bool paused_ = false;
+    bool paused_ = true;
     float visWeight_[4] = { 1, 1, 1, 1 };     // reactivity to bass, mids, treble, beat
     int visPreset_ = 0;
 

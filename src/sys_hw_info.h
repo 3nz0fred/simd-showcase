@@ -26,6 +26,7 @@ struct SystemMemoryInfo {
     int populatedSlots = 0;
     int totalSlots = 0;
     int channels = 0;
+    int totalBusBits = 0;            // aggregate system memory bus width (e.g. 128-bit dual, 256-bit quad)
     uint32_t speedMTs = 0;           // active configured MT/s
     std::string typeName;            // "DDR4", "DDR5", etc.
     bool ecc = false;

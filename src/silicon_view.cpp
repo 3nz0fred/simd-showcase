@@ -1306,26 +1306,44 @@ void DrawClusterBox(ImDrawList* dl, const CpuExplorerModel& model, const CpuClus
     const float gw = std::max(1.0f, gb.x - ga.x);
     const float gh = std::max(1.0f, gb.y - ga.y);
 
-    // For Intel 4-core E-clusters, favor a tight 2x2 or 4x1 compact layout
-    int cols = std::max(1, static_cast<int>(std::ceil(std::sqrt(static_cast<double>(n) * gw / gh))));
+    // Choose (cols, rows) to minimize empty wasted cells FIRST (so e.g. 8 cores NEVER draws a 3x3
+    // 9-slot grid with an empty 9th-core gap), then match the cluster box aspect ratio cleanly.
+    int cols = 1;
     if (drawSharedL2 && n <= 4) {
-        cols = (gw >= gh * 2.0f) ? n : std::min(2, n);
+        cols = (gw >= gh * 1.8f) ? n : std::min(2, n);
+    } else {
+        const float boxAspect = gw / std::max(1.0f, gh);
+        const float targetTileAspect = (cl.tier == CoreTier::Big) ? 1.15f : (cl.tier == CoreTier::Small ? 0.95f : 1.05f);
+        int bestCols = 1;
+        int bestWaste = 1000000;
+        float bestScore = 1e9f;
+        for (int c = 1; c <= n; ++c) {
+            const int r = (n + c - 1) / c;
+            const int waste = c * r - n;
+            const float tileAspect = boxAspect * (static_cast<float>(r) / static_cast<float>(c));
+            const float ratioErr = std::fabs(std::log(std::max(0.05f, tileAspect / targetTileAspect)));
+            // Penalize extreme skinny/squished tiles if an exact factorization is absurdly tall/wide
+            const bool extreme = (tileAspect < 0.28f || tileAspect > 4.2f);
+            const int effWaste = waste + (extreme ? 100 : 0);
+            if (effWaste < bestWaste || (effWaste == bestWaste && ratioErr < bestScore)) {
+                bestWaste = effWaste;
+                bestScore = ratioErr;
+                bestCols = c;
+            }
+        }
+        cols = bestCols;
     }
     const int rows = (n + cols - 1) / cols;
-    const float gap = (cl.tier == CoreTier::Small) ? std::clamp(gw * 0.018f, 2.0f, 4.0f)
-                                                   : std::clamp(gw * 0.025f, 3.0f, 6.0f);
-    float cw = (gw - gap * (cols - 1)) / cols;
+    const float gap = (cl.tier == CoreTier::Small) ? std::clamp(gw * 0.015f, 2.0f, 4.0f)
+                                                   : std::clamp(gw * 0.020f, 3.0f, 5.5f);
+    // Always fill the full width (gw) of the die/cluster box with cores
+    const float cw = (gw - gap * (cols - 1)) / cols;
     float ch = (gh - gap * (rows - 1)) / rows;
     if (cpu.hybrid && cl.tier == CoreTier::Small) {
-        // Keep compact E-cores / Zen-c cores visibly smaller than Big/Medium tiles even in tall panels
-        const float maxCompactW = em * 5.2f;
-        const float maxCompactH = em * 4.2f;
-        cw = std::min(cw, maxCompactW);
-        ch = std::min(ch, maxCompactH);
+        ch = std::min(ch, em * 4.4f);
     }
-    const float usedW = cols * cw + (cols - 1) * gap;
     const float usedH = rows * ch + (rows - 1) * gap;
-    const float ox = ga.x + std::max(0.0f, (gw - usedW) * 0.5f);
+    const float ox = ga.x;
     const float oy = ga.y + std::max(0.0f, (gh - usedH) * 0.5f);
 
     // Subtle 2D Mesh lines behind cores when in Mesh mode
@@ -1336,14 +1354,19 @@ void DrawClusterBox(ImDrawList* dl, const CpuExplorerModel& model, const CpuClus
         }
         for (int r = 0; r < rows; ++r) {
             const float y = oy + r * (ch + gap) + ch * 0.5f;
-            dl->AddLine(ImVec2(ox, y), ImVec2(ox + usedW, y), WithAlpha(vendorAcc, 0.28f), 1.4f);
+            dl->AddLine(ImVec2(ox, y), ImVec2(ox + gw, y), WithAlpha(vendorAcc, 0.28f), 1.4f);
         }
     }
 
-    for (int k = 0; k < static_cast<int>(cl.coreIndices.size()); ++k) {
-        const int gx = k % cols, gy = k / cols;
-        const ImVec2 ca(ox + gx * (cw + gap), oy + gy * (ch + gap));
-        const ImVec2 cb(ca.x + cw, ca.y + ch);
+    for (int k = 0; k < n; ++k) {
+        const int gy = k / cols;
+        const int gx = k % cols;
+        const int rowStart = gy * cols;
+        const int rowCount = std::min(cols, n - rowStart);
+        // If a prime core count leaves a partial final row, stretch that row cleanly across gw
+        const float rowCw = (rowCount < cols) ? ((gw - gap * (rowCount - 1)) / rowCount) : cw;
+        const ImVec2 ca(ox + gx * (rowCw + gap), oy + gy * (ch + gap));
+        const ImVec2 cb(ca.x + rowCw, ca.y + ch);
         DrawCoreTile(dl, model, model.cores[static_cast<size_t>(cl.coreIndices[static_cast<size_t>(k)])],
                      cpu, cpuLoad, ca, cb, vendorAcc, time, reducedMotion);
     }
@@ -1971,11 +1994,14 @@ void DrawSystemMemorySubsystem(const SiliconViewContext& ctx, const CpuExplorerM
 
     {
         const float sumY = cardA.y + em * 2.45f;
+        char busStr[32] = {};
+        if (mem.totalBusBits > 0) std::snprintf(busStr, sizeof(busStr), "%d-bit Bus  \xC2\xB7  ", mem.totalBusBits);
         char sumLine[256];
-        std::snprintf(sumLine, sizeof(sumLine), "%s %s  \xC2\xB7  %s  \xC2\xB7  %s  \xC2\xB7  %s  \xC2\xB7  %s",
+        std::snprintf(sumLine, sizeof(sumLine), "%s %s  \xC2\xB7  %s  \xC2\xB7  %s%s  \xC2\xB7  %s  \xC2\xB7  %s",
                       totalStr.c_str(),
                       mem.typeName.empty() ? "RAM" : mem.typeName.c_str(),
                       spdBuf,
+                      busStr,
                       chanStr.c_str(),
                       mem.ecc ? "ECC Enabled" : "Non-ECC",
                       interleaveStr.c_str());
@@ -3388,11 +3414,19 @@ void DrawGpuDieAndLayers(const SiliconViewContext& ctx, const GpuViewTarget& gpu
     if (u.memBusBits > 0) std::snprintf(busDesc, sizeof(busDesc), "%d-bit %s", u.memBusBits, memLabel);
     else std::snprintf(busDesc, sizeof(busDesc), "%s", memLabel);
 
+    // Correlate visual memory controller count & per-controller bus width with u.memBusBits
+    const int totalMc = (u.memBusBits >= 64) ? std::clamp(u.memBusBits / 64, 2, 16) : 2;
+    const int chansPerSide = std::clamp((totalMc + 1) / 2, 1, 8);
+    const int actualMcCount = chansPerSide * 2;
+    const int bitsPerMc = (u.memBusBits > 0) ? std::max(16, u.memBusBits / actualMcCount) : 64;
+    char mcBusTxt[32];
+    std::snprintf(mcBusTxt, sizeof(mcBusTxt), "%d-bit %s", bitsPerMc, memLabel);
+
     for (int side = 0; side < 2; ++side) {
         const ImVec2 ma(side == 0 ? (pkgA.x + pad) : (dieB.x + em * 0.6f), dieA.y);
         const ImVec2 mb(side == 0 ? (dieA.x - em * 0.6f) : (pkgB.x - pad), dieB.y);
-        const int chans = 4;
-        const float chGap = em * 0.45f;
+        const int chans = chansPerSide;
+        const float chGap = em * 0.40f;
         const float chH = ((mb.y - ma.y) - chGap * (chans - 1)) / chans;
         for (int c = 0; c < chans; ++c) {
             const ImVec2 ca(ma.x, ma.y + c * (chH + chGap));
@@ -3402,13 +3436,13 @@ void DrawGpuDieAndLayers(const SiliconViewContext& ctx, const GpuViewTarget& gpu
             const float cy = (ca.y + cb.y) * 0.5f;
             DrawAnimatedLink(dl, ImVec2(side == 0 ? cb.x : ca.x, cy),
                              ImVec2(side == 0 ? dieA.x : dieB.x, cy),
-                             Glass::kTeal, 0.25f + 0.75f * util, ctx.time, c + side * 4, rm);
+                             Glass::kTeal, 0.25f + 0.75f * util, ctx.time, c + side * chans, rm);
             char mcTxt[24];
             std::snprintf(mcTxt, sizeof(mcTxt), "MC %d", side * chans + c);
-            DrawCenteredText(dl, Glass::GetFonts().semibold, em * 0.72f, ca, ImVec2(cb.x, cy),
+            DrawCenteredText(dl, Glass::GetFonts().semibold, em * 0.70f, ca, ImVec2(cb.x, cy),
                              Col(180, 235, 255, 0.92f), mcTxt);
-            DrawCenteredText(dl, nullptr, em * 0.64f, ImVec2(ca.x, cy), cb,
-                             Col(220, 230, 245, 0.78f), busDesc);
+            DrawCenteredText(dl, nullptr, em * 0.62f, ImVec2(ca.x, cy), cb,
+                             Col(220, 230, 245, 0.78f), mcBusTxt);
         }
         char mid[24];
         std::snprintf(mid, sizeof(mid), "##gpu_mem_%d", side);
