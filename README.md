@@ -18,7 +18,7 @@
   <a href="CONTRIBUTING.md">Contributing</a>
 </p>
 
-**SIMD Showcase is a free, open-source Windows app that shows what your CPU and GPU can do.** It draws live fractals on every x86 SIMD generation from MMX (1997) to AVX-512 and AVX10.2 (plus Windows on ARM64 NEON), and on nine GPU APIs including Direct3D 12, Vulkan, OpenGL, OpenCL and CUDA, so you can compare them side by side. It also has 17 interactive demos (including DXR 1.1 ReSTIR GI and Direct3D 12.2 SM 6.8 Work Graphs), 26 audio-reactive music visualizers (6 original, 10 classic, 10 modern), a CPU and GPU benchmark, and labs for unusual instructions and 4-bit tensor-core maths.
+**SIMD Showcase is a free, open-source Windows app that shows what your CPU and GPU can do.** It draws live fractals on every x86 SIMD generation from MMX (1997) to AVX-512 and AVX10.2 (plus Windows on ARM64 NEON), and on nine GPU APIs including Direct3D 12, Vulkan, OpenGL, OpenCL and CUDA, so you can compare them side by side. It also has 17 interactive demos (including DXR 1.1 ReSTIR GI and Direct3D 12.2 SM 6.8 Work Graphs), 26 audio-reactive music visualizers (6 original, 10 classic, 10 modern), an interactive **Silicon Architecture Explorer** (CPU dies, caches, SMBIOS RAM, PCIe fabric & GPU dies), a CPU and GPU benchmark, and labs for unusual instructions and 4-bit tensor-core maths.
 
 <p align="center"><img src="docs/images/fractal.jpg" width="100%" alt="SIMD Showcase drawing Seahorse Valley in the Mandelbrot set, with the mode panel on the left and live throughput at the bottom right"></p>
 
@@ -213,7 +213,7 @@ Open **Info > This machine** to see feature level 12_2, DXR, mesh shaders, varia
 
 **Settings > Performance** saves the shader cache master switch, individual backend switches and optional HUD counter. The hit rate counts hits and misses only. Bypassed lookups are listed separately. Reset counters leaves the cached files in place.
 
-**Settings** at the bottom of the left rail (or `S`) has display mode (**Windowed / Borderless / Exclusive**), **Windows scRGB FP16 HDR** controls (auto-detecting HDR10/scRGB monitors and `Win+Alt+B`), **VSync sync intervals** (`Off`, `1x`, `1/2`, `1/3`, `1/4`), a **24 Hz – 1 kHz** frame-rate cap (12 presets + manual Hz input), process priority, the shader cache and a background self-test. **Info > This machine** reports D3D12.2 Ultimate capabilities and live display/HDR luminance; **Info > About** has the credits and a "Copy system info" button for bug reports.
+**Settings** at the bottom of the left rail (or `S`) has display mode (**Windowed / Borderless / Exclusive**), **Windows scRGB FP16 HDR** controls (ON by default on HDR10 displays, auto-reacting to `Win+Alt+B`), **VSync sync intervals** (`Off`, `1x`, `1/2`, `1/3`, `1/4`), a **24 Hz – 1 kHz** frame-rate cap (12 presets + manual Hz input), process priority, the shader cache and a background self-test. Right on the main sidebar are an always-visible **Exit** button, **Reset Mode**, **Full Reset** (clears cache & settings and relaunches cleanly), and a **Viewport** resolution adjuster (with 32:9 Dual-4K G95NC, 16:9, 21:9, and Custom/Scale presets for high-DPI/8K displays). Pick **Silicon** on the left rail for the interactive **CPU Die & Topology**, **PCIe Fabric & Devices**, and **GPU Die & Architecture** explorer. **Info > This machine** reports D3D12.2 Ultimate capabilities and live display/HDR luminance; **Info > About** has the credits and a "Copy system info" button for bug reports.
 
 The app can update itself from this repository's releases. It checks at start-up (you can turn that off), shows an **Update available** chip, then downloads the release zip, verifies its SHA-256, swaps the files in and restarts. The old files are kept as `.old` until the next launch. Choose **Stable** for tagged releases or **Nightly** for the latest build of `main`.
 
@@ -271,7 +271,7 @@ Replace `-<cpu>` with the flag for a CPU that has the feature (see `sde64 -help`
 | `--sweep` | Open Benchmark and run the CPU thread and ILP scaling sweep after startup |
 | `--benchout=FILE` | Run the benchmark, write a CSV and exit |
 | `--paused` | Start with the picture paused |
-| `--uitab=quick\|main\|look\|engine`, `--sheet=NAME`, `--hideui` | Open a panel tab or a side sheet (`bench`, `ext`, `lowp`, `features`, `badges`, `machine`, `about`, `general`, `performance`, `updates`), or hide the interface |
+| `--uitab=quick\|main\|look\|engine`, `--sheet=NAME`, `--hideui` | Open a panel tab or a side sheet (`bench`, `ext`, `lowp`, `silicon`, `features`, `badges`, `machine`, `about`, `general`, `performance`, `updates`), or hide the interface |
 | `--bench`, `--lab`, `--lowp`, `--gallery`, `--settings` | Open (and run) that panel; `--settingstab=0..3` picks a Settings tab |
 | `--tiles`, `--nowall`, `--gpudie`, `--nosmt` | Tile heatmap on, feature wall off, GPU die view, SMT off |
 | `--threads=N` | Set the worker thread count for CPU modes |

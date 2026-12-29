@@ -10,10 +10,12 @@ self-tests the exe, and publishes the release with this section as its notes.
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-29
+
 ### Added
 - **Interactive Silicon Architecture Explorer (`Silicon` sidebar tab, `--sheet=silicon`, `src/silicon_view.*`, `src/sys_hw_info.*`):** full-canvas interactive **CPU, PCIe & GPU** architecture explorer covering all Windows 10/11 architectures:
   - **CPU Die & Topology:** audited per-core/SMT heatbar mapping (`2 * core + smt`) and per-core L1I/L1D/L2/L3 cache allocations, AMD Zen 1–5 CCD/CCX chiplets + Central I/O Die + 3D V-Cache detection, Intel P/E/LP-E hybrid & Ring/Mesh, ARM64 Oryon/big.LITTLE, exact `L1I/L1D/L2/L3/L4` cache hierarchy, dedicated Vector/Matrix/AI/Crypto/Interconnect layers, and a **System Memory Subsystem** card powered by SMBIOS Type 17 (DIMM slot visual layout, DDR3–DDR5/LPDDR5X type, MT/s, channels, ECC, interleaving, theoretical peak GB/s, plus live async DRAM pointer-chase latency & sequential read bandwidth probe).
-  - **PCIe Fabric & Devices (3rd tab, also clickable directly from the `PCIe Root` graphic in the I/O Die):** live `SetupDi` PCIe topology & link speed/width inspection (`Bus:Dev.Fn`, Gen 1–6, x1–x16, exact unidirectional & bidirectional GB/s, downgraded-link warnings, visual Root Complex → Endpoint diagram, and filterable device table).
+  - **PCIe Fabric & Devices (3rd tab, also clickable directly from the `PCIe Root` graphic in the I/O Die):** live `SetupDi` PCIe topology & link speed/width inspection (`Bus:Dev.Fn`, Gen 1–6, x1–x16, exact unidirectional & bidirectional GB/s, downgraded-link warnings, visual Root Complex → Endpoint diagram) with universal spec-based classification separating **Discrete PCIe** physical slots/M.2 from **On-Die Fabric** (AMD NBIF / RCiEP / SoC integrated controllers) and **Legacy PCI**, deduplicating multi-function slots (`Shared Slot`), and a 3-way **`Discrete PCIe | On-Die Fabric | All PCI / PCIe`** filter.
   - **GPU Die & Architecture:** audited per-SM/CU/Xe-Core allocations (FP32, Tensor/AI/XMX, RT Cores, L1/Shared KB, L2/Infinity Cache MB, memory bus width/type) across NVIDIA (Maxwell–Blackwell), AMD (GCN/RDNA 1–4), Intel (Gen9–Battlemage), and Qualcomm Adreno, plus dedicated **Media Engines** (exact encode/decode counts, e.g. `3× NVENC · 2× NVDEC`) and **Display Engines** (display heads, outputs & max resolution/FPS specs).
 - **Always-Present Sidebar Controls (`src/app_shell.cpp`, `src/app.*`, `src/main.cpp`):**
   - Pinned **`Exit`** button on the bottom of the left rail (plus a top-right `Show UI (H) | Exit` floating pill when the UI is hidden).
