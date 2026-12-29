@@ -58,16 +58,34 @@ struct TraceCB {
     float camF[4];
     float camR[4];
     float camU[4];
+    float prevCamPos[4];
+    float prevCamF[4];
+    float prevCamR[4];
+    float prevCamU[4];
     float resv[4];
     float skyZen[4];
     float skyHor[4];
     int i0[4];
     int i1[4];
+    int i2[4];
+};
+struct GpuReservoir {
+    float visPosNorm[4];
+    float smpPosNorm[4];
+    float radW[4];
+    float meta[4];
+};
+struct GpuSurface {
+    float directRough[4];
+    float albedoMetal[4];
+    float visTpView[4];
 };
 static_assert(sizeof(GpuTri) == 96, "GpuTri size");
 static_assert(sizeof(GpuMat) == 48, "GpuMat size");
 static_assert(sizeof(GpuBvhNode) == 32, "GpuBvhNode size");
-static_assert(sizeof(TraceCB) == 144, "TraceCB size");
+static_assert(sizeof(TraceCB) == 224, "TraceCB size");
+static_assert(sizeof(GpuReservoir) == 64, "GpuReservoir size");
+static_assert(sizeof(GpuSurface) == 48, "GpuSurface size");
 
 struct Tri {
     V3 v0, v1, v2;
@@ -608,7 +626,16 @@ struct XPingPong {
 
 class DxrDemo : public Demos::Demo {
 public:
-    DxrDemo() { SelectPreset(0, true); }
+    DxrDemo()
+    {
+        if (const char* cl = GetCommandLineA()) {
+            if (std::strstr(cl, "--restir") != nullptr) {
+                cliRestir_ = true;
+                restirEnabled_ = true;
+            }
+        }
+        SelectPreset(0, true);
+    }
 
     const Demos::Info& GetInfo() const override
     {
@@ -681,7 +708,10 @@ public:
             safeCy_ = 0.5f;
         }
 
-        if (acc_.W() != w || acc_.H() != h || !out_.w || sceneDirty_) {
+        const bool needRestir = restirEnabled_ && UsingDXR();
+        const UINT pxCount = (UINT)w * (UINT)h;
+        const bool restirMismatch = needRestir ? (resBuf_[0].count != pxCount) : (resBuf_[0].count != 0);
+        if (acc_.W() != w || acc_.H() != h || !out_.w || sceneDirty_ || restirMismatch) {
             if (!EnsureResources(w, h)) {
                 if (!xc_.D3D12()) { ok_ = false; return nullptr; }
                 api_ = 0; SwitchApi(nullptr);
@@ -690,7 +720,8 @@ public:
         }
 
         HandleInput(a);
-        const bool atTarget = stopAtTarget_ && count_ >= targetSpp_;
+        const bool restirActive = restirEnabled_ && UsingDXR();
+        const bool atTarget = !restirActive && !animateLight_ && stopAtTarget_ && count_ >= targetSpp_;
         const bool paused = a.paused && !a.refresh;
         if (!targetsClear_ && !postDirty_ && (paused || atTarget)) return out_.Srv();
 
@@ -706,6 +737,10 @@ public:
             if (postDirty_) RunPost(w, h);
             return out_.Srv();
         }
+        if (animateLight_) {
+            animTime_ += a.dt;
+            if (!restirActive) count_ = 0;
+        }
 
         bool traced = false;
         if (!atTarget && triCount_ > 0) {
@@ -715,19 +750,36 @@ public:
             if (xc_.D3D12()) xc_.G()->ClearUint(rayCountBuf_.b, zero);
             else c_.ctx->ClearUnorderedAccessViewUint(rayCountBuf_.a.uav, zero);
 
-            int spp = AutoSpp();
-            if (stopAtTarget_) spp = std::min(spp, std::max(1, targetSpp_ - count_));
-
-            const TraceCB cb = MakeTraceCB(w, h, spp);
             const UINT gx = (UINT)(w + 7) / 8, gy = (UINT)(h + 7) / 8;
+            int spp = 1;
 
-            xc_.TimerBegin(0, timer_);
-            if (UsingDXR()) {
-                xc_.Run(kTraceDXR_, { accel_, triBuf_, matBuf_, lightBuf_, acc_.Src() }, { acc_.Dst(), rayCountBuf_ }, &cb, sizeof cb, gx, gy, 1);
+            if (restirActive) {
+                TraceCB cb1 = MakeTraceCB(w, h, 1, 1);
+                TraceCB cb2 = MakeTraceCB(w, h, 1, 2);
+                xc_.TimerBegin(0, timer_);
+                xc_.Run(kTraceDXR_, { accel_, triBuf_, matBuf_, lightBuf_, nullptr, nullptr, resBuf_[resCur_] },
+                        { nullptr, rayCountBuf_, resMid_, surfBuf_ }, &cb1, sizeof cb1, gx, gy, 1);
+                xc_.Run(kTraceDXR_, { accel_, triBuf_, matBuf_, lightBuf_, nullptr, nullptr, resMid_, surfBuf_ },
+                        { acc_.Dst(), rayCountBuf_, resBuf_[resCur_ ^ 1] }, &cb2, sizeof cb2, gx, gy, 1);
+                xc_.TimerEnd(0, timer_);
+                resCur_ ^= 1;
+                restirValid_ = true;
+                restirFrames_++;
+                count_ = 1;
             } else {
-                xc_.Run(kTrace11_, { nullptr, triBuf_, matBuf_, lightBuf_, acc_.Src(), bvhBuf_ }, { acc_.Dst(), rayCountBuf_ }, &cb, sizeof cb, gx, gy, 1);
+                spp = animateLight_ ? 1 : AutoSpp();
+                if (stopAtTarget_ && !animateLight_) spp = std::min(spp, std::max(1, targetSpp_ - count_));
+
+                const TraceCB cb = MakeTraceCB(w, h, spp, 0);
+                xc_.TimerBegin(0, timer_);
+                if (UsingDXR()) {
+                    xc_.Run(kTraceDXR_, { accel_, triBuf_, matBuf_, lightBuf_, acc_.Src() }, { acc_.Dst(), rayCountBuf_ }, &cb, sizeof cb, gx, gy, 1);
+                } else {
+                    xc_.Run(kTrace11_, { nullptr, triBuf_, matBuf_, lightBuf_, acc_.Src(), bvhBuf_ }, { acc_.Dst(), rayCountBuf_ }, &cb, sizeof cb, gx, gy, 1);
+                }
+                xc_.TimerEnd(0, timer_);
+                count_ = animateLight_ ? 1 : (count_ + spp);
             }
-            xc_.TimerEnd(0, timer_);
 
             if (xc_.D3D12()) {
                 xc_.G()->Copy(rayRb_, rayCountBuf_.b, 0, 0, 4);
@@ -738,8 +790,13 @@ public:
                 rayPending_ = std::min(rayPending_ + 1, 3);
             }
 
+            prevCam_ = MakeCam();
+            prevAspect_ = (float)w / (float)h;
+            prevSafeCx_ = safeCx_;
+            prevSafeCy_ = safeCy_;
+            prevCamValid_ = true;
+
             acc_.Swap();
-            count_ += spp;
             frameSeed_++;
             lastSppFrame_ = spp;
             if (lastGpuRays_ == 0) {
@@ -753,9 +810,35 @@ public:
         return out_.Srv();
     }
 
+    void Overlay(const Demos::Rect& safe) override
+    {
+        if (!(restirEnabled_ && splitScreen_ && UsingDXR())) return;
+        if (safe.x1 - safe.x0 < 220.0f || safe.y1 - safe.y0 < 80.0f) return;
+
+        ImDrawList* dl = ImGui::GetBackgroundDrawList();
+        ImFont* font = Glass::GetFonts().semibold ? Glass::GetFonts().semibold : ImGui::GetFont();
+        const float fs = ImGui::GetFontSize() * 0.92f;
+        const float sx = 0.5f * (safe.x0 + safe.x1);
+        const float y = safe.y0 + 14.0f;
+        const float padX = 10.0f, padY = 5.0f;
+
+        auto drawPill = [&](const char* text, float anchorX, bool alignRight, ImU32 accent) {
+            const ImVec2 ts = font->CalcTextSizeA(fs, 1000.0f, 0.0f, text);
+            const float bw = ts.x + padX * 2.0f;
+            const float bh = ts.y + padY * 2.0f;
+            const float x0 = alignRight ? (anchorX - bw - 12.0f) : (anchorX + 12.0f);
+            dl->AddRectFilled(ImVec2(x0, y), ImVec2(x0 + bw, y + bh), IM_COL32(14, 18, 26, 200), bh * 0.5f);
+            dl->AddRect(ImVec2(x0, y), ImVec2(x0 + bw, y + bh), Glass::Alpha(accent, 0.75f), bh * 0.5f, 0, 1.2f);
+            dl->AddText(font, fs, ImVec2(x0 + padX, y + padY), IM_COL32(238, 244, 252, 245), text);
+        };
+        drawPill("1-SPP PATH TRACING", sx, true, Glass::kOrange);
+        drawPill("ReSTIR GI (TEMPORAL + SPATIAL)", sx, false, Glass::kGreen);
+    }
+
     void Ui(Demos::Pane pane) override
     {
-        bool ch = false, pd = false;
+        bool ch = false, pd = false, rr = false;
+        const bool dxrOk = UsingDXR();
         if (pane == Glass::kQuick) {
             const float gap = ImGui::GetStyle().ItemSpacing.x;
             const float bw = (ImGui::GetContentRegionAvail().x - gap) * 0.5f;
@@ -769,39 +852,80 @@ public:
             ImGui::PushTextWrapPos(0);
             Glass::Secondary("%s", kPresets[preset_].desc);
             ImGui::PopTextWrapPos();
+            if (Glass::ToggleRow("ReSTIR GI (Temporal + Spatial)", &restirEnabled_, dxrOk,
+                                 dxrOk ? "Real-time spatiotemporal reservoir resampling for 1-spp GI" : "Requires DXR 1.1 (D3D12)")) {
+                rr = true; ch = true;
+            }
+            if (Glass::ToggleRow("Split-Screen (PT | ReSTIR GI)", &splitScreen_, restirEnabled_ && dxrOk,
+                                 "Compare standard 1-spp Path Tracing (left) vs ReSTIR GI (right)")) {
+                rr = true; ch = true;
+            }
+            if (Glass::ToggleRow("Animate Light", &animateLight_, true,
+                                 "Slowly orbiting warm emissive area light for dynamic GI testing")) {
+                ch = true;
+            }
             pd |= Glass::SliderFloat("Exposure", &exposure_, -3.0f, 3.0f, "%+.2f EV");
             Glass::Tip("Brightness in photographic stops.");
             ch |= Glass::SliderInt("Max bounces", &bounces_, 1, 12, "%d");
             Glass::Tip("Maximum ray depth for reflections and glass refractions.");
-            Demos::Readout("Samples", "%d spp", count_);
+            if (restirEnabled_ && dxrOk) Demos::Readout("Integrator", "ReSTIR GI (1 spp)");
+            else Demos::Readout("Samples", "%d spp", count_);
             Demos::Readout("Triangles", "%u", triCount_);
         } else if (pane == Glass::kMain) {
             if (Glass::Section("CAMERA", true)) {
                 ch |= Glass::SliderFloat("Field of view", &fov_, 20.0f, 95.0f, "%.0f deg");
-                if (Glass::Button("Reset camera", false, ImGui::GetContentRegionAvail().x)) { ResetCamera(); ch = true; }
+                if (Glass::Button("Reset camera", false, ImGui::GetContentRegionAvail().x)) { ResetCamera(); ResetRestir(); ch = true; }
                 Glass::Tip("Drag = orbit, right-drag = pan, scroll wheel = zoom.");
+            }
+            if (Glass::Section("RESTIR GI", true)) {
+                if (Glass::ToggleRow("ReSTIR GI (Temporal + Spatial)", &restirEnabled_, dxrOk,
+                                     dxrOk ? "Spatiotemporal indirect radiance resampling with DXR visibility" : "Requires DXR 1.1 (D3D12)")) {
+                    rr = true; ch = true;
+                }
+                if (Glass::ToggleRow("Split-Screen Compare (PT | ReSTIR GI)", &splitScreen_, restirEnabled_ && dxrOk,
+                                     "Left: standard 1-spp Path Tracing. Right: ReSTIR GI.")) {
+                    rr = true; ch = true;
+                }
+                if (Glass::ToggleRow("Animate Light", &animateLight_, true,
+                                     "Orbiting warm sphere light showcasing dynamic temporal & spatial reuse")) {
+                    ch = true;
+                }
+                if (Glass::More(5)) {
+                    if (Glass::ToggleRow("Temporal reuse", &restirTemporal_, restirEnabled_ && dxrOk,
+                                         "Reproject and merge previous frame's reservoir")) {
+                        rr = true;
+                    }
+                    Glass::ToggleRow("Spatial reuse", &restirSpatial_, restirEnabled_ && dxrOk,
+                                     "Gather screen-space neighbor reservoirs with Pairwise MIS & visibility ray");
+                    Glass::SliderInt("Spatial neighbors", &spatialTaps_, 1, 8, "%d", false, restirEnabled_ && dxrOk && restirSpatial_);
+                    Glass::SliderFloat("Spatial radius", &spatialRadius_, 8.0f, 48.0f, "%.0f px", false, restirEnabled_ && dxrOk && restirSpatial_);
+                    Glass::SliderInt("Max history M", &maxHistoryM_, 4, 32, "%d", false, restirEnabled_ && dxrOk);
+                }
             }
         } else if (pane == Glass::kEngine) {
             if (Glass::Section("RAY TRACING ENGINE", true)) {
                 Demos::ApiSelector(c_.gpu12, xc_.G(), &api_);
                 if (c_.gpu12) {
                     ImGui::PushTextWrapPos(0);
-                    if (UsingDXR()) Glass::Capsule("DXR 1.1 Inline RayQuery (RT Cores)", Glass::kGreen);
+                    if (dxrOk) Glass::Capsule("DXR 1.1 Inline RayQuery (RT Cores)", Glass::kGreen);
                     else Glass::Capsule("Software BVH Compute (D3D11)", Glass::kTeal);
+                    if (restirEnabled_ && dxrOk) Glass::Capsule("ReSTIR GI: Temporal + Spatial Reservoir Resampling", Glass::kTeal);
                     ImGui::PopTextWrapPos();
                 }
                 ch |= Glass::SliderInt("Max bounces", &bounces_, 1, 12, "%d");
                 Glass::SliderFloat("Resolution", &resScale_, 0.25f, 1.0f, "%.2fx");
-                Glass::ToggleRow("Stop at target", &stopAtTarget_, true, "Idle the GPU once converged");
-                if (stopAtTarget_) {
+                const bool ptMode = !(restirEnabled_ && dxrOk);
+                Glass::ToggleRow("Stop at target", &stopAtTarget_, ptMode && !animateLight_, "Idle the GPU once converged (Standard PT)");
+                if (stopAtTarget_ && ptMode && !animateLight_) {
                     Glass::SliderInt("Target samples", &targetSpp_, 16, 8192, "%d spp", true);
                 }
                 if (Glass::More(2)) {
-                    Glass::ToggleRow("Auto samples/frame", &autoSpp_, true, "Adapts spp/frame to stay responsive");
-                    if (!autoSpp_) Glass::SliderInt("Samples/frame", &sppSetting_, 1, 16, "%d");
+                    Glass::ToggleRow("Auto samples/frame", &autoSpp_, ptMode && !animateLight_, "Adapts spp/frame to stay responsive");
+                    if (!autoSpp_) Glass::SliderInt("Samples/frame", &sppSetting_, 1, 16, "%d", false, ptMode && !animateLight_);
                 }
             }
         }
+        if (rr) ResetRestir();
         if (ch) Dirty();
         if (pd) postDirty_ = true;
     }
@@ -818,6 +942,14 @@ public:
         io.Float("res", resScale_);
         io.Bool("stop", stopAtTarget_); io.Int("target", targetSpp_);
         io.Bool("autospp", autoSpp_); io.Int("spp", sppSetting_);
+        io.Bool("restir", restirEnabled_);
+        io.Bool("split", splitScreen_);
+        io.Bool("animlight", animateLight_);
+        io.Bool("rtemp", restirTemporal_);
+        io.Bool("rspat", restirSpatial_);
+        io.Int("rtaps", spatialTaps_);
+        io.Float("rrad", spatialRadius_);
+        io.Int("rmaxm", maxHistoryM_);
         if (io.Loading()) {
             api_ = std::clamp(api_, 0, 1);
             preset = std::clamp(preset, 0, kPresetCount - 1);
@@ -827,10 +959,15 @@ public:
             resScale_ = std::clamp(resScale_, 0.25f, 1.0f);
             pitch_ = std::clamp(pitch_, 0.02f, 1.5f);
             dist_ = std::clamp(dist_, 1.0f, 35.0f);
+            spatialTaps_ = std::clamp(spatialTaps_, 1, 8);
+            spatialRadius_ = std::clamp(spatialRadius_, 8.0f, 48.0f);
+            maxHistoryM_ = std::clamp(maxHistoryM_, 4, 32);
+            if (cliRestir_) restirEnabled_ = true;
             if (preset != preset_) {
                 preset_ = preset;
                 sceneDirty_ = true;
             }
+            ResetRestir();
             Dirty();
         }
     }
@@ -838,27 +975,47 @@ public:
     void GetStats(Demos::Stats& s) const override
     {
         const double ms = xc_.TimerMs(0, timer_);
-        const bool done = stopAtTarget_ && count_ >= targetSpp_;
+        const bool restirActive = restirEnabled_ && UsingDXR();
+        const bool done = !restirActive && !animateLight_ && stopAtTarget_ && count_ >= targetSpp_;
         const double mrays = (lastTracedRays_ > 0 && ms > 0.001) ? (double)lastTracedRays_ / (ms * 1000.0) : 0.0;
-        char b[48];
+        char b[64];
         std::snprintf(b, sizeof b, "%.2f", ms);
-        s.cards[0] = { "GPU TIME", b, "ms", "GPU execution time for the ray tracing dispatch." };
-        std::snprintf(b, sizeof b, "%.1f", mrays);
-        s.cards[1] = { "RAYS", b, "Mrays/s", "Measured primary + bounce + shadow rays traced per second." };
+        s.cards[0] = { "GPU TIME", b, "ms",
+                       restirActive ? "Total GPU time for ReSTIR GI Pass 1 (initial + temporal) and Pass 2 (spatial + visibility)."
+                                    : "GPU execution time for the ray tracing dispatch." };
+        if (mrays >= 1000.0) {
+            std::snprintf(b, sizeof b, "%.2f", mrays * 0.001);
+            s.cards[1] = { "RAYS", b, "Grays/s", "Measured primary + bounce + NEE + ReSTIR visibility rays traced per second." };
+        } else {
+            std::snprintf(b, sizeof b, "%.1f", mrays);
+            s.cards[1] = { "RAYS", b, "Mrays/s", "Measured primary + bounce + NEE + ReSTIR visibility rays traced per second." };
+        }
         std::snprintf(b, sizeof b, "%u", triCount_);
         s.cards[2] = { "TRIANGLES", b, "", "Total triangle primitives in the BLAS / BVH." };
-        std::snprintf(b, sizeof b, "%d", count_);
-        s.cards[3] = { "SAMPLES", b, "spp", "Progressive samples per pixel accumulated so far." };
+        if (restirActive) {
+            const char* modeUnit = (restirTemporal_ && restirSpatial_) ? "T+S" : (restirTemporal_ ? "Temporal" : (restirSpatial_ ? "Spatial" : "1 spp"));
+            std::snprintf(b, sizeof b, "M<=%d", maxHistoryM_);
+            s.cards[3] = { "RESTIR GI", b, modeUnit, "Active ReSTIR GI reservoir resampling mode and temporal history cap." };
+        } else {
+            std::snprintf(b, sizeof b, "%d", count_);
+            s.cards[3] = { "SAMPLES", b, "spp", "Progressive samples per pixel accumulated so far." };
+        }
         s.history = (float)(done ? 0.0 : mrays);
-        std::snprintf(b, sizeof b, "%s  -  %d bounces  -  %d spp/frame",
-                      UsingDXR() ? "DXR 1.1 RayQuery" : "Software BVH", bounces_, lastSppFrame_);
-        s.capsule = std::string(kPresets[preset_].name) + (done ? "  -  converged" : "  -  tracing") + "  -  " + b;
+        if (restirActive) {
+            std::snprintf(b, sizeof b, "ReSTIR GI%s  -  %d bounces  -  M<=%d",
+                          splitScreen_ ? " (Split PT|GI)" : "", bounces_, maxHistoryM_);
+        } else {
+            std::snprintf(b, sizeof b, "%s  -  %d bounces  -  %d spp/frame",
+                          UsingDXR() ? "DXR 1.1 RayQuery" : "Software BVH", bounces_, lastSppFrame_);
+        }
+        s.capsule = std::string(kPresets[preset_].name) + (done ? "  -  converged" : (restirActive ? "  -  live" : "  -  tracing")) + "  -  " + b;
         s.subtitle = std::string("DXR RayQuery Lab  \xC2\xB7  ") +
                      (UsingDXR() ? "DXR 1.1 RT Cores (SM 6.6)" : (xc_.D3D12() ? "D3D12.2 SM 6.6 BVH" : "D3D11 compute BVH")) +
+                     (restirActive ? "  \xC2\xB7  ReSTIR GI" : "") +
                      "  \xC2\xB7  " + kPresets[preset_].name;
     }
 
-    void Reset() override { ResetCamera(); Dirty(); }
+    void Reset() override { ResetCamera(); ResetRestir(); Dirty(); }
 
     void Arg(const std::string& kv) override
     {
@@ -868,6 +1025,7 @@ public:
         for (char& c : k) c = (char)std::tolower((unsigned char)c);
         std::string lv = v;
         for (char& c : lv) c = (char)std::tolower((unsigned char)c);
+        const auto asBool = [&]() { return lv == "1" || lv == "true" || lv == "on" || lv == "yes"; };
         if (k == "api") {
             api_ = (lv == "12" || lv == "d3d12") ? 1 : 0;
         } else if (k == "preset") {
@@ -883,6 +1041,22 @@ public:
             resScale_ = std::clamp((float)std::atof(v.c_str()), 0.25f, 1.0f);
         } else if (k == "expo") {
             exposure_ = std::clamp((float)std::atof(v.c_str()), -4.0f, 4.0f); postDirty_ = true;
+        } else if (k == "restir") {
+            restirEnabled_ = asBool(); ResetRestir(); Dirty();
+        } else if (k == "split") {
+            splitScreen_ = asBool(); ResetRestir(); Dirty();
+        } else if (k == "anim" || k == "animlight") {
+            animateLight_ = asBool(); Dirty();
+        } else if (k == "temporal") {
+            restirTemporal_ = asBool(); ResetRestir(); Dirty();
+        } else if (k == "spatial") {
+            restirSpatial_ = asBool(); Dirty();
+        } else if (k == "neighbors") {
+            spatialTaps_ = std::clamp(std::atoi(v.c_str()), 1, 8);
+        } else if (k == "radius") {
+            spatialRadius_ = std::clamp((float)std::atof(v.c_str()), 8.0f, 48.0f);
+        } else if (k == "maxm") {
+            maxHistoryM_ = std::clamp(std::atoi(v.c_str()), 4, 32);
         } else if (k == "cam") {
             float y = 0, p = 0, d = 0;
             if (sscanf_s(v.c_str(), "%f,%f,%f", &y, &p, &d) == 3) {
@@ -902,6 +1076,7 @@ private:
     }
 
     void Dirty() { count_ = 0; postDirty_ = true; }
+    void ResetRestir() { restirValid_ = false; prevCamValid_ = false; resCur_ = 0; restirFrames_ = 0; }
 
     void ResetCamera()
     {
@@ -921,6 +1096,7 @@ private:
         }
         sceneDirty_ = true;
         sppF_ = 1.0f;
+        ResetRestir();
         Dirty();
     }
 
@@ -935,13 +1111,24 @@ private:
         lastGpuRays_ = 0;
         lastTracedRays_ = 0;
         sppF_ = 1.0f;
+        ResetRestir();
         postDirty_ = true;
+    }
+
+    void ReleaseRestirTargets()
+    {
+        xc_.Release(resBuf_[0]);
+        xc_.Release(resBuf_[1]);
+        xc_.Release(resMid_);
+        xc_.Release(surfBuf_);
+        ResetRestir();
     }
 
     void ReleaseTargets()
     {
         acc_.Release(xc_);
         xc_.Release(out_);
+        ReleaseRestirTargets();
     }
 
     void ReleaseStaging11()
@@ -982,6 +1169,20 @@ private:
             sceneDirty_ = false;
             count_ = 0;
             postDirty_ = true;
+        }
+        const bool needRestir = restirEnabled_ && UsingDXR();
+        const UINT pxCount = (UINT)w * (UINT)h;
+        if (needRestir && resBuf_[0].count != pxCount) {
+            ReleaseRestirTargets();
+            if (!xc_.Create(resBuf_[0], sizeof(GpuReservoir), pxCount) ||
+                !xc_.Create(resBuf_[1], sizeof(GpuReservoir), pxCount) ||
+                !xc_.Create(resMid_, sizeof(GpuReservoir), pxCount) ||
+                !xc_.Create(surfBuf_, sizeof(GpuSurface), pxCount)) {
+                ReleaseRestirTargets();
+                restirEnabled_ = false;
+            }
+        } else if (!needRestir && resBuf_[0].count != 0) {
+            ReleaseRestirTargets();
         }
         return true;
     }
@@ -1125,29 +1326,49 @@ private:
         return std::max(1, (int)(sppF_ + 0.5f));
     }
 
-    TraceCB MakeTraceCB(int w, int h, int spp) const
+    TraceCB MakeTraceCB(int w, int h, int spp, int restirPass = 0) const
     {
         TraceCB cb = {};
         const Cam c = MakeCam();
         const float aspect = (float)w / (float)h;
         const V3 r = c.r * (c.tanHalf * aspect), u = c.u * c.tanHalf;
-        cb.camPos[0] = c.pos.x; cb.camPos[1] = c.pos.y; cb.camPos[2] = c.pos.z; cb.camPos[3] = 0.0f;
+        cb.camPos[0] = c.pos.x; cb.camPos[1] = c.pos.y; cb.camPos[2] = c.pos.z; cb.camPos[3] = (float)animTime_;
         cb.camF[0] = c.f.x; cb.camF[1] = c.f.y; cb.camF[2] = c.f.z; cb.camF[3] = safeCx_;
         cb.camR[0] = r.x; cb.camR[1] = r.y; cb.camR[2] = r.z; cb.camR[3] = safeCy_;
-        cb.camU[0] = u.x; cb.camU[1] = u.y; cb.camU[2] = u.z; cb.camU[3] = 0.0f;
+        cb.camU[0] = u.x; cb.camU[1] = u.y; cb.camU[2] = u.z; cb.camU[3] = animateLight_ ? 1.0f : 0.0f;
+
+        const Cam& pc = prevCamValid_ ? prevCam_ : c;
+        const float pAspect = prevCamValid_ ? prevAspect_ : aspect;
+        const V3 pr = pc.r * (pc.tanHalf * pAspect), pu = pc.u * pc.tanHalf;
+        cb.prevCamPos[0] = pc.pos.x; cb.prevCamPos[1] = pc.pos.y; cb.prevCamPos[2] = pc.pos.z;
+        cb.prevCamPos[3] = prevCamValid_ ? prevSafeCx_ : safeCx_;
+        cb.prevCamF[0] = pc.f.x; cb.prevCamF[1] = pc.f.y; cb.prevCamF[2] = pc.f.z;
+        cb.prevCamF[3] = prevCamValid_ ? prevSafeCy_ : safeCy_;
+        cb.prevCamR[0] = pr.x; cb.prevCamR[1] = pr.y; cb.prevCamR[2] = pr.z; cb.prevCamR[3] = spatialRadius_;
+        cb.prevCamU[0] = pu.x; cb.prevCamU[1] = pu.y; cb.prevCamU[2] = pu.z;
+        cb.prevCamU[3] = (restirEnabled_ && splitScreen_ && UsingDXR()) ? (safeCx_ * (float)w) : -1.0f;
+
         cb.resv[0] = (float)w; cb.resv[1] = (float)h; cb.resv[2] = 1.0f / w; cb.resv[3] = 1.0f / h;
         const PresetDef& pd = kPresets[preset_];
         cb.skyZen[0] = pd.skyZen[0]; cb.skyZen[1] = pd.skyZen[1]; cb.skyZen[2] = pd.skyZen[2]; cb.skyZen[3] = pd.envInt;
         cb.skyHor[0] = pd.skyHor[0]; cb.skyHor[1] = pd.skyHor[1]; cb.skyHor[2] = pd.skyHor[2]; cb.skyHor[3] = exposure_;
         cb.i0[0] = (int)frameSeed_; cb.i0[1] = spp; cb.i0[2] = bounces_; cb.i0[3] = (int)triCount_;
         cb.i1[0] = count_; cb.i1[1] = (int)lightTriCount_; cb.i1[2] = preset_; cb.i1[3] = (int)bvhCount_;
+        const int rFlags = (restirTemporal_ ? 1 : 0)
+                         | (restirSpatial_ ? 2 : 0)
+                         | ((restirValid_ && prevCamValid_) ? 4 : 0)
+                         | ((restirEnabled_ && splitScreen_ && UsingDXR()) ? 8 : 0);
+        cb.i2[0] = restirPass;
+        cb.i2[1] = rFlags;
+        cb.i2[2] = spatialTaps_;
+        cb.i2[3] = maxHistoryM_;
         return cb;
     }
 
     void RunPost(int w, int h)
     {
         postDirty_ = false;
-        const TraceCB cb = MakeTraceCB(w, h, 1);
+        const TraceCB cb = MakeTraceCB(w, h, 1, 0);
         const UINT gx = (UINT)(w + 7) / 8, gy = (UINT)(h + 7) / 8;
         xc_.Run(kPost_, { nullptr, nullptr, nullptr, nullptr, acc_.Src() }, { out_ }, &cb, sizeof cb, gx, gy, 1);
     }
@@ -1158,6 +1379,7 @@ private:
     Demos::XKernel kTraceDXR_, kTrace11_, kPost_;
     Demos::Accel12 accel_;
     Demos::XBuf triBuf_, matBuf_, lightBuf_, bvhBuf_, rayCountBuf_;
+    Demos::XBuf resBuf_[2], resMid_, surfBuf_;
     Demos::Readback12 rayRb_;
     ID3D11Buffer* rayStg11_[3] = {};
     int rayWr_ = 0, rayPending_ = 0;
@@ -1174,6 +1396,24 @@ private:
     bool autoSpp_ = true;
     int sppSetting_ = 2;
     float sppF_ = 1.0f;
+
+    bool cliRestir_ = false;
+    bool restirEnabled_ = false;
+    bool splitScreen_ = false;
+    bool animateLight_ = false;
+    bool restirTemporal_ = true;
+    bool restirSpatial_ = true;
+    int spatialTaps_ = 5;
+    float spatialRadius_ = 28.0f;
+    int maxHistoryM_ = 20;
+    int resCur_ = 0;
+    int restirFrames_ = 0;
+    bool restirValid_ = false;
+    double animTime_ = 0.0;
+
+    Cam prevCam_{};
+    float prevAspect_ = 1.0f, prevSafeCx_ = 0.5f, prevSafeCy_ = 0.5f;
+    bool prevCamValid_ = false;
 
     float yaw_ = 0.24f, pitch_ = 0.20f, dist_ = 7.6f, target_[3] = { 0.0f, 1.35f, 0.0f }, fov_ = 40.0f;
     float exposure_ = 0.05f;
