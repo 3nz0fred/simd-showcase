@@ -1594,10 +1594,12 @@ void DrawPcieExplorer(const SiliconViewContext& ctx, const CpuExplorerModel& cpu
     ImDrawList* dl = ImGui::GetWindowDrawList();
 
     int endpointCount = 0;
+    int internalCount = 0;
     int downgradedCount = 0;
     std::string downgradedList;
     for (const auto& d : pcie.devices) {
-        if (!d.isRootOrBridge) ++endpointCount;
+        if (d.linkKind == PcieLinkKind::DiscretePcie && !d.sharedSlotFunction) ++endpointCount;
+        else if (d.linkKind == PcieLinkKind::InternalFabric) ++internalCount;
         if (d.downgraded) {
             ++downgradedCount;
             if (downgradedCount <= 4) {
@@ -1667,10 +1669,12 @@ void DrawPcieExplorer(const SiliconViewContext& ctx, const CpuExplorerModel& cpu
     {
         std::vector<const PcieDeviceInfo*> vis;
         for (const auto& d : pcie.devices) {
-            if (!d.isRootOrBridge) vis.push_back(&d);
+            if (d.linkKind == PcieLinkKind::DiscretePcie && !d.sharedSlotFunction) vis.push_back(&d);
         }
         if (vis.empty()) {
-            for (const auto& d : pcie.devices) vis.push_back(&d);
+            for (const auto& d : pcie.devices) {
+                if (d.linkKind == PcieLinkKind::DiscretePcie) vis.push_back(&d);
+            }
         }
         auto prioScore = [](const PcieDeviceInfo* d) {
             int s = 0;
@@ -1825,11 +1829,16 @@ void DrawPcieExplorer(const SiliconViewContext& ctx, const CpuExplorerModel& cpu
 
     // 3. Detailed PCIe Devices Table with Filter Toggles
     {
-        static int s_pcieFilter = 0; // 0 = Endpoints Only, 1 = All PCIe
-        const char* const kFilters[] = { "Endpoints Only", "All PCIe" };
-        Glass::Segmented("##pcie_filter_seg", &s_pcieFilter, kFilters, 2, std::min(width, em * 18.0f));
+        static int s_pcieFilter = 0; // 0 = Discrete PCIe, 1 = On-Die Fabric, 2 = All PCI/PCIe
+        const char* const kFilters[] = { "Discrete PCIe", "On-Die Fabric", "All PCI / PCIe" };
+        Glass::Segmented("##pcie_filter_seg", &s_pcieFilter, kFilters, 3, std::min(width, em * 26.0f));
         ImGui::SameLine();
-        const int shownCount = (s_pcieFilter == 0) ? endpointCount : static_cast<int>(pcie.devices.size());
+        int shownCount = 0;
+        for (const auto& d : pcie.devices) {
+            if (s_pcieFilter == 0 && d.linkKind != PcieLinkKind::DiscretePcie) continue;
+            if (s_pcieFilter == 1 && d.linkKind != PcieLinkKind::InternalFabric) continue;
+            ++shownCount;
+        }
         char cntBadge[48];
         std::snprintf(cntBadge, sizeof(cntBadge), "%d device%s", shownCount, shownCount == 1 ? "" : "s");
         Glass::Capsule(cntBadge, Glass::kTeal, false);
@@ -1839,8 +1848,8 @@ void DrawPcieExplorer(const SiliconViewContext& ctx, const CpuExplorerModel& cpu
         const float tblH = std::clamp((static_cast<float>(std::max(3, shownCount)) + 2.2f) * em * 1.55f + em * 2.4f,
                                       em * 12.0f, em * 26.0f);
         const ImVec2 tblB(tblA.x + width, tblA.y + tblH);
-        DrawGlassCardFrame(dl, tblA, tblB, Glass::kBlue, "DETAILED PCIe DEVICES",
-                           s_pcieFilter == 0 ? "Endpoints" : "Full Bus");
+        const char* tblBadge = s_pcieFilter == 0 ? "Physical Slots & M.2" : (s_pcieFilter == 1 ? "SoC / NBIF / RCiEP" : "Full Bus");
+        DrawGlassCardFrame(dl, tblA, tblB, Glass::kBlue, "DETAILED PCIe DEVICES", tblBadge);
 
         ImGui::SetCursorScreenPos(ImVec2(tblA.x + em * 0.75f, tblA.y + em * 2.2f));
         ImGui::BeginChild("##pcie_tbl_wrap", ImVec2(width - em * 1.5f, tblH - em * 2.7f),
@@ -1848,30 +1857,36 @@ void DrawPcieExplorer(const SiliconViewContext& ctx, const CpuExplorerModel& cpu
         if (shownCount == 0) {
             Glass::Secondary(pcie.devices.empty()
                              ? "No PCIe devices enumerated on this system."
-                             : "No non-bridge PCIe endpoints found. Switch to \"All PCIe\" to inspect bridges/root ports.");
+                             : "No devices in this filter. Switch to \"All PCI / PCIe\" to inspect the full bus.");
         } else if (ImGui::BeginTable("##pcie_dev_tbl", 7,
                                      ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp)) {
             ImGui::TableSetupScrollFreeze(0, 1);
             ImGui::TableSetupColumn("Device", ImGuiTableColumnFlags_WidthStretch, 2.2f);
             ImGui::TableSetupColumn("Class", ImGuiTableColumnFlags_WidthFixed, em * 5.8f);
             ImGui::TableSetupColumn("BDF", ImGuiTableColumnFlags_WidthFixed, em * 4.8f);
-            ImGui::TableSetupColumn("Link (Cur / Max)", ImGuiTableColumnFlags_WidthFixed, em * 9.8f);
+            ImGui::TableSetupColumn("Link (Cur / Max)", ImGuiTableColumnFlags_WidthFixed, em * 10.2f);
             ImGui::TableSetupColumn("Uni GB/s", ImGuiTableColumnFlags_WidthFixed, em * 4.8f);
             ImGui::TableSetupColumn("Bidi GB/s", ImGuiTableColumnFlags_WidthFixed, em * 4.8f);
-            ImGui::TableSetupColumn("Status", ImGuiTableColumnFlags_WidthFixed, em * 5.6f);
+            ImGui::TableSetupColumn("Status", ImGuiTableColumnFlags_WidthFixed, em * 6.2f);
             ImGui::TableHeadersRow();
 
             for (const auto& d : pcie.devices) {
-                if (s_pcieFilter == 0 && d.isRootOrBridge) continue;
-                const double uniBw = d.currentBwGBs > 0.0 ? d.currentBwGBs : PcieBandwidthGBs(d.currentGen, d.currentWidth);
+                if (s_pcieFilter == 0 && d.linkKind != PcieLinkKind::DiscretePcie) continue;
+                if (s_pcieFilter == 1 && d.linkKind != PcieLinkKind::InternalFabric) continue;
+                const double uniBw = (d.linkKind == PcieLinkKind::DiscretePcie) ? d.currentBwGBs : 0.0;
                 const double bidiBw = uniBw * 2.0;
 
                 ImGui::TableNextRow();
                 ImGui::TableNextColumn();
                 ImGui::TextUnformatted(d.name.empty() ? "PCIe Device" : d.name.c_str());
-                if (ImGui::IsItemHovered() && !d.manufacturer.empty() && Glass::TipBegin()) {
+                if (ImGui::IsItemHovered() && Glass::TipBegin()) {
                     ImGui::TextUnformatted(d.name.c_str());
-                    Glass::Secondary("Manufacturer: %s", d.manufacturer.c_str());
+                    if (!d.manufacturer.empty()) Glass::Secondary("Manufacturer: %s", d.manufacturer.c_str());
+                    Glass::Secondary("PCI Class: 0x%02X / 0x%02X  ·  BDF %02X:%02X.%X", d.baseClass, d.subClass, d.bus, d.device, d.function);
+                    if (d.linkKind == PcieLinkKind::InternalFabric)
+                        Glass::Secondary("On-die SoC / NBIF / RCiEP peripheral (internal fabric, not a physical external PCIe slot).");
+                    else if (d.sharedSlotFunction)
+                        Glass::Secondary("Secondary function sharing the physical PCIe slot with function 0 on bus %02X:%02X.", d.bus, d.device);
                     Glass::TipEnd();
                 }
 
@@ -1882,27 +1897,39 @@ void DrawPcieExplorer(const SiliconViewContext& ctx, const CpuExplorerModel& cpu
                 ImGui::Text("%02X:%02X.%X", d.bus, d.device, d.function);
 
                 ImGui::TableNextColumn();
-                if (d.currentGen > 0 || d.maxGen > 0) {
+                if (d.linkKind == PcieLinkKind::InternalFabric) {
+                    ImGui::TextDisabled("On-Die Fabric");
+                } else if (d.linkKind == PcieLinkKind::ConventionalPci) {
+                    ImGui::TextDisabled("PCI / Legacy");
+                } else if (d.currentGen > 0 || d.maxGen > 0) {
                     ImGui::Text("Gen %d x%d / Gen %d x%d", d.currentGen, d.currentWidth, d.maxGen, d.maxWidth);
                 } else {
                     ImGui::TextUnformatted("-");
                 }
 
                 ImGui::TableNextColumn();
-                if (uniBw > 0.0) ImGui::Text("%.2f", uniBw);
-                else ImGui::TextUnformatted("-");
+                if (uniBw > 0.0 && !d.sharedSlotFunction) ImGui::Text("%.2f", uniBw);
+                else ImGui::TextDisabled("-");
 
                 ImGui::TableNextColumn();
-                if (bidiBw > 0.0) ImGui::Text("%.2f", bidiBw);
-                else ImGui::TextUnformatted("-");
+                if (bidiBw > 0.0 && !d.sharedSlotFunction) ImGui::Text("%.2f", bidiBw);
+                else ImGui::TextDisabled("-");
 
                 ImGui::TableNextColumn();
-                if (d.downgraded) {
+                if (d.linkKind == PcieLinkKind::InternalFabric) {
+                    ImGui::TextDisabled("Internal");
+                } else if (d.linkKind == PcieLinkKind::ConventionalPci) {
+                    ImGui::TextDisabled("Legacy PCI");
+                } else if (d.linkKind == PcieLinkKind::BridgeOrRoot) {
+                    ImGui::TextDisabled("Bridge");
+                } else if (d.sharedSlotFunction) {
+                    ImGui::TextDisabled("Shared Slot");
+                } else if (d.downgraded) {
                     ImGui::TextColored(ImVec4(1.0f, 0.68f, 0.22f, 1.0f), "Downgraded");
                 } else if (d.currentGen > 0 && d.currentWidth > 0) {
                     ImGui::TextColored(ImVec4(0.32f, 0.88f, 0.50f, 1.0f), "Optimal");
                 } else {
-                    ImGui::TextDisabled("%s", d.isRootOrBridge ? "Bridge" : "Unknown");
+                    ImGui::TextDisabled("Unknown");
                 }
             }
             ImGui::EndTable();
@@ -2449,7 +2476,7 @@ void DrawIdentityHeader(const SiliconViewContext& ctx, int viewMode, const CpuEx
         }
         int endpoints = 0, downgraded = 0;
         for (const auto& d : pcie.devices) {
-            if (!d.isRootOrBridge) ++endpoints;
+            if (d.linkKind == PcieLinkKind::DiscretePcie && !d.sharedSlotFunction) ++endpoints;
             if (d.downgraded) ++downgraded;
         }
         if (downgraded > 0) {

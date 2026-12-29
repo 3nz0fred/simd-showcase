@@ -44,9 +44,15 @@ constexpr DEVPROPKEY kPropAddress = {
     { 0xa45c254e, 0xdf1c, 0x4efd, { 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0 } }, 30
 };
 
-// {3ab22e31-8264-4b4e-9af5-a8d2d8e33e62}
+// {3ab22e31-8264-4b4e-9af5-a8d2d8e33e62} (verified against Windows SDK <pciprop.h>)
 constexpr DEVPROPKEY kPropPciDeviceType = {
     { 0x3ab22e31, 0x8264, 0x4b4e, { 0x9a, 0xf5, 0xa8, 0xd2, 0xd8, 0xe3, 0x3e, 0x62 } }, 1
+};
+constexpr DEVPROPKEY kPropPciBaseClass = {
+    { 0x3ab22e31, 0x8264, 0x4b4e, { 0x9a, 0xf5, 0xa8, 0xd2, 0xd8, 0xe3, 0x3e, 0x62 } }, 3
+};
+constexpr DEVPROPKEY kPropPciSubClass = {
+    { 0x3ab22e31, 0x8264, 0x4b4e, { 0x9a, 0xf5, 0xa8, 0xd2, 0xd8, 0xe3, 0x3e, 0x62 } }, 4
 };
 constexpr DEVPROPKEY kPropPciCurLinkSpeed = {
     { 0x3ab22e31, 0x8264, 0x4b4e, { 0x9a, 0xf5, 0xa8, 0xd2, 0xd8, 0xe3, 0x3e, 0x62 } }, 9
@@ -562,17 +568,18 @@ bool QueryDevPropUInt(HDEVINFO set, SP_DEVINFO_DATA* dev, const DEVPROPKEY& key,
 
 int DeviceSortBucket(const PcieDeviceInfo& d)
 {
-    if (d.isRootOrBridge) return 6;
-    if (ContainsCI(d.deviceClass, "Display")) return 0;
-    if (ContainsCI(d.deviceClass, "SCSIAdapter") || ContainsCI(d.deviceClass, "DiskDrive") ||
+    if (d.linkKind == PcieLinkKind::BridgeOrRoot) return 8;
+    if (d.linkKind == PcieLinkKind::ConventionalPci) return 7;
+    if (d.linkKind == PcieLinkKind::InternalFabric) return 6;
+    if (d.sharedSlotFunction) return 5;
+    if (ContainsCI(d.deviceClass, "Display") || d.baseClass == 0x03) return 0;
+    if (d.baseClass == 0x01 || ContainsCI(d.deviceClass, "SCSIAdapter") || ContainsCI(d.deviceClass, "DiskDrive") ||
         ContainsCI(d.deviceClass, "HDC") || ContainsCI(d.deviceClass, "NVMe") ||
-        ContainsCI(d.name, "NVMe") || ContainsCI(d.name, "NVM Express") ||
-        ContainsCI(d.name, "Storage") || ContainsCI(d.name, "RAID") || ContainsCI(d.name, "AHCI")) {
+        ContainsCI(d.name, "NVMe") || ContainsCI(d.name, "NVM Express")) {
         return 1;
     }
-    if (ContainsCI(d.deviceClass, "Net")) return 2;
-    if (ContainsCI(d.deviceClass, "USB")) return 3;
-    if (ContainsCI(d.deviceClass, "System")) return 5;
+    if (d.baseClass == 0x02 || ContainsCI(d.deviceClass, "Net")) return 2;
+    if (d.baseClass == 0x0C || ContainsCI(d.deviceClass, "USB")) return 3;
     return 4;
 }
 
@@ -584,11 +591,21 @@ void PopulatePcieTopologyInfo(PcieTopologyInfo& topo)
     HDEVINFO hDev = SetupDiGetClassDevsW(nullptr, L"PCI", nullptr, DIGCF_PRESENT | DIGCF_ALLCLASSES);
     if (hDev == INVALID_HANDLE_VALUE) return;
 
+    struct RawEntry {
+        PcieDeviceInfo d;
+        uint32_t pciDevType = 0;
+        bool hasPciType = false;
+        bool isBridgeByCompat = false;
+    };
+    std::vector<RawEntry> raw;
+    std::unordered_set<uint32_t> nbifBusDev;   // (bus << 8) | device containing BaseClass 0x13 (NBIF dummy)
+
     SP_DEVINFO_DATA devData{};
     devData.cbSize = sizeof(devData);
 
     for (DWORD idx = 0; SetupDiEnumDeviceInfo(hDev, idx, &devData); ++idx) {
-        PcieDeviceInfo d{};
+        RawEntry re{};
+        PcieDeviceInfo& d = re.d;
         if (!QueryDevPropString(hDev, &devData, kPropFriendlyName, d.name)) {
             QueryDevPropString(hDev, &devData, kPropDeviceDesc, d.name);
         }
@@ -601,50 +618,111 @@ void PopulatePcieTopologyInfo(PcieTopologyInfo& topo)
             d.device = (val >> 16) & 0xFFFFu;
             d.function = val & 0xFFFFu;
         }
-        if (QueryDevPropUInt(hDev, &devData, kPropPciCurLinkSpeed, val) && val <= 6) d.currentGen = static_cast<int>(val);
+        if (QueryDevPropUInt(hDev, &devData, kPropPciBaseClass, val)) d.baseClass = static_cast<uint8_t>(val & 0xFFu);
+        if (QueryDevPropUInt(hDev, &devData, kPropPciSubClass, val))  d.subClass  = static_cast<uint8_t>(val & 0xFFu);
+        if (QueryDevPropUInt(hDev, &devData, kPropPciCurLinkSpeed, val) && val <= 6)  d.currentGen   = static_cast<int>(val);
         if (QueryDevPropUInt(hDev, &devData, kPropPciCurLinkWidth, val) && val <= 64) d.currentWidth = static_cast<int>(val);
-        if (QueryDevPropUInt(hDev, &devData, kPropPciMaxLinkSpeed, val) && val <= 6) d.maxGen = static_cast<int>(val);
-        if (QueryDevPropUInt(hDev, &devData, kPropPciMaxLinkWidth, val) && val <= 64) d.maxWidth = static_cast<int>(val);
+        if (QueryDevPropUInt(hDev, &devData, kPropPciMaxLinkSpeed, val) && val <= 6)  d.maxGen       = static_cast<int>(val);
+        if (QueryDevPropUInt(hDev, &devData, kPropPciMaxLinkWidth, val) && val <= 64) d.maxWidth     = static_cast<int>(val);
 
-        d.currentBwGBs = PcieBandwidthGBs(d.currentGen, d.currentWidth);
-        d.maxBwGBs = PcieBandwidthGBs(d.maxGen, d.maxWidth);
+        re.hasPciType = QueryDevPropUInt(hDev, &devData, kPropPciDeviceType, re.pciDevType);
+        if (d.baseClass == 0x13) {
+            nbifBusDev.insert((d.bus << 8) | (d.device & 0xFFu));
+        }
 
-        uint32_t pciDevType = 0;
-        const bool hasPciType = QueryDevPropUInt(hDev, &devData, kPropPciDeviceType, pciDevType);
-        if (hasPciType && pciDevType >= 6) {
-            d.isRootOrBridge = true;
-        } else {
-            std::vector<std::string> compatIds;
-            if (QueryDevPropStringList(hDev, &devData, kPropCompatibleIds, compatIds)) {
-                for (const auto& cid : compatIds) {
-                    if (ContainsCI(cid, "CC_0604") || ContainsCI(cid, "CC_0600") ||
-                        ContainsCI(cid, "CC_0601") || ContainsCI(cid, "CC_0602") ||
-                        ContainsCI(cid, "CC_0603")) {
-                        d.isRootOrBridge = true;
-                        break;
-                    }
-                }
-            }
-            if (!d.isRootOrBridge && ContainsCI(d.deviceClass, "System")) {
-                if (ContainsCI(d.name, "Root Port") || ContainsCI(d.name, "Bridge") ||
-                    ContainsCI(d.name, "Switch") || ContainsCI(d.name, "Root Complex")) {
-                    d.isRootOrBridge = true;
+        std::vector<std::string> compatIds;
+        if (QueryDevPropStringList(hDev, &devData, kPropCompatibleIds, compatIds)) {
+            for (const auto& cid : compatIds) {
+                if (ContainsCI(cid, "CC_0604") || ContainsCI(cid, "CC_0600") ||
+                    ContainsCI(cid, "CC_0601") || ContainsCI(cid, "CC_0602") ||
+                    ContainsCI(cid, "CC_0603")) {
+                    re.isBridgeByCompat = true;
+                    break;
                 }
             }
         }
-
-        d.downgraded = (d.currentGen > 0 && d.maxGen > 0 && d.currentGen < d.maxGen) ||
-                       (d.currentWidth > 0 && d.maxWidth > 0 && d.currentWidth < d.maxWidth);
-
-        if (d.currentGen > topo.highestGen) topo.highestGen = d.currentGen;
-        if (!d.isRootOrBridge) {
-            topo.activeLanes += d.currentWidth;
-            topo.totalEndpointBwGBs += d.currentBwGBs;
-        }
-        topo.devices.push_back(std::move(d));
+        raw.push_back(std::move(re));
     }
 
     SetupDiDestroyDeviceInfoList(hDev);
+
+    // Universal classification based on PCIe Base Spec + Windows <pciprop.h> DeviceType:
+    //   0 = PciConventional, 1 = PciX, 2 = PciExpressEndpoint, 3 = PciExpressLegacyEndpoint,
+    //   4 = PciExpressRootComplexIntegratedEndpoint (RCiEP), 5 = PciExpressTreatedAsPci,
+    //   6..11 = RootPort / SwitchPort / Bridge / RCEC.
+    std::unordered_set<uint32_t> discreteSlotPrimary;
+    for (auto& re : raw) {
+        PcieDeviceInfo& d = re.d;
+        const uint32_t busDevKey = (d.bus << 8) | (d.device & 0xFFu);
+
+        const bool isBridge = (re.hasPciType && re.pciDevType >= 6) ||
+                              re.isBridgeByCompat ||
+                              d.baseClass == 0x06 ||
+                              (ContainsCI(d.deviceClass, "System") &&
+                               (ContainsCI(d.name, "Root Port") || ContainsCI(d.name, "Bridge") ||
+                                ContainsCI(d.name, "Switch") || ContainsCI(d.name, "Root Complex")));
+
+        const bool isConventional = (re.hasPciType && (re.pciDevType == 0 || re.pciDevType == 1 || re.pciDevType == 5)) ||
+                                    (!isBridge && d.currentGen == 0 && d.maxGen == 0);
+
+        const bool isOnDiePeripheralWide =
+            (d.currentWidth >= 8 || d.maxWidth >= 8) &&
+            (d.baseClass == 0x13 ||                                       // Non-Essential Instrumentation (NBIF dummy)
+             (d.baseClass == 0x01 && d.subClass == 0x06) ||               // On-die SATA AHCI
+             (d.baseClass == 0x0C && d.subClass == 0x03) ||               // On-die USB xHCI
+             (d.baseClass == 0x04 && d.subClass == 0x03) ||               // On-die HD Audio (non-GPU)
+             d.baseClass == 0x10 ||                                       // Encryption / PSP / Security
+             d.baseClass == 0x08);                                        // Generic System Peripheral
+
+        const bool isInternalFabric = !isBridge && !isConventional &&
+                                      ((re.hasPciType && re.pciDevType == 4) ||       // RCiEP (no external PCIe link)
+                                       d.baseClass == 0x13 ||                         // NBIF dummy function
+                                       nbifBusDev.count(busDevKey) > 0 ||             // Sibling on an NBIF internal bus
+                                       (isOnDiePeripheralWide && d.function == 0 &&   // Standalone wide SATA/USB/PSP on SoC fabric
+                                        d.baseClass != 0x04));                        // (keep GPU .1 HD Audio checked below)
+
+        if (isBridge) {
+            d.linkKind = PcieLinkKind::BridgeOrRoot;
+            d.isRootOrBridge = true;
+        } else if (isConventional) {
+            d.linkKind = PcieLinkKind::ConventionalPci;
+            d.currentGen = d.currentWidth = d.maxGen = d.maxWidth = 0;
+        } else if (isInternalFabric) {
+            d.linkKind = PcieLinkKind::InternalFabric;
+            // Internal SoC / NBIF fabric width is not a physical external PCIe slot.
+            d.currentBwGBs = 0.0;
+            d.maxBwGBs = 0.0;
+        } else {
+            d.linkKind = PcieLinkKind::DiscretePcie;
+            d.currentBwGBs = PcieBandwidthGBs(d.currentGen, d.currentWidth);
+            d.maxBwGBs = PcieBandwidthGBs(d.maxGen, d.maxWidth);
+            if (d.function == 0) discreteSlotPrimary.insert(busDevKey);
+        }
+    }
+
+    // Deduplicate physical lanes & aggregate bandwidth per unique (bus, device) slot.
+    std::unordered_set<uint32_t> countedSlots;
+    for (auto& re : raw) {
+        PcieDeviceInfo& d = re.d;
+        const uint32_t busDevKey = (d.bus << 8) | (d.device & 0xFFu);
+
+        if (d.linkKind == PcieLinkKind::DiscretePcie) {
+            if (d.function > 0 && discreteSlotPrimary.count(busDevKey) > 0) {
+                d.sharedSlotFunction = true;
+            }
+            d.downgraded = !d.sharedSlotFunction &&
+                           ((d.currentGen > 0 && d.maxGen > 0 && d.currentGen < d.maxGen) ||
+                            (d.currentWidth > 0 && d.maxWidth > 0 && d.currentWidth < d.maxWidth));
+            if (d.currentGen > topo.highestGen) topo.highestGen = d.currentGen;
+            if (countedSlots.insert(busDevKey).second) {
+                topo.activeLanes += d.currentWidth;
+                topo.totalEndpointBwGBs += d.currentBwGBs;
+            }
+        } else {
+            d.downgraded = false;
+        }
+        topo.devices.push_back(std::move(d));
+    }
 
     topo.totalDevices = static_cast<int>(topo.devices.size());
     std::sort(topo.devices.begin(), topo.devices.end(), [](const PcieDeviceInfo& a, const PcieDeviceInfo& b) {

@@ -38,6 +38,13 @@ struct SystemMemoryInfo {
     std::vector<DimmSlotInfo> slots;
 };
 
+enum class PcieLinkKind : int {
+    DiscretePcie = 0,     // Real physical PCIe slot / M.2 / discrete card endpoint
+    InternalFabric = 1,   // On-die RCiEP / NBIF / SoC internal fabric peripheral
+    ConventionalPci = 2,  // Conventional PCI / PCI-X / SMBus / non-PCIe legacy
+    BridgeOrRoot = 3,     // Root Port, Switch Port, Host/PCI Bridge, RCEC
+};
+
 struct PcieDeviceInfo {
     std::string name;
     std::string deviceClass;         // "Display", "SCSIAdapter", "Net", "USB", "System", etc.
@@ -45,14 +52,18 @@ struct PcieDeviceInfo {
     uint32_t bus = 0;
     uint32_t device = 0;
     uint32_t function = 0;
-    int currentGen = 0;              // 1..6 (0 = unknown)
-    int currentWidth = 0;            // 1, 2, 4, 8, 16 (0 = unknown)
+    uint8_t baseClass = 0;
+    uint8_t subClass = 0;
+    int currentGen = 0;              // 1..6 (0 = unknown / non-PCIe)
+    int currentWidth = 0;            // 1, 2, 4, 8, 16 (0 = unknown / non-PCIe)
     int maxGen = 0;
     int maxWidth = 0;
     double currentBwGBs = 0.0;       // unidirectional GB/s
     double maxBwGBs = 0.0;           // unidirectional GB/s
+    PcieLinkKind linkKind = PcieLinkKind::DiscretePcie;
     bool isRootOrBridge = false;
-    bool downgraded = false;         // currentGen < maxGen || currentWidth < maxWidth
+    bool sharedSlotFunction = false; // secondary function (fn > 0) sharing a discrete card's physical slot
+    bool downgraded = false;         // discrete PCIe endpoint running below max gen or width
 };
 
 struct PcieTopologyInfo {
