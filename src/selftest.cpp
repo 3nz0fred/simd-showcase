@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -293,6 +294,260 @@ static int TestVariants(const CpuFeatures& cpu, const std::function<bool(const c
     return failures;
 }
 
+static void TestScalingRunnerCancelResume(const CpuFeatures& cpu, int& failures)
+{
+    const auto tStart = std::chrono::steady_clock::now();
+    ScalingRunner runner;
+    runner.Start(cpu);
+    Sleep(25);
+    const auto c1 = std::chrono::steady_clock::now();
+    runner.Cancel();
+    const double cancel1Ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c1).count();
+    const bool afterCancel1 = !runner.IsRunning() && cancel1Ms < 1000.0;
+
+    // Fresh Start() after cancellation, wait briefly for progress or completion, then rapid restart + Cancel().
+    runner.Start(cpu);
+    const auto wait0 = std::chrono::steady_clock::now();
+    while (runner.IsRunning() && !runner.HasResults() &&
+           std::chrono::steady_clock::now() - wait0 < std::chrono::milliseconds(300)) {
+        Sleep(10);
+    }
+    const bool resumedOk = runner.ActiveScalingTier() == BestCpuTier(cpu);
+    runner.Start(cpu);
+    Sleep(10);
+    const auto c2 = std::chrono::steady_clock::now();
+    runner.Cancel();
+    const double cancel2Ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c2).count();
+    const bool afterCancel2 = !runner.IsRunning() && cancel2Ms < 1000.0;
+
+    bool resultsSane = true;
+    for (const auto& tp : runner.ThreadScaling()) {
+        if (tp.threads < 1 || !std::isfinite(tp.ms) || tp.ms <= 0.0 ||
+            !std::isfinite(tp.giter) || tp.giter <= 0.0 || !std::isfinite(tp.efficiency)) {
+            resultsSane = false;
+        }
+    }
+    for (const auto& ip : runner.IlpScaling()) {
+        if (ip.unroll < 1 || ip.threads < 1 || !std::isfinite(ip.ms) || ip.ms <= 0.0 ||
+            !std::isfinite(ip.giter) || ip.giter <= 0.0) {
+            resultsSane = false;
+        }
+    }
+    const float frac = runner.ProgressFraction();
+    const std::string ptxt = runner.ProgressText();
+    const std::string stxt = runner.StatusText();
+    const double totalMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tStart).count();
+    const bool ok = afterCancel1 && resumedOk && afterCancel2 && resultsSane &&
+                    frac >= 0.0f && frac <= 1.0f && (!ptxt.empty() || !stxt.empty()) && totalMs < 1500.0;
+    if (!ok) ++failures;
+    Out("ScalingRunner: cancel/resume (%.1f ms total, cancel %.1f/%.1f ms)   %s\n",
+        totalMs, cancel1Ms, cancel2Ms, ok ? "OK" : "FAIL");
+}
+
+static void TestVulkanTimestampAndFenceGuards(int& failures)
+{
+    // 1) Extended timestamp availability & rollover invariants (zero bits -> 0 / host fallback).
+    const float fnan = std::numeric_limits<float>::quiet_NaN();
+    const float finf = std::numeric_limits<float>::infinity();
+    const bool tsMathOk =
+        VulkanTimestampMs(0, 1.0f, 10, 500) == 0.0 &&
+        VulkanTimestampMs(65, 1.0f, 0, 100) == 0.0 &&
+        VulkanTimestampMs(32, -1.0f, 0, 100) == 0.0 &&
+        VulkanTimestampMs(32, fnan, 0, 100) == 0.0 &&
+        VulkanTimestampMs(32, finf, 0, 100) == 0.0 &&
+        VulkanTimestampMs(32, 1.0f, 42, 42) == 0.0 &&
+        std::abs(VulkanTimestampMs(36, 2.0f, (1ULL << 36) - 2ULL, 3ULL) - 0.000010) < 1e-12 &&
+        std::abs(VulkanTimestampMs(64, 2.0f, ~0ULL - 1ULL, 3ULL) - 0.000010) < 1e-12;
+
+    // 2) Timestamp-write guard & delayed-fence state machine matching gpu_vulkan.cpp / vkcompute.cpp.
+    auto shouldWriteTimestamps = [](uint32_t tsBits, float tsPeriod) -> int {
+        return (tsBits > 0 && tsBits <= 64 && std::isfinite(tsPeriod) && tsPeriod > 0.0f) ? 2 : 0;
+    };
+    struct VkFenceGuard {
+        bool ok = true;
+        bool busy = false;
+        bool fault = false;
+        bool hostTiming = false;
+        int tsWrites = 0;
+
+        void Submit(uint32_t tsBits, float tsPeriod) {
+            if (!ok || busy) return;
+            tsWrites = (tsBits > 0 && tsBits <= 64 && std::isfinite(tsPeriod) && tsPeriod > 0.0f) ? 2 : 0;
+            busy = true;
+        }
+        // VkResult: VK_SUCCESS=0, VK_NOT_READY=1, VK_TIMEOUT=2, VK_ERROR_DEVICE_LOST=-4
+        void PollResult(int32_t vkRes, uint32_t tsBits, float tsPeriod, uint64_t t0, uint64_t t1) {
+            if (!busy) return;
+            if (vkRes == 1 || vkRes == 2) return; // VK_NOT_READY / VK_TIMEOUT: stay busy, do not clear ok_
+            busy = false;
+            if (vkRes == -4) { ok = false; fault = true; return; } // VK_ERROR_DEVICE_LOST
+            if (vkRes != 0) { ok = false; return; }
+            const double gpuMs = (tsWrites == 2) ? VulkanTimestampMs(tsBits, tsPeriod, t0, t1) : 0.0;
+            hostTiming = !(gpuMs > 0.0);
+        }
+    };
+
+    VkFenceGuard zeroTs;
+    zeroTs.Submit(0, 1.0f);
+    zeroTs.PollResult(2 /* VK_TIMEOUT */, 0, 1.0f, 0, 0);
+    const bool delayZeroOk = zeroTs.busy && zeroTs.ok && !zeroTs.fault && zeroTs.tsWrites == 0;
+    zeroTs.PollResult(0 /* VK_SUCCESS */, 0, 1.0f, 100, 900);
+    const bool zeroCompleteOk = !zeroTs.busy && zeroTs.ok && !zeroTs.fault && zeroTs.hostTiming &&
+                                shouldWriteTimestamps(0, 1.0f) == 0 && shouldWriteTimestamps(32, 1.0f) == 2;
+
+    VkFenceGuard lost;
+    lost.Submit(64, 1.0f);
+    lost.PollResult(1 /* VK_NOT_READY */, 64, 1.0f, 0, 0);
+    const bool notReadyOk = lost.busy && lost.ok && !lost.fault;
+    lost.PollResult(-4 /* VK_ERROR_DEVICE_LOST */, 64, 1.0f, 0, 0);
+    const bool lostOk = !lost.busy && !lost.ok && lost.fault;
+
+    // 3) Live Vulkan backend sanity (when Vulkan loader/device is present).
+    bool liveOk = true;
+    std::string liveTag = "skipped";
+    {
+        std::unique_ptr<ComputeBackend> vk(CreateVulkanBackend());
+        if (vk && vk->Ok()) {
+            const uint32_t* counts = nullptr;
+            double ms = -1.0;
+            const bool begun = vk->Begin(-0.65, 0.0, 3.2 / 64.0, 64, 64, 128, false);
+            const auto t0 = std::chrono::steady_clock::now();
+            bool polled = false;
+            while (begun && !(polled = vk->Poll(ms, counts))) {
+                if (!vk->Busy() || std::chrono::steady_clock::now() - t0 > std::chrono::seconds(10)) break;
+                Sleep(1);
+            }
+            liveOk = begun && polled && counts != nullptr && !vk->Busy() && vk->Ok() &&
+                     (vk->LastTimingIsHost() ? (ms >= 0.0) : (ms > 0.0));
+            liveTag = vk->LastTimingIsHost() ? "live:host-fallback" : "live:gpu-ts";
+        }
+    }
+
+    const bool ok = tsMathOk && delayZeroOk && zeroCompleteOk && notReadyOk && lostOk && liveOk;
+    if (!ok) ++failures;
+    Out("Vulkan zero-timestamp & delayed-fence guards (%s)   %s\n", liveTag.c_str(), ok ? "OK" : "FAIL");
+}
+
+static bool BenchProfilesEqual(const BenchProfile& a, const BenchProfile& b)
+{
+    if (a.schemaVersion != b.schemaVersion || a.duplicateIndex != b.duplicateIndex ||
+        a.appVersion != b.appVersion || a.gitHash != b.gitHash || a.timestampUtc != b.timestampUtc ||
+        a.cpuBrand != b.cpuBrand || a.physicalCores != b.physicalCores || a.logicalThreads != b.logicalThreads ||
+        a.gpuName != b.gpuName || a.scalingTier != b.scalingTier ||
+        a.modeWidth != b.modeWidth || a.modeHeight != b.modeHeight || a.modeIterations != b.modeIterations ||
+        a.scalingWidth != b.scalingWidth || a.scalingHeight != b.scalingHeight || a.scalingIterations != b.scalingIterations ||
+        a.modes.size() != b.modes.size() || a.threadScaling.size() != b.threadScaling.size() ||
+        a.ilpScaling.size() != b.ilpScaling.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.modes.size(); ++i) {
+        const auto& x = a.modes[i]; const auto& y = b.modes[i];
+        if (x.tier != y.tier || x.threads != y.threads || x.unroll != y.unroll || x.ms != y.ms || x.giter != y.giter)
+            return false;
+    }
+    for (size_t i = 0; i < a.threadScaling.size(); ++i) {
+        const auto& x = a.threadScaling[i]; const auto& y = b.threadScaling[i];
+        if (x.threads != y.threads || x.ms != y.ms || x.giter != y.giter || x.efficiency != y.efficiency)
+            return false;
+    }
+    for (size_t i = 0; i < a.ilpScaling.size(); ++i) {
+        const auto& x = a.ilpScaling[i]; const auto& y = b.ilpScaling[i];
+        if (x.unroll != y.unroll || x.threads != y.threads || x.ms != y.ms || x.giter != y.giter)
+            return false;
+    }
+    return true;
+}
+
+static void TestBenchProfileJsonRobustness(int& failures)
+{
+    BenchProfile baseline;
+    baseline.schemaVersion = 2;
+    baseline.appVersion = "0.10";
+    baseline.cpuBrand = "Baseline CPU";
+    baseline.physicalCores = 8;
+    baseline.logicalThreads = 16;
+    baseline.gpuName = "Baseline GPU";
+    baseline.scalingTier = "AVX2";
+    baseline.modeWidth = 1280; baseline.modeHeight = 720; baseline.modeIterations = 1024;
+    baseline.scalingWidth = kScaleW; baseline.scalingHeight = kScaleH; baseline.scalingIterations = kScaleIter;
+    baseline.modes.push_back({ "AVX2", 16, 2, 1.25, 40.0 });
+    baseline.threadScaling.push_back({ 1, 10.0, 5.0, 1.0 });
+    baseline.ilpScaling.push_back({ 2, 1, 8.0, 6.0 });
+
+    const std::string deepNest = std::string(80, '[') + std::string(80, ']');
+    const std::string ctrlStr = std::string("{\"schemaVersion\":2,\"cpuBrand\":\"bad\nctrl\"}");
+    const std::string badCases[] = {
+        "",
+        "   \r\n\t ",
+        "{not json",
+        R"({"schemaVersion":2,"cpuBrand":"Truncated")",
+        R"({"schemaVersion":2,"cpuBrand":"X"} trailing)",
+        "[1, 2, 3]",
+        "null",
+        R"({"schemaVersion":2,"cpuBrand":"\uD800"})",
+        ctrlStr,
+        deepNest,
+        R"({"schemaVersion":2,"cpuBrand":"X","modes":[{"tier":"AVX2","ms":NaN,"giter":1}]})",
+        R"({"schemaVersion":2,"cpuBrand":"X","modes":[{"tier":"AVX2","ms":Infinity,"giter":1}]})",
+        R"({"schemaVersion":2,"cpuBrand":"X","modes":[{"tier":"AVX2","ms":1e500,"giter":1}]})",
+        R"({"schemaVersion":2,"cpuBrand":"X","modes":[{"tier":"AVX2","ms":-0.5,"giter":1}]})",
+        R"({"schemaVersion":2,"cpuBrand":"X","modes":[{"tier":"AVX2","ms":1.0,"giter":-2.0}]})",
+        R"({"schemaVersion":2,"cpuBrand":"X","physicalCores":-1})",
+        R"({"schemaVersion":2,"cpuBrand":"X","threadScaling":[{"threads":0,"ms":1,"giter":1}]})",
+        R"({"schemaVersion":2,"cpuBrand":"X","threadScaling":[{"threads":1,"ms":1,"giter":1,"efficiency":-0.1}]})",
+        R"({"schemaVersion":2,"cpuBrand":"X","ilpScaling":[{"unroll":0,"threads":1,"ms":1,"giter":1}]})",
+        R"({"schemaVersion":0,"cpuBrand":"X"})",
+        R"({"schemaVersion":3,"cpuBrand":"X"})",
+        R"({"schemaVersion":2,"cpuBrand":123})",
+        R"({"schemaVersion":2,"cpuBrand":"X","modes":"not-array"})",
+    };
+
+    bool rejectOk = true;
+    for (const std::string& bad : badCases) {
+        BenchProfile probe = baseline;
+        std::string err;
+        if (ParseBenchProfileJson(bad, probe, &err) || err.empty() || !BenchProfilesEqual(probe, baseline)) {
+            rejectOk = false;
+        }
+    }
+
+    // Non-finite numbers in memory must serialize cleanly to valid JSON ("0") and control chars must round-trip.
+    BenchProfile edge = baseline;
+    edge.cpuBrand = "Edge\"CPU\\\n\t\x01";
+    edge.modes.push_back({ "Scalar", 1, 1, std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity() });
+    edge.threadScaling.push_back({ 2, 5.0, 10.0, -std::numeric_limits<double>::infinity() });
+    BenchProfile parsedEdge;
+    std::string edgeErr;
+    const bool edgeOk = ParseBenchProfileJson(SerializeBenchProfileJson(edge), parsedEdge, &edgeErr) &&
+                        parsedEdge.cpuBrand == edge.cpuBrand &&
+                        parsedEdge.modes.size() == 2 &&
+                        parsedEdge.modes[1].ms == 0.0 &&
+                        parsedEdge.modes[1].giter == 0.0 &&
+                        parsedEdge.threadScaling.size() == 2 &&
+                        parsedEdge.threadScaling[1].efficiency == 0.0 &&
+                        parsedEdge.ilpScaling.size() == 1 &&
+                        parsedEdge.ilpScaling[0].unroll == 2 &&
+                        parsedEdge.ilpScaling[0].giter == 6.0;
+
+    // Legacy v1 profile with omitted optional fields and zero provenance.
+    BenchProfile v1, v1Rt;
+    std::string v1Err;
+    const bool v1Ok = ParseBenchProfileJson(
+                          R"({"schemaVersion":1,"cpuBrand":"Legacy v1 CPU","modes":[{"tier":"SSE2","ms":12.5,"giter":3.25}],"threadScaling":[{"threads":4,"ms":4.0,"giter":10.0}]})",
+                          v1, &v1Err) &&
+                      v1.schemaVersion == 1 && v1.modes.size() == 1 && v1.modes[0].unroll == 1 &&
+                      v1.modes[0].threads == 0 && v1.threadScaling[0].efficiency == 0.0 &&
+                      HasComparableModes(v1, 1920, 1080, 2048) &&
+                      IsCompatibleScalingWorkload(v1, kScaleW, kScaleH, kScaleIter) &&
+                      ParseBenchProfileJson(SerializeBenchProfileJson(v1), v1Rt, &v1Err) &&
+                      BenchProfilesEqual(v1, v1Rt);
+
+    const bool ok = rejectOk && edgeOk && v1Ok;
+    if (!ok) ++failures;
+    Out("BenchProfile JSON v2 corruption/NaN/v1 round-trip (%zu bad cases)   %s\n",
+        sizeof(badCases) / sizeof(badCases[0]), ok ? "OK" : "FAIL");
+}
+
 int RunSelfTest()
 {
     wchar_t exe[MAX_PATH];
@@ -537,6 +792,8 @@ int RunSelfTest()
             if (!ok) ++failures;
             Out("Benchmark profiles: legacy, workload isolation and run identity   %s\n", ok ? "OK" : "FAIL");
         }
+        TestBenchProfileJsonRobustness(failures);
+        TestScalingRunnerCancelResume(cpu, failures);
         // Timestamp counters may wrap during a dispatch, or be absent entirely.
         {
             const bool ok = VulkanTimestampMs(0, 1, 0, 100) == 0 &&
@@ -546,6 +803,7 @@ int RunSelfTest()
             if (!ok) ++failures;
             Out("Vulkan timestamp availability and rollover   %s\n", ok ? "OK" : "FAIL");
         }
+        TestVulkanTimestampAndFenceGuards(failures);
         // ThreadPool: 4,096 tiles across worker threads, each tile runs once and worker index in [0, Threads()).
         {
             ThreadPool pool;
